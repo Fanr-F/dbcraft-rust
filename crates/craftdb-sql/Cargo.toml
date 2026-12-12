@@ -1,0 +1,11 @@
+[package]
+name = "craftdb-sql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Dialect-aware SQL splitting, masking, safety checks and completion for CraftDB"
+
+[dependencies]
+serde.workspace = true

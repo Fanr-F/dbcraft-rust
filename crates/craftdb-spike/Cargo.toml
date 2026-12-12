@@ -1,0 +1,23 @@
+[package]
+name = "craftdb-spike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Widget and performance spike for CraftDB"
+
+[[bin]]
+name = "craftdb-spike"
+path = "src/main.rs"
+
+[dependencies]
+craftdb-core.workspace = true
+craftdb-sql.workspace = true
+eframe = { workspace = true, default-features = false, features = ["default_fonts", "glow", "clipboard", "links"] }
+egui.workspace = true
+egui_extras.workspace = true
+egui-pop-editors.workspace = true
+egui-selectable-table.workspace = true
+egui-snarl.workspace = true
+png = "0.18"

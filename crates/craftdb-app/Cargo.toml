@@ -1,0 +1,16 @@
+[package]
+name = "craftdb-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CraftDB desktop application"
+
+[[bin]]
+name = "craftdb"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { workspace = true, default-features = false, features = ["default_fonts", "glow", "clipboard", "links"] }
+egui.workspace = true

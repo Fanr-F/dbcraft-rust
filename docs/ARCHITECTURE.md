@@ -1,0 +1,66 @@
+# CraftDB 架构
+
+## 目标
+
+- Windows 桌面数据库客户端：SQLite、MySQL、Percona、MariaDB、MSSQL
+- 便携单文件 exe，启动快、内存低
+- 最终功能对齐旧项目 `D:\Code\dbcraft` 的 `prd/FEATURE_MATRIX.md`
+- 所有 egui 系依赖锁定同一小版本，通过适配层隔离，保留整体升级空间
+
+## 分层
+
+```text
+craftdb-app (eframe / egui)
+    │
+    ├─ craftdb-sql      纯逻辑：方言、分句、掩码、安全校验、补全
+    ├─ craftdb-storage  便携配置、查询历史
+    ├─ craftdb-export   CSV / JSON / SQL / XLSX
+    └─ craftdb-core     会话 trait、值模型、驱动实现
+```
+
+多线程边界：
+
+- UI 线程只做绘制与状态机。
+- 每条查询在后台线程执行，通过 channel 把 `QueryResult` / 错误送回 UI。
+- `Session::interrupt` 允许 UI 取消正在执行的语句。
+- 每个查询标签持有独立物理连接，标签之间互不阻塞（与旧项目一致）。
+
+## 驱动
+
+| 数据库 | crate | 备注 |
+| --- | --- | --- |
+| SQLite | rusqlite (bundled) | 已接入 spike |
+| MySQL / Percona | mysql_async | MVP 第二阶段 |
+| MariaDB | mysql_async / mariadb | 验证 ed25519 |
+| MSSQL | mssql 或 tiberius-ng | 验证命名实例、取消、Showplan |
+
+## UI 控件边界
+
+- 编辑器：`egui-pop-editors` 的 `AssistProvider` 是我们的 SQL 补全入口。补全内核在 `craftdb-sql`，不依赖 egui，便于单测和移植旧引擎。
+- 网格：`egui-selectable-table` 负责虚拟滚动、选择、复制；单元格编辑、类型校验、乐观锁提交由 `craftdb-app` 的表格层实现。
+- 执行计划：`egui-snarl` 负责画布与节点 UI；树布局、Showplan XML 解析、成本分析在 `craftdb-plan`（待建）。
+
+## 版本策略
+
+`egui 0.37` 是当前控件矩阵的交汇点：
+
+- 0.38：egui-pop-editors 0.24 不兼容（需要 0.37），egui-snarl 也未跟上
+- 0.37：编辑器、网格、节点图全部可用
+
+升级流程：
+
+1. 在 `Cargo.toml` 的 `[workspace.dependencies]` 统一改版本
+2. 优先升级适配层 crate
+3. 跑 `cargo test` 与 spike 的指标页
+4. 记录 egui 破坏性变更到本文件
+
+## 便携数据目录
+
+运行时数据（连接配置、历史、设置）默认放在 exe 同目录的 `data/`。若目录不可写，回退到 `%LOCALAPPDATA%\CraftDB`。不写注册表，不依赖系统字体（后续嵌入 CJK 字体子集）。
+
+## 待定
+
+- 是否保留旧项目的对象树虚拟化方案
+- MSSQL 驱动最终选型
+- XLSX 导出使用 rust_xlsxwriter
+- SQL 格式化：sqlformat 的 T-SQL 覆盖度需要验证，必要时移植 `sql-formatter` 的方言规则
