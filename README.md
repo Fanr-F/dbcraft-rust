@@ -65,6 +65,20 @@ crates/
 
 `scripts/env.ps1` 会设置 `RUSTUP_HOME`、`CARGO_HOME`、`CARGO_TARGET_DIR`、`CC`、`PATH`，并选择 GNU 目标。直接运行 `cargo` 前需要先 dot-source 它。
 
+## 便携打包
+
+```powershell
+.\scripts\cargo.ps1 build --release -p craftdb-app
+```
+
+产物：`target/x86_64-pc-windows-gnu/release/craftdb.exe`
+
+- 约 **12.5 MB** 单文件，无需安装、不写注册表
+- 静态 CRT、LTO、strip、`panic=abort`
+- exe 图标与窗口图标已嵌入
+- 外部依赖只有 Windows 系统 DLL（UCRT、kernel32、user32、opengl32 等）
+- 数据目录在 exe 同目录的 `data/`
+
 ## 数据目录
 
 默认是 exe 同目录的 `data/`：
@@ -101,4 +115,5 @@ crates/
 - 表数据只支持更新，尚未支持新增 / 删除行、列筛选器、服务端排序
 - 客户端排序结果网格；大数据量需要服务端排序 / 分页
 - 执行计划目前只支持 SQLite `EXPLAIN QUERY PLAN`；MSSQL Showplan XML / MySQL EXPLAIN JSON 待接入
-- 单文件便携打包、静态 CRT、strip、图标与字体子集待处理
+- 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
+- 未做代码签名与自动更新

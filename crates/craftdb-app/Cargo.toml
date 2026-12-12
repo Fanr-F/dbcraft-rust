@@ -25,3 +25,6 @@ egui-snarl.workspace = true
 png = "0.18"
 rfd.workspace = true
 sqlformat.workspace = true
+
+[build-dependencies]
+winres = "0.1"
