@@ -96,8 +96,36 @@ impl Session for SqliteSession {
         })
     }
 
+    fn execute_params(&self, sql: &str, params: &[DbValue]) -> Result<QueryResult, DbError> {
+        let start = Instant::now();
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| DbError::Other("SQLite connection lock poisoned".into()))?;
+        let mut statement = connection.prepare(sql)?;
+        let values: Vec<rusqlite::types::Value> = params.iter().map(to_sql_value).collect();
+        let affected = statement.execute(rusqlite::params_from_iter(values))?;
+        Ok(QueryResult {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            affected_rows: Some(affected as u64),
+            elapsed: start.elapsed(),
+            truncated: false,
+        })
+    }
+
     fn interrupt(&self) {
         self.interrupt.interrupt();
+    }
+}
+
+fn to_sql_value(value: &DbValue) -> rusqlite::types::Value {
+    match value {
+        DbValue::Null => rusqlite::types::Value::Null,
+        DbValue::Integer(value) => rusqlite::types::Value::Integer(*value),
+        DbValue::Real(value) => rusqlite::types::Value::Real(*value),
+        DbValue::Text(value) => rusqlite::types::Value::Text(value.clone()),
+        DbValue::Blob(value) => rusqlite::types::Value::Blob(value.clone()),
     }
 }
 
@@ -132,6 +160,23 @@ mod tests {
         assert_eq!(result.rows.len(), 2);
         assert_eq!(result.rows[0][0], DbValue::Integer(1));
         assert_eq!(result.rows[0][1], DbValue::Text("alpha".into()));
+    }
+
+    #[test]
+    fn binds_parameters() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute("CREATE TABLE t (id INTEGER, name TEXT)", 100)
+            .unwrap();
+        session
+            .execute_params(
+                "INSERT INTO t VALUES (?, ?)",
+                &[DbValue::Integer(7), DbValue::Text("seven".into())],
+            )
+            .unwrap();
+        let result = session.execute("SELECT id, name FROM t", 100).unwrap();
+        assert_eq!(result.rows[0][0], DbValue::Integer(7));
+        assert_eq!(result.rows[0][1], DbValue::Text("seven".into()));
     }
 
     #[test]

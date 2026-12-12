@@ -2,7 +2,22 @@
 
 用 Rust 重写的轻量级 Windows 桌面数据库客户端，目标是替代 `D:\Code\dbcraft`（Electron/TypeScript）。
 
-当前状态：**技术 spike**。先验证编辑器、结果网格、执行计划图三块控件与启动/内存指标，再做 MVP。
+当前状态：**SQLite MVP 可运行**。MySQL / MariaDB / MSSQL、执行计划视图和完整的旧功能矩阵仍在迁移中。
+
+## 已实现
+
+- 便携数据目录：exe 同目录 `data/`，首次启动自动创建演示数据库
+- SQLite 连接：打开 `.db` / `.sqlite` / `.sqlite3`，连接配置持久化，可标记生产连接
+- 对象树：库、表、视图、列、主键，右键新建查询 / 查看数据 / 刷新 / 移除
+- 多查询标签：每个标签独立物理连接，查询与取消互不阻塞
+- SQL 编辑器：egui-pop-editors、SQL 高亮、行号、中文注释、关键字 / 函数 / 表 / 列补全、hover
+- 执行：多语句按 `;` 拆分，遇错停止，F5 执行 / 取消，危险语句确认
+- 结果网格：虚拟滚动、排序、框选、Ctrl+C、列宽调整、长文本 hover
+- 导出：CSV（带 BOM）、JSON、INSERT SQL
+- 表数据页：分页（50/200/500）、WHERE 条件、内联编辑，主键列只读，参数化 UPDATE 后刷新
+- 查询历史：搜索、插入编辑器、清空
+- 设置：深色 / 浅色 / 跟随系统、结果行数上限、历史条数
+- 主题与中文字体：运行时加载 Windows 中文 TTF
 
 ## 选型（锁定 egui 0.37）
 
@@ -11,9 +26,9 @@
 | UI 框架 | egui + eframe | 0.37 | MIT/Apache |
 | SQL 编辑器 | egui-pop-editors | 0.24 | MIT/Apache |
 | 结果网格 | egui-selectable-table | 0.9 | MIT |
-| 执行计划图 | egui-snarl | 0.13 | MIT/Apache |
+| 执行计划图（spike） | egui-snarl | 0.13 | MIT/Apache |
 | SQLite | rusqlite (bundled) | 0.44 | MIT |
-| SQL 解析/格式化 | sqlparser / sqlformat | 后续接入 | MIT/Apache |
+| 文件对话框 | rfd | 0.18 | MIT/Apache |
 
 0.37 是能同时拿到编辑器、网格、节点图全套的版本。所有 egui 系依赖必须在同一个 0.37 小版本上升级；控件通过适配层隔离，后续可整体升到 0.38。
 
@@ -21,12 +36,12 @@
 
 ```text
 crates/
-├─ craftdb-app/      # 正式应用外壳
-├─ craftdb-core/     # 会话 trait、值模型、SQLite 实现
+├─ craftdb-app/      # 正式应用：连接、对象树、标签、编辑器、结果网格、表数据
+├─ craftdb-core/     # 会话 trait、值模型、SQLite 实现、参数化执行
 ├─ craftdb-sql/      # 分句、掩码、安全校验、补全内核
-├─ craftdb-storage/  # 便携配置与查询历史
+├─ craftdb-storage/  # 便携连接配置、设置与查询历史
 ├─ craftdb-export/   # CSV / JSON / INSERT 导出
-└─ craftdb-spike/    # 三块控件的技术验证程序
+└─ craftdb-spike/    # 控件与执行计划的技术验证程序
 ```
 
 ## 开发环境（全部在项目内）
@@ -37,31 +52,51 @@ crates/
 - `.toolchain/msys64/ucrt64`：GCC 16.2（MinGW-w64 UCRT）
 - `.toolchain`、`target`、`artifacts` 均已 gitignore
 
-构建：
+构建与运行：
 
 ```powershell
-.\scripts\cargo.ps1 build
 .\scripts\cargo.ps1 test
+.\scripts\cargo.ps1 build --release -p craftdb-app
+.\scripts\app.ps1
 .\scripts\spike.ps1
 ```
 
 `scripts/env.ps1` 会设置 `RUSTUP_HOME`、`CARGO_HOME`、`CARGO_TARGET_DIR`、`CC`、`PATH`，并选择 GNU 目标。直接运行 `cargo` 前需要先 dot-source 它。
 
-## Spike 内容
+## 数据目录
 
-`craftdb-spike` 有四个页签：
+默认是 exe 同目录的 `data/`：
 
-1. **查询编辑**：egui-pop-editors、虚拟化文本、SQL 高亮、异步补全 provider、hover、中文 IME、SQLite 内存库执行与结果预览。
-2. **结果网格**：egui-selectable-table，10 万行起步，可重建 25 万行，框选、Ctrl+C、列宽调整。
-3. **执行计划**：egui-snarl，按 Showplan 形状自动布局的节点图、成本条、并行徽标、节点属性面板。
-4. **指标**：首帧、平均帧时间、网格构建耗时、组件版本。
+- `connections.json`：连接配置
+- `settings.json`：界面与查询设置
+- `history.json`：查询历史
+- `demo.db`：首次启动生成的演示数据库
+
+开发时 exe 在 `target/x86_64-pc-windows-gnu/release/`，数据目录就在它旁边。可用 `CRAFTDB_DATA_DIR` 覆盖。
+
+## 调试开关
+
+仅用于开发与自动截图：
+
+- `CRAFTDB_SCREENSHOT=<png>`：在第 40 帧截图
+- `CRAFTDB_SMOKE=1`：第 70 帧自动退出
+- `CRAFTDB_AUTO_RUN=1`：第 8 帧执行当前标签
+- `CRAFTDB_SQL=<sql>`：覆盖新标签的默认 SQL
+- `CRAFTDB_OPEN_TABLE=<table>`：启动时打开表数据页
+- `CRAFTDB_AUTO_EDIT=1`：表数据页自动进入编辑模式
+- `CRAFTDB_SHOW_SETTINGS=1` / `CRAFTDB_SHOW_HISTORY=1`：启动时打开对应窗口
+- `CRAFTDB_CANCEL_FRAME=<n>`：第 n 帧取消当前查询
 
 ## Spike 结果
 
-见 `docs/SPIKE.md`：三块控件均已实际渲染，10 万行网格、补全 provider、执行计划节点图通过验证。
+见 `docs/SPIKE.md`：编辑器、10 万行网格、执行计划节点图均已实际渲染并测量。
 
-## 后续
+## 已知限制 / 下一步
 
-- 把 SQLite 会话接入正式外壳，替换占位面板
-- 按 `prd/FEATURE_MATRIX.md`（旧项目）逐项迁移功能
-- 单文件便携打包与体积测量
+- 仅 SQLite；MySQL / MariaDB / MSSQL 驱动待接入
+- 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
+- 多语句结果目前显示最后一条；旧项目是把多个结果纵向堆叠
+- 表数据只支持更新，尚未支持新增 / 删除行、列筛选器、服务端排序
+- 客户端排序结果网格；大数据量需要服务端排序 / 分页
+- 执行计划 GUI 仍只在 spike 中；正式应用待接入 Showplan 解析
+- 单文件便携打包、静态 CRT、strip、图标与字体子集待处理

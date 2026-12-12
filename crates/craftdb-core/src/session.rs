@@ -68,5 +68,17 @@ pub enum DbError {
 /// another thread without waiting for the running statement.
 pub trait Session: Send + Sync {
     fn execute(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError>;
+
+    /// Executes a statement with positional parameters.
+    ///
+    /// Drivers that cannot bind parameters may return an error; table editing
+    /// uses this so values never have to be interpolated into SQL.
+    fn execute_params(&self, sql: &str, params: &[DbValue]) -> Result<QueryResult, DbError> {
+        let _ = (sql, params);
+        Err(DbError::Other(
+            "this session does not support parameterized execution".into(),
+        ))
+    }
+
     fn interrupt(&self);
 }

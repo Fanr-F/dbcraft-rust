@@ -32,6 +32,10 @@ pub fn install_cjk_font(ctx: &egui::Context) {
     }
 }
 
+pub fn follow_system_theme(ctx: &egui::Context) {
+    ctx.set_theme(egui::ThemePreference::System);
+}
+
 pub fn apply_theme(ctx: &egui::Context, dark: bool) {
     let theme = if dark {
         egui::Theme::Dark

@@ -25,12 +25,37 @@ craftdb-app (eframe / egui)
 - `Session::interrupt` 允许 UI 取消正在执行的语句。
 - 每个查询标签持有独立物理连接，标签之间互不阻塞（与旧项目一致）。
 
+## MVP 已实现
+
+- `craftdb-app`：便携数据目录、连接存储、对象树、多标签查询、设置、历史、危险语句确认
+- `craftdb-core`：SQLite 会话、结果值模型、`execute` / `execute_params` / `interrupt`
+- `craftdb-sql`：SQLite/MySQL/MariaDB/MSSQL 分句、注释与字符串掩码、危险语句检测、基础补全
+- `craftdb-export`：CSV / JSON / INSERT SQL
+- `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
+
+查询线程模型：
+
+```text
+UI 线程 ──创建 QueryJob──> 后台线程 ──split_statements──> Session::execute
+   ▲                                                        │
+   └──────── channel(QueryEvent: Statement/Result/Error/Finished) ◄──┘
+```
+
+取消通过 `Session::interrupt` + 原子取消标志完成；每个标签持有独立的 `SqliteSession`。
+
+表数据编辑：
+
+- 只对含主键的表启用；主键列只读。
+- 单元格用文本编辑，整数 / 实数按原类型解析，"NULL" 转为 NULL，BLOB 只读。
+- 保存时生成 `UPDATE "table" SET "col" = ? WHERE "pk" = ?`，通过 `execute_params` 绑定，不拼接值。
+- 更新影响 0 行时报错（行可能已被其他会话修改），成功后重新加载当前页。
+
 ## 驱动
 
 | 数据库 | crate | 备注 |
 | --- | --- | --- |
-| SQLite | rusqlite (bundled) | 已接入 spike |
-| MySQL / Percona | mysql_async | MVP 第二阶段 |
+| SQLite | rusqlite (bundled) | 已接入 MVP |
+| MySQL / Percona | mysql_async | 第二阶段 |
 | MariaDB | mysql_async / mariadb | 验证 ed25519 |
 | MSSQL | mssql 或 tiberius-ng | 验证命名实例、取消、Showplan |
 

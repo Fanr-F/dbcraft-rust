@@ -12,5 +12,14 @@ name = "craftdb"
 path = "src/main.rs"
 
 [dependencies]
+craftdb-core.workspace = true
+craftdb-export.workspace = true
+craftdb-sql.workspace = true
+craftdb-storage.workspace = true
 eframe = { workspace = true, default-features = false, features = ["default_fonts", "glow", "clipboard", "links"] }
 egui.workspace = true
+egui_extras.workspace = true
+egui-pop-editors.workspace = true
+egui-selectable-table.workspace = true
+png = "0.18"
+rfd.workspace = true

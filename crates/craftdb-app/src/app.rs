@@ -1,0 +1,1463 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use craftdb_core::{DbValue, Session, SqliteSession};
+use craftdb_export::{to_csv, to_insert_sql, to_json};
+use craftdb_sql::{Catalog, Dialect, check_statement, split_statements};
+use craftdb_storage::{AppSettings, ConnectionKind, ConnectionStore, HistoryStore, ThemeMode};
+use eframe::egui;
+use egui_pop_editors::{CodeEditor, EditorState};
+
+use crate::fonts;
+use crate::metadata::{Metadata, TableMeta, quote_identifier};
+use crate::paths;
+use crate::query::{QueryEvent, QueryJob};
+use crate::result_grid::ResultGrid;
+use crate::sql_assist::SqlAssist;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub struct CraftDbApp {
+    ctx: egui::Context,
+    data_dir: PathBuf,
+    settings: AppSettings,
+    history: HistoryStore,
+    connections: ConnectionStore,
+    metadata: HashMap<u64, Metadata>,
+    tabs: Vec<QueryTab>,
+    active_tab: Option<usize>,
+    next_tab_id: u64,
+    show_settings: bool,
+    show_history: bool,
+    history_search: String,
+    pending_run: Option<PendingRun>,
+    dark: bool,
+    status: String,
+    frame_count: u64,
+    screenshot_path: Option<PathBuf>,
+    screenshot_requested: bool,
+    smoke: bool,
+    auto_run: bool,
+    auto_run_done: bool,
+    cancel_frame: Option<u64>,
+}
+
+struct QueryTab {
+    id: u64,
+    title: String,
+    connection_id: u64,
+    connection_name: String,
+    session: Arc<SqliteSession>,
+    editor: EditorState,
+    job: Option<QueryJob>,
+    result: ResultGrid,
+    summary: String,
+    error: Option<String>,
+    current_sql: String,
+    statement_total: usize,
+    last_run_ms: f64,
+    table: Option<TableData>,
+}
+
+struct PendingRun {
+    tab_id: u64,
+    sql: String,
+    warnings: Vec<String>,
+}
+
+enum TreeAction {
+    OpenFile,
+    NewTab(u64),
+    Refresh(u64),
+    Remove(u64),
+    ToggleProduction(u64),
+    QueryTable(u64, String),
+    TableData(u64, String),
+}
+
+struct TableData {
+    table: String,
+    page: usize,
+    page_size: usize,
+    filter: String,
+    pk_columns: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum ExportKind {
+    Csv,
+    Json,
+    Sql,
+}
+
+struct ExportRequest {
+    kind: ExportKind,
+    columns: Vec<String>,
+    rows: Vec<Vec<DbValue>>,
+    default_name: String,
+}
+
+impl CraftDbApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let data_dir = paths::data_dir();
+        let _ = std::fs::create_dir_all(&data_dir);
+
+        let settings = AppSettings::load_or_default(paths::settings_path(&data_dir));
+        let history = HistoryStore::load_or_default(paths::history_path(&data_dir));
+        let connections = ConnectionStore::load_or_default(paths::connections_path(&data_dir));
+
+        let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
+            data_dir,
+            settings,
+            history,
+            connections,
+            metadata: HashMap::new(),
+            tabs: Vec::new(),
+            active_tab: None,
+            next_tab_id: 0,
+            show_settings: std::env::var_os("CRAFTDB_SHOW_SETTINGS").is_some(),
+            show_history: std::env::var_os("CRAFTDB_SHOW_HISTORY").is_some(),
+            history_search: String::new(),
+            pending_run: None,
+            dark: true,
+            status: "就绪".into(),
+            frame_count: 0,
+            screenshot_path: std::env::var_os("CRAFTDB_SCREENSHOT").map(PathBuf::from),
+            screenshot_requested: false,
+            smoke: std::env::var_os("CRAFTDB_SMOKE").is_some(),
+            auto_run: std::env::var_os("CRAFTDB_AUTO_RUN").is_some(),
+            auto_run_done: false,
+            cancel_frame: std::env::var("CRAFTDB_CANCEL_FRAME")
+                .ok()
+                .and_then(|value| value.parse().ok()),
+        };
+
+        fonts::install_cjk_font(&cc.egui_ctx);
+        app.apply_theme();
+        app.ensure_demo_connection();
+        app.load_all_metadata();
+
+        if let Some(first) = app.connections.list().first().map(|profile| profile.id) {
+            app.create_tab(first);
+            if let Ok(table) = std::env::var("CRAFTDB_OPEN_TABLE") {
+                app.open_table(first, table);
+            }
+        }
+        app
+    }
+
+    fn ensure_demo_connection(&mut self) {
+        if !self.connections.is_empty() {
+            return;
+        }
+
+        let path = self.data_dir.join("demo.db");
+        let missing_or_empty = !path.exists()
+            || std::fs::metadata(&path)
+                .map(|metadata| metadata.len() == 0)
+                .unwrap_or(false);
+        if missing_or_empty {
+            if let Ok(session) = SqliteSession::open(&path) {
+                let _ = session.with_connection(|connection| {
+                    connection.execute_batch(DEMO_SQL)?;
+                    Ok(())
+                });
+            }
+        }
+
+        let target = path.to_string_lossy().to_string();
+        let id = self
+            .connections
+            .add("演示数据库", ConnectionKind::Sqlite, &target);
+        self.save_connections();
+        self.status = format!("已创建演示数据库 {}", path.display());
+        let _ = id;
+    }
+
+    fn load_all_metadata(&mut self) {
+        self.metadata.clear();
+        for profile in self.connections.list().to_vec() {
+            self.metadata
+                .insert(profile.id, Metadata::load(&profile.target));
+        }
+    }
+
+    fn apply_theme(&mut self) {
+        match self.settings.theme {
+            ThemeMode::Light => {
+                self.dark = false;
+                fonts::apply_theme(&self.ctx, false);
+            }
+            ThemeMode::Dark => {
+                self.dark = true;
+                fonts::apply_theme(&self.ctx, true);
+            }
+            ThemeMode::System => {
+                fonts::follow_system_theme(&self.ctx);
+                self.dark = self.ctx.theme() == egui::Theme::Dark;
+            }
+        }
+    }
+
+    fn save_settings(&self) {
+        let _ = self.settings.save(paths::settings_path(&self.data_dir));
+    }
+
+    fn save_history(&self) {
+        let _ = self.history.save(paths::history_path(&self.data_dir));
+    }
+
+    fn save_connections(&self) {
+        let _ = self
+            .connections
+            .save(paths::connections_path(&self.data_dir));
+    }
+
+    fn open_sqlite_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("SQLite 数据库", &["db", "sqlite", "sqlite3"])
+            .set_title("打开 SQLite 数据库")
+            .pick_file()
+        {
+            self.open_sqlite_path(path);
+        }
+    }
+
+    fn open_sqlite_path(&mut self, path: PathBuf) {
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let target = path.to_string_lossy().to_string();
+
+        if let Some(profile) = self
+            .connections
+            .list()
+            .iter()
+            .find(|profile| profile.target.eq_ignore_ascii_case(&target))
+        {
+            let id = profile.id;
+            self.create_tab(id);
+            return;
+        }
+
+        let name = unique_connection_name(
+            self.connections.list(),
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("SQLite"),
+        );
+        let id = self.connections.add(name, ConnectionKind::Sqlite, &target);
+        self.metadata.insert(id, Metadata::load(&target));
+        self.save_connections();
+        self.create_tab(id);
+        self.status = format!("已打开 {target}");
+    }
+
+    fn create_tab(&mut self, connection_id: u64) -> Option<usize> {
+        let profile = self.connections.get(connection_id)?.clone();
+        let session = match SqliteSession::open(&profile.target) {
+            Ok(session) => Arc::new(session),
+            Err(error) => {
+                self.status = format!("无法打开 {}：{error}", profile.target);
+                return None;
+            }
+        };
+
+        let catalog = self
+            .metadata
+            .get(&connection_id)
+            .map(Metadata::catalog)
+            .unwrap_or_else(Catalog::default);
+        let default_table = catalog.tables.first().map(|table| table.name.clone());
+        let sql = std::env::var("CRAFTDB_SQL").unwrap_or_else(|_| match default_table {
+            Some(table) => format!(
+                "-- {} · Ctrl+Space 补全，F5 执行\nSELECT * FROM {} LIMIT 100;\n",
+                profile.name,
+                quote_identifier(&table)
+            ),
+            None => format!("-- {} · 还没有表\nSELECT 1;\n", profile.name),
+        });
+
+        self.next_tab_id += 1;
+        let id = self.next_tab_id;
+        let editor = EditorState::new(format!("query-{id}"), &sql)
+            .language("sql")
+            .assist(Box::new(SqlAssist::new(catalog)));
+
+        self.tabs.push(QueryTab {
+            id,
+            title: format!("查询 {id}"),
+            connection_id,
+            connection_name: profile.name,
+            session,
+            editor,
+            job: None,
+            result: ResultGrid::default(),
+            summary: "尚未执行".into(),
+            error: None,
+            current_sql: String::new(),
+            statement_total: 0,
+            last_run_ms: 0.0,
+            table: None,
+        });
+        self.active_tab = Some(self.tabs.len() - 1);
+        Some(self.tabs.len() - 1)
+    }
+
+    fn open_table(&mut self, connection_id: u64, table: String) {
+        let Some(index) = self.create_tab(connection_id) else {
+            return;
+        };
+        let pk_columns = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| {
+                metadata
+                    .tables
+                    .iter()
+                    .chain(metadata.views.iter())
+                    .find(|candidate| candidate.name.eq_ignore_ascii_case(&table))
+            })
+            .map(|metadata| {
+                metadata
+                    .columns
+                    .iter()
+                    .filter(|column| column.primary_key)
+                    .map(|column| column.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let page_size = 200;
+        let sql = table_sql(&table, 0, page_size, "");
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.title = format!("表 {}", table);
+            tab.result.set_editable(table.clone(), pk_columns.clone());
+            if std::env::var_os("CRAFTDB_AUTO_EDIT").is_some() {
+                tab.result.set_editing(true);
+            }
+            tab.table = Some(TableData {
+                table,
+                page: 0,
+                page_size,
+                filter: String::new(),
+                pk_columns,
+            });
+            let _ = tab.editor.set_text(None, &sql, "table");
+        }
+        self.start_run(index);
+    }
+
+    fn run_table_query(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(table) = &tab.table else {
+            return;
+        };
+        let sql = table_sql(&table.table, table.page, table.page_size, &table.filter);
+        let _ = tab.editor.set_text(None, &sql, "table");
+        self.start_run(index);
+    }
+
+    fn save_table_edits(&mut self, index: usize) {
+        if index >= self.tabs.len() || self.tabs[index].job.is_some() {
+            return;
+        }
+        let edits = self.tabs[index].result.drain_edits();
+        if edits.is_empty() {
+            return;
+        }
+        if edits.iter().any(|edit| edit.primary_key.is_empty()) {
+            self.tabs[index].error = Some("表没有主键，无法安全更新".into());
+            return;
+        }
+
+        let session = self.tabs[index].session.clone();
+        let mut saved = 0usize;
+        for edit in &edits {
+            match session.execute_params(&edit.sql(), &edit.params()) {
+                Ok(result) => {
+                    if result.affected_rows == Some(0) {
+                        self.tabs[index].error =
+                            Some("未找到要更新的行（可能已被其他会话修改）".into());
+                        break;
+                    }
+                    saved += 1;
+                }
+                Err(error) => {
+                    self.tabs[index].error = Some(format!("保存失败：{error}"));
+                    break;
+                }
+            }
+        }
+
+        if saved > 0 {
+            self.status = format!("已保存 {saved} 处修改");
+            self.tabs[index].error = None;
+            self.run_table_query(index);
+        }
+    }
+
+    fn create_tab_with_sql(
+        &mut self,
+        connection_id: u64,
+        sql: String,
+        auto_run: bool,
+    ) -> Option<usize> {
+        let index = self.create_tab(connection_id)?;
+        if let Some(tab) = self.tabs.get_mut(index) {
+            let _ = tab.editor.set_text(None, &sql, "table");
+        }
+        if auto_run {
+            self.start_run(index);
+        }
+        Some(index)
+    }
+
+    fn new_query(&mut self) {
+        let connection_id = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.connection_id)
+            .or_else(|| self.connections.list().first().map(|profile| profile.id));
+        if let Some(id) = connection_id {
+            self.create_tab(id);
+        } else {
+            self.status = "请先打开一个数据库".into();
+        }
+    }
+
+    fn close_tab(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if let Some(job) = self.tabs[index].job.take() {
+            job.cancel();
+        }
+        self.tabs.remove(index);
+        if self.tabs.is_empty() {
+            self.active_tab = None;
+        } else if let Some(active) = self.active_tab {
+            self.active_tab = Some(if index < active {
+                active - 1
+            } else {
+                index.min(self.tabs.len() - 1)
+            });
+        }
+    }
+
+    fn remove_connection(&mut self, id: u64) {
+        if self.connections.remove(id).is_none() {
+            return;
+        }
+        self.metadata.remove(&id);
+        self.save_connections();
+
+        let mut index = self.tabs.len();
+        while index > 0 {
+            index -= 1;
+            if self.tabs[index].connection_id == id {
+                self.close_tab(index);
+            }
+        }
+    }
+
+    fn refresh_metadata(&mut self, id: u64) {
+        if let Some(profile) = self.connections.get(id) {
+            self.metadata.insert(id, Metadata::load(&profile.target));
+            self.status = format!("已刷新 {}", profile.name);
+        }
+    }
+
+    fn toggle_production(&mut self, id: u64) {
+        if let Some(profile) = self.connections.get_mut(id) {
+            profile.production = !profile.production;
+            let production = profile.production;
+            self.save_connections();
+            self.status = if production {
+                "已标记为生产连接"
+            } else {
+                "已取消生产标记"
+            }
+            .into();
+        }
+    }
+
+    fn start_or_cancel(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[index].job.is_some() {
+            if let Some(job) = &self.tabs[index].job {
+                job.cancel();
+            }
+            self.tabs[index].summary = "正在取消…".into();
+            return;
+        }
+        self.start_run(index);
+    }
+
+    fn start_run(&mut self, index: usize) {
+        if index >= self.tabs.len() || self.tabs[index].job.is_some() {
+            return;
+        }
+        let sql = self.tabs[index].editor.text();
+        if sql.trim().is_empty() {
+            self.tabs[index].error = Some("SQL 为空".into());
+            return;
+        }
+
+        let mut warnings = Vec::new();
+        for statement in split_statements(&sql, Dialect::Sqlite) {
+            warnings.extend(
+                check_statement(&statement, Dialect::Sqlite)
+                    .into_iter()
+                    .map(|issue| issue.message),
+            );
+        }
+
+        if warnings.is_empty() {
+            self.begin_run(index, sql);
+        } else {
+            self.pending_run = Some(PendingRun {
+                tab_id: self.tabs[index].id,
+                sql,
+                warnings,
+            });
+        }
+    }
+
+    fn begin_run(&mut self, index: usize, sql: String) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let session: Arc<dyn Session> = tab.session.clone();
+        let job = QueryJob::start(
+            session,
+            sql,
+            self.settings.max_result_rows,
+            Dialect::Sqlite,
+            self.ctx.clone(),
+        );
+        tab.result.clear();
+        tab.error = None;
+        tab.summary = "执行中…".into();
+        tab.current_sql.clear();
+        tab.statement_total = 0;
+        tab.job = Some(job);
+    }
+
+    fn begin_run_by_id(&mut self, tab_id: u64, sql: String) {
+        if let Some(index) = self.tabs.iter().position(|tab| tab.id == tab_id) {
+            self.begin_run(index, sql);
+        }
+    }
+
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        let mut history_events: Vec<(String, u64, bool)> = Vec::new();
+        let mut any_running = false;
+
+        for index in 0..self.tabs.len() {
+            let Some(job) = self.tabs[index].job.take() else {
+                continue;
+            };
+            let mut keep = true;
+            {
+                let tab = &mut self.tabs[index];
+                while let Ok(event) = job.receiver.try_recv() {
+                    match event {
+                        QueryEvent::Statement {
+                            index: statement,
+                            total,
+                            sql,
+                        } => {
+                            tab.current_sql = sql;
+                            tab.statement_total = total;
+                            tab.summary = format!("执行第 {}/{} 条…", statement + 1, total);
+                        }
+                        QueryEvent::Result {
+                            index: statement,
+                            result,
+                        } => {
+                            let duration = result.elapsed.as_millis() as u64;
+                            tab.result.set_result(&result);
+                            tab.summary = format!(
+                                "第 {}/{} 条完成",
+                                statement + 1,
+                                tab.statement_total.max(1)
+                            );
+                            history_events.push((tab.current_sql.clone(), duration, true));
+                        }
+                        QueryEvent::Error {
+                            index: statement,
+                            message,
+                            cancelled,
+                        } => {
+                            tab.error = Some(message.clone());
+                            tab.summary = if cancelled {
+                                "已取消".into()
+                            } else {
+                                format!(
+                                    "失败（第 {}/{} 条）",
+                                    statement + 1,
+                                    tab.statement_total.max(1)
+                                )
+                            };
+                            history_events.push((tab.current_sql.clone(), 0, false));
+                        }
+                        QueryEvent::Finished {
+                            elapsed_ms,
+                            cancelled,
+                        } => {
+                            tab.last_run_ms = elapsed_ms;
+                            if cancelled {
+                                tab.summary = "已取消".into();
+                            } else if tab.error.is_none() {
+                                tab.summary = format!("完成 / {elapsed_ms:.1} ms");
+                            }
+                            keep = false;
+                        }
+                    }
+                }
+            }
+
+            if keep {
+                self.tabs[index].job = Some(job);
+                any_running = true;
+            }
+        }
+
+        if !history_events.is_empty() {
+            for (sql, duration_ms, success) in history_events {
+                if sql.trim().is_empty() {
+                    continue;
+                }
+                self.history.add(sql, duration_ms, success);
+            }
+            self.history.trim_to(self.settings.history_limit);
+            self.save_history();
+        }
+
+        if any_running {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn export(&mut self, request: ExportRequest) {
+        let (extension, label) = match request.kind {
+            ExportKind::Csv => ("csv", "CSV"),
+            ExportKind::Json => ("json", "JSON"),
+            ExportKind::Sql => ("sql", "SQL"),
+        };
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&request.default_name)
+            .add_filter(label, &[extension])
+            .save_file()
+        else {
+            return;
+        };
+
+        let content = match request.kind {
+            ExportKind::Csv => {
+                let mut csv = to_csv(&request.columns, &request.rows);
+                csv.insert(0, '\u{feff}');
+                csv
+            }
+            ExportKind::Json => to_json(&request.columns, &request.rows),
+            ExportKind::Sql => {
+                let table = request.default_name.split('.').next().unwrap_or("result");
+                to_insert_sql(table, &request.columns, &request.rows)
+            }
+        };
+
+        match std::fs::write(&path, content) {
+            Ok(()) => self.status = format!("已导出 {}", path.display()),
+            Err(error) => self.status = format!("导出失败：{error}"),
+        }
+    }
+
+    fn show_object_tree(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+
+        ui.horizontal(|ui| {
+            ui.heading("连接");
+            if ui.button("打开 SQLite…").clicked() {
+                action = Some(TreeAction::OpenFile);
+            }
+        });
+        ui.separator();
+
+        let profiles = self.connections.list().to_vec();
+        for profile in &profiles {
+            let metadata = self.metadata.get(&profile.id);
+            let header = format!("{}  ·  {}", profile.name, profile.kind.label());
+            let response = egui::CollapsingHeader::new(header)
+                .id_salt(("connection", profile.id))
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(
+                        egui::RichText::new(&profile.target).weak().small(),
+                    ));
+                    if profile.production {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(220, 150, 60),
+                            egui::RichText::new("生产连接").small(),
+                        );
+                    }
+                    ui.add_space(4.0);
+
+                    match metadata {
+                        Some(metadata) => {
+                            if let Some(error) = &metadata.error {
+                                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                            }
+                            show_table_group(ui, profile.id, "表", &metadata.tables, &mut action);
+                            show_table_group(ui, profile.id, "视图", &metadata.views, &mut action);
+                            if metadata.tables.is_empty()
+                                && metadata.views.is_empty()
+                                && metadata.error.is_none()
+                            {
+                                ui.weak("没有表或视图");
+                            }
+                        }
+                        None => {
+                            ui.weak("元数据加载中…");
+                        }
+                    }
+                });
+
+            response.header_response.context_menu(|ui| {
+                if ui.button("新建查询").clicked() {
+                    action = Some(TreeAction::NewTab(profile.id));
+                    ui.close();
+                }
+                if ui.button("刷新对象树").clicked() {
+                    action = Some(TreeAction::Refresh(profile.id));
+                    ui.close();
+                }
+                if ui
+                    .button(if profile.production {
+                        "取消生产标记"
+                    } else {
+                        "标记为生产连接"
+                    })
+                    .clicked()
+                {
+                    action = Some(TreeAction::ToggleProduction(profile.id));
+                    ui.close();
+                }
+                if ui.button("移除连接").clicked() {
+                    action = Some(TreeAction::Remove(profile.id));
+                    ui.close();
+                }
+            });
+        }
+
+        match action {
+            Some(TreeAction::OpenFile) => self.open_sqlite_dialog(),
+            Some(TreeAction::NewTab(id)) => {
+                self.create_tab(id);
+            }
+            Some(TreeAction::Refresh(id)) => self.refresh_metadata(id),
+            Some(TreeAction::Remove(id)) => self.remove_connection(id),
+            Some(TreeAction::ToggleProduction(id)) => self.toggle_production(id),
+            Some(TreeAction::QueryTable(id, table)) => {
+                let sql = format!("SELECT *\nFROM {}\nLIMIT 100;", quote_identifier(&table));
+                self.create_tab_with_sql(id, sql, true);
+            }
+            Some(TreeAction::TableData(id, table)) => {
+                self.open_table(id, table);
+            }
+            None => {}
+        }
+    }
+
+    fn show_tabs(&mut self, ui: &mut egui::Ui) {
+        let mut activate = None;
+        let mut close = None;
+        let mut new_tab = false;
+
+        ui.horizontal(|ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("query-tabs")
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        for (index, tab) in self.tabs.iter().enumerate() {
+                            let selected = self.active_tab == Some(index);
+                            if ui.selectable_label(selected, &tab.title).clicked() {
+                                activate = Some(index);
+                            }
+                            if ui.small_button("×").clicked() {
+                                close = Some(index);
+                            }
+                            ui.add_space(2.0);
+                        }
+                        if ui.button("+ 新查询").clicked() {
+                            new_tab = true;
+                        }
+                    });
+                });
+        });
+        ui.separator();
+
+        if let Some(index) = activate {
+            self.active_tab = Some(index);
+        }
+        if let Some(index) = close {
+            self.close_tab(index);
+        }
+        if new_tab {
+            self.new_query();
+        }
+    }
+
+    fn show_active_editor(&mut self, ui: &mut egui::Ui) {
+        let Some(index) = self.active_tab else {
+            ui.centered_and_justified(|ui| {
+                ui.weak("打开数据库或新建查询开始工作");
+            });
+            return;
+        };
+        if index >= self.tabs.len() {
+            self.active_tab = None;
+            return;
+        }
+
+        let mut toggle_run = false;
+        let mut open_history = false;
+        let mut reload_table = false;
+        let mut save_edits = false;
+        {
+            let tab = &mut self.tabs[index];
+            let running = tab.job.is_some();
+
+            if let Some(table) = tab.table.as_mut() {
+                ui.horizontal(|ui| {
+                    ui.strong("表数据");
+                    ui.weak(&table.table);
+                    ui.separator();
+                    if ui.button("刷新").clicked() {
+                        reload_table = true;
+                    }
+                    if ui
+                        .add_enabled(table.page > 0, egui::Button::new("上一页"))
+                        .clicked()
+                    {
+                        table.page = table.page.saturating_sub(1);
+                        reload_table = true;
+                    }
+                    if ui.button("下一页").clicked() {
+                        table.page += 1;
+                        reload_table = true;
+                    }
+                    ui.label(format!("第 {} 页", table.page + 1));
+                    ui.separator();
+                    ui.label("每页");
+                    let current = table.page_size;
+                    egui::ComboBox::from_id_salt(("page-size", tab.id))
+                        .selected_text(current.to_string())
+                        .show_ui(ui, |ui| {
+                            for size in [50usize, 200, 500] {
+                                if ui
+                                    .selectable_value(&mut table.page_size, size, size.to_string())
+                                    .clicked()
+                                {
+                                    table.page = 0;
+                                    reload_table = true;
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.label("WHERE");
+                    let response =
+                        ui.add(egui::TextEdit::singleline(&mut table.filter).desired_width(160.0));
+                    if response.lost_focus()
+                        && ui.ctx().input(|input| input.key_pressed(egui::Key::Enter))
+                    {
+                        table.page = 0;
+                        reload_table = true;
+                    }
+                    if ui.button("应用").clicked() {
+                        table.page = 0;
+                        reload_table = true;
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    if tab.result.is_editable() {
+                        let mut editing = tab.result.editing();
+                        if ui.checkbox(&mut editing, "编辑数据").changed() {
+                            tab.result.set_editing(editing);
+                        }
+                        let pending = tab.result.pending_edits();
+                        if ui
+                            .add_enabled(
+                                editing && pending > 0 && tab.job.is_none(),
+                                egui::Button::new(format!("保存修改 ({pending})")),
+                            )
+                            .clicked()
+                        {
+                            save_edits = true;
+                        }
+                        if !table.pk_columns.is_empty() {
+                            ui.weak(format!("主键：{}", table.pk_columns.join(", ")));
+                        }
+                    } else if tab.result.has_result() {
+                        ui.weak("该表没有主键，暂不支持内联编辑");
+                    }
+                });
+                ui.separator();
+            }
+
+            ui.horizontal(|ui| {
+                if ui
+                    .button(if running {
+                        "取消 (F5)"
+                    } else {
+                        "执行 (F5)"
+                    })
+                    .clicked()
+                {
+                    toggle_run = true;
+                }
+                if ui.button("历史").clicked() {
+                    open_history = true;
+                }
+                ui.separator();
+                ui.weak(&tab.connection_name);
+                ui.separator();
+                if let Some(error) = &tab.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                } else {
+                    ui.label(&tab.summary);
+                }
+                if tab.last_run_ms > 0.0 {
+                    ui.weak(format!("{:.1} ms", tab.last_run_ms));
+                }
+            });
+            ui.separator();
+
+            let f5 = ui.ctx().input(|input| input.key_pressed(egui::Key::F5));
+            if f5 {
+                toggle_run = true;
+            }
+
+            let height = ui.available_height().max(220.0);
+            let _ = CodeEditor::new()
+                .label(&tab.title)
+                .height(height)
+                .show(ui, &tab.editor);
+        }
+
+        if save_edits {
+            self.save_table_edits(index);
+        } else if reload_table {
+            self.run_table_query(index);
+        } else if toggle_run {
+            self.start_or_cancel(index);
+        }
+        if open_history {
+            self.show_history = true;
+        }
+    }
+
+    fn show_results(&mut self, ui: &mut egui::Ui) {
+        let mut export = None;
+
+        if let Some(index) = self.active_tab {
+            if index >= self.tabs.len() {
+                self.active_tab = None;
+                return;
+            }
+            let tab = &mut self.tabs[index];
+            ui.horizontal(|ui| {
+                ui.strong("结果");
+                ui.separator();
+                let enabled = tab.result.has_result();
+                if ui.add_enabled(enabled, egui::Button::new("CSV")).clicked() {
+                    export = Some(export_request(tab, ExportKind::Csv));
+                }
+                if ui.add_enabled(enabled, egui::Button::new("JSON")).clicked() {
+                    export = Some(export_request(tab, ExportKind::Json));
+                }
+                if ui.add_enabled(enabled, egui::Button::new("SQL")).clicked() {
+                    export = Some(export_request(tab, ExportKind::Sql));
+                }
+                ui.separator();
+                ui.label(&tab.summary);
+                if tab.result.has_result() {
+                    ui.weak(tab.result.summary());
+                }
+            });
+            ui.separator();
+            if let Some(error) = &tab.error {
+                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+            }
+            tab.result.show(ui);
+        } else {
+            ui.weak("没有打开的查询");
+        }
+
+        if let Some(request) = export {
+            self.export(request);
+        }
+    }
+
+    fn show_status(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(index) = self.active_tab {
+                if let Some(tab) = self.tabs.get(index) {
+                    ui.label(&tab.connection_name);
+                    ui.separator();
+                    ui.label(&tab.summary);
+                    if tab.result.has_result() {
+                        ui.weak(format!("{} 行", tab.result.row_count()));
+                    }
+                    if tab.job.is_some() {
+                        ui.spinner();
+                    }
+                }
+            } else {
+                ui.label("就绪");
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak(format!("CraftDB {VERSION}"));
+                ui.separator();
+                ui.weak(&self.status);
+            });
+        });
+    }
+
+    fn show_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = self.show_settings;
+        let mut draft = self.settings.clone();
+        let data_dir = self.data_dir.clone();
+
+        egui::Window::new("设置")
+            .open(&mut open)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.heading("外观");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut draft.theme, ThemeMode::Dark, "深色");
+                    ui.selectable_value(&mut draft.theme, ThemeMode::Light, "浅色");
+                    ui.selectable_value(&mut draft.theme, ThemeMode::System, "跟随系统");
+                });
+                ui.add_space(8.0);
+                ui.heading("查询");
+                ui.horizontal(|ui| {
+                    ui.label("结果最大行数");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.max_result_rows)
+                            .range(100..=1_000_000)
+                            .speed(100.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("历史保留条数");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.history_limit)
+                            .range(20..=5_000)
+                            .speed(10.0),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.heading("数据目录");
+                ui.label(data_dir.display().to_string());
+                if ui.button("打开数据目录").clicked() {
+                    let _ = std::process::Command::new("explorer")
+                        .arg(&data_dir)
+                        .spawn();
+                }
+            });
+
+        self.show_settings = open;
+        if draft != self.settings {
+            self.settings = draft;
+            self.save_settings();
+            self.apply_theme();
+        }
+    }
+
+    fn show_history_window(&mut self, ctx: &egui::Context) {
+        if !self.show_history {
+            return;
+        }
+        let mut open = self.show_history;
+        let mut search = self.history_search.clone();
+        let entries: Vec<_> = self
+            .history
+            .search(&search)
+            .into_iter()
+            .take(200)
+            .cloned()
+            .collect();
+        let mut insert_sql = None;
+        let mut clear = false;
+
+        egui::Window::new("查询历史")
+            .open(&mut open)
+            .default_width(620.0)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("搜索");
+                    ui.text_edit_singleline(&mut search);
+                    if ui.button("清空历史").clicked() {
+                        clear = true;
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .max_height(420.0)
+                    .show(ui, |ui| {
+                        if entries.is_empty() {
+                            ui.weak("没有匹配的历史记录");
+                        }
+                        for entry in &entries {
+                            ui.horizontal(|ui| {
+                                ui.weak(if entry.success { "成功" } else { "失败" });
+                                ui.weak(format!("{} ms", entry.duration_ms));
+                                let preview: String = entry
+                                    .sql
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                                    .chars()
+                                    .take(100)
+                                    .collect();
+                                let response = ui.add(egui::Label::new(preview).truncate());
+                                response.on_hover_text(&entry.sql);
+                                if ui.small_button("插入").clicked() {
+                                    insert_sql = Some(entry.sql.clone());
+                                }
+                            });
+                        }
+                    });
+            });
+
+        self.show_history = open;
+        self.history_search = search;
+        if clear {
+            self.history = HistoryStore::default();
+            self.save_history();
+        }
+        if let Some(sql) = insert_sql {
+            if let Some(index) = self.active_tab {
+                if let Some(tab) = self.tabs.get(index) {
+                    let _ = tab.editor.set_text(None, &sql, "history");
+                }
+            }
+        }
+    }
+
+    fn show_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_run.take() else {
+            return;
+        };
+        let mut decision = None;
+
+        egui::Modal::new(egui::Id::unique("confirm-dangerous")).show(ctx, |ui| {
+            ui.heading("确认执行危险语句");
+            ui.label("以下语句会修改或删除数据，请确认：");
+            for warning in &pending.warnings {
+                ui.colored_label(egui::Color32::from_rgb(230, 170, 70), warning);
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("仍然执行").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => self.begin_run_by_id(pending.tab_id, pending.sql),
+            Some(false) => {}
+            None => self.pending_run = Some(pending),
+        }
+    }
+}
+
+impl eframe::App for CraftDbApp {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_jobs(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.frame_count += 1;
+        if self.smoke || self.screenshot_path.is_some() {
+            ui.ctx().request_repaint();
+        }
+        if self.cancel_frame == Some(self.frame_count) {
+            if let Some(index) = self.active_tab {
+                self.start_or_cancel(index);
+            }
+        }
+
+        let mut open_file = false;
+        let mut new_query = false;
+        let mut quit = false;
+        let mut toggle_theme = false;
+
+        egui::Panel::top("menu").show(ui, |ui| {
+            egui::MenuBar::new().ui(ui, |ui| {
+                ui.menu_button("文件", |ui| {
+                    if ui.button("打开 SQLite 数据库…").clicked() {
+                        open_file = true;
+                        ui.close();
+                    }
+                    if ui.button("新建查询").clicked() {
+                        new_query = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("设置").clicked() {
+                        self.show_settings = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("退出").clicked() {
+                        quit = true;
+                        ui.close();
+                    }
+                });
+                ui.menu_button("查询", |ui| {
+                    let running = self
+                        .active_tab
+                        .and_then(|index| self.tabs.get(index))
+                        .is_some_and(|tab| tab.job.is_some());
+                    if ui.button(if running { "取消" } else { "执行" }).clicked() {
+                        if let Some(index) = self.active_tab {
+                            self.start_or_cancel(index);
+                        }
+                        ui.close();
+                    }
+                    if ui.button("查询历史").clicked() {
+                        self.show_history = true;
+                        ui.close();
+                    }
+                });
+                ui.menu_button("帮助", |ui| {
+                    ui.label(format!("CraftDB {VERSION}"));
+                    ui.label("Rust + egui 重写版");
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .selectable_label(self.dark, if self.dark { "深色" } else { "浅色" })
+                        .clicked()
+                    {
+                        toggle_theme = true;
+                    }
+                });
+            });
+        });
+
+        egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
+
+        egui::Panel::bottom("results")
+            .resizable(true)
+            .default_size(320.0)
+            .min_size(120.0)
+            .show(ui, |ui| self.show_results(ui));
+
+        egui::Panel::left("objects")
+            .resizable(true)
+            .default_size(270.0)
+            .min_size(180.0)
+            .show(ui, |ui| self.show_object_tree(ui));
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.show_tabs(ui);
+            self.show_active_editor(ui);
+        });
+
+        if open_file {
+            self.open_sqlite_dialog();
+        }
+        if new_query {
+            self.new_query();
+        }
+        if toggle_theme {
+            self.settings.theme = if self.dark {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+            self.save_settings();
+            self.apply_theme();
+        }
+        if quit {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        self.show_settings_window(ui.ctx());
+        self.show_history_window(ui.ctx());
+        self.show_confirm_modal(ui.ctx());
+
+        if self.auto_run && !self.auto_run_done && self.frame_count >= 8 {
+            self.auto_run_done = true;
+            if let Some(index) = self.active_tab {
+                self.start_run(index);
+            }
+        }
+
+        if self.frame_count == 40 {
+            if let Some(path) = self.screenshot_path.clone() {
+                if !self.screenshot_requested {
+                    self.screenshot_requested = true;
+                    ui.ctx().request_screenshot(move |image| {
+                        if let Err(error) = crate::screenshot::save_png(&path, &image) {
+                            eprintln!("screenshot failed: {error}");
+                        }
+                    });
+                }
+            }
+        }
+
+        if self.smoke && self.frame_count >= 70 {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+fn show_table_group(
+    ui: &mut egui::Ui,
+    connection_id: u64,
+    label: &str,
+    tables: &[TableMeta],
+    action: &mut Option<TreeAction>,
+) {
+    if tables.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(format!("{label} ({})", tables.len()))
+        .id_salt((connection_id, label))
+        .default_open(true)
+        .show(ui, |ui| {
+            for table in tables {
+                let response = egui::CollapsingHeader::new(&table.name)
+                    .id_salt((connection_id, label, &table.name))
+                    .show(ui, |ui| {
+                        for column in &table.columns {
+                            ui.horizontal(|ui| {
+                                if column.primary_key {
+                                    ui.weak("PK");
+                                }
+                                ui.label(&column.name);
+                                ui.weak(&column.data_type);
+                            });
+                        }
+                    });
+                response.header_response.context_menu(|ui| {
+                    if ui.button("查看表数据").clicked() {
+                        *action = Some(TreeAction::TableData(connection_id, table.name.clone()));
+                        ui.close();
+                    }
+                    if ui.button("查询前 100 行").clicked() {
+                        *action = Some(TreeAction::QueryTable(connection_id, table.name.clone()));
+                        ui.close();
+                    }
+                    if ui.button("复制名称").clicked() {
+                        ui.ctx().copy_text(table.name.clone());
+                        ui.close();
+                    }
+                });
+                if response.header_response.double_clicked() {
+                    *action = Some(TreeAction::TableData(connection_id, table.name.clone()));
+                }
+            }
+        });
+}
+
+fn table_sql(table: &str, page: usize, page_size: usize, filter: &str) -> String {
+    let mut sql = format!("SELECT *\nFROM {}\n", quote_identifier(table));
+    if !filter.trim().is_empty() {
+        sql.push_str("WHERE ");
+        sql.push_str(filter.trim());
+        sql.push('\n');
+    }
+    sql.push_str(&format!(
+        "LIMIT {} OFFSET {};\n",
+        page_size,
+        page * page_size
+    ));
+    sql
+}
+
+fn export_request(tab: &QueryTab, kind: ExportKind) -> ExportRequest {
+    let extension = match kind {
+        ExportKind::Csv => "csv",
+        ExportKind::Json => "json",
+        ExportKind::Sql => "sql",
+    };
+    ExportRequest {
+        kind,
+        columns: tab.result.column_names(),
+        rows: tab.result.rows(),
+        default_name: format!("{}.{}", tab.title.replace(' ', "_"), extension),
+    }
+}
+
+fn unique_connection_name(profiles: &[craftdb_storage::ConnectionProfile], base: &str) -> String {
+    if !profiles.iter().any(|profile| profile.name == base) {
+        return base.to_string();
+    }
+    let mut index = 2;
+    loop {
+        let candidate = format!("{base} ({index})");
+        if !profiles.iter().any(|profile| profile.name == candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
+const DEMO_SQL: &str = "
+CREATE TABLE users (
+    id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    email TEXT,
+    status TEXT,
+    created_at TEXT
+);
+CREATE TABLE orders (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    total REAL NOT NULL,
+    created_at TEXT,
+    FOREIGN KEY (user_id) REFERENCES users(id)
+);
+WITH RECURSIVE n(x) AS (
+    SELECT 1
+    UNION ALL
+    SELECT x + 1 FROM n WHERE x < 200
+)
+INSERT INTO users (id, name, email, status, created_at)
+SELECT
+    x,
+    '用户' || x,
+    'user' || x || '@example.com',
+    CASE WHEN x % 3 = 0 THEN 'active' ELSE 'paused' END,
+    datetime('now', '-' || (x % 30) || ' days')
+FROM n;
+WITH RECURSIVE n(x) AS (
+    SELECT 1
+    UNION ALL
+    SELECT x + 1 FROM n WHERE x < 500
+)
+INSERT INTO orders (id, user_id, total, created_at)
+SELECT
+    x,
+    (x % 200) + 1,
+    x * 7.5,
+    datetime('now', '-' || (x % 60) || ' days')
+FROM n;
+";
