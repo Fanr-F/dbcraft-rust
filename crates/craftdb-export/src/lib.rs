@@ -1,4 +1,5 @@
 use craftdb_core::DbValue;
+use rust_xlsxwriter::{Format, Workbook};
 
 /// CSV with a header row and CRLF line endings, as spreadsheet tools expect.
 pub fn to_csv(columns: &[String], rows: &[Vec<DbValue>]) -> String {
@@ -67,6 +68,55 @@ fn db_value_to_json(value: DbValue) -> serde_json::Value {
     }
 }
 
+/// An `.xlsx` workbook with a header row and typed cells.
+pub fn to_xlsx(columns: &[String], rows: &[Vec<DbValue>]) -> Result<Vec<u8>, String> {
+    let mut workbook = Workbook::new();
+    let worksheet = workbook.add_worksheet();
+    worksheet
+        .set_name("result")
+        .map_err(|error| error.to_string())?;
+
+    let header = Format::new().set_bold();
+    for (column, name) in columns.iter().enumerate() {
+        worksheet
+            .write_string_with_format(0, column as u16, name, &header)
+            .map_err(|error| error.to_string())?;
+    }
+
+    for (row_index, row) in rows.iter().enumerate() {
+        let excel_row = (row_index + 1) as u32;
+        for (column_index, value) in row.iter().enumerate() {
+            let column = column_index as u16;
+            match value {
+                DbValue::Null => {}
+                DbValue::Integer(value) => {
+                    worksheet
+                        .write_number(excel_row, column, *value as f64)
+                        .map_err(|error| error.to_string())?;
+                }
+                DbValue::Real(value) => {
+                    worksheet
+                        .write_number(excel_row, column, *value)
+                        .map_err(|error| error.to_string())?;
+                }
+                DbValue::Text(value) => {
+                    worksheet
+                        .write_string(excel_row, column, value)
+                        .map_err(|error| error.to_string())?;
+                }
+                DbValue::Blob(bytes) => {
+                    let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
+                    worksheet
+                        .write_string(excel_row, column, format!("0x{hex}"))
+                        .map_err(|error| error.to_string())?;
+                }
+            }
+        }
+    }
+
+    workbook.save_to_buffer().map_err(|error| error.to_string())
+}
+
 /// INSERT statements for the given table, one statement per row.
 pub fn to_insert_sql(table: &str, columns: &[String], rows: &[Vec<DbValue>]) -> String {
     let quoted_columns = columns
@@ -131,6 +181,14 @@ mod tests {
         assert!(csv.starts_with("id,note\r\n"));
         assert!(csv.contains("\"a,b\""));
         assert!(csv.contains("\"say \"\"hi\"\"\""));
+    }
+
+    #[test]
+    fn xlsx_is_a_zip_workbook() {
+        let (columns, rows) = sample();
+        let bytes = to_xlsx(&columns, &rows).unwrap();
+        assert!(bytes.starts_with(b"PK"));
+        assert!(bytes.len() > 1000);
     }
 
     #[test]

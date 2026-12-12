@@ -22,7 +22,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme: ThemeMode::System,
+            theme: ThemeMode::Dark,
             max_result_rows: 10_000,
             history_limit: 500,
         }

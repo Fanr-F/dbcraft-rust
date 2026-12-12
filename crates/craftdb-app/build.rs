@@ -5,19 +5,15 @@ fn main() {
         return;
     }
 
-    let manifest_dir = std::path::PathBuf::from(
-        std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"),
-    );
+    let manifest_dir =
+        std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let icon = manifest_dir.join("../../resources/icon.ico");
     if !icon.exists() {
         return;
     }
 
     let mut resource = winres::WindowsResource::new();
-    resource.set_icon(
-        icon.to_str()
-            .expect("the icon path must be valid UTF-8"),
-    );
+    resource.set_icon(icon.to_str().expect("the icon path must be valid UTF-8"));
     resource.set("FileDescription", "CraftDB");
     resource.set("ProductName", "CraftDB");
     resource.set("OriginalFilename", "craftdb.exe");

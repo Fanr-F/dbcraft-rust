@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use craftdb_core::{DbValue, Session, SqliteSession};
-use craftdb_export::{to_csv, to_insert_sql, to_json};
+use craftdb_export::{to_csv, to_insert_sql, to_json, to_xlsx};
 use craftdb_sql::{Catalog, Dialect, check_statement, split_statements};
 use craftdb_storage::{AppSettings, ConnectionKind, ConnectionStore, HistoryStore, ThemeMode};
 use eframe::egui;
@@ -32,6 +32,9 @@ pub struct CraftDbApp {
     next_tab_id: u64,
     show_settings: bool,
     show_history: bool,
+    show_object_search: bool,
+    object_search: String,
+    ddl_view: Option<DdlView>,
     history_search: String,
     pending_run: Option<PendingRun>,
     show_plan: bool,
@@ -74,6 +77,11 @@ struct PendingRun {
     warnings: Vec<String>,
 }
 
+struct DdlView {
+    title: String,
+    sql: String,
+}
+
 enum TreeAction {
     OpenFile,
     NewTab(u64),
@@ -82,6 +90,7 @@ enum TreeAction {
     ToggleProduction(u64),
     QueryTable(u64, String),
     TableData(u64, String),
+    ShowDdl(u64, String),
 }
 
 #[derive(Clone)]
@@ -99,6 +108,7 @@ enum ExportKind {
     Csv,
     Json,
     Sql,
+    Xlsx,
 }
 
 struct ExportRequest {
@@ -129,6 +139,9 @@ impl CraftDbApp {
             next_tab_id: 0,
             show_settings: std::env::var_os("CRAFTDB_SHOW_SETTINGS").is_some(),
             show_history: std::env::var_os("CRAFTDB_SHOW_HISTORY").is_some(),
+            show_object_search: std::env::var_os("CRAFTDB_SHOW_SEARCH").is_some(),
+            object_search: String::new(),
+            ddl_view: None,
             history_search: String::new(),
             pending_run: None,
             show_plan: false,
@@ -156,6 +169,9 @@ impl CraftDbApp {
             app.create_tab(first);
             if let Ok(table) = std::env::var("CRAFTDB_OPEN_TABLE") {
                 app.open_table(first, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_DDL") {
+                app.show_ddl(first, &table);
             }
         }
         app
@@ -208,8 +224,10 @@ impl CraftDbApp {
                 fonts::apply_theme(&self.ctx, true);
             }
             ThemeMode::System => {
-                fonts::follow_system_theme(&self.ctx);
-                self.dark = self.ctx.theme() == egui::Theme::Dark;
+                let dark =
+                    self.ctx.system_theme().unwrap_or(egui::Theme::Dark) == egui::Theme::Dark;
+                self.dark = dark;
+                fonts::apply_theme(&self.ctx, dark);
             }
         }
     }
@@ -674,6 +692,7 @@ impl CraftDbApp {
             ExportKind::Csv => ("csv", "CSV"),
             ExportKind::Json => ("json", "JSON"),
             ExportKind::Sql => ("sql", "SQL"),
+            ExportKind::Xlsx => ("xlsx", "Excel"),
         };
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(&request.default_name)
@@ -683,17 +702,24 @@ impl CraftDbApp {
             return;
         };
 
-        let content = match request.kind {
+        let content: Vec<u8> = match request.kind {
             ExportKind::Csv => {
                 let mut csv = to_csv(&request.columns, &request.rows);
                 csv.insert(0, '\u{feff}');
-                csv
+                csv.into_bytes()
             }
-            ExportKind::Json => to_json(&request.columns, &request.rows),
+            ExportKind::Json => to_json(&request.columns, &request.rows).into_bytes(),
             ExportKind::Sql => {
                 let table = request.default_name.split('.').next().unwrap_or("result");
-                to_insert_sql(table, &request.columns, &request.rows)
+                to_insert_sql(table, &request.columns, &request.rows).into_bytes()
             }
+            ExportKind::Xlsx => match to_xlsx(&request.columns, &request.rows) {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    self.status = format!("导出失败：{error}");
+                    return;
+                }
+            },
         };
 
         match std::fs::write(&path, content) {
@@ -793,6 +819,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::TableData(id, table)) => {
                 self.open_table(id, table);
+            }
+            Some(TreeAction::ShowDdl(id, name)) => {
+                self.show_ddl(id, &name);
             }
             None => {}
         }
@@ -1102,6 +1131,9 @@ impl CraftDbApp {
                 if ui.add_enabled(enabled, egui::Button::new("SQL")).clicked() {
                     export = export_request(tab, selected, ExportKind::Sql);
                 }
+                if ui.add_enabled(enabled, egui::Button::new("XLSX")).clicked() {
+                    export = export_request(tab, selected, ExportKind::Xlsx);
+                }
                 ui.separator();
                 ui.label(&tab.summary);
                 if let Some(grid) = tab.results.get(selected) {
@@ -1292,6 +1324,146 @@ impl CraftDbApp {
         }
     }
 
+    fn show_ddl(&mut self, connection_id: u64, name: &str) {
+        let Some(profile) = self.connections.get(connection_id) else {
+            return;
+        };
+        let Ok(session) = SqliteSession::open(&profile.target) else {
+            self.status = "无法打开数据库读取 DDL".into();
+            return;
+        };
+        let escaped = name.replace('\'', "''");
+        let sql = format!(
+            "SELECT sql FROM sqlite_schema WHERE name = '{escaped}' \
+             ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END LIMIT 1"
+        );
+        match session.execute(&sql, 10) {
+            Ok(result) => {
+                let ddl = result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .map(|value| value.display())
+                    .unwrap_or_else(|| "(没有可用的 DDL)".to_string());
+                self.ddl_view = Some(DdlView {
+                    title: name.to_string(),
+                    sql: ddl,
+                });
+            }
+            Err(error) => self.status = format!("读取 DDL 失败：{error}"),
+        }
+    }
+
+    fn show_ddl_window(&mut self, ctx: &egui::Context) {
+        let Some(view) = self.ddl_view.take() else {
+            return;
+        };
+        let mut open = true;
+        let sql = view.sql.clone();
+        egui::Window::new(format!("SQL · {}", view.title))
+            .open(&mut open)
+            .default_size([760.0, 520.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("复制 SQL").clicked() {
+                        ui.ctx().copy_text(sql.clone());
+                    }
+                    ui.weak("结构来自 sqlite_schema");
+                });
+                ui.separator();
+                egui::ScrollArea::both().show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(&sql).monospace()).selectable(true),
+                    );
+                });
+            });
+        if open {
+            self.ddl_view = Some(view);
+        }
+    }
+
+    fn show_object_search_window(&mut self, ctx: &egui::Context) {
+        if !self.show_object_search {
+            return;
+        }
+        let mut open = self.show_object_search;
+        let mut query = self.object_search.clone();
+        let mut action: Option<(u64, String, bool)> = None;
+        let needle = query.to_lowercase();
+
+        let mut matches = Vec::new();
+        for profile in self.connections.list() {
+            let Some(metadata) = self.metadata.get(&profile.id) else {
+                continue;
+            };
+            for table in &metadata.tables {
+                if needle.is_empty() || table.name.to_lowercase().contains(&needle) {
+                    matches.push((
+                        profile.id,
+                        profile.name.clone(),
+                        table.name.clone(),
+                        table.columns.len(),
+                        false,
+                    ));
+                }
+            }
+            for view in &metadata.views {
+                if needle.is_empty() || view.name.to_lowercase().contains(&needle) {
+                    matches.push((
+                        profile.id,
+                        profile.name.clone(),
+                        view.name.clone(),
+                        view.columns.len(),
+                        true,
+                    ));
+                }
+            }
+        }
+        matches.truncate(300);
+
+        egui::Window::new("对象搜索")
+            .open(&mut open)
+            .default_size([620.0, 460.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.text_edit_singleline(&mut query);
+                    ui.weak(format!("{} 个匹配", matches.len()));
+                });
+                ui.separator();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if matches.is_empty() {
+                        ui.weak("没有匹配的表或视图");
+                    }
+                    for (connection_id, connection_name, table, columns, is_view) in &matches {
+                        ui.horizontal(|ui| {
+                            ui.weak(connection_name);
+                            ui.strong(table);
+                            ui.weak(if *is_view { "视图" } else { "表" });
+                            ui.weak(format!("{columns} 列"));
+                            if ui.small_button("查询").clicked() {
+                                action = Some((*connection_id, table.clone(), false));
+                            }
+                            if !is_view && ui.small_button("表数据").clicked() {
+                                action = Some((*connection_id, table.clone(), true));
+                            }
+                        });
+                    }
+                });
+            });
+
+        self.show_object_search = open;
+        self.object_search = query;
+        if let Some((connection_id, table, data)) = action {
+            if data {
+                self.open_table(connection_id, table);
+            } else {
+                let sql = format!("SELECT *\nFROM {}\nLIMIT 100;", quote_identifier(&table));
+                self.create_tab_with_sql(connection_id, sql, true);
+            }
+        }
+    }
+
     fn show_plan_window(&mut self, ctx: &egui::Context) {
         if !self.show_plan {
             return;
@@ -1369,6 +1541,12 @@ impl eframe::App for CraftDbApp {
                 self.start_or_cancel(index);
             }
         }
+        let search_key = ui.ctx().input(|input| {
+            input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::F)
+        });
+        if search_key {
+            self.show_object_search = true;
+        }
 
         let mut open_file = false;
         let mut new_query = false;
@@ -1410,6 +1588,10 @@ impl eframe::App for CraftDbApp {
                     }
                     if ui.button("查询历史").clicked() {
                         self.show_history = true;
+                        ui.close();
+                    }
+                    if ui.button("对象搜索").clicked() {
+                        self.show_object_search = true;
                         ui.close();
                     }
                 });
@@ -1468,6 +1650,8 @@ impl eframe::App for CraftDbApp {
 
         self.show_settings_window(ui.ctx());
         self.show_history_window(ui.ctx());
+        self.show_object_search_window(ui.ctx());
+        self.show_ddl_window(ui.ctx());
         self.show_plan_window(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
@@ -1541,6 +1725,10 @@ fn show_table_group(
                         *action = Some(TreeAction::QueryTable(connection_id, table.name.clone()));
                         ui.close();
                     }
+                    if ui.button("查看 SQL").clicked() {
+                        *action = Some(TreeAction::ShowDdl(connection_id, table.name.clone()));
+                        ui.close();
+                    }
                     if ui.button("复制名称").clicked() {
                         ui.ctx().copy_text(table.name.clone());
                         ui.close();
@@ -1587,6 +1775,7 @@ fn export_request(tab: &QueryTab, selected: usize, kind: ExportKind) -> Option<E
         ExportKind::Csv => "csv",
         ExportKind::Json => "json",
         ExportKind::Sql => "sql",
+        ExportKind::Xlsx => "xlsx",
     };
     let suffix = if tab.results.len() > 1 {
         format!("_{}", selected + 1)

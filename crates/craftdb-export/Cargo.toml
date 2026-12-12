@@ -9,4 +9,5 @@ description = "CSV, JSON and SQL export for CraftDB result sets"
 
 [dependencies]
 craftdb-core.workspace = true
+rust_xlsxwriter.workspace = true
 serde_json.workspace = true
