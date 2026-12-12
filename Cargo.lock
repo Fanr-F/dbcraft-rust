@@ -386,6 +386,7 @@ dependencies = [
  "egui",
  "egui-pop-editors",
  "egui-selectable-table",
+ "egui-snarl",
  "egui_extras",
  "png",
  "rfd",

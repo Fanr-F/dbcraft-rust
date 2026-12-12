@@ -13,6 +13,7 @@ use egui_pop_editors::{CodeEditor, EditorState};
 use crate::fonts;
 use crate::metadata::{Metadata, TableMeta, quote_identifier};
 use crate::paths;
+use crate::plan_view::PlanView;
 use crate::query::{QueryEvent, QueryJob};
 use crate::result_grid::ResultGrid;
 use crate::sql_assist::SqlAssist;
@@ -33,6 +34,7 @@ pub struct CraftDbApp {
     show_history: bool,
     history_search: String,
     pending_run: Option<PendingRun>,
+    show_plan: bool,
     dark: bool,
     status: String,
     frame_count: u64,
@@ -41,6 +43,8 @@ pub struct CraftDbApp {
     smoke: bool,
     auto_run: bool,
     auto_run_done: bool,
+    auto_plan: bool,
+    auto_plan_done: bool,
     cancel_frame: Option<u64>,
 }
 
@@ -60,6 +64,8 @@ struct QueryTab {
     statement_total: usize,
     last_run_ms: f64,
     table: Option<TableData>,
+    plan: Option<PlanView>,
+    plan_error: Option<String>,
 }
 
 struct PendingRun {
@@ -125,6 +131,7 @@ impl CraftDbApp {
             show_history: std::env::var_os("CRAFTDB_SHOW_HISTORY").is_some(),
             history_search: String::new(),
             pending_run: None,
+            show_plan: false,
             dark: true,
             status: "就绪".into(),
             frame_count: 0,
@@ -133,6 +140,8 @@ impl CraftDbApp {
             smoke: std::env::var_os("CRAFTDB_SMOKE").is_some(),
             auto_run: std::env::var_os("CRAFTDB_AUTO_RUN").is_some(),
             auto_run_done: false,
+            auto_plan: std::env::var_os("CRAFTDB_AUTO_PLAN").is_some(),
+            auto_plan_done: false,
             cancel_frame: std::env::var("CRAFTDB_CANCEL_FRAME")
                 .ok()
                 .and_then(|value| value.parse().ok()),
@@ -304,6 +313,8 @@ impl CraftDbApp {
             statement_total: 0,
             last_run_ms: 0.0,
             table: None,
+            plan: None,
+            plan_error: None,
         });
         self.active_tab = Some(self.tabs.len() - 1);
         Some(self.tabs.len() - 1)
@@ -843,6 +854,7 @@ impl CraftDbApp {
         let mut reload_table = false;
         let mut save_edits = false;
         let mut format = false;
+        let mut build_plan = false;
         {
             let tab = &mut self.tabs[index];
             let running = tab.job.is_some();
@@ -959,6 +971,12 @@ impl CraftDbApp {
                 {
                     format = true;
                 }
+                if ui
+                    .add_enabled(!running, egui::Button::new("执行计划"))
+                    .clicked()
+                {
+                    build_plan = true;
+                }
                 if ui.button("历史").clicked() {
                     open_history = true;
                 }
@@ -976,10 +994,13 @@ impl CraftDbApp {
             });
             ui.separator();
 
-            let (f5, format_key) = ui.ctx().input(|input| {
+            let (f5, format_key, plan_key) = ui.ctx().input(|input| {
                 (
                     input.key_pressed(egui::Key::F5),
                     input.modifiers.shift && input.modifiers.alt && input.key_pressed(egui::Key::F),
+                    input.modifiers.ctrl
+                        && input.modifiers.shift
+                        && input.key_pressed(egui::Key::E),
                 )
             });
             if f5 {
@@ -987,6 +1008,9 @@ impl CraftDbApp {
             }
             if format_key {
                 format = true;
+            }
+            if plan_key {
+                build_plan = true;
             }
 
             let height = ui.available_height().max(220.0);
@@ -999,6 +1023,10 @@ impl CraftDbApp {
         if format && self.tabs[index].job.is_none() {
             self.format_tab(index);
         }
+        if build_plan && self.tabs[index].job.is_none() {
+            self.build_plan(index);
+            self.show_plan = true;
+        }
         if save_edits {
             self.save_table_edits(index);
         } else if reload_table {
@@ -1008,6 +1036,30 @@ impl CraftDbApp {
         }
         if open_history {
             self.show_history = true;
+        }
+    }
+
+    fn build_plan(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let sql = tab.editor.text();
+        let statements = split_statements(&sql, Dialect::Sqlite);
+        let Some(statement) = statements.first() else {
+            tab.plan = None;
+            tab.plan_error = Some("没有可分析的语句".into());
+            return;
+        };
+        let explain = format!("EXPLAIN QUERY PLAN {statement}");
+        match tab.session.execute(&explain, 5_000) {
+            Ok(result) => {
+                tab.plan = Some(PlanView::from_rows(&result.rows));
+                tab.plan_error = None;
+            }
+            Err(error) => {
+                tab.plan = None;
+                tab.plan_error = Some(error.to_string());
+            }
         }
     }
 
@@ -1240,6 +1292,37 @@ impl CraftDbApp {
         }
     }
 
+    fn show_plan_window(&mut self, ctx: &egui::Context) {
+        if !self.show_plan {
+            return;
+        }
+        let mut open = self.show_plan;
+        let active = self.active_tab;
+
+        egui::Window::new("执行计划")
+            .open(&mut open)
+            .default_size([960.0, 620.0])
+            .show(ctx, |ui| {
+                let Some(index) = active else {
+                    ui.weak("没有活动查询");
+                    return;
+                };
+                let Some(tab) = self.tabs.get_mut(index) else {
+                    return;
+                };
+                if let Some(error) = &tab.plan_error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                if let Some(plan) = tab.plan.as_mut() {
+                    plan.show(ui);
+                } else if tab.plan_error.is_none() {
+                    ui.weak("点击工具栏「执行计划」生成计划");
+                }
+            });
+
+        self.show_plan = open;
+    }
+
     fn show_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_run.take() else {
             return;
@@ -1385,12 +1468,20 @@ impl eframe::App for CraftDbApp {
 
         self.show_settings_window(ui.ctx());
         self.show_history_window(ui.ctx());
+        self.show_plan_window(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
         if self.auto_run && !self.auto_run_done && self.frame_count >= 8 {
             self.auto_run_done = true;
             if let Some(index) = self.active_tab {
                 self.start_run(index);
+            }
+        }
+        if self.auto_plan && !self.auto_plan_done && self.frame_count >= 12 {
+            self.auto_plan_done = true;
+            if let Some(index) = self.active_tab {
+                self.build_plan(index);
+                self.show_plan = true;
             }
         }
 

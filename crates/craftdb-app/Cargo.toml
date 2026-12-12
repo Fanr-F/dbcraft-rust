@@ -21,6 +21,7 @@ egui.workspace = true
 egui_extras.workspace = true
 egui-pop-editors.workspace = true
 egui-selectable-table.workspace = true
+egui-snarl.workspace = true
 png = "0.18"
 rfd.workspace = true
 sqlformat.workspace = true

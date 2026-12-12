@@ -2,6 +2,7 @@ mod app;
 mod fonts;
 mod metadata;
 mod paths;
+mod plan_view;
 mod query;
 mod result_grid;
 mod screenshot;

@@ -12,7 +12,9 @@
 - 多查询标签：每个标签独立物理连接，查询与取消互不阻塞
 - SQL 编辑器：egui-pop-editors、SQL 高亮、行号、中文注释、关键字 / 函数 / 表 / 列补全、hover
 - 执行：多语句按 `;` 拆分，遇错停止，F5 执行 / 取消，危险语句确认
-- 结果网格：虚拟滚动、排序、框选、Ctrl+C、列宽调整、长文本 hover
+- 格式化：sqlformat，按钮或 Shift+Alt+F
+- 执行计划：SQLite `EXPLAIN QUERY PLAN`，节点图 + 缩放平移，Ctrl+Shift+E
+- 结果网格：虚拟滚动、排序、框选、Ctrl+C、列宽调整、长文本 hover；多语句结果可切换
 - 导出：CSV（带 BOM）、JSON、INSERT SQL
 - 表数据页：分页（50/200/500）、WHERE 条件、内联编辑，主键列只读，参数化 UPDATE 后刷新
 - 查询历史：搜索、插入编辑器、清空
@@ -95,8 +97,8 @@ crates/
 
 - 仅 SQLite；MySQL / MariaDB / MSSQL 驱动待接入
 - 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
-- 多语句结果目前显示最后一条；旧项目是把多个结果纵向堆叠
+- 多语句结果是切换查看，尚未像旧项目那样纵向堆叠
 - 表数据只支持更新，尚未支持新增 / 删除行、列筛选器、服务端排序
 - 客户端排序结果网格；大数据量需要服务端排序 / 分页
-- 执行计划 GUI 仍只在 spike 中；正式应用待接入 Showplan 解析
+- 执行计划目前只支持 SQLite `EXPLAIN QUERY PLAN`；MSSQL Showplan XML / MySQL EXPLAIN JSON 待接入
 - 单文件便携打包、静态 CRT、strip、图标与字体子集待处理

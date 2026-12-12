@@ -32,6 +32,7 @@ craftdb-app (eframe / egui)
 - `craftdb-sql`：SQLite/MySQL/MariaDB/MSSQL 分句、注释与字符串掩码、危险语句检测、基础补全
 - `craftdb-export`：CSV / JSON / INSERT SQL
 - `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
+- 执行计划：SQLite `EXPLAIN QUERY PLAN` 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
 
 查询线程模型：
 
