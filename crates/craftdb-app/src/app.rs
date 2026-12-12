@@ -1841,6 +1841,15 @@ impl eframe::App for CraftDbApp {
         if self.smoke || self.screenshot_path.is_some() {
             ui.ctx().request_repaint();
         }
+        if self.settings.theme == ThemeMode::System
+            && let Some(theme) = ui.ctx().system_theme()
+        {
+            let dark = theme == egui::Theme::Dark;
+            if dark != self.dark {
+                self.dark = dark;
+                fonts::apply_theme(ui.ctx(), dark);
+            }
+        }
         if self.cancel_frame == Some(self.frame_count)
             && let Some(index) = self.active_tab
         {

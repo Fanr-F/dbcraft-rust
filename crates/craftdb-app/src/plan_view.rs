@@ -249,5 +249,6 @@ mod tests {
         ];
         let view = PlanView::from_rows(&rows);
         assert_eq!(view.node_count, 2);
+        assert_eq!(view.snarl.wires().count(), 1);
     }
 }
