@@ -211,6 +211,42 @@ impl ResultGrid {
             .collect()
     }
 
+    pub fn selected_row_count(&mut self) -> usize {
+        self.table.get_total_selected_rows()
+    }
+
+    /// Primary keys of the selected rows, for parameterized DELETE.
+    pub fn selected_primary_keys(&mut self) -> Vec<Vec<(String, DbValue)>> {
+        let Some((_, pk_columns)) = self.edit_target.clone() else {
+            return Vec::new();
+        };
+        let columns = self.table.config.columns.clone();
+        let rows = self.table.get_selected_rows();
+        let mut result = Vec::new();
+        for row in rows {
+            let mut keys = Vec::new();
+            let mut complete = true;
+            for pk_name in &pk_columns {
+                let Some(index) = columns
+                    .iter()
+                    .position(|column| column.name.eq_ignore_ascii_case(pk_name))
+                else {
+                    complete = false;
+                    break;
+                };
+                let Some(value) = row.row_data.get(index) else {
+                    complete = false;
+                    break;
+                };
+                keys.push((pk_name.clone(), value.clone()));
+            }
+            if complete && !keys.is_empty() {
+                result.push(keys);
+            }
+        }
+        result
+    }
+
     /// Takes the edited cells and turns them into parameterized UPDATE data.
     pub fn drain_edits(&mut self) -> Vec<EditRequest> {
         let Some((table_name, pk_columns)) = self.edit_target.clone() else {
@@ -521,6 +557,34 @@ mod tests {
             requests[0].primary_key,
             vec![("id".to_string(), DbValue::Integer(1))]
         );
+    }
+
+    #[test]
+    fn selected_rows_expose_primary_keys() {
+        let mut grid = ResultGrid::default();
+        grid.set_editable("users".into(), vec!["id".into()]);
+        grid.set_result(&QueryResult {
+            columns: vec![
+                QueryColumn {
+                    name: "id".into(),
+                    declared_type: Some("INTEGER".into()),
+                },
+                QueryColumn {
+                    name: "name".into(),
+                    declared_type: Some("TEXT".into()),
+                },
+            ],
+            rows: vec![
+                vec![DbValue::Integer(1), DbValue::Text("a".into())],
+                vec![DbValue::Integer(2), DbValue::Text("b".into())],
+            ],
+            affected_rows: None,
+            elapsed: std::time::Duration::ZERO,
+            truncated: false,
+        });
+        grid.table.mark_row_as_selected(0, None);
+        let keys = grid.selected_primary_keys();
+        assert_eq!(keys, vec![vec![("id".to_string(), DbValue::Integer(1))]]);
     }
 
     #[test]

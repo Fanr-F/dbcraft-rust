@@ -50,6 +50,8 @@ UI 线程 ──创建 QueryJob──> 后台线程 ──split_statements──
 - 单元格用文本编辑，整数 / 实数按原类型解析，"NULL" 转为 NULL，BLOB 只读。
 - 保存时生成 `UPDATE "table" SET "col" = ? WHERE "pk" = ?`，通过 `execute_params` 绑定，不拼接值。
 - 更新影响 0 行时报错（行可能已被其他会话修改），成功后重新加载当前页。
+- 新增行通过 `INSERT INTO ... VALUES (?, ...)`，自增 `INTEGER PRIMARY KEY` 自动省略；只有自增列时执行 `DEFAULT VALUES`。
+- 删除选中行通过主键 `DELETE FROM ... WHERE pk = ?`，逐行参数化执行，删除前弹确认框。
 
 ## 驱动
 

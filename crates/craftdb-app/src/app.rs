@@ -37,6 +37,8 @@ pub struct CraftDbApp {
     ddl_view: Option<DdlView>,
     history_search: String,
     pending_run: Option<PendingRun>,
+    pending_delete: Option<PendingDelete>,
+    insert_dialog: Option<InsertDraft>,
     show_plan: bool,
     dark: bool,
     status: String,
@@ -80,6 +82,25 @@ struct PendingRun {
 struct DdlView {
     title: String,
     sql: String,
+}
+
+struct PendingDelete {
+    tab_id: u64,
+    table: String,
+    keys: Vec<Vec<(String, DbValue)>>,
+}
+
+struct InsertDraft {
+    tab_id: u64,
+    table: String,
+    fields: Vec<InsertField>,
+}
+
+struct InsertField {
+    name: String,
+    data_type: String,
+    not_null: bool,
+    value: String,
 }
 
 enum TreeAction {
@@ -144,6 +165,8 @@ impl CraftDbApp {
             ddl_view: None,
             history_search: String::new(),
             pending_run: None,
+            pending_delete: None,
+            insert_dialog: None,
             show_plan: false,
             dark: true,
             status: "就绪".into(),
@@ -377,6 +400,9 @@ impl CraftDbApp {
             let _ = tab.editor.set_text(None, &sql, "table");
         }
         self.start_run(index);
+        if std::env::var_os("CRAFTDB_AUTO_INSERT").is_some() {
+            self.open_insert_dialog(index);
+        }
     }
 
     fn run_table_query(&mut self, index: usize) {
@@ -429,6 +455,177 @@ impl CraftDbApp {
 
         if saved > 0 {
             self.status = format!("已保存 {saved} 处修改");
+            self.tabs[index].error = None;
+            self.run_table_query(index);
+        }
+    }
+
+    fn open_insert_dialog(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let Some(table) = &tab.table else {
+            return;
+        };
+        let Some(metadata) = self.metadata.get(&tab.connection_id) else {
+            return;
+        };
+        if metadata
+            .views
+            .iter()
+            .any(|view| view.name.eq_ignore_ascii_case(&table.table))
+        {
+            self.status = "视图不支持插入行".into();
+            return;
+        }
+        let Some(definition) = metadata
+            .tables
+            .iter()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(&table.table))
+        else {
+            return;
+        };
+
+        let pk_count = definition
+            .columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .count();
+        let auto_pk = if pk_count == 1 {
+            definition
+                .columns
+                .iter()
+                .find(|column| {
+                    column.primary_key && column.data_type.trim().eq_ignore_ascii_case("INTEGER")
+                })
+                .map(|column| column.name.as_str())
+        } else {
+            None
+        };
+
+        let fields = definition
+            .columns
+            .iter()
+            .filter(|column| Some(column.name.as_str()) != auto_pk)
+            .map(|column| InsertField {
+                name: column.name.clone(),
+                data_type: column.data_type.clone(),
+                not_null: column.not_null,
+                value: column.default_value.clone().unwrap_or_default(),
+            })
+            .collect();
+
+        self.insert_dialog = Some(InsertDraft {
+            tab_id: tab.id,
+            table: table.table.clone(),
+            fields,
+        });
+    }
+
+    fn save_insert(&mut self, draft: InsertDraft) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == draft.tab_id) else {
+            return;
+        };
+        let session = self.tabs[index].session.clone();
+
+        let result = if draft.fields.is_empty() {
+            session.execute(
+                &format!(
+                    "INSERT INTO {} DEFAULT VALUES",
+                    quote_identifier(&draft.table)
+                ),
+                1,
+            )
+        } else {
+            let columns = draft
+                .fields
+                .iter()
+                .map(|field| quote_identifier(&field.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let placeholders = vec!["?"; draft.fields.len()].join(", ");
+            let sql = format!(
+                "INSERT INTO {} ({columns}) VALUES ({placeholders})",
+                quote_identifier(&draft.table)
+            );
+            let params = draft
+                .fields
+                .iter()
+                .map(|field| insert_value(&field.value, &field.data_type, field.not_null))
+                .collect::<Vec<_>>();
+            session.execute_params(&sql, &params)
+        };
+
+        match result {
+            Ok(result) => {
+                let affected = result.affected_rows.unwrap_or(0);
+                self.status = format!("已插入 {affected} 行");
+                self.tabs[index].error = None;
+                self.run_table_query(index);
+            }
+            Err(error) => {
+                self.tabs[index].error = Some(format!("插入失败：{error}"));
+            }
+        }
+    }
+
+    fn request_delete(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let Some(table) = &tab.table else {
+            return;
+        };
+        let selected = tab.selected_result;
+        let Some(grid) = tab.results.get_mut(selected) else {
+            return;
+        };
+        let keys = grid.selected_primary_keys();
+        if keys.is_empty() {
+            return;
+        }
+        self.pending_delete = Some(PendingDelete {
+            tab_id: tab.id,
+            table: table.table.clone(),
+            keys,
+        });
+    }
+
+    fn execute_delete(&mut self, pending: PendingDelete) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == pending.tab_id) else {
+            return;
+        };
+        let session = self.tabs[index].session.clone();
+        let mut deleted = 0usize;
+        let mut delete_error = None;
+
+        for keys in &pending.keys {
+            let clauses = keys
+                .iter()
+                .map(|(column, _)| format!("{} = ?", quote_identifier(column)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            let sql = format!(
+                "DELETE FROM {} WHERE {clauses}",
+                quote_identifier(&pending.table)
+            );
+            let params = keys
+                .iter()
+                .map(|(_, value)| value.clone())
+                .collect::<Vec<_>>();
+            match session.execute_params(&sql, &params) {
+                Ok(result) => deleted += result.affected_rows.unwrap_or(0) as usize,
+                Err(db_error) => {
+                    delete_error = Some(format!("删除失败：{db_error}"));
+                    break;
+                }
+            }
+        }
+
+        if let Some(error) = delete_error {
+            self.tabs[index].error = Some(error);
+        } else {
+            self.status = format!("已删除 {deleted} 行");
             self.tabs[index].error = None;
             self.run_table_query(index);
         }
@@ -884,6 +1081,8 @@ impl CraftDbApp {
         let mut save_edits = false;
         let mut format = false;
         let mut build_plan = false;
+        let mut open_insert = false;
+        let mut delete_rows = false;
         {
             let tab = &mut self.tabs[index];
             let running = tab.job.is_some();
@@ -976,6 +1175,23 @@ impl CraftDbApp {
                         if !table.pk_columns.is_empty() {
                             ui.weak(format!("主键：{}", table.pk_columns.join(", ")));
                         }
+                        if ui.button("新增行").clicked() {
+                            open_insert = true;
+                        }
+                        let selected_count = tab
+                            .results
+                            .get_mut(selected)
+                            .map(ResultGrid::selected_row_count)
+                            .unwrap_or(0);
+                        if ui
+                            .add_enabled(
+                                selected_count > 0 && tab.job.is_none(),
+                                egui::Button::new(format!("删除选中 ({selected_count})")),
+                            )
+                            .clicked()
+                        {
+                            delete_rows = true;
+                        }
                     } else if has_result {
                         ui.weak("该表没有主键，暂不支持内联编辑");
                     }
@@ -1055,6 +1271,12 @@ impl CraftDbApp {
         if build_plan && self.tabs[index].job.is_none() {
             self.build_plan(index);
             self.show_plan = true;
+        }
+        if open_insert {
+            self.open_insert_dialog(index);
+        }
+        if delete_rows {
+            self.request_delete(index);
         }
         if save_edits {
             self.save_table_edits(index);
@@ -1495,6 +1717,92 @@ impl CraftDbApp {
         self.show_plan = open;
     }
 
+    fn show_insert_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.insert_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancelled = false;
+
+        egui::Window::new(format!("插入行 · {}", draft.table))
+            .open(&mut open)
+            .default_width(480.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                if draft.fields.is_empty() {
+                    ui.label("该表只有自增主键，将执行 DEFAULT VALUES。");
+                } else {
+                    egui::Grid::new("insert-fields")
+                        .num_columns(3)
+                        .spacing([12.0, 6.0])
+                        .show(ui, |ui| {
+                            for field in &mut draft.fields {
+                                ui.label(&field.name);
+                                ui.weak(field.data_type.as_str());
+                                let hint = if field.not_null {
+                                    "NOT NULL"
+                                } else {
+                                    "可空；输入 NULL 表示空值"
+                                };
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut field.value)
+                                        .hint_text(hint)
+                                        .desired_width(260.0),
+                                );
+                                ui.end_row();
+                            }
+                        });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("插入").clicked() {
+                        save = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if save {
+            self.save_insert(draft);
+        } else if open && !cancelled {
+            self.insert_dialog = Some(draft);
+        }
+    }
+
+    fn show_delete_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_delete.take() else {
+            return;
+        };
+        let mut decision = None;
+
+        egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
+            ui.heading("删除行");
+            ui.label(format!(
+                "将从表 {} 删除 {} 行，是否继续？",
+                pending.table,
+                pending.keys.len()
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("删除").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => self.execute_delete(pending),
+            Some(false) => {}
+            None => self.pending_delete = Some(pending),
+        }
+    }
+
     fn show_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_run.take() else {
             return;
@@ -1653,6 +1961,8 @@ impl eframe::App for CraftDbApp {
         self.show_object_search_window(ui.ctx());
         self.show_ddl_window(ui.ctx());
         self.show_plan_window(ui.ctx());
+        self.show_insert_window(ui.ctx());
+        self.show_delete_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
         if self.auto_run && !self.auto_run_done && self.frame_count >= 8 {
@@ -1741,6 +2051,31 @@ fn show_table_group(
         });
 }
 
+fn insert_value(text: &str, data_type: &str, not_null: bool) -> DbValue {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("NULL") {
+        return DbValue::Null;
+    }
+    if trimmed.is_empty() && !not_null {
+        return DbValue::Null;
+    }
+    let upper = data_type.to_uppercase();
+    if upper.contains("INT") || upper.contains("BOOL") {
+        if let Ok(value) = trimmed.parse::<i64>() {
+            return DbValue::Integer(value);
+        }
+    }
+    if ["REAL", "FLOA", "DOUB", "NUM", "DEC"]
+        .iter()
+        .any(|keyword| upper.contains(keyword))
+    {
+        if let Ok(value) = trimmed.parse::<f64>() {
+            return DbValue::Real(value);
+        }
+    }
+    DbValue::Text(text.to_string())
+}
+
 fn format_sql(sql: &str) -> String {
     let options = sqlformat::FormatOptions {
         indent: sqlformat::Indent::Spaces(4),
@@ -1801,6 +2136,24 @@ fn unique_connection_name(profiles: &[craftdb_storage::ConnectionProfile], base:
             return candidate;
         }
         index += 1;
+    }
+}
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    #[test]
+    fn parses_insert_values_by_declared_type() {
+        assert_eq!(insert_value("42", "INTEGER", true), DbValue::Integer(42));
+        assert_eq!(insert_value("1.5", "REAL", true), DbValue::Real(1.5));
+        assert_eq!(
+            insert_value("hello", "TEXT", true),
+            DbValue::Text("hello".into())
+        );
+        assert_eq!(insert_value("NULL", "TEXT", true), DbValue::Null);
+        assert_eq!(insert_value("", "TEXT", false), DbValue::Null);
+        assert_eq!(insert_value("", "TEXT", true), DbValue::Text(String::new()));
     }
 }
 

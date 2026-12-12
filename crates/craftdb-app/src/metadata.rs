@@ -19,6 +19,8 @@ pub struct ColumnMeta {
     pub name: String,
     pub data_type: String,
     pub primary_key: bool,
+    pub not_null: bool,
+    pub default_value: Option<String>,
 }
 
 impl Metadata {
@@ -107,10 +109,17 @@ fn load_columns(session: &SqliteSession, table: &str) -> Vec<ColumnMeta> {
                 _ => String::new(),
             };
             let primary_key = matches!(row.get(5), Some(DbValue::Integer(value)) if *value != 0);
+            let not_null = matches!(row.get(3), Some(DbValue::Integer(value)) if *value != 0);
+            let default_value = match row.get(4) {
+                Some(DbValue::Text(value)) => Some(value.clone()),
+                _ => None,
+            };
             Some(ColumnMeta {
                 name,
                 data_type,
                 primary_key,
+                not_null,
+                default_value,
             })
         })
         .collect()
