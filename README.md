@@ -82,9 +82,20 @@ crates/
 - 外部依赖只有 Windows 系统 DLL（UCRT、kernel32、user32、opengl32 等）
 - 数据目录在 exe 同目录的 `data/`
 
+## 常用快捷键
+
+| 快捷键 | 功能 |
+| --- | --- |
+| `F5` | 执行 / 取消当前查询 |
+| `Shift+Alt+F` | 格式化 SQL |
+| `Ctrl+Shift+E` | 查看 SQLite 执行计划 |
+| `Ctrl+Shift+F` | 对象搜索 |
+| `Ctrl+Space` | 编辑器手动补全 |
+| `Ctrl+C` / `Ctrl+A` | 网格复制 / 全选行 |
+
 ## 数据目录
 
-默认是 exe 同目录的 `data/`：
+默认是 exe 同目录的 `data/`；目录不可写时回退到 `%LOCALAPPDATA%\CraftDB`：
 
 - `connections.json`：连接配置
 - `settings.json`：界面与查询设置
@@ -118,6 +129,6 @@ crates/
 - 表数据尚未支持多行粘贴、列级筛选器和服务端排序；删除/更新按主键匹配，没有全列乐观锁
 - 客户端排序结果网格；大数据量需要服务端排序 / 分页
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义
-- 执行计划目前只支持 SQLite `EXPLAIN QUERY PLAN`；MSSQL Showplan XML / MySQL EXPLAIN JSON 待接入
+- 执行计划目前只支持 SQLite `EXPLAIN QUERY PLAN`，且按编辑器第一条语句生成；MSSQL Showplan XML / MySQL EXPLAIN JSON 待接入
 - 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
 - 未做代码签名与自动更新
