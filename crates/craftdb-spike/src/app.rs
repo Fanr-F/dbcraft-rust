@@ -142,17 +142,16 @@ impl eframe::App for SpikeApp {
             Tab::Metrics => self.show_metrics(ui),
         });
 
-        if self.frame_count == 20 {
-            if let Some(path) = self.screenshot.clone() {
-                if !self.screenshot_requested {
-                    self.screenshot_requested = true;
-                    ui.ctx().request_screenshot(move |image| {
-                        if let Err(error) = save_png(&path, &image) {
-                            eprintln!("screenshot failed: {error}");
-                        }
-                    });
+        if self.frame_count == 20
+            && let Some(path) = self.screenshot.clone()
+            && !self.screenshot_requested
+        {
+            self.screenshot_requested = true;
+            ui.ctx().request_screenshot(move |image| {
+                if let Err(error) = save_png(&path, &image) {
+                    eprintln!("screenshot failed: {error}");
                 }
-            }
+            });
         }
 
         if self.smoke && self.frame_count >= 45 {

@@ -389,36 +389,34 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
             .as_ref()
             .is_some_and(|edit| edit.editing && edit.pk_indices.contains(&self.0));
 
-        if !read_only {
-            if let Some(edit) = table.config.edit.as_mut().filter(|edit| edit.editing) {
-                let original = row.row_data.get(self.0).cloned().unwrap_or(DbValue::Null);
-                if matches!(original, DbValue::Blob(_)) {
-                    return ui.add(egui::Label::new(
-                        egui::RichText::new("<BLOB>").weak().italics(),
-                    ));
-                }
-
-                let response = {
-                    let buffer = edit.buffers.entry(row.id).or_insert_with(|| {
-                        row.row_data
-                            .iter()
-                            .map(DbValue::display)
-                            .collect::<Vec<_>>()
-                    });
-                    let Some(text) = buffer.get_mut(self.0) else {
-                        return ui.label("?");
-                    };
-                    ui.add(
-                        egui::TextEdit::singleline(text)
-                            .desired_width(ui.available_width())
-                            .frame(egui::Frame::NONE),
-                    )
-                };
-                if response.changed() {
-                    edit.dirty.insert((row.id, self.0));
-                }
-                return response;
+        if !read_only && let Some(edit) = table.config.edit.as_mut().filter(|edit| edit.editing) {
+            let original = row.row_data.get(self.0).cloned().unwrap_or(DbValue::Null);
+            if matches!(original, DbValue::Blob(_)) {
+                return ui.add(egui::Label::new(
+                    egui::RichText::new("<BLOB>").weak().italics(),
+                ));
             }
+
+            let response = {
+                let buffer = edit.buffers.entry(row.id).or_insert_with(|| {
+                    row.row_data
+                        .iter()
+                        .map(DbValue::display)
+                        .collect::<Vec<_>>()
+                });
+                let Some(text) = buffer.get_mut(self.0) else {
+                    return ui.label("?");
+                };
+                ui.add(
+                    egui::TextEdit::singleline(text)
+                        .desired_width(ui.available_width())
+                        .frame(egui::Frame::NONE),
+                )
+            };
+            if response.changed() {
+                edit.dirty.insert((row.id, self.0));
+            }
+            return response;
         }
 
         let value = row.row_data.get(self.0).unwrap_or(&DbValue::Null);

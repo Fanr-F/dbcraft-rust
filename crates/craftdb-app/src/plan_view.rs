@@ -9,10 +9,19 @@ struct PlanNode {
     detail: String,
 }
 
+#[derive(Clone)]
 struct PlanDef {
     id: i64,
     parent: i64,
     detail: String,
+}
+
+struct LayoutCtx<'a> {
+    by_parent: &'a HashMap<i64, Vec<PlanDef>>,
+    next_leaf: usize,
+    count: usize,
+    visited: HashSet<i64>,
+    id_map: HashMap<i64, NodeId>,
 }
 
 pub struct PlanView {
@@ -59,28 +68,22 @@ impl PlanView {
         }
 
         let mut snarl = Snarl::new();
-        let viewer = PlanViewer::default();
-        let mut next_leaf = 0usize;
-        let mut count = 0usize;
-        let mut visited = HashSet::new();
-        let mut id_map = HashMap::new();
+        let viewer = PlanViewer;
+        let mut layout = LayoutCtx {
+            by_parent: &by_parent,
+            next_leaf: 0,
+            count: 0,
+            visited: HashSet::new(),
+            id_map: HashMap::new(),
+        };
         for root in &roots {
-            insert_subtree(
-                &mut snarl,
-                root,
-                &by_parent,
-                0,
-                &mut next_leaf,
-                &mut count,
-                &mut visited,
-                &mut id_map,
-            );
+            insert_subtree(&mut snarl, root, 0, &mut layout);
         }
 
         Self {
             snarl,
             viewer,
-            node_count: count,
+            node_count: layout.count,
         }
     }
 
@@ -105,43 +108,25 @@ impl PlanView {
 fn insert_subtree(
     snarl: &mut Snarl<PlanNode>,
     def: &PlanDef,
-    by_parent: &HashMap<i64, Vec<PlanDef>>,
     depth: usize,
-    next_leaf: &mut usize,
-    count: &mut usize,
-    visited: &mut HashSet<i64>,
-    id_map: &mut HashMap<i64, NodeId>,
+    layout: &mut LayoutCtx<'_>,
 ) -> Option<f32> {
-    if !visited.insert(def.id) {
+    if !layout.visited.insert(def.id) {
         return None;
     }
 
-    let mut children = Vec::new();
+    let children: Vec<PlanDef> = layout.by_parent.get(&def.id).cloned().unwrap_or_default();
     let mut child_centers = Vec::new();
-    if let Some(children_defs) = by_parent.get(&def.id) {
-        for child in children_defs {
-            children.push(child);
-        }
-    }
     for child in &children {
-        if let Some(center) = insert_subtree(
-            snarl,
-            child,
-            by_parent,
-            depth + 1,
-            next_leaf,
-            count,
-            visited,
-            id_map,
-        ) {
+        if let Some(center) = insert_subtree(snarl, child, depth + 1, layout) {
             child_centers.push(center);
         }
     }
 
     let center_y = 30.0 + depth as f32 * 155.0;
     let center_x = if child_centers.is_empty() {
-        let x = 160.0 + *next_leaf as f32 * 320.0;
-        *next_leaf += 1;
+        let x = 160.0 + layout.next_leaf as f32 * 320.0;
+        layout.next_leaf += 1;
         x
     } else {
         (child_centers[0] + child_centers[child_centers.len() - 1]) / 2.0
@@ -151,11 +136,11 @@ fn insert_subtree(
         detail: def.detail.clone(),
     };
     let id = snarl.insert_node(egui::pos2(center_x - 140.0, center_y), node);
-    id_map.insert(def.id, id);
-    *count += 1;
+    layout.id_map.insert(def.id, id);
+    layout.count += 1;
 
     for child in &children {
-        if let Some(child_id) = id_map.get(&child.id) {
+        if let Some(child_id) = layout.id_map.get(&child.id) {
             snarl.connect(
                 OutPinId {
                     node: id,

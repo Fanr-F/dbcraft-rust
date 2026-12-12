@@ -113,12 +113,10 @@ fn byte_offset(text: &str, position: Pos) -> usize {
     let mut offset = 0usize;
     for (index, line) in text.split('\n').enumerate() {
         if index == position.line {
-            let mut column = 0usize;
-            for (byte, _) in line.char_indices() {
+            for (column, (byte, _)) in line.char_indices().enumerate() {
                 if column == position.col {
                     return offset + byte;
                 }
-                column += 1;
             }
             return offset + line.len();
         }

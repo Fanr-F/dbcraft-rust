@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use craftdb_core::{DbValue, Session, SqliteSession};
 use craftdb_export::{to_csv, to_insert_sql, to_json, to_xlsx};
-use craftdb_sql::{Catalog, Dialect, check_statement, split_statements};
+use craftdb_sql::{Dialect, check_statement, split_statements};
 use craftdb_storage::{AppSettings, ConnectionKind, ConnectionStore, HistoryStore, ThemeMode};
 use eframe::egui;
 use egui_pop_editors::{CodeEditor, EditorState};
@@ -210,13 +210,11 @@ impl CraftDbApp {
             || std::fs::metadata(&path)
                 .map(|metadata| metadata.len() == 0)
                 .unwrap_or(false);
-        if missing_or_empty {
-            if let Ok(session) = SqliteSession::open(&path) {
-                let _ = session.with_connection(|connection| {
-                    connection.execute_batch(DEMO_SQL)?;
-                    Ok(())
-                });
-            }
+        if missing_or_empty && let Ok(session) = SqliteSession::open(&path) {
+            let _ = session.with_connection(|connection| {
+                connection.execute_batch(DEMO_SQL)?;
+                Ok(())
+            });
         }
 
         let target = path.to_string_lossy().to_string();
@@ -321,7 +319,7 @@ impl CraftDbApp {
             .metadata
             .get(&connection_id)
             .map(Metadata::catalog)
-            .unwrap_or_else(Catalog::default);
+            .unwrap_or_default();
         let default_table = catalog.tables.first().map(|table| table.name.clone());
         let sql = std::env::var("CRAFTDB_SQL").unwrap_or_else(|_| match default_table {
             Some(table) => format!(
@@ -1358,10 +1356,10 @@ impl CraftDbApp {
                 }
                 ui.separator();
                 ui.label(&tab.summary);
-                if let Some(grid) = tab.results.get(selected) {
-                    if grid.has_result() {
-                        ui.weak(grid.summary());
-                    }
+                if let Some(grid) = tab.results.get(selected)
+                    && grid.has_result()
+                {
+                    ui.weak(grid.summary());
                 }
                 if tab.results.len() > 1 {
                     ui.separator();
@@ -1401,10 +1399,10 @@ impl CraftDbApp {
                     ui.label(&tab.connection_name);
                     ui.separator();
                     ui.label(&tab.summary);
-                    if let Some(grid) = tab.results.get(tab.selected_result) {
-                        if grid.has_result() {
-                            ui.weak(format!("{} 行", grid.row_count()));
-                        }
+                    if let Some(grid) = tab.results.get(tab.selected_result)
+                        && grid.has_result()
+                    {
+                        ui.weak(format!("{} 行", grid.row_count()));
                     }
                     if tab.job.is_some() {
                         ui.spinner();
@@ -1537,12 +1535,11 @@ impl CraftDbApp {
             self.history = HistoryStore::default();
             self.save_history();
         }
-        if let Some(sql) = insert_sql {
-            if let Some(index) = self.active_tab {
-                if let Some(tab) = self.tabs.get(index) {
-                    let _ = tab.editor.set_text(None, &sql, "history");
-                }
-            }
+        if let Some(sql) = insert_sql
+            && let Some(index) = self.active_tab
+            && let Some(tab) = self.tabs.get(index)
+        {
+            let _ = tab.editor.set_text(None, &sql, "history");
         }
     }
 
@@ -1844,10 +1841,10 @@ impl eframe::App for CraftDbApp {
         if self.smoke || self.screenshot_path.is_some() {
             ui.ctx().request_repaint();
         }
-        if self.cancel_frame == Some(self.frame_count) {
-            if let Some(index) = self.active_tab {
-                self.start_or_cancel(index);
-            }
+        if self.cancel_frame == Some(self.frame_count)
+            && let Some(index) = self.active_tab
+        {
+            self.start_or_cancel(index);
         }
         let search_key = ui.ctx().input(|input| {
             input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::F)
@@ -1979,17 +1976,16 @@ impl eframe::App for CraftDbApp {
             }
         }
 
-        if self.frame_count == 40 {
-            if let Some(path) = self.screenshot_path.clone() {
-                if !self.screenshot_requested {
-                    self.screenshot_requested = true;
-                    ui.ctx().request_screenshot(move |image| {
-                        if let Err(error) = crate::screenshot::save_png(&path, &image) {
-                            eprintln!("screenshot failed: {error}");
-                        }
-                    });
+        if self.frame_count == 40
+            && let Some(path) = self.screenshot_path.clone()
+            && !self.screenshot_requested
+        {
+            self.screenshot_requested = true;
+            ui.ctx().request_screenshot(move |image| {
+                if let Err(error) = crate::screenshot::save_png(&path, &image) {
+                    eprintln!("screenshot failed: {error}");
                 }
-            }
+            });
         }
 
         if self.smoke && self.frame_count >= 70 {
@@ -2060,18 +2056,17 @@ fn insert_value(text: &str, data_type: &str, not_null: bool) -> DbValue {
         return DbValue::Null;
     }
     let upper = data_type.to_uppercase();
-    if upper.contains("INT") || upper.contains("BOOL") {
-        if let Ok(value) = trimmed.parse::<i64>() {
-            return DbValue::Integer(value);
-        }
+    if (upper.contains("INT") || upper.contains("BOOL"))
+        && let Ok(value) = trimmed.parse::<i64>()
+    {
+        return DbValue::Integer(value);
     }
     if ["REAL", "FLOA", "DOUB", "NUM", "DEC"]
         .iter()
         .any(|keyword| upper.contains(keyword))
+        && let Ok(value) = trimmed.parse::<f64>()
     {
-        if let Ok(value) = trimmed.parse::<f64>() {
-            return DbValue::Real(value);
-        }
+        return DbValue::Real(value);
     }
     DbValue::Text(text.to_string())
 }
@@ -2139,24 +2134,6 @@ fn unique_connection_name(profiles: &[craftdb_storage::ConnectionProfile], base:
     }
 }
 
-#[cfg(test)]
-mod app_tests {
-    use super::*;
-
-    #[test]
-    fn parses_insert_values_by_declared_type() {
-        assert_eq!(insert_value("42", "INTEGER", true), DbValue::Integer(42));
-        assert_eq!(insert_value("1.5", "REAL", true), DbValue::Real(1.5));
-        assert_eq!(
-            insert_value("hello", "TEXT", true),
-            DbValue::Text("hello".into())
-        );
-        assert_eq!(insert_value("NULL", "TEXT", true), DbValue::Null);
-        assert_eq!(insert_value("", "TEXT", false), DbValue::Null);
-        assert_eq!(insert_value("", "TEXT", true), DbValue::Text(String::new()));
-    }
-}
-
 const DEMO_SQL: &str = "
 CREATE TABLE users (
     id INTEGER PRIMARY KEY,
@@ -2198,3 +2175,21 @@ SELECT
     datetime('now', '-' || (x % 60) || ' days')
 FROM n;
 ";
+
+#[cfg(test)]
+mod app_tests {
+    use super::*;
+
+    #[test]
+    fn parses_insert_values_by_declared_type() {
+        assert_eq!(insert_value("42", "INTEGER", true), DbValue::Integer(42));
+        assert_eq!(insert_value("1.5", "REAL", true), DbValue::Real(1.5));
+        assert_eq!(
+            insert_value("hello", "TEXT", true),
+            DbValue::Text("hello".into())
+        );
+        assert_eq!(insert_value("NULL", "TEXT", true), DbValue::Null);
+        assert_eq!(insert_value("", "TEXT", false), DbValue::Null);
+        assert_eq!(insert_value("", "TEXT", true), DbValue::Text(String::new()));
+    }
+}

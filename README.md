@@ -76,7 +76,7 @@ crates/
 
 产物：`target/x86_64-pc-windows-gnu/release/craftdb.exe`
 
-- 约 **12.5 MB** 单文件，无需安装、不写注册表
+- 约 **13.7 MB** 单文件，无需安装、不写注册表
 - 静态 CRT、LTO、strip、`panic=abort`
 - exe 图标与窗口图标已嵌入
 - 外部依赖只有 Windows 系统 DLL（UCRT、kernel32、user32、opengl32 等）

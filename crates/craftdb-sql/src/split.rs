@@ -25,16 +25,16 @@ pub fn split_statements(sql: &str, dialect: Dialect) -> Vec<String> {
             let line: String = masked[i..line_end].iter().collect();
             let trimmed = line.trim();
 
-            if dialect.supports_delimiter_command() {
-                if let Some(value) = delimiter_command(trimmed) {
-                    push_segment(&chars, start, i, &mut statements);
-                    if !value.is_empty() {
-                        delimiter = value.chars().collect();
-                    }
-                    i = skip_newline(&chars, line_end);
-                    start = i;
-                    continue;
+            if dialect.supports_delimiter_command()
+                && let Some(value) = delimiter_command(trimmed)
+            {
+                push_segment(&chars, start, i, &mut statements);
+                if !value.is_empty() {
+                    delimiter = value.chars().collect();
                 }
+                i = skip_newline(&chars, line_end);
+                start = i;
+                continue;
             }
 
             if dialect.supports_go_batches() && is_go_line(trimmed) {

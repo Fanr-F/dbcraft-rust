@@ -285,8 +285,7 @@ fn context_before(before: &str, dialect: Dialect) -> Option<&'static str> {
     let upper = masked.to_ascii_uppercase();
     let word = upper
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .filter(|word| !word.is_empty())
-        .next_back()?;
+        .rfind(|word| !word.is_empty())?;
     Some(match word {
         "FROM" => "FROM",
         "JOIN" => "JOIN",

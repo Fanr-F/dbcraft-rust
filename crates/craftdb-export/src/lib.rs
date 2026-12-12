@@ -10,7 +10,6 @@ pub fn to_csv(columns: &[String], rows: &[Vec<DbValue>]) -> String {
             &mut out,
             row.iter()
                 .map(DbValue::display)
-                .map(|s| s)
                 .collect::<Vec<_>>()
                 .iter()
                 .map(String::as_str),
