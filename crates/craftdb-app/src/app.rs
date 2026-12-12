@@ -52,7 +52,8 @@ struct QueryTab {
     session: Arc<SqliteSession>,
     editor: EditorState,
     job: Option<QueryJob>,
-    result: ResultGrid,
+    results: Vec<ResultGrid>,
+    selected_result: usize,
     summary: String,
     error: Option<String>,
     current_sql: String,
@@ -77,12 +78,14 @@ enum TreeAction {
     TableData(u64, String),
 }
 
+#[derive(Clone)]
 struct TableData {
     table: String,
     page: usize,
     page_size: usize,
     filter: String,
     pk_columns: Vec<String>,
+    editing: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -293,7 +296,8 @@ impl CraftDbApp {
             session,
             editor,
             job: None,
-            result: ResultGrid::default(),
+            results: Vec::new(),
+            selected_result: 0,
             summary: "尚未执行".into(),
             error: None,
             current_sql: String::new(),
@@ -333,16 +337,13 @@ impl CraftDbApp {
         let sql = table_sql(&table, 0, page_size, "");
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.title = format!("表 {}", table);
-            tab.result.set_editable(table.clone(), pk_columns.clone());
-            if std::env::var_os("CRAFTDB_AUTO_EDIT").is_some() {
-                tab.result.set_editing(true);
-            }
             tab.table = Some(TableData {
                 table,
                 page: 0,
                 page_size,
                 filter: String::new(),
                 pk_columns,
+                editing: std::env::var_os("CRAFTDB_AUTO_EDIT").is_some(),
             });
             let _ = tab.editor.set_text(None, &sql, "table");
         }
@@ -365,7 +366,11 @@ impl CraftDbApp {
         if index >= self.tabs.len() || self.tabs[index].job.is_some() {
             return;
         }
-        let edits = self.tabs[index].result.drain_edits();
+        let selected = self.tabs[index].selected_result;
+        let Some(grid) = self.tabs[index].results.get_mut(selected) else {
+            return;
+        };
+        let edits = grid.drain_edits();
         if edits.is_empty() {
             return;
         }
@@ -541,7 +546,8 @@ impl CraftDbApp {
             Dialect::Sqlite,
             self.ctx.clone(),
         );
-        tab.result.clear();
+        tab.results.clear();
+        tab.selected_result = 0;
         tab.error = None;
         tab.summary = "执行中…".into();
         tab.current_sql.clear();
@@ -582,7 +588,14 @@ impl CraftDbApp {
                             result,
                         } => {
                             let duration = result.elapsed.as_millis() as u64;
-                            tab.result.set_result(&result);
+                            let mut grid = ResultGrid::default();
+                            if let Some(table) = &tab.table {
+                                grid.set_editable(table.table.clone(), table.pk_columns.clone());
+                                grid.set_editing(table.editing);
+                            }
+                            grid.set_result(&result);
+                            tab.results.push(grid);
+                            tab.selected_result = tab.results.len() - 1;
                             tab.summary = format!(
                                 "第 {}/{} 条完成",
                                 statement + 1,
@@ -829,6 +842,7 @@ impl CraftDbApp {
         let mut open_history = false;
         let mut reload_table = false;
         let mut save_edits = false;
+        let mut format = false;
         {
             let tab = &mut self.tabs[index];
             let running = tab.job.is_some();
@@ -886,12 +900,29 @@ impl CraftDbApp {
                 });
 
                 ui.horizontal(|ui| {
-                    if tab.result.is_editable() {
-                        let mut editing = tab.result.editing();
+                    let selected = tab.selected_result;
+                    let has_result = tab
+                        .results
+                        .get(selected)
+                        .is_some_and(ResultGrid::has_result);
+                    let editable = tab
+                        .results
+                        .get(selected)
+                        .is_some_and(ResultGrid::is_editable);
+                    if editable {
+                        let mut editing =
+                            tab.results.get(selected).is_some_and(ResultGrid::editing);
                         if ui.checkbox(&mut editing, "编辑数据").changed() {
-                            tab.result.set_editing(editing);
+                            if let Some(grid) = tab.results.get_mut(selected) {
+                                grid.set_editing(editing);
+                            }
+                            table.editing = editing;
                         }
-                        let pending = tab.result.pending_edits();
+                        let pending = tab
+                            .results
+                            .get(selected)
+                            .map(ResultGrid::pending_edits)
+                            .unwrap_or(0);
                         if ui
                             .add_enabled(
                                 editing && pending > 0 && tab.job.is_none(),
@@ -904,7 +935,7 @@ impl CraftDbApp {
                         if !table.pk_columns.is_empty() {
                             ui.weak(format!("主键：{}", table.pk_columns.join(", ")));
                         }
-                    } else if tab.result.has_result() {
+                    } else if has_result {
                         ui.weak("该表没有主键，暂不支持内联编辑");
                     }
                 });
@@ -921,6 +952,12 @@ impl CraftDbApp {
                     .clicked()
                 {
                     toggle_run = true;
+                }
+                if ui
+                    .add_enabled(!running, egui::Button::new("格式化"))
+                    .clicked()
+                {
+                    format = true;
                 }
                 if ui.button("历史").clicked() {
                     open_history = true;
@@ -939,9 +976,17 @@ impl CraftDbApp {
             });
             ui.separator();
 
-            let f5 = ui.ctx().input(|input| input.key_pressed(egui::Key::F5));
+            let (f5, format_key) = ui.ctx().input(|input| {
+                (
+                    input.key_pressed(egui::Key::F5),
+                    input.modifiers.shift && input.modifiers.alt && input.key_pressed(egui::Key::F),
+                )
+            });
             if f5 {
                 toggle_run = true;
+            }
+            if format_key {
+                format = true;
             }
 
             let height = ui.available_height().max(220.0);
@@ -951,6 +996,9 @@ impl CraftDbApp {
                 .show(ui, &tab.editor);
         }
 
+        if format && self.tabs[index].job.is_none() {
+            self.format_tab(index);
+        }
         if save_edits {
             self.save_table_edits(index);
         } else if reload_table {
@@ -963,6 +1011,19 @@ impl CraftDbApp {
         }
     }
 
+    fn format_tab(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        let sql = tab.editor.text();
+        if sql.trim().is_empty() {
+            return;
+        }
+        let formatted = format_sql(&sql);
+        let _ = tab.editor.set_text(None, &formatted, "format");
+        tab.summary = "已格式化".into();
+    }
+
     fn show_results(&mut self, ui: &mut egui::Ui) {
         let mut export = None;
 
@@ -972,30 +1033,52 @@ impl CraftDbApp {
                 return;
             }
             let tab = &mut self.tabs[index];
+            let mut selected = tab.selected_result;
             ui.horizontal(|ui| {
                 ui.strong("结果");
                 ui.separator();
-                let enabled = tab.result.has_result();
+                let enabled = tab
+                    .results
+                    .get(selected)
+                    .is_some_and(ResultGrid::has_result);
                 if ui.add_enabled(enabled, egui::Button::new("CSV")).clicked() {
-                    export = Some(export_request(tab, ExportKind::Csv));
+                    export = export_request(tab, selected, ExportKind::Csv);
                 }
                 if ui.add_enabled(enabled, egui::Button::new("JSON")).clicked() {
-                    export = Some(export_request(tab, ExportKind::Json));
+                    export = export_request(tab, selected, ExportKind::Json);
                 }
                 if ui.add_enabled(enabled, egui::Button::new("SQL")).clicked() {
-                    export = Some(export_request(tab, ExportKind::Sql));
+                    export = export_request(tab, selected, ExportKind::Sql);
                 }
                 ui.separator();
                 ui.label(&tab.summary);
-                if tab.result.has_result() {
-                    ui.weak(tab.result.summary());
+                if let Some(grid) = tab.results.get(selected) {
+                    if grid.has_result() {
+                        ui.weak(grid.summary());
+                    }
+                }
+                if tab.results.len() > 1 {
+                    ui.separator();
+                    for (index, _) in tab.results.iter().enumerate() {
+                        if ui
+                            .selectable_label(index == selected, format!("结果 {}", index + 1))
+                            .clicked()
+                        {
+                            selected = index;
+                            tab.selected_result = index;
+                        }
+                    }
                 }
             });
             ui.separator();
             if let Some(error) = &tab.error {
                 ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
             }
-            tab.result.show(ui);
+            if let Some(grid) = tab.results.get_mut(selected) {
+                grid.show(ui);
+            } else {
+                ui.weak("执行查询后显示结果");
+            }
         } else {
             ui.weak("没有打开的查询");
         }
@@ -1012,8 +1095,10 @@ impl CraftDbApp {
                     ui.label(&tab.connection_name);
                     ui.separator();
                     ui.label(&tab.summary);
-                    if tab.result.has_result() {
-                        ui.weak(format!("{} 行", tab.result.row_count()));
+                    if let Some(grid) = tab.results.get(tab.selected_result) {
+                        if grid.has_result() {
+                            ui.weak(format!("{} 行", grid.row_count()));
+                        }
                     }
                     if tab.job.is_some() {
                         ui.spinner();
@@ -1377,6 +1462,16 @@ fn show_table_group(
         });
 }
 
+fn format_sql(sql: &str) -> String {
+    let options = sqlformat::FormatOptions {
+        indent: sqlformat::Indent::Spaces(4),
+        uppercase: Some(true),
+        dialect: sqlformat::Dialect::Generic,
+        ..Default::default()
+    };
+    sqlformat::format(sql, &sqlformat::QueryParams::None, &options)
+}
+
 fn table_sql(table: &str, page: usize, page_size: usize, filter: &str) -> String {
     let mut sql = format!("SELECT *\nFROM {}\n", quote_identifier(table));
     if !filter.trim().is_empty() {
@@ -1392,18 +1487,27 @@ fn table_sql(table: &str, page: usize, page_size: usize, filter: &str) -> String
     sql
 }
 
-fn export_request(tab: &QueryTab, kind: ExportKind) -> ExportRequest {
+fn export_request(tab: &QueryTab, selected: usize, kind: ExportKind) -> Option<ExportRequest> {
+    let grid = tab.results.get(selected)?;
+    if !grid.has_result() {
+        return None;
+    }
     let extension = match kind {
         ExportKind::Csv => "csv",
         ExportKind::Json => "json",
         ExportKind::Sql => "sql",
     };
-    ExportRequest {
+    let suffix = if tab.results.len() > 1 {
+        format!("_{}", selected + 1)
+    } else {
+        String::new()
+    };
+    Some(ExportRequest {
         kind,
-        columns: tab.result.column_names(),
-        rows: tab.result.rows(),
-        default_name: format!("{}.{}", tab.title.replace(' ', "_"), extension),
-    }
+        columns: grid.column_names(),
+        rows: grid.rows(),
+        default_name: format!("{}{}.{}", tab.title.replace(' ', "_"), suffix, extension),
+    })
 }
 
 fn unique_connection_name(profiles: &[craftdb_storage::ConnectionProfile], base: &str) -> String {

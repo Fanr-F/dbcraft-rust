@@ -80,12 +80,6 @@ impl Default for ResultGrid {
 }
 
 impl ResultGrid {
-    pub fn clear(&mut self) {
-        self.table = empty_table();
-        self.summary.clear();
-        self.has_result = false;
-    }
-
     /// Enables table editing for rows whose primary key is known.
     pub fn set_editable(&mut self, table: String, pk_columns: Vec<String>) {
         self.edit_target = Some((table, pk_columns));
