@@ -1197,15 +1197,15 @@ impl CraftDbApp {
                 name: column.name.clone(),
                 data_type: column.data_type.clone(),
                 not_null: column.not_null,
-                value: if tab.kind == ConnectionKind::Mysql {
-                    String::new()
-                } else {
+                value: if tab.kind == ConnectionKind::Sqlite {
                     column.default_value.clone().unwrap_or_default()
-                },
-                default_value: if tab.kind == ConnectionKind::Mysql {
-                    column.default_value.clone()
                 } else {
+                    String::new()
+                },
+                default_value: if tab.kind == ConnectionKind::Sqlite {
                     None
+                } else {
+                    column.default_value.clone()
                 },
             })
             .collect();
@@ -1324,7 +1324,7 @@ impl CraftDbApp {
             .fields
             .iter()
             .filter(|field| {
-                !(kind == ConnectionKind::Mysql
+                !(kind != ConnectionKind::Sqlite
                     && field.value.trim().is_empty()
                     && field.default_value.is_some())
             })
@@ -4231,7 +4231,10 @@ fn supports_table_page(kind: ConnectionKind) -> bool {
 }
 
 fn supports_inline_edit(kind: ConnectionKind) -> bool {
-    matches!(kind, ConnectionKind::Sqlite | ConnectionKind::Mysql)
+    matches!(
+        kind,
+        ConnectionKind::Sqlite | ConnectionKind::Mysql | ConnectionKind::Mssql
+    )
 }
 
 fn supports_ddl(kind: ConnectionKind) -> bool {
@@ -4884,7 +4887,7 @@ mod app_tests {
         assert!(supports_inline_edit(ConnectionKind::Mysql));
         assert!(supports_inline_edit(ConnectionKind::Sqlite));
         assert!(supports_table_page(ConnectionKind::Mssql));
-        assert!(!supports_inline_edit(ConnectionKind::Mssql));
+        assert!(supports_inline_edit(ConnectionKind::Mssql));
         assert!(!supports_ddl(ConnectionKind::Mssql));
     }
 

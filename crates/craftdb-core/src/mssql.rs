@@ -156,9 +156,7 @@ impl Session for MssqlSession {
 
     fn execute_params_batch(&self, statements: &[ParamStatement]) -> Result<u64, DbError> {
         let mut client = self.lock()?;
-        self.runtime
-            .block_on(client.execute("BEGIN TRANSACTION", &[]))
-            .map_err(mssql_error)?;
+        mssql_control(&self.runtime, &mut client, "BEGIN TRANSACTION")?;
 
         let mut affected_total = 0;
         for statement in statements {
@@ -176,9 +174,7 @@ impl Session for MssqlSession {
                     if let Some(expected) = statement.expect_affected
                         && affected != expected
                     {
-                        let _ = self
-                            .runtime
-                            .block_on(client.execute("ROLLBACK TRANSACTION", &[]));
+                        let _ = mssql_control(&self.runtime, &mut client, "ROLLBACK TRANSACTION");
                         return Err(DbError::Conflict(format!(
                             "expected {expected} affected row(s), got {affected}"
                         )));
@@ -186,17 +182,13 @@ impl Session for MssqlSession {
                     affected_total += affected;
                 }
                 Err(error) => {
-                    let _ = self
-                        .runtime
-                        .block_on(client.execute("ROLLBACK TRANSACTION", &[]));
+                    let _ = mssql_control(&self.runtime, &mut client, "ROLLBACK TRANSACTION");
                     return Err(mssql_error(error));
                 }
             }
         }
 
-        self.runtime
-            .block_on(client.execute("COMMIT TRANSACTION", &[]))
-            .map_err(mssql_error)?;
+        mssql_control(&self.runtime, &mut client, "COMMIT TRANSACTION")?;
         Ok(affected_total)
     }
 
@@ -468,6 +460,14 @@ fn column_type_name(column_type: ColumnType) -> String {
         ColumnType::SSVariant => "sql_variant",
     }
     .to_string()
+}
+
+fn mssql_control(runtime: &Runtime, client: &mut MssqlClient, sql: &str) -> Result<(), DbError> {
+    runtime.block_on(async {
+        let stream = client.simple_query(sql).await.map_err(mssql_error)?;
+        stream.into_results().await.map_err(mssql_error)?;
+        Ok(())
+    })
 }
 
 fn mssql_error(error: tiberius::error::Error) -> DbError {

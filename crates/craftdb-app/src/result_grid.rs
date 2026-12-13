@@ -68,6 +68,9 @@ impl EditRequest {
         let mut params = vec![self.value.clone()];
         params.extend(self.primary_key.iter().map(|(_, value)| value.clone()));
         params.push(self.original.clone());
+        if self.kind == ConnectionKind::Mssql {
+            params.push(self.original.clone());
+        }
         params
     }
 }
@@ -93,9 +96,9 @@ fn null_safe_equals(kind: ConnectionKind, column: &str, placeholder: &str) -> St
     match kind {
         ConnectionKind::Sqlite => format!("{quoted} IS {placeholder}"),
         ConnectionKind::Mysql => format!("{quoted} <=> {placeholder}"),
-        // MSSQL editing is not enabled yet; `=` keeps the generated SQL valid
-        // for the non-NULL primary-key path if it is enabled later.
-        ConnectionKind::Mssql => format!("{quoted} = {placeholder}"),
+        ConnectionKind::Mssql => {
+            format!("({quoted} = {placeholder} OR ({quoted} IS NULL AND {placeholder} IS NULL))")
+        }
     }
 }
 
@@ -818,6 +821,55 @@ mod tests {
             vec![
                 DbValue::Text("new".into()),
                 DbValue::Integer(1),
+                DbValue::Text("old".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn mssql_edit_uses_brackets_and_null_safe_predicate() {
+        let mut grid = ResultGrid::default();
+        grid.set_editable(
+            "users".into(),
+            vec!["id".into()],
+            ConnectionKind::Mssql,
+            Some("dbo".into()),
+        );
+        grid.set_editing(true);
+        grid.set_result(&QueryResult {
+            columns: vec![
+                QueryColumn {
+                    name: "id".into(),
+                    declared_type: Some("bigint".into()),
+                },
+                QueryColumn {
+                    name: "name".into(),
+                    declared_type: Some("nvarchar(100)".into()),
+                },
+            ],
+            rows: vec![vec![DbValue::Integer(1), DbValue::Text("old".into())]],
+            affected_rows: None,
+            elapsed: std::time::Duration::ZERO,
+            truncated: false,
+        });
+        let edit = grid.table.config.edit.as_mut().unwrap();
+        edit.buffers
+            .entry(0)
+            .or_insert_with(|| vec!["0".into(), "1".into(), "old".into()])[2] = "new".into();
+        edit.dirty.insert((0, 2));
+
+        let requests = grid.drain_edits();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].sql(),
+            "UPDATE [dbo].[users] SET [name] = ? WHERE [id] = ? AND ([name] = ? OR ([name] IS NULL AND ? IS NULL))"
+        );
+        assert_eq!(
+            requests[0].params(),
+            vec![
+                DbValue::Text("new".into()),
+                DbValue::Integer(1),
+                DbValue::Text("old".into()),
                 DbValue::Text("old".into())
             ]
         );

@@ -473,7 +473,9 @@ impl Metadata {
         let columns = match session.execute(
             "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, \
                     CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, \
-                    IS_NULLABLE, COLUMN_DEFAULT \
+                    IS_NULLABLE, COLUMN_DEFAULT, \
+                    COLUMNPROPERTY(OBJECT_ID(QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME)), \
+                                   COLUMN_NAME, 'IsIdentity') AS is_identity \
              FROM INFORMATION_SCHEMA.COLUMNS \
              ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
             1_000_000,
@@ -503,6 +505,10 @@ impl Metadata {
                 Some(DbValue::Text(value)) => Some(value.clone()),
                 _ => None,
             };
+            let auto_increment = matches!(
+                row.get(9),
+                Some(DbValue::Integer(value)) if *value != 0
+            );
             columns_by_table
                 .entry((schema.clone(), table.clone()))
                 .or_default()
@@ -511,7 +517,7 @@ impl Metadata {
                     data_type,
                     primary_key,
                     not_null,
-                    auto_increment: false,
+                    auto_increment,
                     default_value,
                 });
         }
@@ -841,6 +847,7 @@ mod tests {
                         DbValue::Integer(0),
                         DbValue::Text("YES".into()),
                         DbValue::Null,
+                        DbValue::Null,
                     ],
                     vec![
                         DbValue::Text("dbo".into()),
@@ -852,6 +859,7 @@ mod tests {
                         DbValue::Integer(0),
                         DbValue::Text("NO".into()),
                         DbValue::Null,
+                        DbValue::Integer(1),
                     ],
                     vec![
                         DbValue::Text("dbo".into()),
@@ -863,6 +871,7 @@ mod tests {
                         DbValue::Null,
                         DbValue::Text("NO".into()),
                         DbValue::Text("('')".into()),
+                        DbValue::Null,
                     ],
                 ]
             } else {
@@ -890,6 +899,7 @@ mod tests {
         let users = metadata.find_table(Some("dbo"), "users").unwrap();
         assert_eq!(users.columns.len(), 2);
         assert!(users.columns[0].primary_key);
+        assert!(users.columns[0].auto_increment);
         assert_eq!(users.columns[1].data_type, "nvarchar(100)");
         assert_eq!(users.columns[1].default_value.as_deref(), Some("('')"));
         assert_eq!(metadata.views[0].name, "active_users");
