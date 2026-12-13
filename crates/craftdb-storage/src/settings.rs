@@ -17,6 +17,8 @@ pub struct AppSettings {
     pub theme: ThemeMode,
     pub max_result_rows: usize,
     pub history_limit: usize,
+    #[serde(default)]
+    pub recent_sql_files: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -25,6 +27,7 @@ impl Default for AppSettings {
             theme: ThemeMode::Dark,
             max_result_rows: 10_000,
             history_limit: 500,
+            recent_sql_files: Vec::new(),
         }
     }
 }
@@ -47,5 +50,17 @@ impl AppSettings {
         let bytes = serde_json::to_vec_pretty(self)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         fs::write(path, bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_settings_written_before_recent_files_existed() {
+        let json = br#"{"theme":"Dark","max_result_rows":100,"history_limit":10}"#;
+        let settings: AppSettings = serde_json::from_slice(json).unwrap();
+        assert!(settings.recent_sql_files.is_empty());
     }
 }

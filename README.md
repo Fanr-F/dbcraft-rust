@@ -12,7 +12,9 @@
 - 对象搜索：按名称搜索表与视图，可直接查询或打开表数据（Ctrl+Shift+F）
 - 多查询标签：每个标签独立物理连接，查询与取消互不阻塞
 - SQL 编辑器：egui-pop-editors、SQL 高亮、行号、中文注释、关键字 / 函数 / 表 / 列补全、hover
+- SQL 文件：打开 / 保存 / 另存为、最近文件、未保存星号标记（Ctrl+O / Ctrl+S / Ctrl+Shift+S）
 - 执行：多语句按 `;` 拆分，遇错停止，F5 执行 / 取消，危险语句确认
+  - Ctrl+Enter 执行选区；没有选区时执行光标所在语句
 - 格式化：sqlformat，按钮或 Shift+Alt+F
 - 执行计划：SQLite `EXPLAIN QUERY PLAN`，节点图 + 缩放平移，Ctrl+Shift+E
 - 结果网格：虚拟滚动、客户端排序、框选、Ctrl+C、列宽调整、长文本 hover
@@ -92,6 +94,9 @@ crates/
 | 快捷键 | 功能 |
 | --- | --- |
 | `F5` | 执行 / 取消当前查询 |
+| `Ctrl+Enter` | 执行选区；无选区时执行光标所在语句 |
+| `Ctrl+O` | 打开 SQL 文件 |
+| `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存 SQL 文件 |
 | `Shift+Alt+F` | 格式化 SQL |
 | `Ctrl+Shift+E` | 查看 SQLite 执行计划 |
 | `Ctrl+Shift+F` | 对象搜索 |
@@ -117,6 +122,9 @@ crates/
 - `CRAFTDB_SMOKE=1`：第 70 帧自动退出
 - `CRAFTDB_AUTO_RUN=1`：第 8 帧执行当前标签
 - `CRAFTDB_SQL=<sql>`：覆盖新标签的默认 SQL
+- `CRAFTDB_OPEN_SQL=<path>`：启动时打开 SQL 文件
+- `CRAFTDB_CURSOR=<line>:<col>`：启动时设置编辑器光标（0 基）
+- `CRAFTDB_AUTO_RUN_CURRENT=1`：第 8 帧执行选区 / 光标所在语句
 - `CRAFTDB_OPEN_TABLE=<table>`：启动时打开表数据页
 - `CRAFTDB_AUTO_EDIT=1`：表数据页自动进入编辑模式
 - `CRAFTDB_TABLE_SORT=<col>[,<col>:desc]`：表数据页启动时设置服务端排序
@@ -132,6 +140,7 @@ crates/
 
 - 仅 SQLite；MySQL / MariaDB / MSSQL 驱动待接入
 - 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
+- SQL 文件还没有草稿自动保存 / 崩溃恢复、拖入打开和最近文件的跨设备同步
 - 表数据尚未支持多行粘贴/撤销、列级类型化筛选器、列隐藏/固定，以及无主键表的 rowid 编辑
 - 执行计划目前只支持 SQLite `EXPLAIN QUERY PLAN`，且按编辑器第一条语句生成；MSSQL Showplan XML / MySQL EXPLAIN JSON 待接入
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义

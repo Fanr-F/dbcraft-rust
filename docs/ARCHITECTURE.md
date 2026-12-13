@@ -68,6 +68,8 @@ UI 线程 ──创建 QueryJob──> 后台线程 ──split_statements──
 ## UI 控件边界
 
 - 编辑器：`egui-pop-editors` 的 `AssistProvider` 是我们的 SQL 补全入口。补全内核在 `craftdb-sql`，不依赖 egui，便于单测和移植旧引擎。
+- 执行入口：F5 执行整个编辑器脚本；Ctrl+Enter 优先执行选区，没有选区时用 `craftdb-sql::statement_at` 按光标字符偏移定位语句。
+- SQL 文件：文件路径保存在 `QueryTab.file_path`，最近文件保存在 `settings.json` 的 `recent_sql_files`（最多 10 条，不含内容）。
 - 网格：`egui-selectable-table` 负责虚拟滚动、选择、复制；单元格编辑、类型校验、乐观锁提交由 `craftdb-app` 的表格层实现。行数据第 0 列是隐藏的稳定序号，用于抵消控件内部 `HashMap` 迭代顺序，保证默认按 SQL 返回顺序展示，同时让服务端排序不会被客户端排序覆盖。
 - 执行计划：`egui-snarl` 负责画布与节点 UI；树布局、Showplan XML 解析、成本分析在 `craftdb-plan`（待建）。
 

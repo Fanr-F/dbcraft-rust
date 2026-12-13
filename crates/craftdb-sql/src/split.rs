@@ -9,7 +9,34 @@ use crate::mask::mask_chars;
 /// * MySQL/MariaDB `DELIMITER` lines change the separator and are dropped.
 pub fn split_statements(sql: &str, dialect: Dialect) -> Vec<String> {
     let chars: Vec<char> = sql.chars().collect();
-    let masked = mask_chars(&chars, dialect);
+    split_chars(&chars, dialect)
+        .into_iter()
+        .map(|(start, end)| chars[start..end].iter().collect())
+        .collect()
+}
+
+/// Like [`split_statements`], but returns character offsets into the original
+/// text. The ranges are trimmed and exclude separators.
+pub fn split_statement_spans(sql: &str, dialect: Dialect) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = sql.chars().collect();
+    split_chars(&chars, dialect)
+}
+
+/// Returns the statement containing `cursor` (a character offset).
+///
+/// The end of a statement counts as inside it, so a caret sitting immediately
+/// before `;` still executes that statement.
+pub fn statement_at(sql: &str, dialect: Dialect, cursor: usize) -> Option<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    let cursor = cursor.min(chars.len());
+    split_chars(&chars, dialect)
+        .into_iter()
+        .find(|(start, end)| *start <= cursor && cursor <= *end)
+        .map(|(start, end)| chars[start..end].iter().collect())
+}
+
+fn split_chars(chars: &[char], dialect: Dialect) -> Vec<(usize, usize)> {
+    let masked = mask_chars(chars, dialect);
     let mut statements = Vec::new();
     let mut delimiter: Vec<char> = vec![';'];
     let mut start = 0usize;
@@ -28,25 +55,25 @@ pub fn split_statements(sql: &str, dialect: Dialect) -> Vec<String> {
             if dialect.supports_delimiter_command()
                 && let Some(value) = delimiter_command(trimmed)
             {
-                push_segment(&chars, start, i, &mut statements);
+                push_segment(chars, start, i, &mut statements);
                 if !value.is_empty() {
                     delimiter = value.chars().collect();
                 }
-                i = skip_newline(&chars, line_end);
+                i = skip_newline(chars, line_end);
                 start = i;
                 continue;
             }
 
             if dialect.supports_go_batches() && is_go_line(trimmed) {
-                push_segment(&chars, start, i, &mut statements);
-                i = skip_newline(&chars, line_end);
+                push_segment(chars, start, i, &mut statements);
+                i = skip_newline(chars, line_end);
                 start = i;
                 continue;
             }
         }
 
         if matches_at(&masked, i, &delimiter) {
-            push_segment(&chars, start, i, &mut statements);
+            push_segment(chars, start, i, &mut statements);
             i += delimiter.len();
             start = i;
             continue;
@@ -55,7 +82,7 @@ pub fn split_statements(sql: &str, dialect: Dialect) -> Vec<String> {
         i += 1;
     }
 
-    push_segment(&chars, start, chars.len(), &mut statements);
+    push_segment(chars, start, chars.len(), &mut statements);
     statements
 }
 
@@ -67,14 +94,20 @@ fn skip_newline(chars: &[char], line_end: usize) -> usize {
     }
 }
 
-fn push_segment(chars: &[char], start: usize, end: usize, out: &mut Vec<String>) {
+fn push_segment(chars: &[char], start: usize, end: usize, out: &mut Vec<(usize, usize)>) {
     if start >= end {
         return;
     }
-    let text: String = chars[start..end].iter().collect();
-    let text = text.trim();
-    if !text.is_empty() {
-        out.push(text.to_string());
+    let mut start = start;
+    let mut end = end;
+    while start < end && chars[start].is_whitespace() {
+        start += 1;
+    }
+    while end > start && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    if start < end {
+        out.push((start, end));
     }
 }
 
@@ -144,5 +177,21 @@ mod tests {
     fn ignores_empty_statements() {
         let parts = split_statements(";; ;\n\t;", Dialect::Sqlite);
         assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn locates_the_statement_under_the_cursor() {
+        let sql = "SELECT 1;\n  SELECT ';' AS s;";
+        let spans = split_statement_spans(sql, Dialect::Sqlite);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(
+            statement_at(sql, Dialect::Sqlite, 3).as_deref(),
+            Some("SELECT 1")
+        );
+        assert_eq!(
+            statement_at(sql, Dialect::Sqlite, sql.chars().count() - 2).as_deref(),
+            Some("SELECT ';' AS s")
+        );
+        assert_eq!(statement_at(sql, Dialect::Sqlite, 9), None);
     }
 }

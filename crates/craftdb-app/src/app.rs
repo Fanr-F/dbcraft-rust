@@ -1,13 +1,15 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use craftdb_core::{DbError, DbValue, ParamStatement, Session, SqliteSession};
 use craftdb_export::{to_csv, to_insert_sql, to_json, to_xlsx};
-use craftdb_sql::{Dialect, check_statement, split_statements};
+use craftdb_sql::{Dialect, check_statement, split_statements, statement_at};
 use craftdb_storage::{AppSettings, ConnectionKind, ConnectionStore, HistoryStore, ThemeMode};
 use eframe::egui;
+use egui_pop_editors::buffer::Pos;
+use egui_pop_editors::selection::Selection;
 use egui_pop_editors::{CodeEditor, EditorState};
 
 use crate::fonts;
@@ -49,6 +51,8 @@ pub struct CraftDbApp {
     smoke: bool,
     auto_run: bool,
     auto_run_done: bool,
+    auto_run_current: bool,
+    auto_run_current_done: bool,
     auto_cell: bool,
     auto_cell_done: bool,
     auto_plan: bool,
@@ -59,6 +63,7 @@ pub struct CraftDbApp {
 struct QueryTab {
     id: u64,
     title: String,
+    file_path: Option<PathBuf>,
     connection_id: u64,
     connection_name: String,
     session: Arc<SqliteSession>,
@@ -188,6 +193,8 @@ impl CraftDbApp {
             smoke: std::env::var_os("CRAFTDB_SMOKE").is_some(),
             auto_run: std::env::var_os("CRAFTDB_AUTO_RUN").is_some(),
             auto_run_done: false,
+            auto_run_current: std::env::var_os("CRAFTDB_AUTO_RUN_CURRENT").is_some(),
+            auto_run_current_done: false,
             auto_cell: std::env::var_os("CRAFTDB_AUTO_CELL").is_some(),
             auto_cell_done: false,
             auto_plan: std::env::var_os("CRAFTDB_AUTO_PLAN").is_some(),
@@ -210,6 +217,17 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_DDL") {
                 app.show_ddl(first, &table);
             }
+        }
+        if let Ok(path) = std::env::var("CRAFTDB_OPEN_SQL") {
+            app.open_sql_path(PathBuf::from(path));
+        }
+        if let Ok(cursor) = std::env::var("CRAFTDB_CURSOR")
+            && let Some((line, col)) = parse_line_col(&cursor)
+            && let Some(index) = app.active_tab
+            && let Some(tab) = app.tabs.get(index)
+        {
+            tab.editor
+                .set_selection(Selection::caret(Pos::new(line, col)));
         }
         app
     }
@@ -291,6 +309,113 @@ impl CraftDbApp {
         }
     }
 
+    fn open_sql_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("SQL 文件", &["sql", "txt"])
+            .set_title("打开 SQL 文件")
+            .pick_file()
+        {
+            self.open_sql_path(path);
+        }
+    }
+
+    fn open_sql_path(&mut self, path: PathBuf) {
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        if let Some(index) = self
+            .tabs
+            .iter()
+            .position(|tab| tab.file_path.as_ref() == Some(&path))
+        {
+            self.active_tab = Some(index);
+            return;
+        }
+
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.status = format!("无法读取 {}：{error}", path.display());
+                return;
+            }
+        };
+        let connection_id = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.connection_id)
+            .or_else(|| self.connections.list().first().map(|profile| profile.id));
+        let Some(connection_id) = connection_id else {
+            self.status = "请先打开一个数据库".into();
+            return;
+        };
+        let Some(index) = self.create_tab(connection_id) else {
+            return;
+        };
+
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.editor.load(&text);
+            tab.file_path = Some(path.clone());
+            tab.title = format!("SQL {}", file_label(&path));
+            tab.summary = "已打开 SQL 文件".into();
+            tab.results.clear();
+            tab.error = None;
+        }
+        self.remember_recent_file(&path);
+        self.status = format!("已打开 {}", path.display());
+    }
+
+    fn save_sql(&mut self, save_as: bool) {
+        let Some(index) = self.active_tab else {
+            self.status = "没有打开的查询".into();
+            return;
+        };
+        let existing = if save_as {
+            None
+        } else {
+            self.tabs[index].file_path.clone()
+        };
+        let path = match existing {
+            Some(path) => path,
+            None => {
+                let default = self.tabs[index]
+                    .file_path
+                    .as_ref()
+                    .map(|path| file_label(path))
+                    .unwrap_or_else(|| format!("{}.sql", self.tabs[index].title.replace(' ', "_")));
+                let Some(path) = rfd::FileDialog::new()
+                    .add_filter("SQL 文件", &["sql"])
+                    .set_file_name(default)
+                    .set_title("保存 SQL 文件")
+                    .save_file()
+                else {
+                    return;
+                };
+                path
+            }
+        };
+
+        let text = self.tabs[index].editor.text();
+        match std::fs::write(&path, text) {
+            Ok(()) => {
+                let tab = &mut self.tabs[index];
+                tab.editor.mark_saved();
+                tab.file_path = Some(path.clone());
+                tab.title = format!("SQL {}", file_label(&path));
+                self.remember_recent_file(&path);
+                self.status = format!("已保存 {}", path.display());
+            }
+            Err(error) => {
+                self.status = format!("保存失败 {}：{error}", path.display());
+            }
+        }
+    }
+
+    fn remember_recent_file(&mut self, path: &Path) {
+        let value = path.to_string_lossy().to_string();
+        self.settings.recent_sql_files.retain(|item| item != &value);
+        self.settings.recent_sql_files.insert(0, value);
+        self.settings.recent_sql_files.truncate(10);
+        self.save_settings();
+    }
+
     fn open_sqlite_path(&mut self, path: PathBuf) {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         let target = path.to_string_lossy().to_string();
@@ -353,6 +478,7 @@ impl CraftDbApp {
         self.tabs.push(QueryTab {
             id,
             title: format!("查询 {id}"),
+            file_path: None,
             connection_id,
             connection_name: profile.name,
             session,
@@ -753,10 +879,36 @@ impl CraftDbApp {
     }
 
     fn start_run(&mut self, index: usize) {
-        if index >= self.tabs.len() || self.tabs[index].job.is_some() {
+        if index >= self.tabs.len() {
             return;
         }
         let sql = self.tabs[index].editor.text();
+        self.start_run_sql(index, sql);
+    }
+
+    /// Executes the selected text, or the statement that contains the caret.
+    fn start_run_at_cursor(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let sql = {
+            let tab = &self.tabs[index];
+            let selection = tab.editor.selection();
+            if !selection.is_empty() {
+                tab.editor.selected_text()
+            } else {
+                let text = tab.editor.text();
+                let cursor = cursor_char_offset(&text, selection.head.line, selection.head.col);
+                statement_at(&text, Dialect::Sqlite, cursor).unwrap_or(text)
+            }
+        };
+        self.start_run_sql(index, sql);
+    }
+
+    fn start_run_sql(&mut self, index: usize, sql: String) {
+        if index >= self.tabs.len() || self.tabs[index].job.is_some() {
+            return;
+        }
         if sql.trim().is_empty() {
             self.tabs[index].error = Some("SQL 为空".into());
             return;
@@ -1062,7 +1214,7 @@ impl CraftDbApp {
                     ui.horizontal(|ui| {
                         for (index, tab) in self.tabs.iter().enumerate() {
                             let selected = self.active_tab == Some(index);
-                            if ui.selectable_label(selected, &tab.title).clicked() {
+                            if ui.selectable_label(selected, tab_title(tab)).clicked() {
                                 activate = Some(index);
                             }
                             if ui.small_button("×").clicked() {
@@ -1109,6 +1261,7 @@ impl CraftDbApp {
         let mut build_plan = false;
         let mut open_insert = false;
         let mut delete_rows = false;
+        let mut run_current = false;
         {
             let tab = &mut self.tabs[index];
             let running = tab.job.is_some();
@@ -1298,17 +1451,21 @@ impl CraftDbApp {
             });
             ui.separator();
 
-            let (f5, format_key, plan_key) = ui.ctx().input(|input| {
+            let (f5, format_key, plan_key, ctrl_enter) = ui.ctx().input(|input| {
                 (
                     input.key_pressed(egui::Key::F5),
                     input.modifiers.shift && input.modifiers.alt && input.key_pressed(egui::Key::F),
                     input.modifiers.ctrl
                         && input.modifiers.shift
                         && input.key_pressed(egui::Key::E),
+                    input.modifiers.ctrl && input.key_pressed(egui::Key::Enter),
                 )
             });
             if f5 {
                 toggle_run = true;
+            }
+            if ctrl_enter {
+                run_current = true;
             }
             if format_key {
                 format = true;
@@ -1324,7 +1481,9 @@ impl CraftDbApp {
                 .show(ui, &tab.editor);
         }
 
-        if format && self.tabs[index].job.is_none() {
+        if run_current && self.tabs[index].job.is_none() {
+            self.start_run_at_cursor(index);
+        } else if format && self.tabs[index].job.is_none() {
             self.format_tab(index);
         }
         if build_plan && self.tabs[index].job.is_none() {
@@ -2069,10 +2228,32 @@ impl eframe::App for CraftDbApp {
         }
 
         let mut open_file = false;
+        let mut open_sql_dialog = false;
+        let mut save_sql = false;
+        let mut save_sql_as = false;
+        let mut open_recent_sql = None;
         let mut new_query = false;
         let mut quit = false;
         let mut toggle_theme = false;
 
+        let (open_key, save_key, save_as_key) = ui.ctx().input(|input| {
+            let ctrl = input.modifiers.ctrl;
+            (
+                ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::O),
+                ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::S),
+                ctrl && input.modifiers.shift && input.key_pressed(egui::Key::S),
+            )
+        });
+        if open_key {
+            open_sql_dialog = true;
+        }
+        if save_as_key {
+            save_sql_as = true;
+        } else if save_key {
+            save_sql = true;
+        }
+
+        let recent_sql = self.settings.recent_sql_files.clone();
         egui::Panel::top("menu").show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("文件", |ui| {
@@ -2080,6 +2261,34 @@ impl eframe::App for CraftDbApp {
                         open_file = true;
                         ui.close();
                     }
+                    if ui.button("打开 SQL 文件… (Ctrl+O)").clicked() {
+                        open_sql_dialog = true;
+                        ui.close();
+                    }
+                    ui.menu_button("最近 SQL 文件", |ui| {
+                        if recent_sql.is_empty() {
+                            ui.weak("暂无最近文件");
+                        }
+                        for path in &recent_sql {
+                            if ui
+                                .button(file_label(Path::new(path)))
+                                .on_hover_text(path)
+                                .clicked()
+                            {
+                                open_recent_sql = Some(PathBuf::from(path));
+                                ui.close();
+                            }
+                        }
+                    });
+                    if ui.button("保存 SQL 文件 (Ctrl+S)").clicked() {
+                        save_sql = true;
+                        ui.close();
+                    }
+                    if ui.button("SQL 文件另存为… (Ctrl+Shift+S)").clicked() {
+                        save_sql_as = true;
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("新建查询").clicked() {
                         new_query = true;
                         ui.close();
@@ -2152,6 +2361,18 @@ impl eframe::App for CraftDbApp {
         if open_file {
             self.open_sqlite_dialog();
         }
+        if open_sql_dialog {
+            self.open_sql_dialog();
+        }
+        if let Some(path) = open_recent_sql {
+            self.open_sql_path(path);
+        }
+        if save_sql {
+            self.save_sql(false);
+        }
+        if save_sql_as {
+            self.save_sql(true);
+        }
         if new_query {
             self.new_query();
         }
@@ -2182,6 +2403,12 @@ impl eframe::App for CraftDbApp {
             self.auto_run_done = true;
             if let Some(index) = self.active_tab {
                 self.start_run(index);
+            }
+        }
+        if self.auto_run_current && !self.auto_run_current_done && self.frame_count >= 8 {
+            self.auto_run_current_done = true;
+            if let Some(index) = self.active_tab {
+                self.start_run_at_cursor(index);
             }
         }
         if self.auto_cell && !self.auto_cell_done && self.frame_count >= 20 {
@@ -2313,6 +2540,41 @@ impl CellViewer {
             }
         }
     }
+}
+
+fn file_label(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("SQL")
+        .to_string()
+}
+
+fn parse_line_col(value: &str) -> Option<(usize, usize)> {
+    let (line, col) = value.split_once(':')?;
+    Some((line.trim().parse().ok()?, col.trim().parse().ok()?))
+}
+
+fn cursor_char_offset(text: &str, line: usize, col: usize) -> usize {
+    let mut offset = 0;
+    for (index, content) in text.split('\n').enumerate() {
+        if index == line {
+            return offset + col.min(content.chars().count());
+        }
+        offset += content.chars().count() + 1;
+    }
+    text.chars().count()
+}
+
+fn tab_title(tab: &QueryTab) -> String {
+    let mut title = tab
+        .file_path
+        .as_ref()
+        .map(|path| file_label(path))
+        .unwrap_or_else(|| tab.title.clone());
+    if tab.file_path.is_some() && tab.editor.is_dirty() {
+        title.push('*');
+    }
+    title
 }
 
 fn sort_from_env() -> Vec<SortSpec> {
@@ -2574,6 +2836,14 @@ mod app_tests {
             ],
         );
         assert!(sql.contains("WHERE id > 0\nORDER BY \"name\", \"id\" DESC\nLIMIT 50 OFFSET 100;"));
+    }
+
+    #[test]
+    fn maps_editor_positions_to_character_offsets() {
+        let text = "SELECT 1;\nSELECT '汉字';\n";
+        assert_eq!(cursor_char_offset(text, 0, 7), 7);
+        assert_eq!(cursor_char_offset(text, 1, 8), 18);
+        assert_eq!(cursor_char_offset(text, 99, 0), text.chars().count());
     }
 
     #[test]

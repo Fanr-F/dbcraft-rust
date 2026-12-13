@@ -9,4 +9,4 @@ pub use completion::{
 };
 pub use dialect::Dialect;
 pub use safety::{SafetyIssue, SafetyKind, check_statement};
-pub use split::split_statements;
+pub use split::{split_statement_spans, split_statements, statement_at};
