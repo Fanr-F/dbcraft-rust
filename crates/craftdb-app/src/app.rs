@@ -111,6 +111,7 @@ struct PendingRun {
 
 struct DdlView {
     title: String,
+    source: String,
     sql: String,
 }
 
@@ -460,6 +461,9 @@ impl CraftDbApp {
             app.create_tab(id);
             if let Ok(table) = std::env::var("CRAFTDB_OPEN_MYSQL_TABLE") {
                 app.open_table(id, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_DDL") {
+                app.show_ddl(id, &table);
             }
         }
         if let Ok(cursor) = std::env::var("CRAFTDB_CURSOR")
@@ -2851,32 +2855,71 @@ impl CraftDbApp {
     }
 
     fn show_ddl(&mut self, connection_id: u64, name: &str) {
-        let Some(profile) = self.connections.get(connection_id) else {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
             return;
         };
-        if !matches!(profile.kind, ConnectionKind::Sqlite) {
-            self.status = "对象 SQL 目前仅支持 SQLite".into();
-            return;
-        }
-        let Ok(session) = SqliteSession::open(&profile.target) else {
-            self.status = "无法打开数据库读取 DDL".into();
-            return;
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => {
+                let Ok(session) = SqliteSession::open(&profile.target) else {
+                    self.status = "无法打开数据库读取 DDL".into();
+                    return;
+                };
+                let escaped = name.replace('\'', "''");
+                let sql = format!(
+                    "SELECT sql FROM sqlite_schema WHERE name = '{escaped}' \
+                     ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END LIMIT 1"
+                );
+                session.execute(&sql, 10)
+            }
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&connection_id).cloned()
+                else {
+                    self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                let is_view = self.metadata.get(&connection_id).is_some_and(|metadata| {
+                    metadata
+                        .views
+                        .iter()
+                        .any(|view| view.name.eq_ignore_ascii_case(name))
+                });
+                let kind = if is_view { "VIEW" } else { "TABLE" };
+                let sql = format!(
+                    "SHOW CREATE {kind} {}",
+                    quote_identifier_for(profile.kind, name)
+                );
+                match MysqlSession::connect(config) {
+                    Ok(session) => session.execute(&sql, 10),
+                    Err(error) => Err(error),
+                }
+            }
+            ConnectionKind::Mssql => {
+                self.status = "MSSQL 对象 SQL 尚未接入".into();
+                return;
+            }
         };
-        let escaped = name.replace('\'', "''");
-        let sql = format!(
-            "SELECT sql FROM sqlite_schema WHERE name = '{escaped}' \
-             ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 ELSE 2 END LIMIT 1"
-        );
-        match session.execute(&sql, 10) {
+        match result {
             Ok(result) => {
+                let index = if profile.kind == ConnectionKind::Mysql {
+                    1
+                } else {
+                    0
+                };
                 let ddl = result
                     .rows
                     .first()
-                    .and_then(|row| row.first())
+                    .and_then(|row| row.get(index))
                     .map(|value| value.display())
                     .unwrap_or_else(|| "(没有可用的 DDL)".to_string());
+                let source = match profile.kind {
+                    ConnectionKind::Sqlite => "结构来自 sqlite_schema",
+                    ConnectionKind::Mysql => "结构来自 SHOW CREATE",
+                    ConnectionKind::Mssql => "结构来自 MSSQL",
+                };
                 self.ddl_view = Some(DdlView {
                     title: name.to_string(),
+                    source: source.into(),
                     sql: ddl,
                 });
             }
@@ -2890,6 +2933,7 @@ impl CraftDbApp {
         };
         let mut open = true;
         let sql = view.sql.clone();
+        let source = view.source.clone();
         egui::Window::new(format!("SQL · {}", view.title))
             .open(&mut open)
             .default_size([760.0, 520.0])
@@ -2898,7 +2942,7 @@ impl CraftDbApp {
                     if ui.button("复制 SQL").clicked() {
                         ui.ctx().copy_text(sql.clone());
                     }
-                    ui.weak("结构来自 sqlite_schema");
+                    ui.weak(&source);
                 });
                 ui.separator();
                 egui::ScrollArea::both().show(ui, |ui| {
@@ -4205,7 +4249,7 @@ fn show_table_group(
                         *action = Some(TreeAction::QueryTable(connection_id, table.name.clone()));
                         ui.close();
                     }
-                    if matches!(kind, ConnectionKind::Sqlite) && ui.button("查看 SQL").clicked() {
+                    if supports_table_page(kind) && ui.button("查看 SQL").clicked() {
                         *action = Some(TreeAction::ShowDdl(connection_id, table.name.clone()));
                         ui.close();
                     }
