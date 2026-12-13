@@ -40,6 +40,7 @@ struct ColumnId(usize);
 #[derive(Clone, Debug)]
 pub struct EditRequest {
     pub kind: ConnectionKind,
+    pub database: Option<String>,
     pub table: String,
     pub column: String,
     pub value: DbValue,
@@ -56,7 +57,7 @@ impl EditRequest {
             .collect();
         format!(
             "UPDATE {} SET {} = ? WHERE {} AND {}",
-            quote_identifier_for(self.kind, &self.table),
+            quote_qualified_table(self.kind, self.database.as_deref(), &self.table),
             quote_identifier_for(self.kind, &self.column),
             clauses.join(" AND "),
             null_safe_equals(self.kind, &self.column, "?")
@@ -79,6 +80,14 @@ fn quote_identifier_for(kind: ConnectionKind, identifier: &str) -> String {
     }
 }
 
+fn quote_qualified_table(kind: ConnectionKind, database: Option<&str>, table: &str) -> String {
+    let table = quote_identifier_for(kind, table);
+    match database.filter(|database| !database.is_empty()) {
+        Some(database) => format!("{}.{table}", quote_identifier_for(kind, database)),
+        None => table,
+    }
+}
+
 fn null_safe_equals(kind: ConnectionKind, column: &str, placeholder: &str) -> String {
     let quoted = quote_identifier_for(kind, column);
     match kind {
@@ -97,6 +106,7 @@ pub struct ResultGrid {
     has_result: bool,
     edit_target: Option<(String, Vec<String>)>,
     edit_kind: ConnectionKind,
+    edit_database: Option<String>,
     editing: bool,
 }
 
@@ -109,6 +119,7 @@ impl Default for ResultGrid {
             has_result: false,
             edit_target: None,
             edit_kind: ConnectionKind::Sqlite,
+            edit_database: None,
             editing: false,
         }
     }
@@ -116,9 +127,16 @@ impl Default for ResultGrid {
 
 impl ResultGrid {
     /// Enables table editing for rows whose primary key is known.
-    pub fn set_editable(&mut self, table: String, pk_columns: Vec<String>, kind: ConnectionKind) {
+    pub fn set_editable(
+        &mut self,
+        table: String,
+        pk_columns: Vec<String>,
+        kind: ConnectionKind,
+        database: Option<String>,
+    ) {
         self.edit_target = Some((table, pk_columns));
         self.edit_kind = kind;
+        self.edit_database = database;
         self.editing = false;
     }
 
@@ -414,6 +432,7 @@ impl ResultGrid {
 
             requests.push(EditRequest {
                 kind: self.edit_kind,
+                database: self.edit_database.clone(),
                 table: table_name.clone(),
                 column: column.name.clone(),
                 value: parse_edit_value(&text, original),
@@ -705,7 +724,12 @@ mod tests {
     #[test]
     fn drains_edits_with_primary_key() {
         let mut grid = ResultGrid::default();
-        grid.set_editable("users".into(), vec!["id".into()], ConnectionKind::Sqlite);
+        grid.set_editable(
+            "users".into(),
+            vec!["id".into()],
+            ConnectionKind::Sqlite,
+            None,
+        );
         grid.set_editing(true);
         grid.set_result(&QueryResult {
             columns: vec![
@@ -754,7 +778,12 @@ mod tests {
     #[test]
     fn mysql_edit_uses_backticks_and_null_safe_equals() {
         let mut grid = ResultGrid::default();
-        grid.set_editable("a`b".into(), vec!["id".into()], ConnectionKind::Mysql);
+        grid.set_editable(
+            "a`b".into(),
+            vec!["id".into()],
+            ConnectionKind::Mysql,
+            Some("db`1".into()),
+        );
         grid.set_editing(true);
         grid.set_result(&QueryResult {
             columns: vec![
@@ -782,7 +811,7 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(
             requests[0].sql(),
-            "UPDATE `a``b` SET `na``me` = ? WHERE `id` = ? AND `na``me` <=> ?"
+            "UPDATE `db``1`.`a``b` SET `na``me` = ? WHERE `id` = ? AND `na``me` <=> ?"
         );
         assert_eq!(
             requests[0].params(),
@@ -797,7 +826,12 @@ mod tests {
     #[test]
     fn selected_rows_expose_primary_keys() {
         let mut grid = ResultGrid::default();
-        grid.set_editable("users".into(), vec!["id".into()], ConnectionKind::Sqlite);
+        grid.set_editable(
+            "users".into(),
+            vec!["id".into()],
+            ConnectionKind::Sqlite,
+            None,
+        );
         grid.set_result(&QueryResult {
             columns: vec![
                 QueryColumn {
@@ -839,7 +873,12 @@ mod tests {
         let result = session.execute("SELECT id, name FROM users", 100).unwrap();
 
         let mut grid = ResultGrid::default();
-        grid.set_editable("users".into(), vec!["id".into()], ConnectionKind::Sqlite);
+        grid.set_editable(
+            "users".into(),
+            vec!["id".into()],
+            ConnectionKind::Sqlite,
+            None,
+        );
         grid.set_editing(true);
         grid.set_result(&result);
         let edit = grid.table.config.edit.as_mut().unwrap();
@@ -877,7 +916,12 @@ mod tests {
         let result = session.execute("SELECT id, name FROM users", 100).unwrap();
 
         let mut grid = ResultGrid::default();
-        grid.set_editable("users".into(), vec!["id".into()], ConnectionKind::Sqlite);
+        grid.set_editable(
+            "users".into(),
+            vec!["id".into()],
+            ConnectionKind::Sqlite,
+            None,
+        );
         grid.set_editing(true);
         grid.set_result(&result);
         let edit = grid.table.config.edit.as_mut().unwrap();

@@ -117,6 +117,7 @@ struct DdlView {
 
 struct PendingDelete {
     tab_id: u64,
+    database: Option<String>,
     table: String,
     keys: Vec<Vec<(String, DbValue)>>,
 }
@@ -129,6 +130,7 @@ struct PendingDrop {
 
 struct InsertDraft {
     tab_id: u64,
+    database: Option<String>,
     table: String,
     fields: Vec<InsertField>,
 }
@@ -148,6 +150,21 @@ struct CellViewer {
     wrap: bool,
 }
 
+#[derive(Clone, Debug)]
+struct TableRef {
+    database: Option<String>,
+    name: String,
+}
+
+impl TableRef {
+    fn label(&self) -> String {
+        match &self.database {
+            Some(database) => format!("{database}.{}", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
 enum TreeAction {
     OpenFile,
     OpenServer(ConnectionKind),
@@ -155,9 +172,9 @@ enum TreeAction {
     Refresh(u64),
     Remove(u64),
     ToggleProduction(u64),
-    QueryTable(u64, String),
-    TableData(u64, String),
-    ShowDdl(u64, String),
+    QueryTable(u64, TableRef),
+    TableData(u64, TableRef),
+    ShowDdl(u64, TableRef),
     ExportDatabase(u64),
     CreateTable(u64),
     Rename(u64),
@@ -171,6 +188,7 @@ enum TreeAction {
 #[derive(Clone)]
 struct TableData {
     kind: ConnectionKind,
+    database: Option<String>,
     table: String,
     page: usize,
     page_size: usize,
@@ -384,9 +402,11 @@ impl CraftDbApp {
         if let Some(first) = app.connections.list().first().map(|profile| profile.id) {
             app.create_tab(first);
             if let Ok(table) = std::env::var("CRAFTDB_OPEN_TABLE") {
+                let table = app.table_ref(first, &table);
                 app.open_table(first, table);
             }
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_DDL") {
+                let table = app.table_ref(first, &table);
                 app.show_ddl(first, &table);
             }
         }
@@ -460,9 +480,11 @@ impl CraftDbApp {
             );
             app.create_tab(id);
             if let Ok(table) = std::env::var("CRAFTDB_OPEN_MYSQL_TABLE") {
+                let table = app.table_ref(id, &table);
                 app.open_table(id, table);
             }
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_DDL") {
+                let table = app.table_ref(id, &table);
                 app.show_ddl(id, &table);
             }
         }
@@ -921,7 +943,10 @@ impl CraftDbApp {
             .get(&connection_id)
             .map(Metadata::catalog)
             .unwrap_or_default();
-        let default_table = catalog.tables.first().map(|table| table.name.clone());
+        let default_table = catalog.tables.first().map(|table| TableRef {
+            database: table.schema.clone(),
+            name: table.name.clone(),
+        });
         let sql = std::env::var("CRAFTDB_SQL").unwrap_or_else(|_| match default_table {
             Some(table) => format!(
                 "-- {} · Ctrl+Space 补全，F5 执行\n{}",
@@ -968,7 +993,27 @@ impl CraftDbApp {
         Some(self.tabs.len() - 1)
     }
 
-    fn open_table(&mut self, connection_id: u64, table: String) {
+    fn table_ref(&self, connection_id: u64, name: &str) -> TableRef {
+        self.metadata
+            .get(&connection_id)
+            .and_then(|metadata| {
+                metadata
+                    .tables
+                    .iter()
+                    .chain(metadata.views.iter())
+                    .find(|table| table.name.eq_ignore_ascii_case(name))
+            })
+            .map(|table| TableRef {
+                database: table.database.clone(),
+                name: table.name.clone(),
+            })
+            .unwrap_or_else(|| TableRef {
+                database: None,
+                name: name.to_string(),
+            })
+    }
+
+    fn open_table(&mut self, connection_id: u64, table: TableRef) {
         let Some(kind) = self
             .connections
             .get(connection_id)
@@ -986,13 +1031,7 @@ impl CraftDbApp {
         let columns = self
             .metadata
             .get(&connection_id)
-            .and_then(|metadata| {
-                metadata
-                    .tables
-                    .iter()
-                    .chain(metadata.views.iter())
-                    .find(|candidate| candidate.name.eq_ignore_ascii_case(&table))
-            })
+            .and_then(|metadata| metadata.find_table(table.database.as_deref(), &table.name))
             .map(|metadata| metadata.columns.clone())
             .unwrap_or_default();
         let pk_columns = columns
@@ -1004,11 +1043,13 @@ impl CraftDbApp {
         let page_size = 200;
         let sort = sort_from_env();
         let filters = filters_from_env(&columns);
+        let label = table.label();
         if let Some(tab) = self.tabs.get_mut(index) {
-            tab.title = format!("表 {}", table);
+            tab.title = format!("表 {label}");
             tab.table = Some(TableData {
                 kind,
-                table,
+                database: table.database,
+                table: table.name,
                 page: 0,
                 page_size,
                 filter: String::new(),
@@ -1032,9 +1073,13 @@ impl CraftDbApp {
         let Some(table) = &tab.table else {
             return;
         };
+        let table_ref = TableRef {
+            database: table.database.clone(),
+            name: table.table.clone(),
+        };
         let (sql, params) = table_sql(
             table.kind,
-            &table.table,
+            &table_ref,
             table.page,
             table.page_size,
             &table.filter,
@@ -1102,19 +1147,17 @@ impl CraftDbApp {
         let Some(metadata) = self.metadata.get(&tab.connection_id) else {
             return;
         };
-        if metadata
-            .views
-            .iter()
-            .any(|view| view.name.eq_ignore_ascii_case(&table.table))
-        {
+        if metadata.views.iter().any(|view| {
+            view.name.eq_ignore_ascii_case(&table.table)
+                && view.database.as_deref() == table.database.as_deref()
+        }) {
             self.status = "视图不支持插入行".into();
             return;
         }
-        let Some(definition) = metadata
-            .tables
-            .iter()
-            .find(|candidate| candidate.name.eq_ignore_ascii_case(&table.table))
-        else {
+        let Some(definition) = metadata.tables.iter().find(|candidate| {
+            candidate.name.eq_ignore_ascii_case(&table.table)
+                && candidate.database.as_deref() == table.database.as_deref()
+        }) else {
             return;
         };
 
@@ -1161,6 +1204,7 @@ impl CraftDbApp {
 
         self.insert_dialog = Some(InsertDraft {
             tab_id: tab.id,
+            database: table.database.clone(),
             table: table.table.clone(),
             fields,
         });
@@ -1245,7 +1289,13 @@ impl CraftDbApp {
                 self.refresh_metadata(draft.connection_id);
                 self.status = format!("已创建表 {name}");
                 self.create_table_dialog = None;
-                self.open_table(draft.connection_id, name);
+                self.open_table(
+                    draft.connection_id,
+                    TableRef {
+                        database: None,
+                        name,
+                    },
+                );
             }
             Err(error) => {
                 draft.error = Some(error.to_string());
@@ -1260,7 +1310,7 @@ impl CraftDbApp {
         };
         let session = self.tabs[index].session.clone();
         let kind = self.tabs[index].kind;
-        let table = quote_identifier_for(kind, &draft.table);
+        let table = quote_qualified_table(kind, draft.database.as_deref(), &draft.table);
 
         let fields = draft
             .fields
@@ -1322,6 +1372,7 @@ impl CraftDbApp {
         }
         self.pending_delete = Some(PendingDelete {
             tab_id: tab.id,
+            database: table.database.clone(),
             table: table.table.clone(),
             keys,
         });
@@ -1343,7 +1394,7 @@ impl CraftDbApp {
                     .join(" AND ");
                 let sql = format!(
                     "DELETE FROM {} WHERE {clauses}",
-                    quote_identifier_for(kind, &pending.table)
+                    quote_qualified_table(kind, pending.database.as_deref(), &pending.table)
                 );
                 let params = keys
                     .iter()
@@ -1816,6 +1867,7 @@ impl CraftDbApp {
                                     table.table.clone(),
                                     table.pk_columns.clone(),
                                     table.kind,
+                                    table.database.clone(),
                                 );
                                 grid.set_editing(table.editing);
                             }
@@ -2019,29 +2071,80 @@ impl CraftDbApp {
                             if let Some(error) = &metadata.error {
                                 ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
                             }
-                            show_table_group(
-                                ui,
-                                profile.id,
-                                profile.kind,
-                                "表",
-                                &metadata.tables,
-                                false,
-                                &mut action,
-                            );
-                            show_table_group(
-                                ui,
-                                profile.id,
-                                profile.kind,
-                                "视图",
-                                &metadata.views,
-                                true,
-                                &mut action,
-                            );
-                            if metadata.tables.is_empty()
-                                && metadata.views.is_empty()
-                                && metadata.error.is_none()
+                            if matches!(profile.kind, ConnectionKind::Mysql)
+                                && !metadata.databases.is_empty()
                             {
-                                ui.weak("没有表或视图");
+                                for database in &metadata.databases {
+                                    let tables = metadata.tables.iter().filter(|table| {
+                                        table.database.as_deref() == Some(database.as_str())
+                                    });
+                                    let views = metadata.views.iter().filter(|view| {
+                                        view.database.as_deref() == Some(database.as_str())
+                                    });
+                                    egui::CollapsingHeader::new(database)
+                                        .id_salt(("mysql-database", profile.id, database))
+                                        .default_open(
+                                            metadata.current_database.as_deref()
+                                                == Some(database.as_str()),
+                                        )
+                                        .show(ui, |ui| {
+                                            show_table_group(
+                                                ui,
+                                                &TableGroup {
+                                                    connection_id: profile.id,
+                                                    kind: profile.kind,
+                                                    database: Some(database),
+                                                    label: "表",
+                                                    is_view: false,
+                                                },
+                                                tables,
+                                                &mut action,
+                                            );
+                                            show_table_group(
+                                                ui,
+                                                &TableGroup {
+                                                    connection_id: profile.id,
+                                                    kind: profile.kind,
+                                                    database: Some(database),
+                                                    label: "视图",
+                                                    is_view: true,
+                                                },
+                                                views,
+                                                &mut action,
+                                            );
+                                        });
+                                }
+                            } else {
+                                show_table_group(
+                                    ui,
+                                    &TableGroup {
+                                        connection_id: profile.id,
+                                        kind: profile.kind,
+                                        database: None,
+                                        label: "表",
+                                        is_view: false,
+                                    },
+                                    metadata.tables.iter(),
+                                    &mut action,
+                                );
+                                show_table_group(
+                                    ui,
+                                    &TableGroup {
+                                        connection_id: profile.id,
+                                        kind: profile.kind,
+                                        database: None,
+                                        label: "视图",
+                                        is_view: true,
+                                    },
+                                    metadata.views.iter(),
+                                    &mut action,
+                                );
+                                if metadata.tables.is_empty()
+                                    && metadata.views.is_empty()
+                                    && metadata.error.is_none()
+                                {
+                                    ui.weak("没有表或视图");
+                                }
                             }
                         }
                         None if matches!(
@@ -2854,10 +2957,11 @@ impl CraftDbApp {
         }
     }
 
-    fn show_ddl(&mut self, connection_id: u64, name: &str) {
+    fn show_ddl(&mut self, connection_id: u64, table: &TableRef) {
         let Some(profile) = self.connections.get(connection_id).cloned() else {
             return;
         };
+        let name = table.name.as_str();
         let result = match profile.kind {
             ConnectionKind::Sqlite => {
                 let Ok(session) = SqliteSession::open(&profile.target) else {
@@ -2879,15 +2983,15 @@ impl CraftDbApp {
                     return;
                 };
                 let is_view = self.metadata.get(&connection_id).is_some_and(|metadata| {
-                    metadata
-                        .views
-                        .iter()
-                        .any(|view| view.name.eq_ignore_ascii_case(name))
+                    metadata.views.iter().any(|view| {
+                        view.name.eq_ignore_ascii_case(name)
+                            && view.database.as_deref() == table.database.as_deref()
+                    })
                 });
                 let kind = if is_view { "VIEW" } else { "TABLE" };
                 let sql = format!(
                     "SHOW CREATE {kind} {}",
-                    quote_identifier_for(profile.kind, name)
+                    quote_qualified_table(profile.kind, table.database.as_deref(), &table.name)
                 );
                 match MysqlSession::connect(config) {
                     Ok(session) => session.execute(&sql, 10),
@@ -2918,7 +3022,7 @@ impl CraftDbApp {
                     ConnectionKind::Mssql => "结构来自 MSSQL",
                 };
                 self.ddl_view = Some(DdlView {
-                    title: name.to_string(),
+                    title: table.label(),
                     source: source.into(),
                     sql: ddl,
                 });
@@ -2962,7 +3066,7 @@ impl CraftDbApp {
         }
         let mut open = self.show_object_search;
         let mut query = self.object_search.clone();
-        let mut action: Option<(u64, String, bool)> = None;
+        let mut action: Option<(u64, TableRef, bool)> = None;
         let needle = query.to_lowercase();
 
         let mut matches = Vec::new();
@@ -2971,24 +3075,32 @@ impl CraftDbApp {
                 continue;
             };
             for table in &metadata.tables {
-                if needle.is_empty() || table.name.to_lowercase().contains(&needle) {
+                let label = TableRef {
+                    database: table.database.clone(),
+                    name: table.name.clone(),
+                };
+                if needle.is_empty() || label.label().to_lowercase().contains(&needle) {
                     matches.push((
                         profile.id,
                         profile.kind,
                         profile.name.clone(),
-                        table.name.clone(),
+                        label,
                         table.columns.len(),
                         false,
                     ));
                 }
             }
             for view in &metadata.views {
-                if needle.is_empty() || view.name.to_lowercase().contains(&needle) {
+                let label = TableRef {
+                    database: view.database.clone(),
+                    name: view.name.clone(),
+                };
+                if needle.is_empty() || label.label().to_lowercase().contains(&needle) {
                     matches.push((
                         profile.id,
                         profile.kind,
                         profile.name.clone(),
-                        view.name.clone(),
+                        label,
                         view.columns.len(),
                         true,
                     ));
@@ -3015,13 +3127,13 @@ impl CraftDbApp {
                     {
                         ui.horizontal(|ui| {
                             ui.weak(connection_name);
-                            ui.strong(table);
+                            ui.strong(table.label());
                             ui.weak(if *is_view { "视图" } else { "表" });
                             ui.weak(format!("{columns} 列"));
                             if ui.small_button("查询").clicked() {
                                 action = Some((*connection_id, table.clone(), false));
                             }
-                            if matches!(kind, ConnectionKind::Sqlite)
+                            if supports_table_page(*kind)
                                 && !is_view
                                 && ui.small_button("表数据").clicked()
                             {
@@ -4086,8 +4198,16 @@ fn quote_identifier_for(kind: ConnectionKind, identifier: &str) -> String {
     }
 }
 
-fn select_preview_sql(kind: ConnectionKind, table: &str) -> String {
-    let identifier = quote_identifier_for(kind, table);
+fn quote_qualified_table(kind: ConnectionKind, database: Option<&str>, table: &str) -> String {
+    let table = quote_identifier_for(kind, table);
+    match database.filter(|database| !database.is_empty()) {
+        Some(database) => format!("{}.{table}", quote_identifier_for(kind, database)),
+        None => table,
+    }
+}
+
+fn select_preview_sql(kind: ConnectionKind, table: &TableRef) -> String {
+    let identifier = quote_qualified_table(kind, table.database.as_deref(), &table.name);
     match kind {
         ConnectionKind::Mssql => format!("SELECT TOP 100 *\nFROM {identifier};\n"),
         _ => format!("SELECT *\nFROM {identifier}\nLIMIT 100;\n"),
@@ -4210,30 +4330,52 @@ fn sql_preview(sql: &str, max_chars: usize) -> String {
     preview
 }
 
-fn show_table_group(
-    ui: &mut egui::Ui,
+struct TableGroup<'a> {
     connection_id: u64,
     kind: ConnectionKind,
-    label: &str,
-    tables: &[TableMeta],
+    database: Option<&'a str>,
+    label: &'a str,
     is_view: bool,
+}
+
+fn show_table_group<'a, I>(
+    ui: &mut egui::Ui,
+    group: &TableGroup<'_>,
+    tables: I,
     action: &mut Option<TreeAction>,
-) {
+) where
+    I: IntoIterator<Item = &'a TableMeta>,
+{
+    let tables = tables.into_iter().collect::<Vec<_>>();
     if tables.is_empty() {
         return;
     }
+    let TableGroup {
+        connection_id,
+        kind,
+        database,
+        label,
+        is_view,
+    } = *group;
     egui::CollapsingHeader::new(format!("{label} ({})", tables.len()))
-        .id_salt((connection_id, label))
+        .id_salt((connection_id, database, label))
         .default_open(true)
         .show(ui, |ui| {
             for table in tables {
+                let table_ref = TableRef {
+                    database: database.map(str::to_string),
+                    name: table.name.clone(),
+                };
                 let response = egui::CollapsingHeader::new(&table.name)
-                    .id_salt((connection_id, label, &table.name))
+                    .id_salt((connection_id, database, label, &table.name))
                     .show(ui, |ui| {
                         for column in &table.columns {
                             ui.horizontal(|ui| {
                                 if column.primary_key {
                                     ui.weak("PK");
+                                }
+                                if column.auto_increment {
+                                    ui.weak("AUTO");
                                 }
                                 ui.label(&column.name);
                                 ui.weak(&column.data_type);
@@ -4242,15 +4384,15 @@ fn show_table_group(
                     });
                 response.header_response.context_menu(|ui| {
                     if supports_table_page(kind) && ui.button("查看表数据").clicked() {
-                        *action = Some(TreeAction::TableData(connection_id, table.name.clone()));
+                        *action = Some(TreeAction::TableData(connection_id, table_ref.clone()));
                         ui.close();
                     }
                     if ui.button("查询前 100 行").clicked() {
-                        *action = Some(TreeAction::QueryTable(connection_id, table.name.clone()));
+                        *action = Some(TreeAction::QueryTable(connection_id, table_ref.clone()));
                         ui.close();
                     }
                     if supports_table_page(kind) && ui.button("查看 SQL").clicked() {
-                        *action = Some(TreeAction::ShowDdl(connection_id, table.name.clone()));
+                        *action = Some(TreeAction::ShowDdl(connection_id, table_ref.clone()));
                         ui.close();
                     }
                     if ui.button("复制名称").clicked() {
@@ -4278,9 +4420,9 @@ fn show_table_group(
                 });
                 if response.header_response.double_clicked() {
                     *action = if supports_table_page(kind) {
-                        Some(TreeAction::TableData(connection_id, table.name.clone()))
+                        Some(TreeAction::TableData(connection_id, table_ref.clone()))
                     } else {
-                        Some(TreeAction::QueryTable(connection_id, table.name.clone()))
+                        Some(TreeAction::QueryTable(connection_id, table_ref.clone()))
                     };
                 }
             }
@@ -4323,7 +4465,7 @@ fn format_sql(sql: &str) -> String {
 
 fn table_sql(
     kind: ConnectionKind,
-    table: &str,
+    table: &TableRef,
     page: usize,
     page_size: usize,
     raw_filter: &str,
@@ -4352,7 +4494,10 @@ fn table_sql(
         conditions.push(filter.op.sql(&column));
     }
 
-    let mut sql = format!("SELECT *\nFROM {}\n", quote_identifier_for(kind, table));
+    let mut sql = format!(
+        "SELECT *\nFROM {}\n",
+        quote_qualified_table(kind, table.database.as_deref(), &table.name)
+    );
     if !conditions.is_empty() {
         sql.push_str("WHERE ");
         sql.push_str(&conditions.join(" AND "));
@@ -4590,15 +4735,29 @@ mod app_tests {
     fn quotes_server_identifiers_for_preview_queries() {
         assert_eq!(quote_identifier_for(ConnectionKind::Mysql, "a`b"), "`a``b`");
         assert_eq!(quote_identifier_for(ConnectionKind::Mssql, "a]b"), "[a]]b]");
-        assert!(select_preview_sql(ConnectionKind::Mysql, "users").contains("LIMIT 100"));
-        assert!(select_preview_sql(ConnectionKind::Mssql, "users").contains("TOP 100"));
+        let users = TableRef {
+            database: None,
+            name: "users".into(),
+        };
+        assert!(select_preview_sql(ConnectionKind::Mysql, &users).contains("LIMIT 100"));
+        assert!(select_preview_sql(ConnectionKind::Mssql, &users).contains("TOP 100"));
+        let qualified = TableRef {
+            database: Some("shop".into()),
+            name: "users".into(),
+        };
+        assert!(
+            select_preview_sql(ConnectionKind::Mysql, &qualified).contains("FROM `shop`.`users`")
+        );
     }
 
     #[test]
     fn mysql_table_query_uses_backticks_and_limit() {
         let (sql, params) = table_sql(
             ConnectionKind::Mysql,
-            "a`b",
+            &TableRef {
+                database: Some("shop".into()),
+                name: "a`b".into(),
+            },
             1,
             20,
             "",
@@ -4613,7 +4772,7 @@ mod app_tests {
                 descending: true,
             }],
         );
-        assert!(sql.contains("FROM `a``b`"));
+        assert!(sql.contains("FROM `shop`.`a``b`"));
         assert!(sql.contains("WHERE `na``me` LIKE ? ESCAPE '!'"));
         assert!(sql.contains("ORDER BY `id` DESC"));
         assert!(sql.contains("LIMIT 20 OFFSET 20;"));
@@ -4649,7 +4808,10 @@ mod app_tests {
     fn table_query_places_multi_column_sort_before_limit() {
         let (sql, params) = table_sql(
             ConnectionKind::Sqlite,
-            "users",
+            &TableRef {
+                database: None,
+                name: "users".into(),
+            },
             2,
             50,
             "id > 0",
@@ -4675,7 +4837,10 @@ mod app_tests {
     fn table_filters_bind_typed_values_and_escape_like() {
         let (sql, params) = table_sql(
             ConnectionKind::Sqlite,
-            "users",
+            &TableRef {
+                database: None,
+                name: "users".into(),
+            },
             0,
             50,
             "",
@@ -4716,7 +4881,10 @@ mod app_tests {
     fn empty_numeric_filters_are_ignored() {
         let (sql, params) = table_sql(
             ConnectionKind::Sqlite,
-            "users",
+            &TableRef {
+                database: None,
+                name: "users".into(),
+            },
             0,
             50,
             "",

@@ -3,8 +3,12 @@ use std::collections::HashMap;
 use craftdb_core::{DbValue, Session, SqliteSession};
 use craftdb_sql::{Catalog, ColumnInfo, TableInfo};
 
+const MYSQL_SYSTEM_SCHEMAS: &str = "'information_schema','mysql','performance_schema','sys'";
+
 #[derive(Clone, Debug, Default)]
 pub struct Metadata {
+    pub databases: Vec<String>,
+    pub current_database: Option<String>,
     pub tables: Vec<TableMeta>,
     pub views: Vec<TableMeta>,
     pub error: Option<String>,
@@ -12,6 +16,7 @@ pub struct Metadata {
 
 #[derive(Clone, Debug)]
 pub struct TableMeta {
+    pub database: Option<String>,
     pub name: String,
     pub columns: Vec<ColumnMeta>,
 }
@@ -62,6 +67,7 @@ impl Metadata {
                 continue;
             };
             let table = TableMeta {
+                database: None,
                 name: name.clone(),
                 columns: load_columns(session, name),
             };
@@ -74,53 +80,73 @@ impl Metadata {
         metadata
     }
 
-    /// Loads tables, views and columns from the MySQL connection's current
-    /// default database. Multi-database grouping is still pending.
+    /// Loads all non-system MySQL databases, their tables, views and columns.
     pub fn load_mysql(session: &dyn Session) -> Self {
-        let database = match session.execute("SELECT DATABASE()", 1) {
-            Ok(result) => match result.rows.first().and_then(|row| row.first()) {
-                Some(DbValue::Text(database)) if !database.is_empty() => database.clone(),
-                _ => {
-                    return Self {
-                        error: Some("MySQL 连接没有默认数据库；请在连接设置中填写数据库".into()),
-                        ..Self::default()
-                    };
-                }
-            },
-            Err(error) => {
-                return Self {
-                    error: Some(error.to_string()),
-                    ..Self::default()
-                };
-            }
-        };
-
-        let objects = match session.execute(
-            "SELECT TABLE_NAME, TABLE_TYPE \
-             FROM information_schema.TABLES \
-             WHERE TABLE_SCHEMA = DATABASE() \
-             ORDER BY TABLE_NAME",
+        let databases = match session.execute(
+            &format!(
+                "SELECT SCHEMA_NAME \
+                 FROM information_schema.SCHEMATA \
+                 WHERE SCHEMA_NAME NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
+                 ORDER BY SCHEMA_NAME"
+            ),
             100_000,
         ) {
             Ok(result) => result,
             Err(error) => {
                 return Self {
-                    error: Some(format!("读取 {database} 对象失败：{error}")),
+                    error: Some(format!("读取 MySQL 数据库失败：{error}")),
                     ..Self::default()
                 };
             }
         };
 
         let mut metadata = Self::default();
+        for row in databases.rows {
+            if let Some(DbValue::Text(database)) = row.first() {
+                metadata.databases.push(database.clone());
+            }
+        }
+        metadata.current_database =
+            session
+                .execute("SELECT DATABASE()", 1)
+                .ok()
+                .and_then(|result| {
+                    result.rows.first().and_then(|row| match row.first() {
+                        Some(DbValue::Text(database)) if !database.is_empty() => {
+                            Some(database.clone())
+                        }
+                        _ => None,
+                    })
+                });
+
+        let objects = match session.execute(
+            &format!(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
+                 FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME"
+            ),
+            1_000_000,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                metadata.error = Some(format!("读取 MySQL 对象失败：{error}"));
+                return metadata;
+            }
+        };
+
         for row in objects.rows {
-            let Some(DbValue::Text(name)) = row.first() else {
+            let (Some(DbValue::Text(database)), Some(DbValue::Text(name))) =
+                (row.first(), row.get(1))
+            else {
                 continue;
             };
-            let table_type = match row.get(1) {
+            let table_type = match row.get(2) {
                 Some(DbValue::Text(value)) => value.as_str(),
                 _ => "BASE TABLE",
             };
             let table = TableMeta {
+                database: Some(database.clone()),
                 name: name.clone(),
                 columns: Vec::new(),
             };
@@ -134,44 +160,48 @@ impl Metadata {
         }
 
         let columns = match session.execute(
-            "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, \
-                    EXTRA \
-             FROM information_schema.COLUMNS \
-             WHERE TABLE_SCHEMA = DATABASE() \
-             ORDER BY TABLE_NAME, ORDINAL_POSITION",
+            &format!(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, \
+                        COLUMN_KEY, COLUMN_DEFAULT, EXTRA \
+                 FROM information_schema.COLUMNS \
+                 WHERE TABLE_SCHEMA NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+            ),
             1_000_000,
         ) {
             Ok(result) => result,
             Err(error) => {
-                metadata.error = Some(format!("读取 {database} 列失败：{error}"));
+                metadata.error = Some(format!("读取 MySQL 列失败：{error}"));
                 return metadata;
             }
         };
 
-        let mut columns_by_table: HashMap<String, Vec<ColumnMeta>> = HashMap::new();
+        let mut columns_by_table: HashMap<(String, String), Vec<ColumnMeta>> = HashMap::new();
         for row in columns.rows {
-            let Some(DbValue::Text(table)) = row.first() else {
+            let (
+                Some(DbValue::Text(database)),
+                Some(DbValue::Text(table)),
+                Some(DbValue::Text(name)),
+            ) = (row.first(), row.get(1), row.get(2))
+            else {
                 continue;
             };
-            let Some(DbValue::Text(name)) = row.get(1) else {
-                continue;
-            };
-            let data_type = match row.get(2) {
+            let data_type = match row.get(3) {
                 Some(DbValue::Text(value)) => value.clone(),
                 _ => String::new(),
             };
-            let not_null = matches!(row.get(3), Some(DbValue::Text(value)) if value.eq_ignore_ascii_case("NO"));
-            let primary_key = matches!(row.get(4), Some(DbValue::Text(value)) if value.eq_ignore_ascii_case("PRI"));
-            let default_value = match row.get(5) {
+            let not_null = matches!(row.get(4), Some(DbValue::Text(value)) if value.eq_ignore_ascii_case("NO"));
+            let primary_key = matches!(row.get(5), Some(DbValue::Text(value)) if value.eq_ignore_ascii_case("PRI"));
+            let default_value = match row.get(6) {
                 Some(DbValue::Text(value)) => Some(value.clone()),
                 _ => None,
             };
             let auto_increment = matches!(
-                row.get(6),
+                row.get(7),
                 Some(DbValue::Text(value)) if value.eq_ignore_ascii_case("auto_increment")
             );
             columns_by_table
-                .entry(table.clone())
+                .entry((database.clone(), table.clone()))
                 .or_default()
                 .push(ColumnMeta {
                     name: name.clone(),
@@ -184,18 +214,28 @@ impl Metadata {
         }
 
         for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
-            if let Some(columns) = columns_by_table.remove(&table.name) {
+            let key = (
+                table.database.clone().unwrap_or_default(),
+                table.name.clone(),
+            );
+            if let Some(columns) = columns_by_table.remove(&key) {
                 table.columns = columns;
             }
         }
         metadata
     }
 
+    pub fn find_table(&self, database: Option<&str>, name: &str) -> Option<&TableMeta> {
+        self.tables.iter().chain(self.views.iter()).find(|table| {
+            table.name.eq_ignore_ascii_case(name) && table.database.as_deref() == database
+        })
+    }
+
     pub fn catalog(&self) -> Catalog {
         let mut tables = Vec::with_capacity(self.tables.len() + self.views.len());
         for table in self.tables.iter().chain(self.views.iter()) {
             tables.push(TableInfo {
-                schema: None,
+                schema: table.database.clone(),
                 name: table.name.clone(),
                 columns: table
                     .columns
@@ -258,31 +298,34 @@ mod tests {
 
     use super::*;
 
-    struct FakeMysql {
-        database: Option<&'static str>,
-    }
+    struct FakeMysql;
 
     impl Session for FakeMysql {
         fn execute(&self, sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
             let rows = if sql.starts_with("SELECT DATABASE()") {
-                vec![vec![match self.database {
-                    Some(database) => DbValue::Text(database.into()),
-                    None => DbValue::Null,
-                }]]
-            } else if sql.starts_with("SELECT TABLE_NAME, TABLE_TYPE") {
+                vec![vec![DbValue::Text("craftdb_test".into())]]
+            } else if sql.starts_with("SELECT SCHEMA_NAME") {
+                vec![
+                    vec![DbValue::Text("analytics".into())],
+                    vec![DbValue::Text("craftdb_test".into())],
+                ]
+            } else if sql.starts_with("SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE") {
                 vec![
                     vec![
+                        DbValue::Text("craftdb_test".into()),
                         DbValue::Text("active_users".into()),
                         DbValue::Text("VIEW".into()),
                     ],
                     vec![
+                        DbValue::Text("craftdb_test".into()),
                         DbValue::Text("users".into()),
                         DbValue::Text("BASE TABLE".into()),
                     ],
                 ]
-            } else if sql.starts_with("SELECT TABLE_NAME, COLUMN_NAME") {
+            } else if sql.starts_with("SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME") {
                 vec![
                     vec![
+                        DbValue::Text("craftdb_test".into()),
                         DbValue::Text("active_users".into()),
                         DbValue::Text("id".into()),
                         DbValue::Text("bigint".into()),
@@ -292,6 +335,7 @@ mod tests {
                         DbValue::Text(String::new()),
                     ],
                     vec![
+                        DbValue::Text("craftdb_test".into()),
                         DbValue::Text("users".into()),
                         DbValue::Text("id".into()),
                         DbValue::Text("bigint unsigned".into()),
@@ -301,6 +345,7 @@ mod tests {
                         DbValue::Text("auto_increment".into()),
                     ],
                     vec![
+                        DbValue::Text("craftdb_test".into()),
                         DbValue::Text("users".into()),
                         DbValue::Text("name".into()),
                         DbValue::Text("varchar(100)".into()),
@@ -326,12 +371,13 @@ mod tests {
     }
 
     #[test]
-    fn loads_mysql_tables_views_and_columns() {
-        let metadata = Metadata::load_mysql(&FakeMysql {
-            database: Some("craftdb_test"),
-        });
+    fn loads_mysql_databases_tables_views_and_columns() {
+        let metadata = Metadata::load_mysql(&FakeMysql);
+        assert_eq!(metadata.databases, vec!["analytics", "craftdb_test"]);
+        assert_eq!(metadata.current_database.as_deref(), Some("craftdb_test"));
         assert_eq!(metadata.tables.len(), 1);
         assert_eq!(metadata.views.len(), 1);
+        assert_eq!(metadata.tables[0].database.as_deref(), Some("craftdb_test"));
         assert_eq!(metadata.tables[0].name, "users");
         assert_eq!(metadata.tables[0].columns.len(), 2);
         assert!(metadata.tables[0].columns[0].primary_key);
@@ -344,19 +390,16 @@ mod tests {
             metadata.views[0].columns[0].default_value.as_deref(),
             Some("0")
         );
-        assert_eq!(metadata.catalog().tables.len(), 2);
-    }
-
-    #[test]
-    fn explains_a_missing_mysql_default_database() {
-        let metadata = Metadata::load_mysql(&FakeMysql { database: None });
-        assert!(metadata.tables.is_empty());
-        assert!(
+        assert_eq!(
             metadata
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("没有默认数据库")
+                .find_table(Some("craftdb_test"), "users")
+                .map(|table| table.name.as_str()),
+            Some("users")
+        );
+        assert!(metadata.find_table(Some("analytics"), "users").is_none());
+        assert_eq!(
+            metadata.catalog().tables[0].schema.as_deref(),
+            Some("craftdb_test")
         );
     }
 
