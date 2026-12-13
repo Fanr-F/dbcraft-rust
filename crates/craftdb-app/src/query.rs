@@ -115,6 +115,23 @@ impl QueryJob {
                 };
                 match result {
                     Ok(result) => {
+                        // Some MySQL functions (SLEEP, BENCHMARK) return a value
+                        // instead of an error when KILL QUERY interrupts them.
+                        // Treat any result that arrives after cancellation as
+                        // cancelled so the UI does not show it as successful.
+                        if worker_cancel.load(Ordering::Relaxed) {
+                            let _ = sender.send(QueryEvent::Error {
+                                index,
+                                message: "已取消".into(),
+                                cancelled: true,
+                            });
+                            let _ = sender.send(QueryEvent::Finished {
+                                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+                                cancelled: true,
+                            });
+                            ctx.request_repaint();
+                            return;
+                        }
                         let _ = sender.send(QueryEvent::Result { index, result });
                     }
                     Err(error) => {

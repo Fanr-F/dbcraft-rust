@@ -27,7 +27,7 @@ tokio-util = { version = "0.7", features = ["compat"] }
 egui-pop-editors = { version = "=0.24.0", default-features = false, features = ["syntect"] }
 egui-selectable-table = "=0.9.0"
 egui-snarl = "=0.13.0"
-mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust"] }
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "native-tls"] }
 rfd = "0.18"
 rusqlite = { version = "0.44.0", features = ["bundled", "column_decltype"] }
 rust_xlsxwriter = "0.105"

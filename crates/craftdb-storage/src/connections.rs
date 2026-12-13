@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionKind {
     Sqlite,
+    Mysql,
     Mssql,
 }
 
@@ -14,6 +15,7 @@ impl ConnectionKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Sqlite => "SQLite",
+            Self::Mysql => "MySQL",
             Self::Mssql => "MSSQL",
         }
     }
@@ -32,6 +34,9 @@ pub struct ConnectionProfile {
     pub user: Option<String>,
     #[serde(default)]
     pub database: Option<String>,
+    /// Whether a server connection must use TLS.
+    #[serde(default)]
+    pub tls: bool,
 }
 
 impl ConnectionProfile {
@@ -53,6 +58,8 @@ pub struct ConnectionExport {
     pub user: Option<String>,
     #[serde(default)]
     pub database: Option<String>,
+    #[serde(default)]
+    pub tls: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -84,6 +91,7 @@ impl ConnectionStore {
             production: false,
             user: None,
             database: None,
+            tls: false,
         });
         id
     }
@@ -129,6 +137,7 @@ impl ConnectionStore {
                 production: profile.production,
                 user: profile.user.clone(),
                 database: profile.database.clone(),
+                tls: profile.tls,
             })
             .collect();
         serde_json::to_string_pretty(&items)
@@ -150,6 +159,7 @@ impl ConnectionStore {
                 profile.production = item.production;
                 profile.user = item.user;
                 profile.database = item.database;
+                profile.tls = item.tls;
             }
             summary.added += 1;
         }
@@ -195,6 +205,7 @@ mod tests {
         let mut source = ConnectionStore::default();
         let id = source.add("demo", ConnectionKind::Sqlite, "demo.db");
         source.get_mut(id).unwrap().production = true;
+        source.get_mut(id).unwrap().tls = true;
         let json = source.export_json().unwrap();
         assert!(!json.contains("\"id\""));
 
@@ -203,6 +214,7 @@ mod tests {
         assert_eq!(summary.added, 1);
         assert_eq!(target.list()[0].name, "demo");
         assert!(target.list()[0].production);
+        assert!(target.list()[0].tls);
 
         let summary = target.import_json(&json).unwrap();
         assert_eq!(summary.skipped, 1);

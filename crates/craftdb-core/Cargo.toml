@@ -10,12 +10,10 @@ description = "Database sessions and result values for CraftDB"
 [dependencies]
 craftdb-sql.workspace = true
 futures-util.workspace = true
+mysql.workspace = true
 rusqlite.workspace = true
 tiberius.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 serde.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-mysql.workspace = true
