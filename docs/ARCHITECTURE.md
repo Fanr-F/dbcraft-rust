@@ -55,7 +55,7 @@ MSSQL 适配：
 - 参数化 SQL 的 `?` 由 `craftdb-sql::mssql_placeholders` 转成 `@P1...`，只替换字符串 / 注释 / 方括号标识符之外的占位符。
 - 取消时用同一账号新建短连接并执行 `KILL <spid>`；取消后客户端查询返回错误，UI 标记为「已取消」。
 - TDS 类型映射到 `DbValue`：整数 / 浮点 / 布尔 / 字符串 / 二进制 / decimal / 日期时间 / GUID / XML；日期时间在驱动层格式化为可读文本。
-- 对象树读取当前库的 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` 和主键约束，按 schema 分组；表数据页使用 `ORDER BY ... OFFSET ... FETCH NEXT`，无排序时用 `ORDER BY (SELECT NULL)`。
+- 对象树读取当前库的 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` / 主键约束，以及 `sys.indexes` / `sys.foreign_keys` 的索引和外键，按 schema 分组；表数据页使用 `ORDER BY ... OFFSET ... FETCH NEXT`，无排序时用 `ORDER BY (SELECT NULL)`。
 - MSSQL 表数据支持浏览、排序、筛选、编辑、新增和删除；编辑 SQL 使用方括号标识符，批量事务控制走 `simple_query` 避免 `sp_executesql` 的 BEGIN/COMMIT 计数错误。
 - 「查看 SQL」对表从 `INFORMATION_SCHEMA` 元数据生成 `CREATE TABLE`（列、类型、IDENTITY、NULL、默认值、主键），对视图执行 `OBJECT_DEFINITION(OBJECT_ID(?))`。
 - MSSQL 数据库导出和 Showplan 待接入；生成的建表 DDL 不包含索引、外键和触发器。
