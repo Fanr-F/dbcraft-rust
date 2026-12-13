@@ -44,6 +44,7 @@ pub struct CraftDbApp {
     insert_dialog: Option<InsertDraft>,
     filter_dialog: Option<FilterDraft>,
     create_table_dialog: Option<CreateTableDraft>,
+    rename_dialog: Option<RenameDraft>,
     cell_viewer: Option<CellViewer>,
     show_plan: bool,
     dark: bool,
@@ -138,6 +139,10 @@ enum TreeAction {
     ShowDdl(u64, String),
     ExportDatabase(u64),
     CreateTable(u64),
+    Rename(u64),
+    Duplicate(u64),
+    TestConnection(u64),
+    ExportConnections,
 }
 
 #[derive(Clone)]
@@ -233,6 +238,11 @@ struct CreateTableDraft {
     error: Option<String>,
 }
 
+struct RenameDraft {
+    connection_id: u64,
+    name: String,
+}
+
 #[derive(Clone)]
 struct NewColumn {
     name: String,
@@ -288,6 +298,7 @@ impl CraftDbApp {
             insert_dialog: None,
             filter_dialog: None,
             create_table_dialog: None,
+            rename_dialog: None,
             cell_viewer: None,
             show_plan: false,
             dark: true,
@@ -1063,6 +1074,118 @@ impl CraftDbApp {
         }
     }
 
+    fn rename_connection(&mut self, id: u64) {
+        let Some(profile) = self.connections.get(id) else {
+            return;
+        };
+        self.rename_dialog = Some(RenameDraft {
+            connection_id: id,
+            name: profile.name.clone(),
+        });
+    }
+
+    fn apply_rename(&mut self, draft: RenameDraft) {
+        let name = draft.name.trim();
+        if name.is_empty() {
+            self.rename_dialog = Some(draft);
+            return;
+        }
+        if let Some(profile) = self.connections.get_mut(draft.connection_id) {
+            profile.name = name.to_string();
+        }
+        for tab in &mut self.tabs {
+            if tab.connection_id == draft.connection_id {
+                tab.connection_name = name.to_string();
+            }
+        }
+        self.save_connections();
+        self.status = format!("已重命名为 {name}");
+        self.rename_dialog = None;
+    }
+
+    fn duplicate_connection(&mut self, id: u64) {
+        let Some(profile) = self.connections.get(id).cloned() else {
+            return;
+        };
+        let name =
+            unique_connection_name(self.connections.list(), &format!("{} 副本", profile.name));
+        let new_id = self
+            .connections
+            .add(name.clone(), profile.kind, profile.target.clone());
+        if let Some(copy) = self.connections.get_mut(new_id) {
+            copy.production = profile.production;
+        }
+        self.metadata
+            .insert(new_id, Metadata::load(&profile.target));
+        self.save_connections();
+        self.status = format!("已复制连接为 {name}");
+    }
+
+    fn test_connection(&mut self, id: u64) {
+        let Some(profile) = self.connections.get(id).cloned() else {
+            return;
+        };
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => SqliteSession::open(&profile.target)
+                .and_then(|session| session.execute("SELECT 1", 1))
+                .map(|_| ()),
+        };
+        match result {
+            Ok(()) => self.status = format!("连接正常：{}", profile.name),
+            Err(error) => self.status = format!("连接失败：{error}"),
+        }
+    }
+
+    fn export_connections_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("craftdb-connections.json")
+            .add_filter("JSON", &["json"])
+            .set_title("导出连接配置")
+            .save_file()
+        else {
+            return;
+        };
+        let json = match self.connections.export_json() {
+            Ok(json) => json,
+            Err(error) => {
+                self.status = format!("导出连接失败：{error}");
+                return;
+            }
+        };
+        match std::fs::write(&path, json) {
+            Ok(()) => self.status = format!("已导出连接配置 {}", path.display()),
+            Err(error) => self.status = format!("导出连接失败：{error}"),
+        }
+    }
+
+    fn import_connections_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON", &["json"])
+            .set_title("导入连接配置")
+            .pick_file()
+        else {
+            return;
+        };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.status = format!("读取连接配置失败：{error}");
+                return;
+            }
+        };
+        match self.connections.import_json(&text) {
+            Ok(summary) => {
+                self.save_connections();
+                self.load_all_metadata();
+                self.status = format!(
+                    "已导入 {} 个连接，跳过 {} 个重复连接",
+                    summary.added, summary.skipped
+                );
+            }
+            Err(error) => self.status = format!("导入连接配置失败：{error}"),
+        }
+    }
+
     fn start_or_cancel(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -1433,6 +1556,24 @@ impl CraftDbApp {
                     action = Some(TreeAction::ExportDatabase(profile.id));
                     ui.close();
                 }
+                ui.separator();
+                if ui.button("重命名…").clicked() {
+                    action = Some(TreeAction::Rename(profile.id));
+                    ui.close();
+                }
+                if ui.button("复制连接").clicked() {
+                    action = Some(TreeAction::Duplicate(profile.id));
+                    ui.close();
+                }
+                if ui.button("测试连接").clicked() {
+                    action = Some(TreeAction::TestConnection(profile.id));
+                    ui.close();
+                }
+                if ui.button("导出连接配置…").clicked() {
+                    action = Some(TreeAction::ExportConnections);
+                    ui.close();
+                }
+                ui.separator();
                 if ui
                     .button(if profile.production {
                         "取消生产标记"
@@ -1475,6 +1616,10 @@ impl CraftDbApp {
             Some(TreeAction::CreateTable(id)) => {
                 self.open_create_table_dialog(id);
             }
+            Some(TreeAction::Rename(id)) => self.rename_connection(id),
+            Some(TreeAction::Duplicate(id)) => self.duplicate_connection(id),
+            Some(TreeAction::TestConnection(id)) => self.test_connection(id),
+            Some(TreeAction::ExportConnections) => self.export_connections_dialog(),
             None => {}
         }
     }
@@ -2372,6 +2517,48 @@ impl CraftDbApp {
         }
     }
 
+    fn show_rename_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.rename_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancelled = false;
+
+        egui::Window::new("重命名连接")
+            .open(&mut open)
+            .default_width(420.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(260.0)
+                            .hint_text("连接名称"),
+                    );
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!draft.name.trim().is_empty(), egui::Button::new("保存"))
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if save {
+            self.apply_rename(draft);
+        } else if open && !cancelled {
+            self.rename_dialog = Some(draft);
+        }
+    }
+
     fn show_create_table_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.create_table_dialog.take() else {
             return;
@@ -2787,6 +2974,7 @@ impl eframe::App for CraftDbApp {
         }
 
         let mut open_file = false;
+        let mut import_connections = false;
         let mut export_database = false;
         let mut open_sql_dialog = false;
         let mut save_sql = false;
@@ -2821,6 +3009,11 @@ impl eframe::App for CraftDbApp {
                         open_file = true;
                         ui.close();
                     }
+                    if ui.button("导入连接配置…").clicked() {
+                        import_connections = true;
+                        ui.close();
+                    }
+                    ui.separator();
                     if ui.button("打开 SQL 文件… (Ctrl+O)").clicked() {
                         open_sql_dialog = true;
                         ui.close();
@@ -2925,6 +3118,9 @@ impl eframe::App for CraftDbApp {
         if open_file {
             self.open_sqlite_dialog();
         }
+        if import_connections {
+            self.import_connections_dialog();
+        }
         if export_database {
             let connection_id = self
                 .active_tab
@@ -2973,6 +3169,7 @@ impl eframe::App for CraftDbApp {
         self.show_cell_viewer_window(ui.ctx());
         self.show_filter_window(ui.ctx());
         self.show_create_table_window(ui.ctx());
+        self.show_rename_window(ui.ctx());
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());

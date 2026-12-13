@@ -34,6 +34,23 @@ impl ConnectionProfile {
     }
 }
 
+/// The portable part of a connection profile. IDs are intentionally left out
+/// so importing several files cannot collide.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionExport {
+    pub name: String,
+    pub kind: ConnectionKind,
+    pub target: String,
+    #[serde(default)]
+    pub production: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub added: usize,
+    pub skipped: usize,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ConnectionStore {
     connections: Vec<ConnectionProfile>,
@@ -87,6 +104,42 @@ impl ConnectionStore {
             .find(|item| item.target.eq_ignore_ascii_case(target))
     }
 
+    /// Serializes connection settings without passwords (there are none for
+    /// SQLite) or local IDs.
+    pub fn export_json(&self) -> Result<String, serde_json::Error> {
+        let items: Vec<ConnectionExport> = self
+            .connections
+            .iter()
+            .map(|profile| ConnectionExport {
+                name: profile.name.clone(),
+                kind: profile.kind,
+                target: profile.target.clone(),
+                production: profile.production,
+            })
+            .collect();
+        serde_json::to_string_pretty(&items)
+    }
+
+    /// Imports exported profiles, skipping duplicates by name + target.
+    pub fn import_json(&mut self, json: &str) -> Result<ImportSummary, serde_json::Error> {
+        let items: Vec<ConnectionExport> = serde_json::from_str(json)?;
+        let mut summary = ImportSummary::default();
+        for item in items {
+            if self.connections.iter().any(|profile| {
+                profile.name == item.name && profile.target.eq_ignore_ascii_case(&item.target)
+            }) {
+                summary.skipped += 1;
+                continue;
+            }
+            let id = self.add(item.name, item.kind, item.target);
+            if let Some(profile) = self.get_mut(id) {
+                profile.production = item.production;
+            }
+            summary.added += 1;
+        }
+        Ok(summary)
+    }
+
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
         let bytes = fs::read(path)?;
         serde_json::from_slice(&bytes)
@@ -119,5 +172,24 @@ mod tests {
         assert_eq!(store.find_by_target("DEMO.DB").unwrap().id, id);
         assert!(store.remove(id).is_some());
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn exports_and_imports_profiles_without_ids() {
+        let mut source = ConnectionStore::default();
+        let id = source.add("demo", ConnectionKind::Sqlite, "demo.db");
+        source.get_mut(id).unwrap().production = true;
+        let json = source.export_json().unwrap();
+        assert!(!json.contains("\"id\""));
+
+        let mut target = ConnectionStore::default();
+        let summary = target.import_json(&json).unwrap();
+        assert_eq!(summary.added, 1);
+        assert_eq!(target.list()[0].name, "demo");
+        assert!(target.list()[0].production);
+
+        let summary = target.import_json(&json).unwrap();
+        assert_eq!(summary.skipped, 1);
+        assert_eq!(target.list().len(), 1);
     }
 }
