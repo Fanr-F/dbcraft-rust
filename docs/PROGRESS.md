@@ -19,6 +19,7 @@ SQLite MVP 可日常使用，便携单文件 exe 约 13.7 MB。MySQL / MariaDB /
 9. `ac0d77f` MSRV 对齐 1.95、系统主题跟随、计划连线测试
 10. `cdc25d1` 多语句结果纵向堆叠、单元格查看器、表数据服务端排序、单事务乐观锁
 11. `811d7d2` SQL 文件打开 / 保存 / 另存为 / 最近文件、Ctrl+Enter 执行选区或光标语句
+12. `bf045ea` 表数据列级类型化筛选，参数化 WHERE，LIKE 转义
 
 ## 当前能力（第二批）
 
@@ -30,16 +31,19 @@ SQLite MVP 可日常使用，便携单文件 exe 约 13.7 MB。MySQL / MariaDB /
 - 网格用隐藏稳定序号抵消控件内部 HashMap 顺序，默认保持 SQL 返回顺序，并让服务端排序不被客户端排序覆盖
 - SQL 文件：打开 / 保存 / 另存为、最近 10 个文件、未保存星号；Ctrl+O / Ctrl+S / Ctrl+Shift+S
 - Ctrl+Enter 执行选区；无选区时用字符偏移定位光标所在语句，F5 仍执行整个脚本
+- 表数据列级筛选：包含 / 等于 / 不等于 / 比较 / NULL，多条件 AND；值按列类型绑定为参数，LIKE 通配符转义
+- 表数据查询走 `Session::query_params`，筛选值不拼接进 SQL
 
 ## 验证情况
 
-- `cargo test --workspace`：47 个测试全部通过
+- `cargo test --workspace`：50 个测试全部通过
 - `cargo clippy --workspace --all-targets`：零警告
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 单元格查看器：文本 / BLOB Hex
   - 表数据分页、编辑模式、新增行对话框、服务端多列排序、主键只读
   - SQL 文件打开、最近文件、Ctrl+Enter 只执行光标所在语句
+  - 表数据列级筛选窗口、多条件 AND、筛选结果 SQL
   - 危险语句确认、取消执行、设置、历史、对象搜索、DDL
   - SQLite 执行计划节点图
   - 静态 release exe 启动与截图
@@ -56,7 +60,7 @@ SQLite MVP 可日常使用，便携单文件 exe 约 13.7 MB。MySQL / MariaDB /
 
 1. **MySQL / MariaDB**：用 `mysql_async` 或 `mysql` crate；增加连接表单（host/port/user/password/database），验证取消、多结果、类型映射。需要一台测试库。
 2. **MSSQL**：`mssql` / `tiberius-ng`；命名实例、TLS、取消、Showplan XML。计划图已有 snarl 基础，需补 Showplan 解析和代价 / 缺失索引分析。
-3. **SQLite 打磨**：列级类型化筛选器、多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
+3. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
 4. **表设计器 / 数据库导出**：建表/改表/索引/约束/视图/触发器、SQLite 整表重建、结构与数据导出。
 5. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。
 6. **分发**：CJK 字体子集、代码签名、自动更新 / 安装包。
