@@ -65,8 +65,8 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - 二进制协议（`exec_iter`）的 `Date` / `Time` 在驱动层格式化；小数秒宽度取列 `decimals`，`TIME` 保留超过 24 小时和负值。
 - 取消用短连接执行 `KILL QUERY <connection_id>`，保留查询标签的物理连接；控制线程不阻塞 UI。
 - 连接设置可选 TLS（当前接受自签名证书，适合内网测试）；密码只保存在进程内。
-- 对象树读取当前默认库的 `information_schema.TABLES` / `COLUMNS`，显示表、视图、列和主键；元数据同时供编辑器补全使用。
-- 表数据页复用 SQLite 的分页 / 排序 / 筛选 / 编辑流程，但标识符改用反引号，乐观锁使用 MySQL 空值安全比较 `<=>`。
+- 对象树读取 `information_schema.SCHEMATA` / `TABLES` / `COLUMNS` 中所有非系统库，按库分组显示表、视图、列、主键和自增；元数据同时供编辑器补全使用。
+- 表数据页复用 SQLite 的分页 / 排序 / 筛选 / 编辑流程，但标识符改用反引号，表名按库限定，乐观锁使用 MySQL 空值安全比较 `<=>`。
 - MySQL 有默认值的列在新增行时留空即从 `INSERT` 列列表中省略，让数据库执行 `DEFAULT`（避免把 `CURRENT_TIMESTAMP(3)` 当成字符串写入）。
 - 「查看 SQL」对表执行 `SHOW CREATE TABLE`，对视图执行 `SHOW CREATE VIEW`，提取 DDL 列显示；无需切换当前查询标签。
 - `EXPLAIN FORMAT=JSON`、多库分组和 Showplan 仍待接入。
@@ -75,7 +75,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 
 - SQLite / MySQL 均只对含主键的表启用；主键列只读。
 - 单元格用文本编辑，整数 / 实数按原类型解析，"NULL" 转为 NULL，BLOB 只读。
-- 保存时生成方言化 SQL：SQLite `UPDATE "table" SET "col" = ? WHERE "pk" = ? AND "col" IS ?`，MySQL ``UPDATE `table` SET `col` = ? WHERE `pk` = ? AND `col` <=> ?``；通过 `execute_params_batch` 绑定，不拼接值。
+- 保存时生成方言化 SQL：SQLite `UPDATE "table" SET "col" = ? WHERE "pk" = ? AND "col" IS ?`，MySQL ``UPDATE `db`.`table` SET `col` = ? WHERE `pk` = ? AND `col` <=> ?``；通过 `execute_params_batch` 绑定，不拼接值。
 - 乐观锁同时匹配主键和被修改列的原值；任一行影响 0 行即返回 `DbError::Conflict`。MySQL 连接开启 `CLIENT_FOUND_ROWS`，保证值未变化时仍按匹配行计数。
 - 一批编辑在一个事务中执行，任何冲突或 SQL 错误都会整体回滚，输入内容保留在网格中以便重试或放弃；MySQL 用 `START TRANSACTION` / `COMMIT` / `ROLLBACK`。
 - 新增行通过 `INSERT INTO ... VALUES (?, ...)`，自增主键自动省略；SQLite 只有自增列时执行 `DEFAULT VALUES`，MySQL 为 `INSERT INTO ... () VALUES ()`。
@@ -89,7 +89,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 | 数据库 | crate | 备注 |
 | --- | --- | --- |
 | SQLite | rusqlite (bundled) | 已接入 MVP |
-| MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、当前库对象树、表数据浏览 / 编辑、SHOW CREATE 已接入；多库、EXPLAIN JSON 待补 |
+| MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、多库对象树、表数据浏览 / 编辑、SHOW CREATE 已接入；EXPLAIN JSON 待补 |
 | MariaDB | mysql | 暂缓适配（用户要求先不做） |
 | MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消已接入；命名实例、Showplan、对象树待补 |
 

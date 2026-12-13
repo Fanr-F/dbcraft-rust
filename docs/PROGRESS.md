@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验证，MySQL 当前默认库对象树、表数据浏览 / 编辑已接入；MariaDB 暂缓。便携单文件 exe 约 15.9 MB。
+SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验证，MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE 已接入；MariaDB 暂缓。便携单文件 exe 约 15.9 MB。
 
 ## 已完成（按提交顺序）
 
@@ -28,6 +28,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 18. `600756a` MySQL 查询与当前库对象树接入：mysql crate、可选 TLS、参数化、类型映射、CLIENT_FOUND_ROWS、KILL QUERY 取消、information_schema 元数据、结果网格 ID 隔离
 19. `3697b1b` MySQL 表数据浏览与编辑：反引号方言、LIMIT/OFFSET 分页、服务端排序 / 筛选、`<=>` 乐观锁、自增主键与默认值处理、批量事务回滚
 20. `ce1dd27` MySQL 查看 SQL：`SHOW CREATE TABLE` / `SHOW CREATE VIEW`，复用 DDL 窗口并标明结构来源
+21. `b764144` MySQL 多库对象树：读取所有非系统 schema，按库分组表 / 视图；表数据、预览、DDL、插入、删除、编辑 SQL 全部按库限定
 
 ## 当前能力（第二批）
 
@@ -53,13 +54,14 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 - MSSQL 密码只在进程内保存，重启后通过「连接设置…」重新输入
 - MySQL：连接窗口（主机 / 端口 / 用户 / 密码 / 默认库 / TLS）、每标签独立连接、参数化查询、`KILL QUERY` 取消
 - MySQL 类型映射：整数 / 无符号大整数 / 浮点 / decimal / 文本 / BLOB / VARBINARY / DATE / DATETIME(3) / TIME(6) / JSON / NULL
-- MySQL 对象树：读取当前默认库的 `information_schema.TABLES` / `COLUMNS`，显示表、视图、列、主键、自增，并供编辑器补全
+- MySQL 对象树：读取所有非系统库的 `information_schema.SCHEMATA` / `TABLES` / `COLUMNS`，按库分组显示表、视图、列、主键、自增，并供编辑器补全
+- MySQL 表引用带库名：预览、表数据、SHOW CREATE、插入 / 删除 / 编辑都使用 `` `db`.`table` ``，同名表不会串库
 - MySQL 结果网格：`CLIENT_FOUND_ROWS` 让 UPDATE 的 affected_rows 表示匹配行；多个结果块使用独立 egui ID，避免控件状态串扰
 - 取消后的迟到结果统一按「已取消」处理，兼容 MySQL `SLEEP` / `BENCHMARK` 被 KILL 后仍返回一行的情况
 
 ## 验证情况
 
-- `cargo test --workspace`：72 个测试全部通过
+- `cargo test --workspace`：71 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -67,6 +69,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
   - 取消：`SLEEP(15)` / `BENCHMARK` 在约 711 ms 返回（MySQL 被 KILL 后会返回一行而不是报错，应用层统一标记为已取消）
   - 对象树读取当前默认库 `craftdb_test`，显示 `craftdb_probe` 及列；编辑器可取得表 / 列补全目录
   - 表数据：反引号 UPDATE 首次 affected=1，原值过期 affected=0；两行批量事务第二行冲突时整体回滚；`INSERT INTO ... () VALUES ()` 正确生成自增行
+  - 多库对象树列出 `craftdb_test` / `fanr` / `iptv` 等非系统库；打开 `craftdb_test.craftdb_probe` 时 SQL 和结果均为带库限定查询
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 单元格查看器：文本 / BLOB Hex
@@ -78,6 +81,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
   - MySQL 连接窗口、对象树、两段 SQL 堆叠结果、类型值、取消（`mysql-dialog.png` / `mysql-real2.png` / `mysql-cancel.png`）
   - MySQL 表数据页、编辑模式、主键提示与新增行窗口（`mysql-table2.png` / `mysql-edit.png` / `mysql-insert.png`）
   - MySQL `SHOW CREATE TABLE` DDL 窗口（`mysql-ddl.png`）
+  - MySQL 多库对象树与带库限定的表数据页（`mysql-multidb.png`）
   - 危险语句确认、取消执行、设置、历史、对象搜索、DDL
   - SQLite 执行计划节点图
   - 静态 release exe 启动与截图
@@ -87,7 +91,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 ## 未验证 / 需要环境
 
 - MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射；对象树、表数据编辑、Showplan 尚未接入
-- MySQL 已验证查询 / 取消 / 类型映射 / 当前默认库对象树 / 表数据编辑 / SHOW CREATE；多库分组、`EXPLAIN FORMAT=JSON`、Showplan 尚未接入
+- MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 表数据编辑 / SHOW CREATE；`EXPLAIN FORMAT=JSON`、Showplan 尚未接入
 - MariaDB 暂缓（用户要求先不做）；Percona 还没有单独测试实例
 - 真实前台窗口下的启动时间、滚动帧率、内存
 - 中文 IME、125%/150% DPI、多显示器
@@ -95,7 +99,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 
 ## 建议的下一步
 
-1. **MySQL 收尾**：多库对象树、`EXPLAIN FORMAT=JSON`、索引 / 外键展示；表数据与 SHOW CREATE 已完成；MariaDB 暂缓。
+1. **MySQL 收尾**：`EXPLAIN FORMAT=JSON`、索引 / 外键展示；多库对象树、表数据与 SHOW CREATE 已完成；MariaDB 暂缓。
 2. **MSSQL 收尾**：对象树 / 多库 / 表数据编辑 / DDL 查看；Showplan XML 解析、代价 / 缺失索引分析；命名实例。
 3. **连接管理收尾**：分组 / 拖拽、搜索、最近使用排序、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
