@@ -19,6 +19,25 @@ pub struct TableMeta {
     pub database: Option<String>,
     pub name: String,
     pub columns: Vec<ColumnMeta>,
+    pub indexes: Vec<IndexMeta>,
+    pub foreign_keys: Vec<ForeignKeyMeta>,
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexMeta {
+    pub name: String,
+    pub unique: bool,
+    pub columns: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ForeignKeyMeta {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub referenced_table: String,
+    pub referenced_columns: Vec<String>,
+    pub on_delete: String,
+    pub on_update: String,
 }
 
 #[derive(Clone, Debug)]
@@ -70,6 +89,8 @@ impl Metadata {
                 database: None,
                 name: name.clone(),
                 columns: load_columns(session, name),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
             };
             if kind == "view" {
                 metadata.views.push(table);
@@ -149,6 +170,8 @@ impl Metadata {
                 database: Some(database.clone()),
                 name: name.clone(),
                 columns: Vec::new(),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
             };
             if table_type.eq_ignore_ascii_case("VIEW")
                 || table_type.eq_ignore_ascii_case("SYSTEM VIEW")
@@ -220,6 +243,141 @@ impl Metadata {
             );
             if let Some(columns) = columns_by_table.remove(&key) {
                 table.columns = columns;
+            }
+        }
+
+        match session.execute(
+            &format!(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
+                 FROM information_schema.STATISTICS \
+                 WHERE TABLE_SCHEMA NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
+            ),
+            1_000_000,
+        ) {
+            Ok(result) => {
+                let mut indexes: HashMap<(String, String), Vec<IndexMeta>> = HashMap::new();
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(database)),
+                        Some(DbValue::Text(table)),
+                        Some(DbValue::Text(index)),
+                        Some(column),
+                    ) = (row.first(), row.get(1), row.get(2), row.get(4))
+                    else {
+                        continue;
+                    };
+                    let column = column.display();
+                    let unique = match row.get(3) {
+                        Some(DbValue::Integer(value)) => *value == 0,
+                        Some(DbValue::Text(value)) => value == "0",
+                        _ => false,
+                    };
+                    let list = indexes
+                        .entry((database.clone(), table.clone()))
+                        .or_default();
+                    if let Some(last) = list
+                        .last_mut()
+                        .filter(|item| item.name.as_str() == index.as_str())
+                    {
+                        last.columns.push(column);
+                    } else {
+                        list.push(IndexMeta {
+                            name: index.clone(),
+                            unique,
+                            columns: vec![column],
+                        });
+                    }
+                }
+                for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+                    let key = (
+                        table.database.clone().unwrap_or_default(),
+                        table.name.clone(),
+                    );
+                    if let Some(mut list) = indexes.remove(&key) {
+                        list.sort_by(|left, right| left.name.cmp(&right.name));
+                        table.indexes = list;
+                    }
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MySQL 索引失败：{error}"));
+            }
+        }
+
+        match session.execute(
+            &format!(
+                "SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.COLUMN_NAME, \
+                        k.REFERENCED_TABLE_NAME, k.REFERENCED_COLUMN_NAME, \
+                        r.DELETE_RULE, r.UPDATE_RULE \
+                 FROM information_schema.KEY_COLUMN_USAGE k \
+                 JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+                   ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
+                  AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+                  AND r.TABLE_NAME = k.TABLE_NAME \
+                 WHERE k.TABLE_SCHEMA NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
+                   AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION"
+            ),
+            1_000_000,
+        ) {
+            Ok(result) => {
+                let mut foreign_keys: HashMap<(String, String), Vec<ForeignKeyMeta>> =
+                    HashMap::new();
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(database)),
+                        Some(DbValue::Text(table)),
+                        Some(DbValue::Text(constraint)),
+                        Some(column),
+                        Some(referenced_table),
+                        Some(referenced_column),
+                    ) = (
+                        row.first(),
+                        row.get(1),
+                        row.get(2),
+                        row.get(3),
+                        row.get(4),
+                        row.get(5),
+                    )
+                    else {
+                        continue;
+                    };
+                    let on_delete = row.get(6).map(DbValue::display).unwrap_or_default();
+                    let on_update = row.get(7).map(DbValue::display).unwrap_or_default();
+                    let list = foreign_keys
+                        .entry((database.clone(), table.clone()))
+                        .or_default();
+                    if let Some(last) = list
+                        .last_mut()
+                        .filter(|item| item.name.as_str() == constraint.as_str())
+                    {
+                        last.columns.push(column.display());
+                        last.referenced_columns.push(referenced_column.display());
+                    } else {
+                        list.push(ForeignKeyMeta {
+                            name: constraint.clone(),
+                            columns: vec![column.display()],
+                            referenced_table: referenced_table.display(),
+                            referenced_columns: vec![referenced_column.display()],
+                            on_delete,
+                            on_update,
+                        });
+                    }
+                }
+                for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+                    let key = (
+                        table.database.clone().unwrap_or_default(),
+                        table.name.clone(),
+                    );
+                    if let Some(mut list) = foreign_keys.remove(&key) {
+                        list.sort_by(|left, right| left.name.cmp(&right.name));
+                        table.foreign_keys = list;
+                    }
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MySQL 外键失败：{error}"));
             }
         }
         metadata
@@ -318,6 +476,11 @@ mod tests {
                     ],
                     vec![
                         DbValue::Text("craftdb_test".into()),
+                        DbValue::Text("orders".into()),
+                        DbValue::Text("BASE TABLE".into()),
+                    ],
+                    vec![
+                        DbValue::Text("craftdb_test".into()),
                         DbValue::Text("users".into()),
                         DbValue::Text("BASE TABLE".into()),
                     ],
@@ -332,6 +495,26 @@ mod tests {
                         DbValue::Text("YES".into()),
                         DbValue::Text(String::new()),
                         DbValue::Text("0".into()),
+                        DbValue::Text(String::new()),
+                    ],
+                    vec![
+                        DbValue::Text("craftdb_test".into()),
+                        DbValue::Text("orders".into()),
+                        DbValue::Text("id".into()),
+                        DbValue::Text("bigint".into()),
+                        DbValue::Text("NO".into()),
+                        DbValue::Text("PRI".into()),
+                        DbValue::Null,
+                        DbValue::Text("auto_increment".into()),
+                    ],
+                    vec![
+                        DbValue::Text("craftdb_test".into()),
+                        DbValue::Text("orders".into()),
+                        DbValue::Text("user_id".into()),
+                        DbValue::Text("bigint".into()),
+                        DbValue::Text("NO".into()),
+                        DbValue::Text("MUL".into()),
+                        DbValue::Null,
                         DbValue::Text(String::new()),
                     ],
                     vec![
@@ -355,6 +538,41 @@ mod tests {
                         DbValue::Text(String::new()),
                     ],
                 ]
+            } else if sql.starts_with("SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME") {
+                vec![
+                    vec![
+                        DbValue::Text("craftdb_test".into()),
+                        DbValue::Text("orders".into()),
+                        DbValue::Text("idx_user".into()),
+                        DbValue::Integer(1),
+                        DbValue::Text("user_id".into()),
+                    ],
+                    vec![
+                        DbValue::Text("craftdb_test".into()),
+                        DbValue::Text("users".into()),
+                        DbValue::Text("PRIMARY".into()),
+                        DbValue::Integer(0),
+                        DbValue::Text("id".into()),
+                    ],
+                    vec![
+                        DbValue::Text("craftdb_test".into()),
+                        DbValue::Text("users".into()),
+                        DbValue::Text("idx_name".into()),
+                        DbValue::Integer(1),
+                        DbValue::Text("name".into()),
+                    ],
+                ]
+            } else if sql.starts_with("SELECT k.TABLE_SCHEMA") {
+                vec![vec![
+                    DbValue::Text("craftdb_test".into()),
+                    DbValue::Text("orders".into()),
+                    DbValue::Text("fk_user".into()),
+                    DbValue::Text("user_id".into()),
+                    DbValue::Text("users".into()),
+                    DbValue::Text("id".into()),
+                    DbValue::Text("CASCADE".into()),
+                    DbValue::Text("RESTRICT".into()),
+                ]]
             } else {
                 Vec::new()
             };
@@ -375,27 +593,31 @@ mod tests {
         let metadata = Metadata::load_mysql(&FakeMysql);
         assert_eq!(metadata.databases, vec!["analytics", "craftdb_test"]);
         assert_eq!(metadata.current_database.as_deref(), Some("craftdb_test"));
-        assert_eq!(metadata.tables.len(), 1);
+        assert_eq!(metadata.tables.len(), 2);
         assert_eq!(metadata.views.len(), 1);
-        assert_eq!(metadata.tables[0].database.as_deref(), Some("craftdb_test"));
-        assert_eq!(metadata.tables[0].name, "users");
-        assert_eq!(metadata.tables[0].columns.len(), 2);
-        assert!(metadata.tables[0].columns[0].primary_key);
-        assert!(metadata.tables[0].columns[0].not_null);
-        assert!(metadata.tables[0].columns[0].auto_increment);
-        assert_eq!(metadata.tables[0].columns[0].data_type, "bigint unsigned");
+        let users = metadata.find_table(Some("craftdb_test"), "users").unwrap();
+        assert_eq!(users.database.as_deref(), Some("craftdb_test"));
+        assert_eq!(users.columns.len(), 2);
+        assert!(users.columns[0].primary_key);
+        assert!(users.columns[0].not_null);
+        assert!(users.columns[0].auto_increment);
+        assert_eq!(users.columns[0].data_type, "bigint unsigned");
+        assert_eq!(users.indexes.len(), 2);
+        assert!(users.indexes[0].unique);
+        assert_eq!(users.indexes[0].columns, vec!["id"]);
+        assert!(!users.indexes[1].unique);
         assert_eq!(metadata.views[0].name, "active_users");
         assert_eq!(metadata.views[0].columns.len(), 1);
         assert_eq!(
             metadata.views[0].columns[0].default_value.as_deref(),
             Some("0")
         );
-        assert_eq!(
-            metadata
-                .find_table(Some("craftdb_test"), "users")
-                .map(|table| table.name.as_str()),
-            Some("users")
-        );
+        let orders = metadata.find_table(Some("craftdb_test"), "orders").unwrap();
+        assert_eq!(orders.foreign_keys.len(), 1);
+        assert_eq!(orders.foreign_keys[0].name, "fk_user");
+        assert_eq!(orders.foreign_keys[0].columns, vec!["user_id"]);
+        assert_eq!(orders.foreign_keys[0].referenced_table, "users");
+        assert_eq!(orders.foreign_keys[0].on_delete, "CASCADE");
         assert!(metadata.find_table(Some("analytics"), "users").is_none());
         assert_eq!(
             metadata.catalog().tables[0].schema.as_deref(),

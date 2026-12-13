@@ -4403,6 +4403,45 @@ fn show_table_group<'a, I>(
                                 ui.weak(&column.data_type);
                             });
                         }
+                        if !table.indexes.is_empty() {
+                            egui::CollapsingHeader::new(format!("索引 ({})", table.indexes.len()))
+                                .id_salt((connection_id, database, label, &table.name, "indexes"))
+                                .show(ui, |ui| {
+                                    for index in &table.indexes {
+                                        ui.horizontal(|ui| {
+                                            if index.unique {
+                                                ui.weak("UNIQUE");
+                                            }
+                                            ui.label(&index.name);
+                                            ui.weak(index.columns.join(", "));
+                                        });
+                                    }
+                                });
+                        }
+                        if !table.foreign_keys.is_empty() {
+                            egui::CollapsingHeader::new(format!(
+                                "外键 ({})",
+                                table.foreign_keys.len()
+                            ))
+                            .id_salt((connection_id, database, label, &table.name, "foreign-keys"))
+                            .show(ui, |ui| {
+                                for foreign_key in &table.foreign_keys {
+                                    ui.horizontal(|ui| {
+                                        ui.label(&foreign_key.name);
+                                        ui.weak(format!(
+                                            "({}) → {}({})",
+                                            foreign_key.columns.join(", "),
+                                            foreign_key.referenced_table,
+                                            foreign_key.referenced_columns.join(", ")
+                                        ));
+                                    });
+                                    ui.weak(format!(
+                                        "ON DELETE {} · ON UPDATE {}",
+                                        foreign_key.on_delete, foreign_key.on_update
+                                    ));
+                                }
+                            });
+                        }
                     });
                 response.header_response.context_menu(|ui| {
                     if supports_table_page(kind) && ui.button("查看表数据").clicked() {
