@@ -125,7 +125,7 @@ struct PendingDelete {
 
 struct PendingDrop {
     connection_id: u64,
-    name: String,
+    table: TableRef,
     is_view: bool,
 }
 
@@ -183,7 +183,7 @@ enum TreeAction {
     Duplicate(u64),
     TestConnection(u64),
     ExportConnections,
-    DropObject(u64, String, bool),
+    DropObject(u64, TableRef, bool),
 }
 
 #[derive(Clone)]
@@ -1475,17 +1475,45 @@ impl CraftDbApp {
             return;
         };
         let kind = if pending.is_view { "VIEW" } else { "TABLE" };
-        let sql = format!("DROP {kind} IF EXISTS {}", quote_identifier(&pending.name));
-        let result =
-            SqliteSession::open(&profile.target).and_then(|session| session.execute(&sql, 10));
+        let sql = format!(
+            "DROP {kind} IF EXISTS {}",
+            quote_qualified_table(
+                profile.kind,
+                pending.table.database.as_deref(),
+                &pending.table.name
+            )
+        );
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => {
+                SqliteSession::open(&profile.target).and_then(|session| session.execute(&sql, 10))
+            }
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&pending.connection_id).cloned()
+                else {
+                    self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                MysqlSession::connect(config).and_then(|session| session.execute(&sql, 10))
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&pending.connection_id).cloned()
+                else {
+                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                MssqlSession::connect(config).and_then(|session| session.execute(&sql, 10))
+            }
+        };
         match result {
             Ok(_) => {
                 self.refresh_metadata(pending.connection_id);
-                self.close_tabs_for_object(pending.connection_id, &pending.name);
+                self.close_tabs_for_object(pending.connection_id, &pending.table);
                 self.status = format!(
                     "已删除{} {}",
                     if pending.is_view { "视图" } else { "表" },
-                    pending.name
+                    pending.table.label()
                 );
             }
             Err(error) => {
@@ -1494,16 +1522,16 @@ impl CraftDbApp {
         }
     }
 
-    fn close_tabs_for_object(&mut self, connection_id: u64, name: &str) {
+    fn close_tabs_for_object(&mut self, connection_id: u64, table: &TableRef) {
         let mut index = self.tabs.len();
         while index > 0 {
             index -= 1;
             let matches = self.tabs.get(index).is_some_and(|tab| {
                 tab.connection_id == connection_id
-                    && tab
-                        .table
-                        .as_ref()
-                        .is_some_and(|table| table.table.eq_ignore_ascii_case(name))
+                    && tab.table.as_ref().is_some_and(|candidate| {
+                        candidate.table.eq_ignore_ascii_case(&table.name)
+                            && candidate.database.as_deref() == table.database.as_deref()
+                    })
             });
             if matches {
                 self.close_tab(index);
@@ -2342,10 +2370,10 @@ impl CraftDbApp {
             Some(TreeAction::Duplicate(id)) => self.duplicate_connection(id),
             Some(TreeAction::TestConnection(id)) => self.test_connection(id),
             Some(TreeAction::ExportConnections) => self.export_connections_dialog(),
-            Some(TreeAction::DropObject(id, name, is_view)) => {
+            Some(TreeAction::DropObject(id, table, is_view)) => {
                 self.pending_drop = Some(PendingDrop {
                     connection_id: id,
-                    name,
+                    table,
                     is_view,
                 });
             }
@@ -3883,7 +3911,7 @@ impl CraftDbApp {
             ui.label(format!(
                 "将永久删除{}「{}」，此操作不可撤销。",
                 if pending.is_view { "视图" } else { "表" },
-                pending.name
+                pending.table.label()
             ));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -4678,23 +4706,21 @@ fn show_table_group<'a, I>(
                         ui.ctx().copy_text(table.name.clone());
                         ui.close();
                     }
-                    if matches!(kind, ConnectionKind::Sqlite) {
-                        ui.separator();
-                        if ui
-                            .button(if is_view {
-                                "删除视图…"
-                            } else {
-                                "删除表…"
-                            })
-                            .clicked()
-                        {
-                            *action = Some(TreeAction::DropObject(
-                                connection_id,
-                                table.name.clone(),
-                                is_view,
-                            ));
-                            ui.close();
-                        }
+                    ui.separator();
+                    if ui
+                        .button(if is_view {
+                            "删除视图…"
+                        } else {
+                            "删除表…"
+                        })
+                        .clicked()
+                    {
+                        *action = Some(TreeAction::DropObject(
+                            connection_id,
+                            table_ref.clone(),
+                            is_view,
+                        ));
+                        ui.close();
                     }
                 });
                 if response.header_response.double_clicked() {
