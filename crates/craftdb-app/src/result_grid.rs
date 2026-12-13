@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use craftdb_core::{DbValue, QueryColumn, QueryResult};
+use craftdb_storage::ConnectionKind;
 use eframe::egui;
 use egui_extras::Column as TableColumn;
 use egui_selectable_table::{
@@ -38,6 +39,7 @@ struct ColumnId(usize);
 
 #[derive(Clone, Debug)]
 pub struct EditRequest {
+    pub kind: ConnectionKind,
     pub table: String,
     pub column: String,
     pub value: DbValue,
@@ -50,14 +52,14 @@ impl EditRequest {
         let clauses: Vec<String> = self
             .primary_key
             .iter()
-            .map(|(column, _)| format!("{} = ?", quote_identifier(column)))
+            .map(|(column, _)| format!("{} = ?", quote_identifier_for(self.kind, column)))
             .collect();
         format!(
-            "UPDATE {} SET {} = ? WHERE {} AND {} IS ?",
-            quote_identifier(&self.table),
-            quote_identifier(&self.column),
+            "UPDATE {} SET {} = ? WHERE {} AND {}",
+            quote_identifier_for(self.kind, &self.table),
+            quote_identifier_for(self.kind, &self.column),
             clauses.join(" AND "),
-            quote_identifier(&self.column)
+            null_safe_equals(self.kind, &self.column, "?")
         )
     }
 
@@ -69,8 +71,23 @@ impl EditRequest {
     }
 }
 
-fn quote_identifier(identifier: &str) -> String {
-    format!("\"{}\"", identifier.replace('"', "\"\""))
+fn quote_identifier_for(kind: ConnectionKind, identifier: &str) -> String {
+    match kind {
+        ConnectionKind::Sqlite => format!("\"{}\"", identifier.replace('"', "\"\"")),
+        ConnectionKind::Mysql => format!("`{}`", identifier.replace('`', "``")),
+        ConnectionKind::Mssql => format!("[{}]", identifier.replace(']', "]]")),
+    }
+}
+
+fn null_safe_equals(kind: ConnectionKind, column: &str, placeholder: &str) -> String {
+    let quoted = quote_identifier_for(kind, column);
+    match kind {
+        ConnectionKind::Sqlite => format!("{quoted} IS {placeholder}"),
+        ConnectionKind::Mysql => format!("{quoted} <=> {placeholder}"),
+        // MSSQL editing is not enabled yet; `=` keeps the generated SQL valid
+        // for the non-NULL primary-key path if it is enabled later.
+        ConnectionKind::Mssql => format!("{quoted} = {placeholder}"),
+    }
 }
 
 pub struct ResultGrid {
@@ -79,6 +96,7 @@ pub struct ResultGrid {
     statement: String,
     has_result: bool,
     edit_target: Option<(String, Vec<String>)>,
+    edit_kind: ConnectionKind,
     editing: bool,
 }
 
@@ -90,6 +108,7 @@ impl Default for ResultGrid {
             statement: String::new(),
             has_result: false,
             edit_target: None,
+            edit_kind: ConnectionKind::Sqlite,
             editing: false,
         }
     }
@@ -97,8 +116,9 @@ impl Default for ResultGrid {
 
 impl ResultGrid {
     /// Enables table editing for rows whose primary key is known.
-    pub fn set_editable(&mut self, table: String, pk_columns: Vec<String>) {
+    pub fn set_editable(&mut self, table: String, pk_columns: Vec<String>, kind: ConnectionKind) {
         self.edit_target = Some((table, pk_columns));
+        self.edit_kind = kind;
         self.editing = false;
     }
 
@@ -393,6 +413,7 @@ impl ResultGrid {
             }
 
             requests.push(EditRequest {
+                kind: self.edit_kind,
                 table: table_name.clone(),
                 column: column.name.clone(),
                 value: parse_edit_value(&text, original),
@@ -684,7 +705,7 @@ mod tests {
     #[test]
     fn drains_edits_with_primary_key() {
         let mut grid = ResultGrid::default();
-        grid.set_editable("users".into(), vec!["id".into()]);
+        grid.set_editable("users".into(), vec!["id".into()], ConnectionKind::Sqlite);
         grid.set_editing(true);
         grid.set_result(&QueryResult {
             columns: vec![
@@ -731,9 +752,52 @@ mod tests {
     }
 
     #[test]
+    fn mysql_edit_uses_backticks_and_null_safe_equals() {
+        let mut grid = ResultGrid::default();
+        grid.set_editable("a`b".into(), vec!["id".into()], ConnectionKind::Mysql);
+        grid.set_editing(true);
+        grid.set_result(&QueryResult {
+            columns: vec![
+                QueryColumn {
+                    name: "id".into(),
+                    declared_type: Some("BIGINT".into()),
+                },
+                QueryColumn {
+                    name: "na`me".into(),
+                    declared_type: Some("VARCHAR(50)".into()),
+                },
+            ],
+            rows: vec![vec![DbValue::Integer(1), DbValue::Text("old".into())]],
+            affected_rows: None,
+            elapsed: std::time::Duration::ZERO,
+            truncated: false,
+        });
+        let edit = grid.table.config.edit.as_mut().unwrap();
+        edit.buffers
+            .entry(0)
+            .or_insert_with(|| vec!["0".into(), "1".into(), "old".into()])[2] = "new".into();
+        edit.dirty.insert((0, 2));
+
+        let requests = grid.drain_edits();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].sql(),
+            "UPDATE `a``b` SET `na``me` = ? WHERE `id` = ? AND `na``me` <=> ?"
+        );
+        assert_eq!(
+            requests[0].params(),
+            vec![
+                DbValue::Text("new".into()),
+                DbValue::Integer(1),
+                DbValue::Text("old".into())
+            ]
+        );
+    }
+
+    #[test]
     fn selected_rows_expose_primary_keys() {
         let mut grid = ResultGrid::default();
-        grid.set_editable("users".into(), vec!["id".into()]);
+        grid.set_editable("users".into(), vec!["id".into()], ConnectionKind::Sqlite);
         grid.set_result(&QueryResult {
             columns: vec![
                 QueryColumn {
@@ -775,7 +839,7 @@ mod tests {
         let result = session.execute("SELECT id, name FROM users", 100).unwrap();
 
         let mut grid = ResultGrid::default();
-        grid.set_editable("users".into(), vec!["id".into()]);
+        grid.set_editable("users".into(), vec!["id".into()], ConnectionKind::Sqlite);
         grid.set_editing(true);
         grid.set_result(&result);
         let edit = grid.table.config.edit.as_mut().unwrap();
@@ -813,7 +877,7 @@ mod tests {
         let result = session.execute("SELECT id, name FROM users", 100).unwrap();
 
         let mut grid = ResultGrid::default();
-        grid.set_editable("users".into(), vec!["id".into()]);
+        grid.set_editable("users".into(), vec!["id".into()], ConnectionKind::Sqlite);
         grid.set_editing(true);
         grid.set_result(&result);
         let edit = grid.table.config.edit.as_mut().unwrap();

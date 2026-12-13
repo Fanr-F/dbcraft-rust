@@ -137,6 +137,7 @@ struct InsertField {
     data_type: String,
     not_null: bool,
     value: String,
+    default_value: Option<String>,
 }
 
 struct CellViewer {
@@ -168,6 +169,7 @@ enum TreeAction {
 
 #[derive(Clone)]
 struct TableData {
+    kind: ConnectionKind,
     table: String,
     page: usize,
     page_size: usize,
@@ -225,7 +227,7 @@ impl FilterOp {
 
     fn sql(self, column: &str) -> String {
         match self {
-            Self::Contains => format!("{column} LIKE ? ESCAPE '\\'"),
+            Self::Contains => format!("{column} LIKE ? ESCAPE '!'"),
             Self::Equals => format!("{column} = ?"),
             Self::NotEquals => format!("{column} <> ?"),
             Self::Greater => format!("{column} > ?"),
@@ -456,6 +458,9 @@ impl CraftDbApp {
                 }),
             );
             app.create_tab(id);
+            if let Ok(table) = std::env::var("CRAFTDB_OPEN_MYSQL_TABLE") {
+                app.open_table(id, table);
+            }
         }
         if let Ok(cursor) = std::env::var("CRAFTDB_CURSOR")
             && let Some((line, col)) = parse_line_col(&cursor)
@@ -960,12 +965,15 @@ impl CraftDbApp {
     }
 
     fn open_table(&mut self, connection_id: u64, table: String) {
-        if !self
+        let Some(kind) = self
             .connections
             .get(connection_id)
-            .is_some_and(|profile| matches!(profile.kind, ConnectionKind::Sqlite))
-        {
-            self.status = "表数据页目前仅支持 SQLite".into();
+            .map(|profile| profile.kind)
+        else {
+            return;
+        };
+        if !supports_table_page(kind) {
+            self.status = format!("{} 表数据页尚未接入", kind.label());
             return;
         }
         let Some(index) = self.create_tab(connection_id) else {
@@ -995,6 +1003,7 @@ impl CraftDbApp {
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.title = format!("表 {}", table);
             tab.table = Some(TableData {
+                kind,
                 table,
                 page: 0,
                 page_size,
@@ -1020,6 +1029,7 @@ impl CraftDbApp {
             return;
         };
         let (sql, params) = table_sql(
+            table.kind,
             &table.table,
             table.page,
             table.page_size,
@@ -1081,6 +1091,10 @@ impl CraftDbApp {
         let Some(table) = &tab.table else {
             return;
         };
+        if !supports_inline_edit(table.kind) {
+            self.status = format!("{} 表数据目前为只读", table.kind.label());
+            return;
+        }
         let Some(metadata) = self.metadata.get(&tab.connection_id) else {
             return;
         };
@@ -1110,7 +1124,10 @@ impl CraftDbApp {
                 .columns
                 .iter()
                 .find(|column| {
-                    column.primary_key && column.data_type.trim().eq_ignore_ascii_case("INTEGER")
+                    column.primary_key
+                        && (column.auto_increment
+                            || (tab.kind == ConnectionKind::Sqlite
+                                && column.data_type.trim().eq_ignore_ascii_case("INTEGER")))
                 })
                 .map(|column| column.name.as_str())
         } else {
@@ -1125,7 +1142,16 @@ impl CraftDbApp {
                 name: column.name.clone(),
                 data_type: column.data_type.clone(),
                 not_null: column.not_null,
-                value: column.default_value.clone().unwrap_or_default(),
+                value: if tab.kind == ConnectionKind::Mysql {
+                    String::new()
+                } else {
+                    column.default_value.clone().unwrap_or_default()
+                },
+                default_value: if tab.kind == ConnectionKind::Mysql {
+                    column.default_value.clone()
+                } else {
+                    None
+                },
             })
             .collect();
 
@@ -1229,29 +1255,33 @@ impl CraftDbApp {
             return;
         };
         let session = self.tabs[index].session.clone();
+        let kind = self.tabs[index].kind;
+        let table = quote_identifier_for(kind, &draft.table);
 
-        let result = if draft.fields.is_empty() {
-            session.execute(
-                &format!(
-                    "INSERT INTO {} DEFAULT VALUES",
-                    quote_identifier(&draft.table)
-                ),
-                1,
-            )
+        let fields = draft
+            .fields
+            .iter()
+            .filter(|field| {
+                !(kind == ConnectionKind::Mysql
+                    && field.value.trim().is_empty()
+                    && field.default_value.is_some())
+            })
+            .collect::<Vec<_>>();
+        let result = if fields.is_empty() {
+            let sql = match kind {
+                ConnectionKind::Mysql => format!("INSERT INTO {table} () VALUES ()"),
+                _ => format!("INSERT INTO {table} DEFAULT VALUES"),
+            };
+            session.execute(&sql, 1)
         } else {
-            let columns = draft
-                .fields
+            let columns = fields
                 .iter()
-                .map(|field| quote_identifier(&field.name))
+                .map(|field| quote_identifier_for(kind, &field.name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let placeholders = vec!["?"; draft.fields.len()].join(", ");
-            let sql = format!(
-                "INSERT INTO {} ({columns}) VALUES ({placeholders})",
-                quote_identifier(&draft.table)
-            );
-            let params = draft
-                .fields
+            let placeholders = vec!["?"; fields.len()].join(", ");
+            let sql = format!("INSERT INTO {table} ({columns}) VALUES ({placeholders})");
+            let params = fields
                 .iter()
                 .map(|field| insert_value(&field.value, &field.data_type, field.not_null))
                 .collect::<Vec<_>>();
@@ -1297,18 +1327,19 @@ impl CraftDbApp {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == pending.tab_id) else {
             return;
         };
+        let kind = self.tabs[index].kind;
         let statements: Vec<ParamStatement> = pending
             .keys
             .iter()
             .map(|keys| {
                 let clauses = keys
                     .iter()
-                    .map(|(column, _)| format!("{} = ?", quote_identifier(column)))
+                    .map(|(column, _)| format!("{} = ?", quote_identifier_for(kind, column)))
                     .collect::<Vec<_>>()
                     .join(" AND ");
                 let sql = format!(
                     "DELETE FROM {} WHERE {clauses}",
-                    quote_identifier(&pending.table)
+                    quote_identifier_for(kind, &pending.table)
                 );
                 let params = keys
                     .iter()
@@ -1774,8 +1805,14 @@ impl CraftDbApp {
                         } => {
                             let duration = result.elapsed.as_millis() as u64;
                             let mut grid = ResultGrid::default();
-                            if let Some(table) = &tab.table {
-                                grid.set_editable(table.table.clone(), table.pk_columns.clone());
+                            if let Some(table) = &tab.table
+                                && supports_inline_edit(table.kind)
+                            {
+                                grid.set_editable(
+                                    table.table.clone(),
+                                    table.pk_columns.clone(),
+                                    table.kind,
+                                );
                                 grid.set_editing(table.editing);
                             }
                             grid.set_result(&result);
@@ -2339,6 +2376,8 @@ impl CraftDbApp {
                         {
                             delete_rows = true;
                         }
+                    } else if has_result && !supports_inline_edit(table.kind) {
+                        ui.weak(format!("{} 表数据目前为只读", table.kind.label()));
                     } else if has_result {
                         ui.weak("该表没有主键，暂不支持内联编辑");
                     }
@@ -3413,7 +3452,7 @@ impl CraftDbApp {
             .resizable(false)
             .show(ctx, |ui| {
                 if draft.fields.is_empty() {
-                    ui.label("该表只有自增主键，将执行 DEFAULT VALUES。");
+                    ui.label("该表只有自增主键，将插入一行默认值。");
                 } else {
                     egui::Grid::new("insert-fields")
                         .num_columns(3)
@@ -3422,7 +3461,9 @@ impl CraftDbApp {
                             for field in &mut draft.fields {
                                 ui.label(&field.name);
                                 ui.weak(field.data_type.as_str());
-                                let hint = if field.not_null {
+                                let hint = if field.default_value.is_some() {
+                                    "留空使用默认值"
+                                } else if field.not_null {
                                     "NOT NULL"
                                 } else {
                                     "可空；输入 NULL 表示空值"
@@ -3985,6 +4026,14 @@ fn server_field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bo
     ui.add_space(4.0);
 }
 
+fn supports_table_page(kind: ConnectionKind) -> bool {
+    matches!(kind, ConnectionKind::Sqlite | ConnectionKind::Mysql)
+}
+
+fn supports_inline_edit(kind: ConnectionKind) -> bool {
+    matches!(kind, ConnectionKind::Sqlite | ConnectionKind::Mysql)
+}
+
 fn quote_identifier_for(kind: ConnectionKind, identifier: &str) -> String {
     match kind {
         ConnectionKind::Sqlite => quote_identifier(identifier),
@@ -4148,8 +4197,7 @@ fn show_table_group(
                         }
                     });
                 response.header_response.context_menu(|ui| {
-                    if matches!(kind, ConnectionKind::Sqlite) && ui.button("查看表数据").clicked()
-                    {
+                    if supports_table_page(kind) && ui.button("查看表数据").clicked() {
                         *action = Some(TreeAction::TableData(connection_id, table.name.clone()));
                         ui.close();
                     }
@@ -4185,7 +4233,7 @@ fn show_table_group(
                     }
                 });
                 if response.header_response.double_clicked() {
-                    *action = if matches!(kind, ConnectionKind::Sqlite) {
+                    *action = if supports_table_page(kind) {
                         Some(TreeAction::TableData(connection_id, table.name.clone()))
                     } else {
                         Some(TreeAction::QueryTable(connection_id, table.name.clone()))
@@ -4230,6 +4278,7 @@ fn format_sql(sql: &str) -> String {
 }
 
 fn table_sql(
+    kind: ConnectionKind,
     table: &str,
     page: usize,
     page_size: usize,
@@ -4244,7 +4293,7 @@ fn table_sql(
         conditions.push(format!("({})", raw_filter.trim()));
     }
     for filter in filters {
-        let column = quote_identifier(&filter.column);
+        let column = quote_identifier_for(kind, &filter.column);
         if filter.op.needs_value() {
             if filter.value.trim().is_empty() && is_numeric_type(&filter.data_type) {
                 continue;
@@ -4259,7 +4308,7 @@ fn table_sql(
         conditions.push(filter.op.sql(&column));
     }
 
-    let mut sql = format!("SELECT *\nFROM {}\n", quote_identifier(table));
+    let mut sql = format!("SELECT *\nFROM {}\n", quote_identifier_for(kind, table));
     if !conditions.is_empty() {
         sql.push_str("WHERE ");
         sql.push_str(&conditions.join(" AND "));
@@ -4271,7 +4320,7 @@ fn table_sql(
             if index > 0 {
                 sql.push_str(", ");
             }
-            sql.push_str(&quote_identifier(&spec.column));
+            sql.push_str(&quote_identifier_for(kind, &spec.column));
             if spec.descending {
                 sql.push_str(" DESC");
             }
@@ -4400,8 +4449,8 @@ fn like_pattern(value: &str) -> String {
     let mut pattern = String::with_capacity(value.len() + 2);
     pattern.push('%');
     for character in value.chars() {
-        if matches!(character, '\\' | '%' | '_') {
-            pattern.push('\\');
+        if matches!(character, '!' | '%' | '_') {
+            pattern.push('!');
         }
         pattern.push(character);
     }
@@ -4502,6 +4551,41 @@ mod app_tests {
     }
 
     #[test]
+    fn mysql_table_query_uses_backticks_and_limit() {
+        let (sql, params) = table_sql(
+            ConnectionKind::Mysql,
+            "a`b",
+            1,
+            20,
+            "",
+            &[ColumnFilter {
+                column: "na`me".into(),
+                data_type: "VARCHAR(50)".into(),
+                op: FilterOp::Contains,
+                value: "50%_off".into(),
+            }],
+            &[SortSpec {
+                column: "id".into(),
+                descending: true,
+            }],
+        );
+        assert!(sql.contains("FROM `a``b`"));
+        assert!(sql.contains("WHERE `na``me` LIKE ? ESCAPE '!'"));
+        assert!(sql.contains("ORDER BY `id` DESC"));
+        assert!(sql.contains("LIMIT 20 OFFSET 20;"));
+        assert_eq!(params, vec![DbValue::Text("%50!%!_off%".into())]);
+    }
+
+    #[test]
+    fn mysql_table_pages_support_inline_editing() {
+        assert!(supports_table_page(ConnectionKind::Mysql));
+        assert!(supports_inline_edit(ConnectionKind::Mysql));
+        assert!(supports_inline_edit(ConnectionKind::Sqlite));
+        assert!(!supports_table_page(ConnectionKind::Mssql));
+        assert!(!supports_inline_edit(ConnectionKind::Mssql));
+    }
+
+    #[test]
     fn splits_server_targets_and_uses_default_ports() {
         assert_eq!(
             split_server_target("db.example:3307", 3306),
@@ -4520,6 +4604,7 @@ mod app_tests {
     #[test]
     fn table_query_places_multi_column_sort_before_limit() {
         let (sql, params) = table_sql(
+            ConnectionKind::Sqlite,
             "users",
             2,
             50,
@@ -4545,6 +4630,7 @@ mod app_tests {
     #[test]
     fn table_filters_bind_typed_values_and_escape_like() {
         let (sql, params) = table_sql(
+            ConnectionKind::Sqlite,
             "users",
             0,
             50,
@@ -4573,18 +4659,19 @@ mod app_tests {
         );
         assert!(
             sql.contains(
-                "WHERE \"name\" LIKE ? ESCAPE '\\' AND \"id\" >= ? AND \"email\" IS NULL\n"
+                "WHERE \"name\" LIKE ? ESCAPE '!' AND \"id\" >= ? AND \"email\" IS NULL\n"
             )
         );
         assert_eq!(
             params,
-            vec![DbValue::Text("%50\\%\\_off%".into()), DbValue::Integer(10)]
+            vec![DbValue::Text("%50!%!_off%".into()), DbValue::Integer(10)]
         );
     }
 
     #[test]
     fn empty_numeric_filters_are_ignored() {
         let (sql, params) = table_sql(
+            ConnectionKind::Sqlite,
             "users",
             0,
             50,

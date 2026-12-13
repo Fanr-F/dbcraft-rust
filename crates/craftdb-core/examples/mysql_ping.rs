@@ -1,4 +1,4 @@
-use craftdb_core::{DbValue, MysqlConfig, MysqlSession, Session};
+use craftdb_core::{DbValue, MysqlConfig, MysqlSession, ParamStatement, Session};
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ],
     )?;
     let selected = session.query_params(
-        "SELECT name, amount, payload, created_at FROM craftdb_probe WHERE name = ?",
+        "SELECT id, name, amount, payload, created_at FROM craftdb_probe WHERE name = ?",
         &[DbValue::Text("测试".into())],
         10,
     )?;
@@ -72,6 +72,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         selected.rows,
         started.elapsed()
     );
+
+    let id = match selected.rows.first().and_then(|row| row.first()) {
+        Some(DbValue::Integer(id)) => *id,
+        other => return Err(format!("unexpected probe id: {other:?}").into()),
+    };
+    let updated = session.execute_params(
+        "UPDATE `craftdb_probe` SET `name` = ? WHERE `id` = ? AND `name` <=> ?",
+        &[
+            DbValue::Text("已修改".into()),
+            DbValue::Integer(id),
+            DbValue::Text("测试".into()),
+        ],
+    )?;
+    let stale = session.execute_params(
+        "UPDATE `craftdb_probe` SET `name` = ? WHERE `id` = ? AND `name` <=> ?",
+        &[
+            DbValue::Text("不应写入".into()),
+            DbValue::Integer(id),
+            DbValue::Text("测试".into()),
+        ],
+    )?;
+    let reread = session.query_params(
+        "SELECT name FROM craftdb_probe WHERE id = ?",
+        &[DbValue::Integer(id)],
+        1,
+    )?;
+    println!(
+        "edit affected={:?} stale={:?} value={:?}",
+        updated.affected_rows,
+        stale.affected_rows,
+        reread.rows.first().and_then(|row| row.first())
+    );
+
+    session.execute_params(
+        "UPDATE craftdb_probe SET name = ? WHERE id = ?",
+        &[DbValue::Text("batch-old".into()), DbValue::Integer(id)],
+    )?;
+    let batch = session.execute_params_batch(&[
+        ParamStatement::expect_one(
+            "UPDATE craftdb_probe SET name = ? WHERE id = ? AND name <=> ?",
+            vec![
+                DbValue::Text("batch-new".into()),
+                DbValue::Integer(id),
+                DbValue::Text("batch-old".into()),
+            ],
+        ),
+        ParamStatement::expect_one(
+            "UPDATE craftdb_probe SET name = ? WHERE id = ? AND name <=> ?",
+            vec![
+                DbValue::Text("batch-bad".into()),
+                DbValue::Integer(id),
+                DbValue::Text("missing".into()),
+            ],
+        ),
+    ]);
+    let after_batch = session.query_params(
+        "SELECT name FROM craftdb_probe WHERE id = ?",
+        &[DbValue::Integer(id)],
+        1,
+    )?;
+    println!(
+        "batch={batch:?} after_batch={:?}",
+        after_batch.rows.first().and_then(|row| row.first())
+    );
+
+    session.execute(
+        "CREATE TABLE IF NOT EXISTS craftdb_auto (
+            id BIGINT PRIMARY KEY AUTO_INCREMENT,
+            note VARCHAR(20) NULL
+        ) ENGINE=InnoDB",
+        1,
+    )?;
+    session.execute("DELETE FROM craftdb_auto", 1)?;
+    session.execute("INSERT INTO craftdb_auto () VALUES ()", 1)?;
+    let auto = session.execute("SELECT id, note FROM craftdb_auto", 1)?;
+    println!("auto_insert={:?}", auto.rows);
 
     let types = session.execute(
         "SELECT CAST(1 AS UNSIGNED) AS u, \

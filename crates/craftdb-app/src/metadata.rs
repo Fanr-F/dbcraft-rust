@@ -22,6 +22,7 @@ pub struct ColumnMeta {
     pub data_type: String,
     pub primary_key: bool,
     pub not_null: bool,
+    pub auto_increment: bool,
     pub default_value: Option<String>,
 }
 
@@ -133,7 +134,8 @@ impl Metadata {
         }
 
         let columns = match session.execute(
-            "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT \
+            "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_KEY, COLUMN_DEFAULT, \
+                    EXTRA \
              FROM information_schema.COLUMNS \
              WHERE TABLE_SCHEMA = DATABASE() \
              ORDER BY TABLE_NAME, ORDINAL_POSITION",
@@ -164,6 +166,10 @@ impl Metadata {
                 Some(DbValue::Text(value)) => Some(value.clone()),
                 _ => None,
             };
+            let auto_increment = matches!(
+                row.get(6),
+                Some(DbValue::Text(value)) if value.eq_ignore_ascii_case("auto_increment")
+            );
             columns_by_table
                 .entry(table.clone())
                 .or_default()
@@ -172,6 +178,7 @@ impl Metadata {
                     data_type,
                     primary_key,
                     not_null,
+                    auto_increment,
                     default_value,
                 });
         }
@@ -232,6 +239,7 @@ fn load_columns(session: &SqliteSession, table: &str) -> Vec<ColumnMeta> {
                 data_type,
                 primary_key,
                 not_null,
+                auto_increment: false,
                 default_value,
             })
         })
@@ -281,6 +289,7 @@ mod tests {
                         DbValue::Text("YES".into()),
                         DbValue::Text(String::new()),
                         DbValue::Text("0".into()),
+                        DbValue::Text(String::new()),
                     ],
                     vec![
                         DbValue::Text("users".into()),
@@ -289,6 +298,7 @@ mod tests {
                         DbValue::Text("NO".into()),
                         DbValue::Text("PRI".into()),
                         DbValue::Null,
+                        DbValue::Text("auto_increment".into()),
                     ],
                     vec![
                         DbValue::Text("users".into()),
@@ -297,6 +307,7 @@ mod tests {
                         DbValue::Text("NO".into()),
                         DbValue::Text(String::new()),
                         DbValue::Null,
+                        DbValue::Text(String::new()),
                     ],
                 ]
             } else {
@@ -325,6 +336,7 @@ mod tests {
         assert_eq!(metadata.tables[0].columns.len(), 2);
         assert!(metadata.tables[0].columns[0].primary_key);
         assert!(metadata.tables[0].columns[0].not_null);
+        assert!(metadata.tables[0].columns[0].auto_increment);
         assert_eq!(metadata.tables[0].columns[0].data_type, "bigint unsigned");
         assert_eq!(metadata.views[0].name, "active_users");
         assert_eq!(metadata.views[0].columns.len(), 1);
