@@ -36,6 +36,7 @@ craftdb-app (eframe / egui)
 - 结果区：多语句结果纵向堆叠，每块独立导出；双击单元格打开文本 / BLOB 查看器
 - 数据库导出：`craftdb-app/src/db_export.rs` 读取 `sqlite_schema` 生成可恢复 SQL；先建表、再写数据，最后建索引 / 触发器 / 视图，避免恢复时触发器重复写入；`table_xinfo` 用于跳过生成列
 - 新建表：`create_table_sql` 在内存里校验表名 / 列名 / 类型 / 复合主键 / 自增，并生成 DDL 预览；确认后用独立 SQLite 会话执行，刷新元数据并打开表数据页
+- 删除表 / 视图：确认弹窗后执行 `DROP TABLE/VIEW IF EXISTS`，刷新元数据，并关闭指向该对象的表数据标签；不依赖当前查询标签的连接
 - 连接配置：`ConnectionStore::export_json` 只导出名称 / 类型 / 目标 / 生产标记，不含本地 ID；`import_json` 重新分配 ID，并按「名称 + 目标」跳过重复项
 
 查询线程模型：

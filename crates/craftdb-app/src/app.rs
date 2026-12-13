@@ -41,6 +41,7 @@ pub struct CraftDbApp {
     history_search: String,
     pending_run: Option<PendingRun>,
     pending_delete: Option<PendingDelete>,
+    pending_drop: Option<PendingDrop>,
     insert_dialog: Option<InsertDraft>,
     filter_dialog: Option<FilterDraft>,
     create_table_dialog: Option<CreateTableDraft>,
@@ -108,6 +109,12 @@ struct PendingDelete {
     keys: Vec<Vec<(String, DbValue)>>,
 }
 
+struct PendingDrop {
+    connection_id: u64,
+    name: String,
+    is_view: bool,
+}
+
 struct InsertDraft {
     tab_id: u64,
     table: String,
@@ -143,6 +150,7 @@ enum TreeAction {
     Duplicate(u64),
     TestConnection(u64),
     ExportConnections,
+    DropObject(u64, String, bool),
 }
 
 #[derive(Clone)]
@@ -295,6 +303,7 @@ impl CraftDbApp {
             history_search: String::new(),
             pending_run: None,
             pending_delete: None,
+            pending_drop: None,
             insert_dialog: None,
             filter_dialog: None,
             create_table_dialog: None,
@@ -989,6 +998,47 @@ impl CraftDbApp {
         }
     }
 
+    fn execute_drop(&mut self, pending: PendingDrop) {
+        let Some(profile) = self.connections.get(pending.connection_id).cloned() else {
+            return;
+        };
+        let kind = if pending.is_view { "VIEW" } else { "TABLE" };
+        let sql = format!("DROP {kind} IF EXISTS {}", quote_identifier(&pending.name));
+        let result =
+            SqliteSession::open(&profile.target).and_then(|session| session.execute(&sql, 10));
+        match result {
+            Ok(_) => {
+                self.refresh_metadata(pending.connection_id);
+                self.close_tabs_for_object(pending.connection_id, &pending.name);
+                self.status = format!(
+                    "已删除{} {}",
+                    if pending.is_view { "视图" } else { "表" },
+                    pending.name
+                );
+            }
+            Err(error) => {
+                self.status = format!("删除失败：{error}");
+            }
+        }
+    }
+
+    fn close_tabs_for_object(&mut self, connection_id: u64, name: &str) {
+        let mut index = self.tabs.len();
+        while index > 0 {
+            index -= 1;
+            let matches = self.tabs.get(index).is_some_and(|tab| {
+                tab.connection_id == connection_id
+                    && tab
+                        .table
+                        .as_ref()
+                        .is_some_and(|table| table.table.eq_ignore_ascii_case(name))
+            });
+            if matches {
+                self.close_tab(index);
+            }
+        }
+    }
+
     fn create_tab_with_sql(
         &mut self,
         connection_id: u64,
@@ -1524,8 +1574,22 @@ impl CraftDbApp {
                             if let Some(error) = &metadata.error {
                                 ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
                             }
-                            show_table_group(ui, profile.id, "表", &metadata.tables, &mut action);
-                            show_table_group(ui, profile.id, "视图", &metadata.views, &mut action);
+                            show_table_group(
+                                ui,
+                                profile.id,
+                                "表",
+                                &metadata.tables,
+                                false,
+                                &mut action,
+                            );
+                            show_table_group(
+                                ui,
+                                profile.id,
+                                "视图",
+                                &metadata.views,
+                                true,
+                                &mut action,
+                            );
                             if metadata.tables.is_empty()
                                 && metadata.views.is_empty()
                                 && metadata.error.is_none()
@@ -1620,6 +1684,13 @@ impl CraftDbApp {
             Some(TreeAction::Duplicate(id)) => self.duplicate_connection(id),
             Some(TreeAction::TestConnection(id)) => self.test_connection(id),
             Some(TreeAction::ExportConnections) => self.export_connections_dialog(),
+            Some(TreeAction::DropObject(id, name, is_view)) => {
+                self.pending_drop = Some(PendingDrop {
+                    connection_id: id,
+                    name,
+                    is_view,
+                });
+            }
             None => {}
         }
     }
@@ -2911,6 +2982,41 @@ impl CraftDbApp {
         }
     }
 
+    fn show_drop_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_drop.take() else {
+            return;
+        };
+        let mut decision = None;
+
+        egui::Modal::new(egui::Id::unique("confirm-drop-object")).show(ctx, |ui| {
+            ui.heading(if pending.is_view {
+                "删除视图"
+            } else {
+                "删除表"
+            });
+            ui.label(format!(
+                "将永久删除{}「{}」，此操作不可撤销。",
+                if pending.is_view { "视图" } else { "表" },
+                pending.name
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("删除").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => self.execute_drop(pending),
+            Some(false) => {}
+            None => self.pending_drop = Some(pending),
+        }
+    }
+
     fn show_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_run.take() else {
             return;
@@ -3172,6 +3278,7 @@ impl eframe::App for CraftDbApp {
         self.show_rename_window(ui.ctx());
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());
+        self.show_drop_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
         if self.auto_run && !self.auto_run_done && self.frame_count >= 8 {
@@ -3455,6 +3562,7 @@ fn show_table_group(
     connection_id: u64,
     label: &str,
     tables: &[TableMeta],
+    is_view: bool,
     action: &mut Option<TreeAction>,
 ) {
     if tables.is_empty() {
@@ -3493,6 +3601,22 @@ fn show_table_group(
                     }
                     if ui.button("复制名称").clicked() {
                         ui.ctx().copy_text(table.name.clone());
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(if is_view {
+                            "删除视图…"
+                        } else {
+                            "删除表…"
+                        })
+                        .clicked()
+                    {
+                        *action = Some(TreeAction::DropObject(
+                            connection_id,
+                            table.name.clone(),
+                            is_view,
+                        ));
                         ui.close();
                     }
                 });
