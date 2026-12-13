@@ -585,7 +585,13 @@ mod tests {
     impl Session for FakeMysql {
         fn execute(&self, sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
             let result = if sql.starts_with("SELECT SCHEMA_NAME") {
-                result(&["SCHEMA_NAME"], vec![vec![DbValue::Text("craftdb_test".into())]])
+                result(
+                    &["SCHEMA_NAME"],
+                    vec![
+                        vec![DbValue::Text("craftdb_test".into())],
+                        vec![DbValue::Text("other".into())],
+                    ],
+                )
             } else if sql.starts_with("SHOW CREATE DATABASE") {
                 result(
                     &["Database", "Create Database"],
@@ -809,6 +815,7 @@ mod tests {
         assert!(sql.contains("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `active_users`"));
         assert!(!sql.contains("DEFINER=`root`"));
         assert!(sql.contains("SET FOREIGN_KEY_CHECKS=1;"));
+        assert!(!sql.contains("`other`"));
     }
 
     #[test]
