@@ -111,6 +111,20 @@ pub trait Session: Send + Sync {
         ))
     }
 
+    /// Executes a parameterized query and returns its rows.
+    ///
+    /// The default implementation delegates to [`Session::execute_params`],
+    /// which drivers may implement for DML only.
+    fn query_params(
+        &self,
+        sql: &str,
+        params: &[DbValue],
+        max_rows: usize,
+    ) -> Result<QueryResult, DbError> {
+        let _ = max_rows;
+        self.execute_params(sql, params)
+    }
+
     /// Executes several parameterized statements as one unit.
     ///
     /// The default implementation is sequential and not atomic; drivers that

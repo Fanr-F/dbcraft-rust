@@ -114,6 +114,63 @@ impl Session for SqliteSession {
         })
     }
 
+    fn query_params(
+        &self,
+        sql: &str,
+        params: &[DbValue],
+        max_rows: usize,
+    ) -> Result<QueryResult, DbError> {
+        let start = Instant::now();
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| DbError::Other("SQLite connection lock poisoned".into()))?;
+        let mut statement = connection.prepare(sql)?;
+        let column_count = statement.column_count();
+        let columns: Vec<QueryColumn> = statement
+            .columns()
+            .map(|column| QueryColumn {
+                name: column.name().to_string(),
+                declared_type: column.decl_type().map(ToString::to_string),
+            })
+            .collect();
+        let values: Vec<rusqlite::types::Value> = params.iter().map(to_sql_value).collect();
+
+        if column_count == 0 {
+            let affected = statement.execute(rusqlite::params_from_iter(values))? as u64;
+            return Ok(QueryResult {
+                columns,
+                rows: Vec::new(),
+                affected_rows: Some(affected),
+                elapsed: start.elapsed(),
+                truncated: false,
+            });
+        }
+
+        let mut rows = statement.query(rusqlite::params_from_iter(values))?;
+        let mut result_rows = Vec::new();
+        let mut truncated = false;
+        while let Some(row) = rows.next()? {
+            if result_rows.len() >= max_rows {
+                truncated = true;
+                break;
+            }
+            let mut record = Vec::with_capacity(column_count);
+            for index in 0..column_count {
+                record.push(to_db_value(row.get_ref(index)?));
+            }
+            result_rows.push(record);
+        }
+
+        Ok(QueryResult {
+            columns,
+            rows: result_rows,
+            affected_rows: None,
+            elapsed: start.elapsed(),
+            truncated,
+        })
+    }
+
     fn execute_params_batch(&self, statements: &[ParamStatement]) -> Result<u64, DbError> {
         let mut connection = self
             .connection
@@ -205,6 +262,28 @@ mod tests {
         let result = session.execute("SELECT id, name FROM t", 100).unwrap();
         assert_eq!(result.rows[0][0], DbValue::Integer(7));
         assert_eq!(result.rows[0][1], DbValue::Text("seven".into()));
+    }
+
+    #[test]
+    fn queries_with_parameters() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute("CREATE TABLE t (id INTEGER, name TEXT)", 100)
+            .unwrap();
+        session
+            .execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')", 100)
+            .unwrap();
+
+        let result = session
+            .query_params(
+                "SELECT id, name FROM t WHERE id > ? ORDER BY id",
+                &[DbValue::Integer(1)],
+                100,
+            )
+            .unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][0], DbValue::Integer(2));
+        assert_eq!(result.rows[0][1], DbValue::Text("b".into()));
     }
 
     #[test]

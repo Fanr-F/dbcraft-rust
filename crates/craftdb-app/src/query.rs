@@ -4,7 +4,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::thread;
 use std::time::Instant;
 
-use craftdb_core::{DbError, QueryResult, Session};
+use craftdb_core::{DbError, DbValue, QueryResult, Session};
 use craftdb_sql::{Dialect, split_statements};
 
 pub enum QueryEvent {
@@ -38,6 +38,29 @@ impl QueryJob {
     pub fn start(
         session: Arc<dyn Session>,
         sql: String,
+        max_rows: usize,
+        dialect: Dialect,
+        ctx: egui::Context,
+    ) -> Self {
+        Self::start_inner(session, sql, None, max_rows, dialect, ctx)
+    }
+
+    /// Runs a single parameterized statement, used by the filtered table page.
+    pub fn start_with_params(
+        session: Arc<dyn Session>,
+        sql: String,
+        params: Vec<DbValue>,
+        max_rows: usize,
+        dialect: Dialect,
+        ctx: egui::Context,
+    ) -> Self {
+        Self::start_inner(session, sql, Some(params), max_rows, dialect, ctx)
+    }
+
+    fn start_inner(
+        session: Arc<dyn Session>,
+        sql: String,
+        params: Option<Vec<DbValue>>,
         max_rows: usize,
         dialect: Dialect,
         ctx: egui::Context,
@@ -86,7 +109,11 @@ impl QueryJob {
                     sql: statement.clone(),
                 });
 
-                match worker_session.execute(&statement, max_rows) {
+                let result = match params.as_ref() {
+                    Some(params) => worker_session.query_params(&statement, params, max_rows),
+                    None => worker_session.execute(&statement, max_rows),
+                };
+                match result {
                     Ok(result) => {
                         let _ = sender.send(QueryEvent::Result { index, result });
                     }

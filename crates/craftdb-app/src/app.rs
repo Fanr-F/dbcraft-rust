@@ -13,7 +13,7 @@ use egui_pop_editors::selection::Selection;
 use egui_pop_editors::{CodeEditor, EditorState};
 
 use crate::fonts;
-use crate::metadata::{Metadata, TableMeta, quote_identifier};
+use crate::metadata::{ColumnMeta, Metadata, TableMeta, quote_identifier};
 use crate::paths;
 use crate::plan_view::PlanView;
 use crate::query::{QueryEvent, QueryJob};
@@ -41,6 +41,7 @@ pub struct CraftDbApp {
     pending_run: Option<PendingRun>,
     pending_delete: Option<PendingDelete>,
     insert_dialog: Option<InsertDraft>,
+    filter_dialog: Option<FilterDraft>,
     cell_viewer: Option<CellViewer>,
     show_plan: bool,
     dark: bool,
@@ -53,6 +54,8 @@ pub struct CraftDbApp {
     auto_run_done: bool,
     auto_run_current: bool,
     auto_run_current_done: bool,
+    auto_filter: bool,
+    auto_filter_done: bool,
     auto_cell: bool,
     auto_cell_done: bool,
     auto_plan: bool,
@@ -135,9 +138,84 @@ struct TableData {
     page: usize,
     page_size: usize,
     filter: String,
+    filters: Vec<ColumnFilter>,
     sort: Vec<SortSpec>,
+    columns: Vec<ColumnMeta>,
     pk_columns: Vec<String>,
     editing: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterOp {
+    Contains,
+    Equals,
+    NotEquals,
+    Greater,
+    GreaterEqual,
+    Less,
+    LessEqual,
+    IsNull,
+    IsNotNull,
+}
+
+impl FilterOp {
+    const ALL: [Self; 9] = [
+        Self::Contains,
+        Self::Equals,
+        Self::NotEquals,
+        Self::Greater,
+        Self::GreaterEqual,
+        Self::Less,
+        Self::LessEqual,
+        Self::IsNull,
+        Self::IsNotNull,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Contains => "包含",
+            Self::Equals => "等于",
+            Self::NotEquals => "不等于",
+            Self::Greater => "大于",
+            Self::GreaterEqual => "大于等于",
+            Self::Less => "小于",
+            Self::LessEqual => "小于等于",
+            Self::IsNull => "为 NULL",
+            Self::IsNotNull => "不为 NULL",
+        }
+    }
+
+    fn needs_value(self) -> bool {
+        !matches!(self, Self::IsNull | Self::IsNotNull)
+    }
+
+    fn sql(self, column: &str) -> String {
+        match self {
+            Self::Contains => format!("{column} LIKE ? ESCAPE '\\'"),
+            Self::Equals => format!("{column} = ?"),
+            Self::NotEquals => format!("{column} <> ?"),
+            Self::Greater => format!("{column} > ?"),
+            Self::GreaterEqual => format!("{column} >= ?"),
+            Self::Less => format!("{column} < ?"),
+            Self::LessEqual => format!("{column} <= ?"),
+            Self::IsNull => format!("{column} IS NULL"),
+            Self::IsNotNull => format!("{column} IS NOT NULL"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ColumnFilter {
+    column: String,
+    data_type: String,
+    op: FilterOp,
+    value: String,
+}
+
+struct FilterDraft {
+    tab_id: u64,
+    filters: Vec<ColumnFilter>,
+    columns: Vec<ColumnMeta>,
 }
 
 #[derive(Clone, Copy)]
@@ -183,6 +261,7 @@ impl CraftDbApp {
             pending_run: None,
             pending_delete: None,
             insert_dialog: None,
+            filter_dialog: None,
             cell_viewer: None,
             show_plan: false,
             dark: true,
@@ -195,6 +274,8 @@ impl CraftDbApp {
             auto_run_done: false,
             auto_run_current: std::env::var_os("CRAFTDB_AUTO_RUN_CURRENT").is_some(),
             auto_run_current_done: false,
+            auto_filter: std::env::var_os("CRAFTDB_SHOW_FILTER").is_some(),
+            auto_filter_done: false,
             auto_cell: std::env::var_os("CRAFTDB_AUTO_CELL").is_some(),
             auto_cell_done: false,
             auto_plan: std::env::var_os("CRAFTDB_AUTO_PLAN").is_some(),
@@ -503,7 +584,7 @@ impl CraftDbApp {
         let Some(index) = self.create_tab(connection_id) else {
             return;
         };
-        let pk_columns = self
+        let columns = self
             .metadata
             .get(&connection_id)
             .and_then(|metadata| {
@@ -513,19 +594,17 @@ impl CraftDbApp {
                     .chain(metadata.views.iter())
                     .find(|candidate| candidate.name.eq_ignore_ascii_case(&table))
             })
-            .map(|metadata| {
-                metadata
-                    .columns
-                    .iter()
-                    .filter(|column| column.primary_key)
-                    .map(|column| column.name.clone())
-                    .collect::<Vec<_>>()
-            })
+            .map(|metadata| metadata.columns.clone())
             .unwrap_or_default();
+        let pk_columns = columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
 
         let page_size = 200;
         let sort = sort_from_env();
-        let sql = table_sql(&table, 0, page_size, "", &sort);
+        let filters = filters_from_env(&columns);
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.title = format!("表 {}", table);
             tab.table = Some(TableData {
@@ -533,13 +612,14 @@ impl CraftDbApp {
                 page: 0,
                 page_size,
                 filter: String::new(),
+                filters,
                 sort,
+                columns,
                 pk_columns,
                 editing: std::env::var_os("CRAFTDB_AUTO_EDIT").is_some(),
             });
-            let _ = tab.editor.set_text(None, &sql, "table");
         }
-        self.start_run(index);
+        self.run_table_query(index);
         if std::env::var_os("CRAFTDB_AUTO_INSERT").is_some() {
             self.open_insert_dialog(index);
         }
@@ -552,15 +632,16 @@ impl CraftDbApp {
         let Some(table) = &tab.table else {
             return;
         };
-        let sql = table_sql(
+        let (sql, params) = table_sql(
             &table.table,
             table.page,
             table.page_size,
             &table.filter,
+            &table.filters,
             &table.sort,
         );
         let _ = tab.editor.set_text(None, &sql, "table");
-        self.start_run(index);
+        self.begin_run_with_params(index, sql, params);
     }
 
     fn save_table_edits(&mut self, index: usize) {
@@ -666,6 +747,36 @@ impl CraftDbApp {
             table: table.table.clone(),
             fields,
         });
+    }
+
+    fn open_filter_dialog(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let Some(table) = &tab.table else {
+            return;
+        };
+        if table.columns.is_empty() {
+            self.status = "没有列信息，无法筛选".into();
+            return;
+        }
+        self.filter_dialog = Some(FilterDraft {
+            tab_id: tab.id,
+            filters: table.filters.clone(),
+            columns: table.columns.clone(),
+        });
+    }
+
+    fn apply_filter_dialog(&mut self, draft: FilterDraft) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == draft.tab_id) else {
+            return;
+        };
+        let Some(table) = self.tabs[index].table.as_mut() else {
+            return;
+        };
+        table.filters = draft.filters;
+        table.page = 0;
+        self.run_table_query(index);
     }
 
     fn save_insert(&mut self, draft: InsertDraft) {
@@ -882,6 +993,10 @@ impl CraftDbApp {
         if index >= self.tabs.len() {
             return;
         }
+        if self.tabs[index].table.is_some() {
+            self.run_table_query(index);
+            return;
+        }
         let sql = self.tabs[index].editor.text();
         self.start_run_sql(index, sql);
     }
@@ -889,6 +1004,10 @@ impl CraftDbApp {
     /// Executes the selected text, or the statement that contains the caret.
     fn start_run_at_cursor(&mut self, index: usize) {
         if index >= self.tabs.len() {
+            return;
+        }
+        if self.tabs[index].table.is_some() {
+            self.run_table_query(index);
             return;
         }
         let sql = {
@@ -935,17 +1054,29 @@ impl CraftDbApp {
     }
 
     fn begin_run(&mut self, index: usize, sql: String) {
+        self.begin_run_inner(index, sql, None);
+    }
+
+    fn begin_run_with_params(&mut self, index: usize, sql: String, params: Vec<DbValue>) {
+        self.begin_run_inner(index, sql, Some(params));
+    }
+
+    fn begin_run_inner(&mut self, index: usize, sql: String, params: Option<Vec<DbValue>>) {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
+        if tab.job.is_some() {
+            return;
+        }
         let session: Arc<dyn Session> = tab.session.clone();
-        let job = QueryJob::start(
-            session,
-            sql,
-            self.settings.max_result_rows,
-            Dialect::Sqlite,
-            self.ctx.clone(),
-        );
+        let max_rows = self.settings.max_result_rows;
+        let ctx = self.ctx.clone();
+        let job = match params {
+            Some(params) => {
+                QueryJob::start_with_params(session, sql, params, max_rows, Dialect::Sqlite, ctx)
+            }
+            None => QueryJob::start(session, sql, max_rows, Dialect::Sqlite, ctx),
+        };
         tab.results.clear();
         tab.selected_result = 0;
         tab.error = None;
@@ -1260,6 +1391,7 @@ impl CraftDbApp {
         let mut format = false;
         let mut build_plan = false;
         let mut open_insert = false;
+        let mut open_filter = false;
         let mut delete_rows = false;
         let mut run_current = false;
         {
@@ -1267,7 +1399,7 @@ impl CraftDbApp {
             let running = tab.job.is_some();
 
             if let Some(table) = tab.table.as_mut() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.strong("表数据");
                     ui.weak(&table.table);
                     ui.separator();
@@ -1316,6 +1448,18 @@ impl CraftDbApp {
                         table.page = 0;
                         reload_table = true;
                     }
+                    ui.separator();
+                    if ui
+                        .button(format!("筛选 ({})", table.filters.len()))
+                        .clicked()
+                    {
+                        open_filter = true;
+                    }
+                    if !table.filters.is_empty() && ui.small_button("清除筛选").clicked() {
+                        table.filters.clear();
+                        table.page = 0;
+                        reload_table = true;
+                    }
                     if !table.sort.is_empty() {
                         ui.separator();
                         let label = table
@@ -1339,7 +1483,7 @@ impl CraftDbApp {
                     }
                 });
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let selected = tab.selected_result;
                     let has_result = tab
                         .results
@@ -1492,6 +1636,9 @@ impl CraftDbApp {
         }
         if open_insert {
             self.open_insert_dialog(index);
+        }
+        if open_filter {
+            self.open_filter_dialog(index);
         }
         if delete_rows {
             self.request_delete(index);
@@ -2079,6 +2226,112 @@ impl CraftDbApp {
         }
     }
 
+    fn show_filter_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.filter_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancelled = false;
+        let tab_id = draft.tab_id;
+
+        egui::Window::new("筛选条件")
+            .open(&mut open)
+            .default_pos(egui::pos2(300.0, 100.0))
+            .default_width(720.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.weak("多个条件按 AND 组合；上方的原始 WHERE 条件仍然生效。");
+                ui.separator();
+                let columns = draft.columns.clone();
+                let mut remove = None;
+
+                for (index, filter) in draft.filters.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(format!("{}", index + 1));
+                        let mut selected = filter.column.clone();
+                        egui::ComboBox::from_id_salt(("filter-column", tab_id, index))
+                            .selected_text(selected.clone())
+                            .show_ui(ui, |ui| {
+                                for column in &columns {
+                                    if ui
+                                        .selectable_label(
+                                            filter.column == column.name,
+                                            &column.name,
+                                        )
+                                        .clicked()
+                                    {
+                                        selected = column.name.clone();
+                                    }
+                                }
+                            });
+                        if selected != filter.column {
+                            filter.column = selected;
+                            if let Some(column) =
+                                columns.iter().find(|column| column.name == filter.column)
+                            {
+                                filter.data_type = column.data_type.clone();
+                            }
+                        }
+
+                        egui::ComboBox::from_id_salt(("filter-op", tab_id, index))
+                            .selected_text(filter.op.label())
+                            .show_ui(ui, |ui| {
+                                for op in FilterOp::ALL {
+                                    ui.selectable_value(&mut filter.op, op, op.label());
+                                }
+                            });
+
+                        if filter.op.needs_value() {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut filter.value)
+                                    .hint_text("值")
+                                    .desired_width(180.0),
+                            );
+                        } else {
+                            ui.weak("—");
+                        }
+                        if ui.small_button("×").clicked() {
+                            remove = Some(index);
+                        }
+                    });
+                }
+
+                if let Some(index) = remove {
+                    draft.filters.remove(index);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("添加条件").clicked()
+                        && let Some(column) = columns.first()
+                    {
+                        draft.filters.push(ColumnFilter {
+                            column: column.name.clone(),
+                            data_type: column.data_type.clone(),
+                            op: default_filter_op(&column.data_type),
+                            value: String::new(),
+                        });
+                    }
+                    if ui.button("清空条件").clicked() {
+                        draft.filters.clear();
+                    }
+                    ui.separator();
+                    if ui.button("应用").clicked() {
+                        apply = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if apply {
+            self.apply_filter_dialog(draft);
+        } else if open && !cancelled {
+            self.filter_dialog = Some(draft);
+        }
+    }
+
     fn show_insert_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.insert_dialog.take() else {
             return;
@@ -2395,6 +2648,7 @@ impl eframe::App for CraftDbApp {
         self.show_ddl_window(ui.ctx());
         self.show_plan_window(ui.ctx());
         self.show_cell_viewer_window(ui.ctx());
+        self.show_filter_window(ui.ctx());
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
@@ -2409,6 +2663,12 @@ impl eframe::App for CraftDbApp {
             self.auto_run_current_done = true;
             if let Some(index) = self.active_tab {
                 self.start_run_at_cursor(index);
+            }
+        }
+        if self.auto_filter && !self.auto_filter_done && self.frame_count >= 12 {
+            self.auto_filter_done = true;
+            if let Some(index) = self.active_tab {
+                self.open_filter_dialog(index);
             }
         }
         if self.auto_cell && !self.auto_cell_done && self.frame_count >= 20 {
@@ -2577,6 +2837,45 @@ fn tab_title(tab: &QueryTab) -> String {
     title
 }
 
+fn filters_from_env(columns: &[ColumnMeta]) -> Vec<ColumnFilter> {
+    let Ok(value) = std::env::var("CRAFTDB_TABLE_FILTER") else {
+        return Vec::new();
+    };
+    value
+        .split(',')
+        .filter_map(|part| {
+            let mut pieces = part.splitn(3, ':');
+            let column_name = pieces.next()?.trim();
+            let op = parse_filter_op(pieces.next()?.trim())?;
+            let value = pieces.next().unwrap_or("").to_string();
+            let column = columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(column_name))?;
+            Some(ColumnFilter {
+                column: column.name.clone(),
+                data_type: column.data_type.clone(),
+                op,
+                value,
+            })
+        })
+        .collect()
+}
+
+fn parse_filter_op(value: &str) -> Option<FilterOp> {
+    match value.to_ascii_lowercase().as_str() {
+        "contains" | "like" => Some(FilterOp::Contains),
+        "eq" | "equals" => Some(FilterOp::Equals),
+        "ne" | "not-equals" => Some(FilterOp::NotEquals),
+        "gt" => Some(FilterOp::Greater),
+        "ge" | "gte" => Some(FilterOp::GreaterEqual),
+        "lt" => Some(FilterOp::Less),
+        "le" | "lte" => Some(FilterOp::LessEqual),
+        "null" | "is-null" => Some(FilterOp::IsNull),
+        "not-null" | "is-not-null" => Some(FilterOp::IsNotNull),
+        _ => None,
+    }
+}
+
 fn sort_from_env() -> Vec<SortSpec> {
     let Ok(value) = std::env::var("CRAFTDB_TABLE_SORT") else {
         return Vec::new();
@@ -2703,13 +3002,36 @@ fn table_sql(
     table: &str,
     page: usize,
     page_size: usize,
-    filter: &str,
+    raw_filter: &str,
+    filters: &[ColumnFilter],
     sort: &[SortSpec],
-) -> String {
+) -> (String, Vec<DbValue>) {
+    let mut conditions = Vec::new();
+    let mut params = Vec::new();
+
+    if !raw_filter.trim().is_empty() {
+        conditions.push(format!("({})", raw_filter.trim()));
+    }
+    for filter in filters {
+        let column = quote_identifier(&filter.column);
+        if filter.op.needs_value() {
+            if filter.value.trim().is_empty() && is_numeric_type(&filter.data_type) {
+                continue;
+            }
+            let value = if filter.op == FilterOp::Contains {
+                DbValue::Text(like_pattern(&filter.value))
+            } else {
+                parse_filter_value(&filter.value, &filter.data_type)
+            };
+            params.push(value);
+        }
+        conditions.push(filter.op.sql(&column));
+    }
+
     let mut sql = format!("SELECT *\nFROM {}\n", quote_identifier(table));
-    if !filter.trim().is_empty() {
+    if !conditions.is_empty() {
         sql.push_str("WHERE ");
-        sql.push_str(filter.trim());
+        sql.push_str(&conditions.join(" AND "));
         sql.push('\n');
     }
     if !sort.is_empty() {
@@ -2730,7 +3052,54 @@ fn table_sql(
         page_size,
         page * page_size
     ));
-    sql
+    (sql, params)
+}
+
+fn default_filter_op(data_type: &str) -> FilterOp {
+    if is_numeric_type(data_type) {
+        FilterOp::Equals
+    } else {
+        FilterOp::Contains
+    }
+}
+
+fn is_numeric_type(data_type: &str) -> bool {
+    let data_type = data_type.to_ascii_uppercase();
+    data_type.contains("INT")
+        || data_type.contains("REAL")
+        || data_type.contains("FLOA")
+        || data_type.contains("DOUB")
+        || data_type.contains("DEC")
+        || data_type.contains("NUM")
+}
+
+fn parse_filter_value(text: &str, data_type: &str) -> DbValue {
+    let trimmed = text.trim();
+    let data_type = data_type.to_ascii_uppercase();
+    if data_type.contains("INT")
+        && let Ok(value) = trimmed.parse::<i64>()
+    {
+        return DbValue::Integer(value);
+    }
+    if (data_type.contains("REAL") || data_type.contains("FLOA") || data_type.contains("DOUB"))
+        && let Ok(value) = trimmed.parse::<f64>()
+    {
+        return DbValue::Real(value);
+    }
+    DbValue::Text(text.to_string())
+}
+
+fn like_pattern(value: &str) -> String {
+    let mut pattern = String::with_capacity(value.len() + 2);
+    pattern.push('%');
+    for character in value.chars() {
+        if matches!(character, '\\' | '%' | '_') {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern.push('%');
+    pattern
 }
 
 fn export_request(tab: &QueryTab, selected: usize, kind: ExportKind) -> Option<ExportRequest> {
@@ -2819,11 +3188,12 @@ mod app_tests {
 
     #[test]
     fn table_query_places_multi_column_sort_before_limit() {
-        let sql = table_sql(
+        let (sql, params) = table_sql(
             "users",
             2,
             50,
             "id > 0",
+            &[],
             &[
                 SortSpec {
                     column: "name".into(),
@@ -2835,7 +3205,69 @@ mod app_tests {
                 },
             ],
         );
-        assert!(sql.contains("WHERE id > 0\nORDER BY \"name\", \"id\" DESC\nLIMIT 50 OFFSET 100;"));
+        assert!(params.is_empty());
+        assert!(
+            sql.contains("WHERE (id > 0)\nORDER BY \"name\", \"id\" DESC\nLIMIT 50 OFFSET 100;")
+        );
+    }
+
+    #[test]
+    fn table_filters_bind_typed_values_and_escape_like() {
+        let (sql, params) = table_sql(
+            "users",
+            0,
+            50,
+            "",
+            &[
+                ColumnFilter {
+                    column: "name".into(),
+                    data_type: "TEXT".into(),
+                    op: FilterOp::Contains,
+                    value: "50%_off".into(),
+                },
+                ColumnFilter {
+                    column: "id".into(),
+                    data_type: "INTEGER".into(),
+                    op: FilterOp::GreaterEqual,
+                    value: "10".into(),
+                },
+                ColumnFilter {
+                    column: "email".into(),
+                    data_type: "TEXT".into(),
+                    op: FilterOp::IsNull,
+                    value: String::new(),
+                },
+            ],
+            &[],
+        );
+        assert!(
+            sql.contains(
+                "WHERE \"name\" LIKE ? ESCAPE '\\' AND \"id\" >= ? AND \"email\" IS NULL\n"
+            )
+        );
+        assert_eq!(
+            params,
+            vec![DbValue::Text("%50\\%\\_off%".into()), DbValue::Integer(10)]
+        );
+    }
+
+    #[test]
+    fn empty_numeric_filters_are_ignored() {
+        let (sql, params) = table_sql(
+            "users",
+            0,
+            50,
+            "",
+            &[ColumnFilter {
+                column: "id".into(),
+                data_type: "INTEGER".into(),
+                op: FilterOp::Equals,
+                value: String::new(),
+            }],
+            &[],
+        );
+        assert!(!sql.contains("WHERE"));
+        assert!(params.is_empty());
     }
 
     #[test]

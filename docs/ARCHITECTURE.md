@@ -55,6 +55,7 @@ UI 线程 ──创建 QueryJob──> 后台线程 ──split_statements──
 - 新增行通过 `INSERT INTO ... VALUES (?, ...)`，自增 `INTEGER PRIMARY KEY` 自动省略；只有自增列时执行 `DEFAULT VALUES`。
 - 删除选中行通过主键 `DELETE FROM ... WHERE pk = ?`，整批放入同一事务，删除前弹确认框。
 - 表数据页排序由服务端 `ORDER BY` 完成；网格列头只负责收集排序请求，不做当前页的客户端排序。
+- 列级筛选在 `craftdb-app` 生成带 `?` 的 `WHERE` 条件，按声明类型绑定值；`QueryJob::start_with_params` 调用 `Session::query_params`，所以筛选值不会拼接进 SQL。LIKE 的 `%` / `_` / `\` 会转义并使用 `ESCAPE '\'`。
 
 ## 驱动
 

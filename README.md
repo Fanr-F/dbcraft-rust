@@ -21,7 +21,8 @@
   - 多语句结果按语句顺序纵向堆叠，每块独立导出
   - 双击单元格打开完整内容查看器：文本 / JSON 支持换行与复制，BLOB 显示 Hex + ASCII
 - 导出：CSV（带 BOM）、JSON、INSERT SQL、XLSX（rust_xlsxwriter）
-- 表数据页：分页（50/200/500）、WHERE 条件、服务端多列排序、内联编辑、新增行、删除选中行
+- 表数据页：分页（50/200/500）、WHERE 条件、列级筛选、服务端多列排序、内联编辑、新增行、删除选中行
+  - 列级筛选支持包含 / 等于 / 不等于 / 比较 / NULL，多条件 AND，值走参数绑定并转义 LIKE 通配符
   - 列头点击排序；Shift+点击追加多列，列头显示方向与序号；可一键清除排序
   - 编辑与删除使用参数化 SQL；主键列只读
   - 所有修改在单个事务中提交，任一行冲突或失败则整体回滚；可「放弃修改」
@@ -128,6 +129,8 @@ crates/
 - `CRAFTDB_OPEN_TABLE=<table>`：启动时打开表数据页
 - `CRAFTDB_AUTO_EDIT=1`：表数据页自动进入编辑模式
 - `CRAFTDB_TABLE_SORT=<col>[,<col>:desc]`：表数据页启动时设置服务端排序
+- `CRAFTDB_TABLE_FILTER=<col>:<op>:<value>[,...]`：表数据页启动时设置列筛选
+- `CRAFTDB_SHOW_FILTER=1`：启动时打开筛选条件窗口
 - `CRAFTDB_AUTO_CELL=1`：第 20 帧打开第一个结果的首个单元格查看器
 - `CRAFTDB_SHOW_SETTINGS=1` / `CRAFTDB_SHOW_HISTORY=1`：启动时打开对应窗口
 - `CRAFTDB_CANCEL_FRAME=<n>`：第 n 帧取消当前查询
@@ -141,7 +144,7 @@ crates/
 - 仅 SQLite；MySQL / MariaDB / MSSQL 驱动待接入
 - 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
 - SQL 文件还没有草稿自动保存 / 崩溃恢复、拖入打开和最近文件的跨设备同步
-- 表数据尚未支持多行粘贴/撤销、列级类型化筛选器、列隐藏/固定，以及无主键表的 rowid 编辑
+- 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑
 - 执行计划目前只支持 SQLite `EXPLAIN QUERY PLAN`，且按编辑器第一条语句生成；MSSQL Showplan XML / MySQL EXPLAIN JSON 待接入
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义
 - 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
