@@ -65,7 +65,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - 二进制协议（`exec_iter`）的 `Date` / `Time` 在驱动层格式化；小数秒宽度取列 `decimals`，`TIME` 保留超过 24 小时和负值。
 - 取消用短连接执行 `KILL QUERY <connection_id>`，保留查询标签的物理连接；控制线程不阻塞 UI。
 - 连接设置可选 TLS（当前接受自签名证书，适合内网测试）；密码只保存在进程内。
-- 对象树读取 `information_schema.SCHEMATA` / `TABLES` / `COLUMNS` 中所有非系统库，按库分组显示表、视图、列、主键和自增；元数据同时供编辑器补全使用。
+- 对象树读取 `information_schema.SCHEMATA` / `TABLES` / `COLUMNS` / `STATISTICS` / `KEY_COLUMN_USAGE` + `REFERENTIAL_CONSTRAINTS`，按库分组显示表、视图、列、主键、自增、索引和外键；元数据同时供编辑器补全使用。
 - 表数据页复用 SQLite 的分页 / 排序 / 筛选 / 编辑流程，但标识符改用反引号，表名按库限定，乐观锁使用 MySQL 空值安全比较 `<=>`。
 - MySQL 有默认值的列在新增行时留空即从 `INSERT` 列列表中省略，让数据库执行 `DEFAULT`（避免把 `CURRENT_TIMESTAMP(3)` 当成字符串写入）。
 - 「查看 SQL」对表执行 `SHOW CREATE TABLE`，对视图执行 `SHOW CREATE VIEW`，提取 DDL 列显示；无需切换当前查询标签。

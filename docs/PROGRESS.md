@@ -30,6 +30,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 20. `ce1dd27` MySQL 查看 SQL：`SHOW CREATE TABLE` / `SHOW CREATE VIEW`，复用 DDL 窗口并标明结构来源
 21. `b764144` MySQL 多库对象树：读取所有非系统 schema，按库分组表 / 视图；表数据、预览、DDL、插入、删除、编辑 SQL 全部按库限定
 22. `4319048` MySQL `EXPLAIN FORMAT=JSON` 计划图：query_block / table / operation 节点，显示访问方式、索引、扫描行数与代价
+23. `8fbfa64` MySQL 索引 / 外键元数据：STATISTICS、KEY_COLUMN_USAGE、REFERENTIAL_CONSTRAINTS，对象树显示索引列、唯一性、外键目标与 ON DELETE / UPDATE 规则
 
 ## 当前能力（第二批）
 
@@ -55,7 +56,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 - MSSQL 密码只在进程内保存，重启后通过「连接设置…」重新输入
 - MySQL：连接窗口（主机 / 端口 / 用户 / 密码 / 默认库 / TLS）、每标签独立连接、参数化查询、`KILL QUERY` 取消
 - MySQL 类型映射：整数 / 无符号大整数 / 浮点 / decimal / 文本 / BLOB / VARBINARY / DATE / DATETIME(3) / TIME(6) / JSON / NULL
-- MySQL 对象树：读取所有非系统库的 `information_schema.SCHEMATA` / `TABLES` / `COLUMNS`，按库分组显示表、视图、列、主键、自增，并供编辑器补全
+- MySQL 对象树：读取所有非系统库的 `information_schema.SCHEMATA` / `TABLES` / `COLUMNS` / `STATISTICS` / 外键表，按库分组显示表、视图、列、主键、自增、索引、外键，并供编辑器补全
 - MySQL 表引用带库名：预览、表数据、SHOW CREATE、插入 / 删除 / 编辑都使用 `` `db`.`table` ``，同名表不会串库
 - MySQL 执行计划：解析 `EXPLAIN FORMAT=JSON` 的 `query_block` / `nested_loop` / `table` / `ordering_operation` 等结构，节点显示访问方式、索引、扫描行数和代价
 - MySQL 结果网格：`CLIENT_FOUND_ROWS` 让 UPDATE 的 affected_rows 表示匹配行；多个结果块使用独立 egui ID，避免控件状态串扰
@@ -72,6 +73,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
   - 对象树读取当前默认库 `craftdb_test`，显示 `craftdb_probe` 及列；编辑器可取得表 / 列补全目录
   - 表数据：反引号 UPDATE 首次 affected=1，原值过期 affected=0；两行批量事务第二行冲突时整体回滚；`INSERT INTO ... () VALUES ()` 正确生成自增行
   - 多库对象树列出 `craftdb_test` / `fanr` / `iptv` 等非系统库；打开 `craftdb_test.craftdb_probe` 时 SQL 和结果均为带库限定查询
+  - 索引 / 外键元数据查询在真机成功执行，对象树加载 `craftdb_probe` 的 PRIMARY 索引
   - `EXPLAIN FORMAT=JSON` 对 `WHERE id = 4` 生成 2 个节点：query_block（cost 1.00）与 table craftdb_probe（access const、key PRIMARY）
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
@@ -86,6 +88,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
   - MySQL `SHOW CREATE TABLE` DDL 窗口（`mysql-ddl.png`）
   - MySQL 多库对象树与带库限定的表数据页（`mysql-multidb.png`）
   - MySQL `EXPLAIN FORMAT=JSON` 节点图（`mysql-plan.png`）
+  - MySQL 多库对象树加载索引元数据（`mysql-index.png`）
   - 危险语句确认、取消执行、设置、历史、对象搜索、DDL
   - SQLite 执行计划节点图
   - 静态 release exe 启动与截图
@@ -95,7 +98,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 ## 未验证 / 需要环境
 
 - MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射；对象树、表数据编辑、Showplan 尚未接入
-- MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 表数据编辑 / SHOW CREATE / `EXPLAIN FORMAT=JSON`；Showplan 尚未接入
+- MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 索引外键元数据 / 表数据编辑 / SHOW CREATE / `EXPLAIN FORMAT=JSON`；Showplan 尚未接入
 - MariaDB 暂缓（用户要求先不做）；Percona 还没有单独测试实例
 - 真实前台窗口下的启动时间、滚动帧率、内存
 - 中文 IME、125%/150% DPI、多显示器
@@ -103,7 +106,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 
 ## 建议的下一步
 
-1. **MySQL 收尾**：索引 / 外键展示、表设计器；多库对象树、表数据、SHOW CREATE 与 EXPLAIN JSON 已完成；MariaDB 暂缓。
+1. **MySQL 收尾**：表设计器、索引 / 外键编辑 UI；多库对象树、表数据、SHOW CREATE、EXPLAIN JSON、索引外键展示已完成；MariaDB 暂缓。
 2. **MSSQL 收尾**：对象树 / 多库 / 表数据编辑 / DDL 查看；Showplan XML 解析、代价 / 缺失索引分析；命名实例。
 3. **连接管理收尾**：分组 / 拖拽、搜索、最近使用排序、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
