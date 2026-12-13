@@ -66,26 +66,29 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - 取消用短连接执行 `KILL QUERY <connection_id>`，保留查询标签的物理连接；控制线程不阻塞 UI。
 - 连接设置可选 TLS（当前接受自签名证书，适合内网测试）；密码只保存在进程内。
 - 对象树读取当前默认库的 `information_schema.TABLES` / `COLUMNS`，显示表、视图、列和主键；元数据同时供编辑器补全使用。
-- 表数据编辑、`EXPLAIN FORMAT=JSON`、多库分组和 Showplan 仍待接入。
+- 表数据页复用 SQLite 的分页 / 排序 / 筛选 / 编辑流程，但标识符改用反引号，乐观锁使用 MySQL 空值安全比较 `<=>`。
+- MySQL 有默认值的列在新增行时留空即从 `INSERT` 列列表中省略，让数据库执行 `DEFAULT`（避免把 `CURRENT_TIMESTAMP(3)` 当成字符串写入）。
+- `EXPLAIN FORMAT=JSON`、多库分组和 Showplan 仍待接入。
 
 表数据编辑：
 
-- 只对含主键的表启用；主键列只读。
+- SQLite / MySQL 均只对含主键的表启用；主键列只读。
 - 单元格用文本编辑，整数 / 实数按原类型解析，"NULL" 转为 NULL，BLOB 只读。
-- 保存时生成 `UPDATE "table" SET "col" = ? WHERE "pk" = ? AND "col" IS ?`，通过 `execute_params_batch` 绑定，不拼接值。
-- 乐观锁同时匹配主键和被修改列的原值；任一行影响 0 行即返回 `DbError::Conflict`。
-- 一批编辑在一个 SQLite 事务中执行，任何冲突或 SQL 错误都会整体回滚，输入内容保留在网格中以便重试或放弃。
-- 新增行通过 `INSERT INTO ... VALUES (?, ...)`，自增 `INTEGER PRIMARY KEY` 自动省略；只有自增列时执行 `DEFAULT VALUES`。
+- 保存时生成方言化 SQL：SQLite `UPDATE "table" SET "col" = ? WHERE "pk" = ? AND "col" IS ?`，MySQL ``UPDATE `table` SET `col` = ? WHERE `pk` = ? AND `col` <=> ?``；通过 `execute_params_batch` 绑定，不拼接值。
+- 乐观锁同时匹配主键和被修改列的原值；任一行影响 0 行即返回 `DbError::Conflict`。MySQL 连接开启 `CLIENT_FOUND_ROWS`，保证值未变化时仍按匹配行计数。
+- 一批编辑在一个事务中执行，任何冲突或 SQL 错误都会整体回滚，输入内容保留在网格中以便重试或放弃；MySQL 用 `START TRANSACTION` / `COMMIT` / `ROLLBACK`。
+- 新增行通过 `INSERT INTO ... VALUES (?, ...)`，自增主键自动省略；SQLite 只有自增列时执行 `DEFAULT VALUES`，MySQL 为 `INSERT INTO ... () VALUES ()`。
+- MySQL 有默认值的列在留空时从列列表省略，使用数据库默认值；其余可空列留空按 NULL 写入。
 - 删除选中行通过主键 `DELETE FROM ... WHERE pk = ?`，整批放入同一事务，删除前弹确认框。
 - 表数据页排序由服务端 `ORDER BY` 完成；网格列头只负责收集排序请求，不做当前页的客户端排序。
-- 列级筛选在 `craftdb-app` 生成带 `?` 的 `WHERE` 条件，按声明类型绑定值；`QueryJob::start_with_params` 调用 `Session::query_params`，所以筛选值不会拼接进 SQL。LIKE 的 `%` / `_` / `\` 会转义并使用 `ESCAPE '\'`。
+- 列级筛选在 `craftdb-app` 生成带 `?` 的 `WHERE` 条件，按声明类型绑定值；`QueryJob::start_with_params` 调用 `Session::query_params`，所以筛选值不会拼接进 SQL。LIKE 的 `%` / `_` / `!` 会转义并使用 `ESCAPE '!'`，避免 MySQL 的默认反斜杠转义差异。
 
 ## 驱动
 
 | 数据库 | crate | 备注 |
 | --- | --- | --- |
 | SQLite | rusqlite (bundled) | 已接入 MVP |
-| MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、当前库对象树已接入；多库、表数据、EXPLAIN JSON 待补 |
+| MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、当前库对象树、表数据浏览 / 编辑已接入；多库、EXPLAIN JSON 待补 |
 | MariaDB | mysql | 暂缓适配（用户要求先不做） |
 | MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消已接入；命名实例、Showplan、对象树待补 |
 
