@@ -16,10 +16,11 @@
 - MSSQL 连接：主机 / 端口 / 用户 / 密码 / 数据库；每标签独立连接，支持多语句、`GO` 分句、参数化查询与 `KILL` 取消
   - 对象树读取当前库的 `INFORMATION_SCHEMA`，按 schema 分组显示表 / 视图 / 列 / 主键
   - 表数据页支持分页、服务端排序、列级筛选（`OFFSET / FETCH`）、内联编辑、新增行和删除选中；标识符使用方括号，乐观锁比较 NULL
+  - 「查看 SQL」从 `INFORMATION_SCHEMA` 生成建表 DDL，视图使用 `OBJECT_DEFINITION`
   - 服务器密码只保存在当前进程内；重启后通过「连接设置…」重新输入
 - 连接管理：重命名、复制连接、测试连接、导出 / 导入连接配置 JSON（不含 ID 和密码）
 - 对象树：SQLite 显示库、表、视图、列、主键；MySQL 显示所有非系统库，并按库分组表、视图、列、主键、自增、索引、外键；MSSQL 按 schema 分组当前库的表、视图、列、主键
-- 对象操作：新建查询 / 预览前 100 行 / 刷新 / 移除；SQLite / MySQL 支持表数据和查看 SQL，MSSQL 支持只读表数据；SQLite 额外支持新建表、删除对象
+- 对象操作：新建查询 / 预览前 100 行 / 刷新 / 移除；三种数据库均支持表数据和查看 SQL；SQLite 额外支持新建表、删除对象
 - 新建表：列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，实时 SQL 预览，创建后自动刷新并打开表数据
 - 删除表 / 视图：对象树右键确认删除，刷新对象树并关闭对应的表数据标签
 - 数据库导出：连接右键「导出数据库 SQL…」，生成可恢复的结构 + 数据脚本（表、视图、索引、触发器；跳过生成列与 `sqlite_` 内部表）
@@ -146,6 +147,7 @@ crates/
 - `CRAFTDB_SHOW_MYSQL_DIALOG=1`：启动时打开 MySQL 连接窗口
 - `CRAFTDB_OPEN_MSSQL=1`：用 `CRAFTDB_MSSQL_*` 环境变量创建并打开 MSSQL 标签
 - `CRAFTDB_OPEN_MSSQL_TABLE=<table>`：启动时打开 MSSQL 表数据页（需配合 `CRAFTDB_OPEN_MSSQL=1`）
+- `CRAFTDB_SHOW_MSSQL_DDL=<table>`：启动时打开 MSSQL 表 / 视图 DDL 窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
 - `CRAFTDB_SHOW_MSSQL_DIALOG=1`：启动时打开 MSSQL 连接窗口
 - `CRAFTDB_OPEN_SQL=<path>`：启动时打开 SQL 文件
 - `CRAFTDB_CURSOR=<line>:<col>`：启动时设置编辑器光标（0 基）
@@ -167,7 +169,7 @@ crates/
 
 ## 已知限制 / 下一步
 
-- MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已有对象树、表数据编辑，DDL / Showplan 待补
+- MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已有对象树、表数据编辑和 DDL 查看，Showplan 待补
 - 服务器密码未持久化；重启后需要重新输入。连接还没有分组、搜索和最近使用排序
 - MySQL 已在 8.4.7 真机验证查询、取消、类型映射、多库对象树、表数据编辑、批量回滚和 `EXPLAIN FORMAT=JSON`
 - 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
@@ -175,7 +177,7 @@ crates/
 - 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑
 - 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON`，按编辑器第一条语句生成；MSSQL Showplan XML 待接入
 - 数据库导出目前只支持 SQLite，且只有「结构 + 数据」一种模式；大库同步写文件，尚未做进度条 / 流式取消
-- 表结构目前支持新建表（SQLite）、删除表 / 视图（SQLite）、查看 SQL（SQLite / MySQL），MySQL 可查看索引 / 外键；改表 / 索引 / 约束 / 触发器编辑还没有专门 UI，仍可用 SQL 完成
+- 表结构目前支持新建表（SQLite）、删除表 / 视图（SQLite）、查看 SQL（SQLite / MySQL / MSSQL），MySQL 可查看索引 / 外键；MSSQL 建表 DDL 由元数据生成，可能不包含索引 / 外键 / 触发器等全部属性；改表 / 索引 / 约束 / 触发器编辑还没有专门 UI
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义
 - 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
 - 未做代码签名与自动更新

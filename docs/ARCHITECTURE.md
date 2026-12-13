@@ -57,7 +57,8 @@ MSSQL 适配：
 - TDS 类型映射到 `DbValue`：整数 / 浮点 / 布尔 / 字符串 / 二进制 / decimal / 日期时间 / GUID / XML；日期时间在驱动层格式化为可读文本。
 - 对象树读取当前库的 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` 和主键约束，按 schema 分组；表数据页使用 `ORDER BY ... OFFSET ... FETCH NEXT`，无排序时用 `ORDER BY (SELECT NULL)`。
 - MSSQL 表数据支持浏览、排序、筛选、编辑、新增和删除；编辑 SQL 使用方括号标识符，批量事务控制走 `simple_query` 避免 `sp_executesql` 的 BEGIN/COMMIT 计数错误。
-- MSSQL DDL、数据库导出和 Showplan 待接入。
+- 「查看 SQL」对表从 `INFORMATION_SCHEMA` 元数据生成 `CREATE TABLE`（列、类型、IDENTITY、NULL、默认值、主键），对视图执行 `OBJECT_DEFINITION(OBJECT_ID(?))`。
+- MSSQL 数据库导出和 Showplan 待接入；生成的建表 DDL 不包含索引、外键和触发器。
 
 MySQL / Percona 适配（MariaDB 暂缓）：
 
@@ -93,7 +94,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 | SQLite | rusqlite (bundled) | 已接入 MVP |
 | MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON 已接入 |
 | MariaDB | mysql | 暂缓适配（用户要求先不做） |
-| MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消、当前库对象树、表数据浏览 / 编辑已接入；命名实例、DDL、Showplan 待补 |
+| MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消、当前库对象树、表数据浏览 / 编辑、DDL 查看已接入；命名实例、Showplan 待补 |
 
 ## UI 控件边界
 
