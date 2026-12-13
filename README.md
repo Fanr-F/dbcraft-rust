@@ -2,7 +2,7 @@
 
 用 Rust 重写的轻量级 Windows 桌面数据库客户端，目标是替代 `D:\Code\dbcraft`（Electron/TypeScript）。
 
-当前状态：**SQLite、MySQL 与 MSSQL 查询已接入**，三种数据库的表数据浏览与编辑、对象树、新建表和计划图已可用。MariaDB 暂缓，MSSQL 多库 / 命名实例，以及完整的旧功能矩阵仍在迁移中。
+当前状态：**SQLite、MySQL 与 MSSQL 查询已接入**，三种数据库的表数据浏览与编辑、对象树、新建表、数据库导出和计划图已可用。MariaDB 暂缓，MSSQL 多库 / 命名实例，以及完整的旧功能矩阵仍在迁移中。
 
 ## 已实现
 
@@ -25,7 +25,11 @@
 - 新建表：列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，实时 SQL 预览，创建后自动刷新并打开表数据
   - 方言化 DDL：SQLite `AUTOINCREMENT`、MySQL `AUTO_INCREMENT`、MSSQL `IDENTITY(1,1)`；MySQL / MSSQL 使用库 / schema 限定名
 - 删除表 / 视图：对象树右键确认删除，使用方言化、带库 / schema 的 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
-- 数据库导出：连接右键「导出数据库 SQL…」，生成可恢复的结构 + 数据脚本（表、视图、索引、触发器；跳过生成列与 `sqlite_` 内部表）
+- 数据库导出：连接右键「导出数据库 SQL…」，在后台线程生成可恢复的结构 + 数据脚本，先写临时文件再原子替换
+  - SQLite：表、数据、索引、触发器、视图；跳过生成列与 `sqlite_` 内部表
+  - MySQL：`SHOW CREATE TABLE / VIEW` 保留原始结构；默认只导出连接的默认库，未设置默认库时导出全部非系统库；库分组右键可导出指定库；跳过生成列，视图去掉 `DEFINER`
+  - MSSQL：导出当前库，保留 IDENTITY 值（`SET IDENTITY_INSERT`）、计算列、索引和外键；视图使用 `OBJECT_DEFINITION`
+  - 导出期间状态栏显示进度，完成后提示路径；失败会删除临时文件
 - 对象搜索：按名称搜索表与视图，可直接查询或打开表数据（Ctrl+Shift+F）
 - 多查询标签：每个标签独立物理连接，查询与取消互不阻塞
 - SQL 编辑器：egui-pop-editors、SQL 高亮、行号、中文注释、关键字 / 函数 / 表 / 列补全、hover
@@ -164,6 +168,7 @@ crates/
 - `CRAFTDB_AUTO_CELL=1`：第 20 帧打开第一个结果的首个单元格查看器
 - `CRAFTDB_SHOW_SETTINGS=1` / `CRAFTDB_SHOW_HISTORY=1`：启动时打开对应窗口
 - `CRAFTDB_CANCEL_FRAME=<n>`：第 n 帧取消当前查询
+- `CRAFTDB_AUTO_EXPORT_SQL=<path>`：第 12 帧把当前连接导出到指定 SQL 文件（用于导出冒烟测试）
 
 ## Spike 结果
 
@@ -178,8 +183,9 @@ crates/
 - SQL 文件还没有草稿自动保存 / 崩溃恢复、拖入打开和最近文件的跨设备同步
 - 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑
 - 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，按编辑器第一条语句生成
-- 数据库导出目前只支持 SQLite，且只有「结构 + 数据」一种模式；大库同步写文件，尚未做进度条 / 流式取消
-- 表结构目前支持新建表、删除表 / 视图、查看 SQL（三种数据库），MySQL 可查看索引 / 外键；MSSQL 查看 DDL 由元数据生成，可能不包含索引 / 外键 / 触发器等全部属性；改表 / 索引 / 约束 / 触发器编辑还没有专门 UI
+- 数据库导出只支持「结构 + 数据」一种模式；已在后台线程写文件，但还没有逐表进度和流式取消；超大库会一次性读入内存
+- MSSQL 导出不包含触发器、存储过程、同义词和包含列 / 筛选条件的索引；MSSQL「查看 SQL」仍是由元数据生成的简化 DDL
+- 表结构目前支持新建表、删除表 / 视图、查看 SQL（三种数据库），MySQL 可查看索引 / 外键；改表 / 索引 / 约束 / 触发器编辑还没有专门 UI
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义
 - 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
 - 未做代码签名与自动更新
