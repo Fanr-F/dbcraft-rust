@@ -8,7 +8,7 @@ use craftdb_core::{
     DbError, DbValue, MssqlConfig, MssqlSession, MysqlConfig, MysqlSession, ParamStatement,
     Session, SqliteSession,
 };
-use craftdb_export::{to_csv, to_insert_sql, to_json, to_xlsx};
+use craftdb_export::{InsertDialect, to_csv, to_insert_sql_dialect, to_json, to_xlsx};
 use craftdb_sql::{Dialect, check_statement, split_statements, statement_at};
 use craftdb_storage::{AppSettings, ConnectionKind, ConnectionStore, HistoryStore, ThemeMode};
 use eframe::egui;
@@ -327,6 +327,7 @@ enum ExportKind {
 
 struct ExportRequest {
     kind: ExportKind,
+    connection_kind: ConnectionKind,
     columns: Vec<String>,
     rows: Vec<Vec<DbValue>>,
     default_name: String,
@@ -2055,7 +2056,12 @@ impl CraftDbApp {
             ExportKind::Json => to_json(&request.columns, &request.rows).into_bytes(),
             ExportKind::Sql => {
                 let table = request.default_name.split('.').next().unwrap_or("result");
-                to_insert_sql(table, &request.columns, &request.rows).into_bytes()
+                let dialect = match request.connection_kind {
+                    ConnectionKind::Sqlite => InsertDialect::Sqlite,
+                    ConnectionKind::Mysql => InsertDialect::Mysql,
+                    ConnectionKind::Mssql => InsertDialect::Mssql,
+                };
+                to_insert_sql_dialect(table, &request.columns, &request.rows, dialect).into_bytes()
             }
             ExportKind::Xlsx => match to_xlsx(&request.columns, &request.rows) {
                 Ok(bytes) => bytes,
@@ -4999,6 +5005,7 @@ fn export_request(tab: &QueryTab, selected: usize, kind: ExportKind) -> Option<E
     };
     Some(ExportRequest {
         kind,
+        connection_kind: tab.kind,
         columns: grid.column_names(),
         rows: grid.rows(),
         default_name: format!("{}{}.{}", tab.title.replace(' ', "_"), suffix, extension),

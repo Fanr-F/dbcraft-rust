@@ -116,19 +116,39 @@ pub fn to_xlsx(columns: &[String], rows: &[Vec<DbValue>]) -> Result<Vec<u8>, Str
     workbook.save_to_buffer().map_err(|error| error.to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertDialect {
+    Sqlite,
+    Mysql,
+    Mssql,
+}
+
 /// INSERT statements for the given table, one statement per row.
 pub fn to_insert_sql(table: &str, columns: &[String], rows: &[Vec<DbValue>]) -> String {
+    to_insert_sql_dialect(table, columns, rows, InsertDialect::Sqlite)
+}
+
+pub fn to_insert_sql_dialect(
+    table: &str,
+    columns: &[String],
+    rows: &[Vec<DbValue>],
+    dialect: InsertDialect,
+) -> String {
     let quoted_columns = columns
         .iter()
-        .map(|column| quote_identifier(column))
+        .map(|column| quote_identifier(column, dialect))
         .collect::<Vec<_>>()
         .join(", ");
     let mut out = String::new();
     for row in rows {
-        let values = row.iter().map(sql_literal).collect::<Vec<_>>().join(", ");
+        let values = row
+            .iter()
+            .map(|value| sql_literal(value, dialect))
+            .collect::<Vec<_>>()
+            .join(", ");
         out.push_str(&format!(
             "INSERT INTO {} ({}) VALUES ({});\n",
-            quote_identifier(table),
+            quote_identifier(table, dialect),
             quoted_columns,
             values
         ));
@@ -136,11 +156,15 @@ pub fn to_insert_sql(table: &str, columns: &[String], rows: &[Vec<DbValue>]) -> 
     out
 }
 
-fn quote_identifier(identifier: &str) -> String {
-    format!("\"{}\"", identifier.replace('"', "\"\""))
+fn quote_identifier(identifier: &str, dialect: InsertDialect) -> String {
+    match dialect {
+        InsertDialect::Sqlite => format!("\"{}\"", identifier.replace('"', "\"\"")),
+        InsertDialect::Mysql => format!("`{}`", identifier.replace('`', "``")),
+        InsertDialect::Mssql => format!("[{}]", identifier.replace(']', "]]")),
+    }
 }
 
-fn sql_literal(value: &DbValue) -> String {
+fn sql_literal(value: &DbValue, dialect: InsertDialect) -> String {
     match value {
         DbValue::Null => "NULL".to_string(),
         DbValue::Integer(value) => value.to_string(),
@@ -154,7 +178,10 @@ fn sql_literal(value: &DbValue) -> String {
         DbValue::Text(value) => format!("'{}'", value.replace('\'', "''")),
         DbValue::Blob(bytes) => {
             let hex: String = bytes.iter().map(|byte| format!("{byte:02X}")).collect();
-            format!("X'{hex}'")
+            match dialect {
+                InsertDialect::Mssql => format!("0x{hex}"),
+                _ => format!("X'{hex}'"),
+            }
         }
     }
 }
@@ -198,6 +225,19 @@ mod tests {
         assert!(parsed[1]["id"].is_null());
         assert_eq!(parsed[0]["id"], 1);
         assert_eq!(parsed[1]["note"], "say \"hi\"");
+    }
+
+    #[test]
+    fn insert_sql_uses_dialect_quoting_and_blob_literals() {
+        let columns = vec!["id".into(), "payload".into()];
+        let rows = vec![vec![DbValue::Integer(1), DbValue::Blob(vec![0xab, 0xcd])]];
+        let mysql = to_insert_sql_dialect("a`b", &columns, &rows, InsertDialect::Mysql);
+        assert!(mysql.contains("INSERT INTO `a``b` (`id`, `payload`)"));
+        assert!(mysql.contains("X'ABCD'"));
+
+        let mssql = to_insert_sql_dialect("a]b", &columns, &rows, InsertDialect::Mssql);
+        assert!(mssql.contains("INSERT INTO [a]]b] ([id], [payload])"));
+        assert!(mssql.contains("0xABCD"));
     }
 
     #[test]
