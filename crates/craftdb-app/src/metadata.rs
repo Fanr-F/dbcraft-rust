@@ -383,6 +383,151 @@ impl Metadata {
         metadata
     }
 
+    /// Loads the current MSSQL database's tables, views, columns and primary keys.
+    pub fn load_mssql(session: &dyn Session) -> Self {
+        let mut metadata = Self {
+            current_database: session
+                .execute("SELECT SCHEMA_NAME()", 1)
+                .ok()
+                .and_then(|result| {
+                    result.rows.first().and_then(|row| match row.first() {
+                        Some(DbValue::Text(schema)) if !schema.is_empty() => Some(schema.clone()),
+                        _ => None,
+                    })
+                }),
+            ..Self::default()
+        };
+
+        let objects = match session.execute(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
+             FROM INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
+             ORDER BY TABLE_SCHEMA, TABLE_NAME",
+            1_000_000,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL 对象失败：{error}"));
+                return metadata;
+            }
+        };
+
+        for row in objects.rows {
+            let (Some(DbValue::Text(schema)), Some(DbValue::Text(name))) =
+                (row.first(), row.get(1))
+            else {
+                continue;
+            };
+            if !metadata.databases.iter().any(|item| item == schema) {
+                metadata.databases.push(schema.clone());
+            }
+            let table_type = match row.get(2) {
+                Some(DbValue::Text(value)) => value.as_str(),
+                _ => "BASE TABLE",
+            };
+            let table = TableMeta {
+                database: Some(schema.clone()),
+                name: name.clone(),
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            };
+            if table_type.eq_ignore_ascii_case("VIEW") {
+                metadata.views.push(table);
+            } else {
+                metadata.tables.push(table);
+            }
+        }
+
+        let mut primary_keys: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::new();
+        match session.execute(
+            "SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.COLUMN_NAME \
+             FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS c \
+             JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE k \
+               ON k.CONSTRAINT_SCHEMA = c.CONSTRAINT_SCHEMA \
+              AND k.CONSTRAINT_NAME = c.CONSTRAINT_NAME \
+              AND k.TABLE_SCHEMA = c.TABLE_SCHEMA \
+              AND k.TABLE_NAME = c.TABLE_NAME \
+             WHERE c.CONSTRAINT_TYPE = 'PRIMARY KEY'",
+            100_000,
+        ) {
+            Ok(result) => {
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(schema)),
+                        Some(DbValue::Text(table)),
+                        Some(DbValue::Text(column)),
+                    ) = (row.first(), row.get(1), row.get(2))
+                    else {
+                        continue;
+                    };
+                    primary_keys.insert((schema.clone(), table.clone(), column.clone()));
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL 主键失败：{error}"));
+            }
+        }
+
+        let columns = match session.execute(
+            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, \
+                    CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, \
+                    IS_NULLABLE, COLUMN_DEFAULT \
+             FROM INFORMATION_SCHEMA.COLUMNS \
+             ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+            1_000_000,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL 列失败：{error}"));
+                return metadata;
+            }
+        };
+
+        let mut columns_by_table: HashMap<(String, String), Vec<ColumnMeta>> = HashMap::new();
+        for row in columns.rows {
+            let (
+                Some(DbValue::Text(schema)),
+                Some(DbValue::Text(table)),
+                Some(DbValue::Text(name)),
+                Some(DbValue::Text(data_type)),
+            ) = (row.first(), row.get(1), row.get(2), row.get(3))
+            else {
+                continue;
+            };
+            let data_type = mssql_column_type(data_type, row.get(4), row.get(5), row.get(6));
+            let not_null = matches!(row.get(7), Some(DbValue::Text(value)) if value.eq_ignore_ascii_case("NO"));
+            let primary_key = primary_keys.contains(&(schema.clone(), table.clone(), name.clone()));
+            let default_value = match row.get(8) {
+                Some(DbValue::Text(value)) => Some(value.clone()),
+                _ => None,
+            };
+            columns_by_table
+                .entry((schema.clone(), table.clone()))
+                .or_default()
+                .push(ColumnMeta {
+                    name: name.clone(),
+                    data_type,
+                    primary_key,
+                    not_null,
+                    auto_increment: false,
+                    default_value,
+                });
+        }
+
+        for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+            let key = (
+                table.database.clone().unwrap_or_default(),
+                table.name.clone(),
+            );
+            if let Some(columns) = columns_by_table.remove(&key) {
+                table.columns = columns;
+            }
+        }
+        metadata
+    }
+
     pub fn find_table(&self, database: Option<&str>, name: &str) -> Option<&TableMeta> {
         self.tables.iter().chain(self.views.iter()).find(|table| {
             table.name.eq_ignore_ascii_case(name) && table.database.as_deref() == database
@@ -406,6 +551,40 @@ impl Metadata {
             });
         }
         Catalog { tables }
+    }
+}
+
+fn mssql_column_type(
+    base: &str,
+    character_length: Option<&DbValue>,
+    precision: Option<&DbValue>,
+    scale: Option<&DbValue>,
+) -> String {
+    let lower = base.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "char" | "varchar" | "nchar" | "nvarchar" | "binary" | "varbinary"
+    ) && let Some(length) = numeric_value(character_length)
+    {
+        return if length < 0 {
+            format!("{base}(max)")
+        } else {
+            format!("{base}({length})")
+        };
+    }
+    if matches!(lower.as_str(), "decimal" | "numeric")
+        && let (Some(precision), Some(scale)) = (numeric_value(precision), numeric_value(scale))
+    {
+        return format!("{base}({precision},{scale})");
+    }
+    base.to_string()
+}
+
+fn numeric_value(value: Option<&DbValue>) -> Option<i64> {
+    match value {
+        Some(DbValue::Integer(value)) => Some(*value),
+        Some(DbValue::Text(value)) => value.parse().ok(),
+        _ => None,
     }
 }
 
@@ -623,6 +802,98 @@ mod tests {
             metadata.catalog().tables[0].schema.as_deref(),
             Some("craftdb_test")
         );
+    }
+
+    struct FakeMssql;
+
+    impl Session for FakeMssql {
+        fn execute(&self, sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
+            let rows = if sql.starts_with("SELECT SCHEMA_NAME()") {
+                vec![vec![DbValue::Text("dbo".into())]]
+            } else if sql.starts_with("SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE") {
+                vec![
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("active_users".into()),
+                        DbValue::Text("VIEW".into()),
+                    ],
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("users".into()),
+                        DbValue::Text("BASE TABLE".into()),
+                    ],
+                ]
+            } else if sql.starts_with("SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.COLUMN_NAME") {
+                vec![vec![
+                    DbValue::Text("dbo".into()),
+                    DbValue::Text("users".into()),
+                    DbValue::Text("id".into()),
+                ]]
+            } else if sql.starts_with("SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE") {
+                vec![
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("active_users".into()),
+                        DbValue::Text("id".into()),
+                        DbValue::Text("bigint".into()),
+                        DbValue::Null,
+                        DbValue::Integer(19),
+                        DbValue::Integer(0),
+                        DbValue::Text("YES".into()),
+                        DbValue::Null,
+                    ],
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("users".into()),
+                        DbValue::Text("id".into()),
+                        DbValue::Text("bigint".into()),
+                        DbValue::Null,
+                        DbValue::Integer(19),
+                        DbValue::Integer(0),
+                        DbValue::Text("NO".into()),
+                        DbValue::Null,
+                    ],
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("users".into()),
+                        DbValue::Text("name".into()),
+                        DbValue::Text("nvarchar".into()),
+                        DbValue::Integer(100),
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Text("NO".into()),
+                        DbValue::Text("('')".into()),
+                    ],
+                ]
+            } else {
+                Vec::new()
+            };
+            Ok(QueryResult {
+                columns: Vec::new(),
+                rows,
+                affected_rows: None,
+                elapsed: Duration::ZERO,
+                truncated: false,
+            })
+        }
+
+        fn interrupt(&self) {}
+    }
+
+    #[test]
+    fn loads_mssql_tables_columns_and_primary_keys() {
+        let metadata = Metadata::load_mssql(&FakeMssql);
+        assert_eq!(metadata.current_database.as_deref(), Some("dbo"));
+        assert_eq!(metadata.databases, vec!["dbo"]);
+        assert_eq!(metadata.tables.len(), 1);
+        assert_eq!(metadata.views.len(), 1);
+        let users = metadata.find_table(Some("dbo"), "users").unwrap();
+        assert_eq!(users.columns.len(), 2);
+        assert!(users.columns[0].primary_key);
+        assert_eq!(users.columns[1].data_type, "nvarchar(100)");
+        assert_eq!(users.columns[1].default_value.as_deref(), Some("('')"));
+        assert_eq!(metadata.views[0].name, "active_users");
+        assert_eq!(metadata.catalog().tables.len(), 2);
     }
 
     #[test]

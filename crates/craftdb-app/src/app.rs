@@ -440,6 +440,10 @@ impl CraftDbApp {
                 }),
             );
             app.create_tab(id);
+            if let Ok(table) = std::env::var("CRAFTDB_OPEN_MSSQL_TABLE") {
+                let table = app.table_ref(id, &table);
+                app.open_table(id, table);
+            }
         }
         if std::env::var_os("CRAFTDB_OPEN_MYSQL").is_some()
             && let (Ok(host), Ok(user), Ok(password)) = (
@@ -931,11 +935,15 @@ impl CraftDbApp {
             }
         };
 
-        if matches!(profile.kind, ConnectionKind::Mysql)
+        if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
             && !self.metadata.contains_key(&connection_id)
         {
-            self.metadata
-                .insert(connection_id, Metadata::load_mysql(session.as_ref()));
+            let metadata = match profile.kind {
+                ConnectionKind::Mysql => Metadata::load_mysql(session.as_ref()),
+                ConnectionKind::Mssql => Metadata::load_mssql(session.as_ref()),
+                ConnectionKind::Sqlite => Metadata::default(),
+            };
+            self.metadata.insert(connection_id, metadata);
         }
 
         let catalog = self
@@ -1554,7 +1562,18 @@ impl CraftDbApp {
                 }
             }
             ConnectionKind::Mssql => {
-                self.status = "MSSQL 对象树待接入".into();
+                let Some(ServerConfig::Mssql(config)) = self.server_configs.get(&id).cloned()
+                else {
+                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                match MssqlSession::connect(config) {
+                    Ok(session) => {
+                        self.metadata.insert(id, Metadata::load_mssql(&session));
+                        self.status = format!("已刷新 {name}");
+                    }
+                    Err(error) => self.status = format!("刷新失败：{error}"),
+                }
             }
         }
     }
@@ -2071,7 +2090,7 @@ impl CraftDbApp {
                             if let Some(error) = &metadata.error {
                                 ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
                             }
-                            if matches!(profile.kind, ConnectionKind::Mysql)
+                            if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
                                 && !metadata.databases.is_empty()
                             {
                                 for database in &metadata.databases {
@@ -2082,7 +2101,7 @@ impl CraftDbApp {
                                         view.database.as_deref() == Some(database.as_str())
                                     });
                                     egui::CollapsingHeader::new(database)
-                                        .id_salt(("mysql-database", profile.id, database))
+                                        .id_salt(("database-group", profile.id, database))
                                         .default_open(
                                             metadata.current_database.as_deref()
                                                 == Some(database.as_str()),
@@ -4205,10 +4224,17 @@ fn server_field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bo
 }
 
 fn supports_table_page(kind: ConnectionKind) -> bool {
-    matches!(kind, ConnectionKind::Sqlite | ConnectionKind::Mysql)
+    matches!(
+        kind,
+        ConnectionKind::Sqlite | ConnectionKind::Mysql | ConnectionKind::Mssql
+    )
 }
 
 fn supports_inline_edit(kind: ConnectionKind) -> bool {
+    matches!(kind, ConnectionKind::Sqlite | ConnectionKind::Mysql)
+}
+
+fn supports_ddl(kind: ConnectionKind) -> bool {
     matches!(kind, ConnectionKind::Sqlite | ConnectionKind::Mysql)
 }
 
@@ -4385,7 +4411,7 @@ fn show_table_group<'a, I>(
         .show(ui, |ui| {
             for table in tables {
                 let table_ref = TableRef {
-                    database: database.map(str::to_string),
+                    database: table.database.clone(),
                     name: table.name.clone(),
                 };
                 let response = egui::CollapsingHeader::new(&table.name)
@@ -4452,7 +4478,7 @@ fn show_table_group<'a, I>(
                         *action = Some(TreeAction::QueryTable(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if supports_table_page(kind) && ui.button("查看 SQL").clicked() {
+                    if supports_ddl(kind) && ui.button("查看 SQL").clicked() {
                         *action = Some(TreeAction::ShowDdl(connection_id, table_ref.clone()));
                         ui.close();
                     }
@@ -4577,11 +4603,23 @@ fn table_sql(
         }
         sql.push('\n');
     }
-    sql.push_str(&format!(
-        "LIMIT {} OFFSET {};\n",
-        page_size,
-        page * page_size
-    ));
+    match kind {
+        ConnectionKind::Mssql => {
+            if sort.is_empty() {
+                sql.push_str("ORDER BY (SELECT NULL)\n");
+            }
+            sql.push_str(&format!(
+                "OFFSET {} ROWS\nFETCH NEXT {} ROWS ONLY;\n",
+                page * page_size,
+                page_size
+            ));
+        }
+        _ => sql.push_str(&format!(
+            "LIMIT {} OFFSET {};\n",
+            page_size,
+            page * page_size
+        )),
+    }
     (sql, params)
 }
 
@@ -4845,8 +4883,39 @@ mod app_tests {
         assert!(supports_table_page(ConnectionKind::Mysql));
         assert!(supports_inline_edit(ConnectionKind::Mysql));
         assert!(supports_inline_edit(ConnectionKind::Sqlite));
-        assert!(!supports_table_page(ConnectionKind::Mssql));
+        assert!(supports_table_page(ConnectionKind::Mssql));
         assert!(!supports_inline_edit(ConnectionKind::Mssql));
+        assert!(!supports_ddl(ConnectionKind::Mssql));
+    }
+
+    #[test]
+    fn mssql_table_query_uses_schema_and_offset_fetch() {
+        let table = TableRef {
+            database: Some("dbo".into()),
+            name: "users".into(),
+        };
+        let (sql, params) = table_sql(ConnectionKind::Mssql, &table, 2, 50, "", &[], &[]);
+        assert!(params.is_empty());
+        assert!(sql.contains("FROM [dbo].[users]"));
+        assert!(sql.contains("ORDER BY (SELECT NULL)"));
+        assert!(sql.contains("OFFSET 100 ROWS\nFETCH NEXT 50 ROWS ONLY;"));
+        assert!(!sql.contains("LIMIT"));
+
+        let sorted = table_sql(
+            ConnectionKind::Mssql,
+            &table,
+            0,
+            20,
+            "",
+            &[],
+            &[SortSpec {
+                column: "name".into(),
+                descending: true,
+            }],
+        )
+        .0;
+        assert!(sorted.contains("ORDER BY [name] DESC\nOFFSET 0 ROWS"));
+        assert!(!sorted.contains("(SELECT NULL)"));
     }
 
     #[test]
