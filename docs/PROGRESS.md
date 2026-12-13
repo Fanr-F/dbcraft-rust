@@ -37,6 +37,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 27. `45a73f8` MSSQL 索引 / 外键元数据：sys.indexes / index_columns、sys.foreign_keys / foreign_key_columns，对象树显示索引列、唯一性、外键目标与规则
 28. `8d57c2b` MSSQL Showplan XML 计划图：`SET SHOWPLAN_XML ON` 走 simple_query，解析 RelOp 层级并显示物理 / 逻辑操作、估算行数和子树代价
 29. `651a839` 对象树连接搜索：按连接名称、地址或数据库类型过滤
+30. `ef1b2ce` MySQL / MSSQL 新建表：方言化 DDL、AUTO_INCREMENT / IDENTITY、库 / schema 限定、通过连接配置执行并自动打开表数据
 
 ## 当前能力（第二批）
 
@@ -54,6 +55,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - MySQL 自增列在新增行时自动省略；有默认值的列留空即从 INSERT 列列表省略，让数据库执行 `DEFAULT`
 - 数据库导出：连接右键或文件菜单生成可恢复 SQL；先建表再写数据，最后建索引 / 触发器 / 视图；`table_xinfo` 跳过生成列和隐藏列
 - 新建表：连接右键「新建表…」，列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，校验并预览 DDL，创建后刷新对象树并打开表数据
+- 新建表支持 SQLite / MySQL / MSSQL：自增语法依次为 `AUTOINCREMENT` / `AUTO_INCREMENT` / `IDENTITY(1,1)`，MySQL / MSSQL 使用带库 / schema 的限定名执行
 - 连接管理：对象树按名称 / 地址 / 类型搜索；重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项
 - 表 / 视图删除：右键确认后执行 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
 - MSSQL：连接窗口（主机 / 端口 / 用户 / 密码 / 数据库）、每标签独立连接、多语句、`GO` 分句、参数化查询
@@ -77,7 +79,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：77 个测试全部通过
+- `cargo test --workspace`：79 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -96,13 +98,15 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - DDL：`aaa_rename` 生成 CREATE TABLE，`v_aaa` 通过 OBJECT_DEFINITION 返回 CREATE VIEW 文本
   - 索引 / 外键元数据查询在真机成功执行，对象树加载 `fanr` 的索引信息
   - Showplan：`SELECT * FROM dbo.aaa_rename WHERE id = 4` 返回 1 个 Table Scan 节点（估算 1 行、子树代价 0.0032864）
+  - 自动新建表：在 `craftdb_test` 创建 `new_table`，对象树刷新并自动打开 `craftdb_test.new_table` 数据页
+  - 自动新建表：在 `fanr` 的 `dbo` 创建 `new_table`，带 `INT IDENTITY(1,1)` 与主键，自动打开表数据页
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 单元格查看器：文本 / BLOB Hex
   - 表数据分页、编辑模式、新增行对话框、服务端多列排序、主键只读
   - SQL 文件打开、最近文件、Ctrl+Enter 只执行光标所在语句
   - 表数据列级筛选窗口、多条件 AND、筛选结果 SQL
-  - 新建表窗口、SQL 预览、创建后自动打开 `new_table` 数据页
+  - 新建表窗口、SQL 预览、创建后自动打开 `new_table` 数据页（`mysql-create.png` / `mssql-create.png`）
   - MSSQL 连接窗口、查询结果、`KILL` 取消（`mssql-dialog.png` / `mssql-query2.png` / `mssql-cancel.png`）
   - MySQL 连接窗口、对象树、两段 SQL 堆叠结果、类型值、取消（`mysql-dialog.png` / `mysql-real2.png` / `mysql-cancel.png`）
   - MySQL 表数据页、编辑模式、主键提示与新增行窗口（`mysql-table2.png` / `mysql-edit.png` / `mysql-insert.png`）
@@ -135,7 +139,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI。
 3. **连接管理收尾**：分组 / 拖拽、最近使用排序、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
-5. **表设计器**：已有新建 / 删除表；继续补改表 / 索引 / 约束 / 视图 / 触发器 UI、SQLite 整表重建。
+5. **表设计器**：已有新建表（三种数据库）与 SQLite 删除表 / 视图；继续补改表 / 索引 / 约束 / 视图 / 触发器 UI、SQLite 整表重建。
 6. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。
 7. **分发**：CJK 字体子集、代码签名、自动更新 / 安装包。
 
