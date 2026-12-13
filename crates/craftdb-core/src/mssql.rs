@@ -130,14 +130,10 @@ impl MssqlSession {
 
 impl Session for MssqlSession {
     fn execute(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
-        // SHOWPLAN is session-scoped. `client.execute` wraps the statement in
-        // sp_executesql, which would turn the setting off when that batch ends.
-        if sql
-            .trim_start()
-            .to_ascii_uppercase()
-            .starts_with("SET SHOWPLAN_XML")
-            || returns_rows(sql)
-        {
+        // SHOWPLAN and IDENTITY_INSERT are session-scoped. `client.execute`
+        // wraps the statement in sp_executesql, which would turn the setting
+        // off when that batch ends.
+        if needs_simple_batch(sql) || returns_rows(sql) {
             self.run_query(sql, &[], max_rows)
         } else {
             self.run_execute(sql, &[])
@@ -299,6 +295,24 @@ impl ToSql for SqlParam {
             }
         }
     }
+}
+
+/// Statements that must reach SQL Server as a plain batch. `sp_executesql`
+/// would either scope their SET options to the call or reject DDL that must be
+/// the first statement of a batch, such as `CREATE VIEW`.
+fn needs_simple_batch(sql: &str) -> bool {
+    let upper = sql.trim_start().to_ascii_uppercase();
+    upper.starts_with("SET SHOWPLAN_XML")
+        || upper.starts_with("SET IDENTITY_INSERT")
+        || upper.starts_with("CREATE VIEW")
+        || upper.starts_with("ALTER VIEW")
+        || upper.starts_with("CREATE PROCEDURE")
+        || upper.starts_with("ALTER PROCEDURE")
+        || upper.starts_with("CREATE FUNCTION")
+        || upper.starts_with("ALTER FUNCTION")
+        || upper.starts_with("CREATE TRIGGER")
+        || upper.starts_with("ALTER TRIGGER")
+        || upper.starts_with("CREATE OR ALTER")
 }
 
 fn returns_rows(sql: &str) -> bool {
@@ -501,6 +515,16 @@ mod tests {
         assert_eq!(format_time(0, 0), "00:00:00");
         assert_eq!(format_time(452_960_000_000, 7), "12:34:56.0000000");
         assert_eq!(format_offset(-330), "-05:30");
+    }
+
+    #[test]
+    fn routes_session_settings_and_batch_first_ddl_through_simple_query() {
+        assert!(needs_simple_batch("SET SHOWPLAN_XML ON"));
+        assert!(needs_simple_batch("  set identity_insert [dbo].[t] on"));
+        assert!(needs_simple_batch("CREATE VIEW dbo.v AS SELECT 1"));
+        assert!(needs_simple_batch("CREATE OR ALTER PROCEDURE dbo.p AS SELECT 1"));
+        assert!(!needs_simple_batch("CREATE TABLE t (id int)"));
+        assert!(!needs_simple_batch("INSERT INTO t VALUES (1)"));
     }
 
     #[test]
