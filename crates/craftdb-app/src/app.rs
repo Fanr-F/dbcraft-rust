@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -130,6 +131,7 @@ enum TreeAction {
     QueryTable(u64, String),
     TableData(u64, String),
     ShowDdl(u64, String),
+    ExportDatabase(u64),
 }
 
 #[derive(Clone)]
@@ -1234,6 +1236,50 @@ impl CraftDbApp {
         }
     }
 
+    fn export_database_sql(&mut self, connection_id: u64) {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        if !matches!(profile.kind, ConnectionKind::Sqlite) {
+            self.status = "当前仅支持导出 SQLite 数据库".into();
+            return;
+        }
+        let stem = Path::new(&profile.target)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("database");
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("{stem}.sql"))
+            .add_filter("SQL 文件", &["sql"])
+            .set_title("导出数据库 SQL")
+            .save_file()
+        else {
+            return;
+        };
+        let temp = path.with_extension("sql.tmp");
+        let result = (|| -> Result<(), String> {
+            let session =
+                SqliteSession::open(&profile.target).map_err(|error| error.to_string())?;
+            let file = std::fs::File::create(&temp).map_err(|error| error.to_string())?;
+            let mut writer = BufWriter::new(file);
+            crate::db_export::write_sqlite_database(&session, &mut writer)?;
+            writer.flush().map_err(|error| error.to_string())?;
+            if path.exists() {
+                std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+            }
+            std::fs::rename(&temp, &path).map_err(|error| error.to_string())?;
+            Ok(())
+        })();
+
+        match result {
+            Ok(()) => self.status = format!("已导出 {}", path.display()),
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp);
+                self.status = format!("导出失败：{error}");
+            }
+        }
+    }
+
     fn show_object_tree(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
 
@@ -1293,6 +1339,10 @@ impl CraftDbApp {
                     action = Some(TreeAction::Refresh(profile.id));
                     ui.close();
                 }
+                if ui.button("导出数据库 SQL…").clicked() {
+                    action = Some(TreeAction::ExportDatabase(profile.id));
+                    ui.close();
+                }
                 if ui
                     .button(if profile.production {
                         "取消生产标记"
@@ -1328,6 +1378,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::ShowDdl(id, name)) => {
                 self.show_ddl(id, &name);
+            }
+            Some(TreeAction::ExportDatabase(id)) => {
+                self.export_database_sql(id);
             }
             None => {}
         }
@@ -2481,6 +2534,7 @@ impl eframe::App for CraftDbApp {
         }
 
         let mut open_file = false;
+        let mut export_database = false;
         let mut open_sql_dialog = false;
         let mut save_sql = false;
         let mut save_sql_as = false;
@@ -2516,6 +2570,10 @@ impl eframe::App for CraftDbApp {
                     }
                     if ui.button("打开 SQL 文件… (Ctrl+O)").clicked() {
                         open_sql_dialog = true;
+                        ui.close();
+                    }
+                    if ui.button("导出当前数据库 SQL…").clicked() {
+                        export_database = true;
                         ui.close();
                     }
                     ui.menu_button("最近 SQL 文件", |ui| {
@@ -2613,6 +2671,18 @@ impl eframe::App for CraftDbApp {
 
         if open_file {
             self.open_sqlite_dialog();
+        }
+        if export_database {
+            let connection_id = self
+                .active_tab
+                .and_then(|index| self.tabs.get(index))
+                .map(|tab| tab.connection_id)
+                .or_else(|| self.connections.list().first().map(|profile| profile.id));
+            if let Some(connection_id) = connection_id {
+                self.export_database_sql(connection_id);
+            } else {
+                self.status = "请先打开一个数据库".into();
+            }
         }
         if open_sql_dialog {
             self.open_sql_dialog();

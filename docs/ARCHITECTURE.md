@@ -34,6 +34,7 @@ craftdb-app (eframe / egui)
 - `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
 - 执行计划：SQLite `EXPLAIN QUERY PLAN` 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
 - 结果区：多语句结果纵向堆叠，每块独立导出；双击单元格打开文本 / BLOB 查看器
+- 数据库导出：`craftdb-app/src/db_export.rs` 读取 `sqlite_schema` 生成可恢复 SQL；先建表、再写数据，最后建索引 / 触发器 / 视图，避免恢复时触发器重复写入；`table_xinfo` 用于跳过生成列
 
 查询线程模型：
 
