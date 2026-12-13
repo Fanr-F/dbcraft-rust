@@ -16,7 +16,7 @@
   - 服务器密码只保存在当前进程内；重启后通过「连接设置…」重新输入
 - 连接管理：重命名、复制连接、测试连接、导出 / 导入连接配置 JSON（不含 ID 和密码）
 - 对象树：SQLite 显示库、表、视图、列、主键；MySQL 显示当前默认库的表、视图、列、主键、自增
-- 对象操作：新建查询 / 预览前 100 行 / 刷新 / 移除；SQLite / MySQL 支持表数据，SQLite 额外支持新建表、查看 SQL、删除对象
+- 对象操作：新建查询 / 预览前 100 行 / 刷新 / 移除；SQLite / MySQL 支持表数据和查看 SQL，SQLite 额外支持新建表、删除对象
 - 新建表：列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，实时 SQL 预览，创建后自动刷新并打开表数据
 - 删除表 / 视图：对象树右键确认删除，刷新对象树并关闭对应的表数据标签
 - 数据库导出：连接右键「导出数据库 SQL…」，生成可恢复的结构 + 数据脚本（表、视图、索引、触发器；跳过生成列与 `sqlite_` 内部表）
@@ -139,6 +139,7 @@ crates/
 - `CRAFTDB_SQL=<sql>`：覆盖新标签的默认 SQL
 - `CRAFTDB_OPEN_MYSQL=1`：用 `CRAFTDB_MYSQL_*` 环境变量创建并打开 MySQL 标签
 - `CRAFTDB_OPEN_MYSQL_TABLE=<table>`：启动时打开 MySQL 表数据页（需配合 `CRAFTDB_OPEN_MYSQL=1`）
+- `CRAFTDB_SHOW_MYSQL_DDL=<table>`：启动时打开 MySQL 表的 `SHOW CREATE` 窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
 - `CRAFTDB_SHOW_MYSQL_DIALOG=1`：启动时打开 MySQL 连接窗口
 - `CRAFTDB_OPEN_MSSQL=1`：用 `CRAFTDB_MSSQL_*` 环境变量创建并打开 MSSQL 标签
 - `CRAFTDB_SHOW_MSSQL_DIALOG=1`：启动时打开 MSSQL 连接窗口
@@ -170,7 +171,7 @@ crates/
 - 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑；MSSQL 表数据页待接入
 - 执行计划目前只支持 SQLite `EXPLAIN QUERY PLAN`，且按编辑器第一条语句生成；MSSQL Showplan XML / MySQL EXPLAIN JSON 待接入
 - 数据库导出目前只支持 SQLite，且只有「结构 + 数据」一种模式；大库同步写文件，尚未做进度条 / 流式取消
-- 表结构目前支持新建表、删除表 / 视图；改表 / 索引 / 约束 / 触发器还没有专门 UI，仍可用 SQL 完成
+- 表结构目前支持新建表（SQLite）、删除表 / 视图（SQLite）、查看 SQL（SQLite / MySQL）；改表 / 索引 / 约束 / 触发器还没有专门 UI，仍可用 SQL 完成
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义
 - 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
 - 未做代码签名与自动更新

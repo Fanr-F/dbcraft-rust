@@ -68,6 +68,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - 对象树读取当前默认库的 `information_schema.TABLES` / `COLUMNS`，显示表、视图、列和主键；元数据同时供编辑器补全使用。
 - 表数据页复用 SQLite 的分页 / 排序 / 筛选 / 编辑流程，但标识符改用反引号，乐观锁使用 MySQL 空值安全比较 `<=>`。
 - MySQL 有默认值的列在新增行时留空即从 `INSERT` 列列表中省略，让数据库执行 `DEFAULT`（避免把 `CURRENT_TIMESTAMP(3)` 当成字符串写入）。
+- 「查看 SQL」对表执行 `SHOW CREATE TABLE`，对视图执行 `SHOW CREATE VIEW`，提取 DDL 列显示；无需切换当前查询标签。
 - `EXPLAIN FORMAT=JSON`、多库分组和 Showplan 仍待接入。
 
 表数据编辑：
@@ -88,7 +89,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 | 数据库 | crate | 备注 |
 | --- | --- | --- |
 | SQLite | rusqlite (bundled) | 已接入 MVP |
-| MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、当前库对象树、表数据浏览 / 编辑已接入；多库、EXPLAIN JSON 待补 |
+| MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、当前库对象树、表数据浏览 / 编辑、SHOW CREATE 已接入；多库、EXPLAIN JSON 待补 |
 | MariaDB | mysql | 暂缓适配（用户要求先不做） |
 | MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消已接入；命名实例、Showplan、对象树待补 |
 

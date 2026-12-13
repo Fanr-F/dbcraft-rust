@@ -27,6 +27,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 17. `54ab315` MSSQL 查询接入：tiberius-ng、类型映射、参数化、KILL 取消、连接窗口、每标签方言
 18. `600756a` MySQL 查询与当前库对象树接入：mysql crate、可选 TLS、参数化、类型映射、CLIENT_FOUND_ROWS、KILL QUERY 取消、information_schema 元数据、结果网格 ID 隔离
 19. `3697b1b` MySQL 表数据浏览与编辑：反引号方言、LIMIT/OFFSET 分页、服务端排序 / 筛选、`<=>` 乐观锁、自增主键与默认值处理、批量事务回滚
+20. `ce1dd27` MySQL 查看 SQL：`SHOW CREATE TABLE` / `SHOW CREATE VIEW`，复用 DDL 窗口并标明结构来源
 
 ## 当前能力（第二批）
 
@@ -76,6 +77,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
   - MSSQL 连接窗口、查询结果、`KILL` 取消（`mssql-dialog.png` / `mssql-query2.png` / `mssql-cancel.png`）
   - MySQL 连接窗口、对象树、两段 SQL 堆叠结果、类型值、取消（`mysql-dialog.png` / `mysql-real2.png` / `mysql-cancel.png`）
   - MySQL 表数据页、编辑模式、主键提示与新增行窗口（`mysql-table2.png` / `mysql-edit.png` / `mysql-insert.png`）
+  - MySQL `SHOW CREATE TABLE` DDL 窗口（`mysql-ddl.png`）
   - 危险语句确认、取消执行、设置、历史、对象搜索、DDL
   - SQLite 执行计划节点图
   - 静态 release exe 启动与截图
@@ -85,7 +87,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 ## 未验证 / 需要环境
 
 - MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射；对象树、表数据编辑、Showplan 尚未接入
-- MySQL 已验证查询 / 取消 / 类型映射 / 当前默认库对象树 / 表数据编辑；多库分组、`EXPLAIN FORMAT=JSON`、Showplan 尚未接入
+- MySQL 已验证查询 / 取消 / 类型映射 / 当前默认库对象树 / 表数据编辑 / SHOW CREATE；多库分组、`EXPLAIN FORMAT=JSON`、Showplan 尚未接入
 - MariaDB 暂缓（用户要求先不做）；Percona 还没有单独测试实例
 - 真实前台窗口下的启动时间、滚动帧率、内存
 - 中文 IME、125%/150% DPI、多显示器
@@ -93,7 +95,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 
 ## 建议的下一步
 
-1. **MySQL 收尾**：多库对象树、`EXPLAIN FORMAT=JSON`、`SHOW CREATE TABLE` / DDL 查看；表数据浏览 / 编辑已完成；MariaDB 暂缓。
+1. **MySQL 收尾**：多库对象树、`EXPLAIN FORMAT=JSON`、索引 / 外键展示；表数据与 SHOW CREATE 已完成；MariaDB 暂缓。
 2. **MSSQL 收尾**：对象树 / 多库 / 表数据编辑 / DDL 查看；Showplan XML 解析、代价 / 缺失索引分析；命名实例。
 3. **连接管理收尾**：分组 / 拖拽、搜索、最近使用排序、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
