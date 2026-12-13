@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-SQLite 可日常使用，MSSQL 查询标签已接入并连上 SQL Server 2016；MySQL / MariaDB 仍待接入。便携单文件 exe 约 14 MB（接 MSSQL 后待重新测量）。
+SQLite 可日常使用，MSSQL 查询标签已接入并连上 SQL Server 2016；MySQL / MariaDB 仍待接入。便携单文件 exe 约 14.77 MB。
 
 ## 已完成（按提交顺序）
 
