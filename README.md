@@ -2,16 +2,20 @@
 
 用 Rust 重写的轻量级 Windows 桌面数据库客户端，目标是替代 `D:\Code\dbcraft`（Electron/TypeScript）。
 
-当前状态：**SQLite 与 MSSQL 查询已接入**。MySQL / MariaDB、MSSQL 对象树 / 表数据 / 执行计划，以及完整的旧功能矩阵仍在迁移中。
+当前状态：**SQLite、MySQL 与 MSSQL 查询已接入**，MySQL 当前默认库对象树已可用。MariaDB 暂缓，表数据 / 执行计划 / 多库分组，以及完整的旧功能矩阵仍在迁移中。
 
 ## 已实现
 
 - 便携数据目录：exe 同目录 `data/`，首次启动自动创建演示数据库
 - SQLite 连接：打开 `.db` / `.sqlite` / `.sqlite3`，连接配置持久化，可标记生产连接
+- MySQL 连接：主机 / 端口 / 用户 / 密码 / 默认库，可选 TLS；每标签独立连接，支持参数化查询与 `KILL QUERY` 取消
+  - 类型映射覆盖整数 / 无符号大整数 / 浮点 / decimal / 文本 / BLOB / VARBINARY / DATETIME / TIME / JSON / NULL
+  - 当前默认库对象树读取 `information_schema`，表 / 视图 / 列 / 主键同时用于编辑器补全
 - MSSQL 连接：主机 / 端口 / 用户 / 密码 / 数据库；每标签独立连接，支持多语句、`GO` 分句、参数化查询与 `KILL` 取消
-  - 密码只保存在当前进程内；重启后通过「连接设置…」重新输入
+  - 服务器密码只保存在当前进程内；重启后通过「连接设置…」重新输入
 - 连接管理：重命名、复制连接、测试连接、导出 / 导入连接配置 JSON（不含 ID 和密码）
-- 对象树：库、表、视图、列、主键，右键新建查询 / 新建表 / 查看数据 / 查看 SQL / 刷新 / 移除
+- 对象树：SQLite 显示库、表、视图、列、主键；MySQL 显示当前默认库的表、视图、列、主键
+- 对象操作：新建查询 / 预览前 100 行 / 刷新 / 移除；SQLite 额外支持新建表、表数据、查看 SQL、删除对象
 - 新建表：列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，实时 SQL 预览，创建后自动刷新并打开表数据
 - 删除表 / 视图：对象树右键确认删除，刷新对象树并关闭对应的表数据标签
 - 数据库导出：连接右键「导出数据库 SQL…」，生成可恢复的结构 + 数据脚本（表、视图、索引、触发器；跳过生成列与 `sqlite_` 内部表）
@@ -47,8 +51,8 @@
 | 结果网格 | egui-selectable-table | 0.9 | MIT |
 | 执行计划图（spike） | egui-snarl | 0.13 | MIT/Apache |
 | SQLite | rusqlite (bundled) | 0.44 | MIT |
+| MySQL / Percona | mysql | 28 | MIT/Apache |
 | MSSQL | tiberius-ng | 0.13 | MIT/Apache |
-| MySQL（待接） | mysql | 28 | MIT/Apache |
 | 文件对话框 | rfd | 0.18 | MIT/Apache |
 
 0.37 是能同时拿到编辑器、网格、节点图全套的版本。所有 egui 系依赖必须在同一个 0.37 小版本上升级；控件通过适配层隔离，后续可整体升到 0.38。
@@ -58,7 +62,7 @@
 ```text
 crates/
 ├─ craftdb-app/      # 正式应用：连接、对象树、标签、编辑器、结果网格、表数据
-├─ craftdb-core/     # 会话 trait、值模型、SQLite 实现、参数化执行
+├─ craftdb-core/     # 会话 trait、值模型、SQLite / MySQL / MSSQL 实现
 ├─ craftdb-sql/      # 分句、掩码、安全校验、补全内核
 ├─ craftdb-storage/  # 便携连接配置、设置与查询历史
 ├─ craftdb-export/   # CSV / JSON / INSERT 导出
@@ -92,7 +96,7 @@ crates/
 
 产物：`target/x86_64-pc-windows-gnu/release/craftdb.exe`
 
-- 约 **14.8 MB** 单文件，无需安装、不写注册表
+- 约 **15.9 MB** 单文件，无需安装、不写注册表
 - 静态 CRT、LTO、strip、`panic=abort`
 - exe 图标与窗口图标已嵌入
 - 外部依赖只有 Windows 系统 DLL（UCRT、kernel32、user32、opengl32 等）
@@ -131,6 +135,8 @@ crates/
 - `CRAFTDB_SMOKE=1`：第 70 帧自动退出
 - `CRAFTDB_AUTO_RUN=1`：第 8 帧执行当前标签
 - `CRAFTDB_SQL=<sql>`：覆盖新标签的默认 SQL
+- `CRAFTDB_OPEN_MYSQL=1`：用 `CRAFTDB_MYSQL_*` 环境变量创建并打开 MySQL 标签
+- `CRAFTDB_SHOW_MYSQL_DIALOG=1`：启动时打开 MySQL 连接窗口
 - `CRAFTDB_OPEN_MSSQL=1`：用 `CRAFTDB_MSSQL_*` 环境变量创建并打开 MSSQL 标签
 - `CRAFTDB_SHOW_MSSQL_DIALOG=1`：启动时打开 MSSQL 连接窗口
 - `CRAFTDB_OPEN_SQL=<path>`：启动时打开 SQL 文件
@@ -153,9 +159,9 @@ crates/
 
 ## 已知限制 / 下一步
 
-- MySQL / MariaDB 驱动待接入；MSSQL 目前只有查询标签，对象树、表数据、表设计、数据库导出和执行计划仍待接入
-- MSSQL 密码未持久化；重启后需要重新输入。连接还没有分组、搜索和最近使用排序
-- MySQL 测试库当前返回 1045（来源 IP 未授权），需要数据库侧放行后才能联调
+- MariaDB 暂缓适配；MySQL 已支持当前默认库对象树，但表数据编辑、多库分组和执行计划仍待接入；MSSQL 目前只有查询标签
+- 服务器密码未持久化；重启后需要重新输入。连接还没有分组、搜索和最近使用排序
+- MySQL 已在 8.4.7 真机验证查询、取消、类型映射和当前默认库对象树；表数据编辑、多库分组、`EXPLAIN FORMAT=JSON` 仍待接入
 - 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
 - SQL 文件还没有草稿自动保存 / 崩溃恢复、拖入打开和最近文件的跨设备同步
 - 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑

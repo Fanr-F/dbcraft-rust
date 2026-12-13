@@ -28,16 +28,16 @@ craftdb-app (eframe / egui)
 ## MVP 已实现
 
 - `craftdb-app`：便携数据目录、连接存储、对象树、多标签查询、设置、历史、危险语句确认
-- `craftdb-core`：SQLite / MSSQL 会话、结果值模型、`execute` / `execute_params` / `query_params` / `execute_params_batch` / `interrupt`
+- `craftdb-core`：SQLite / MySQL / MSSQL 会话、结果值模型、`execute` / `execute_params` / `query_params` / `execute_params_batch` / `interrupt`
 - `craftdb-sql`：SQLite/MySQL/MariaDB/MSSQL 分句、注释与字符串掩码、危险语句检测、基础补全
 - `craftdb-export`：CSV / JSON / INSERT SQL / XLSX
 - `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
 - 执行计划：SQLite `EXPLAIN QUERY PLAN` 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
-- 结果区：多语句结果纵向堆叠，每块独立导出；双击单元格打开文本 / BLOB 查看器
+- 结果区：多语句结果纵向堆叠，每块独立导出；每个结果块用独立 egui ID 隔离控件状态，双击单元格打开文本 / BLOB 查看器
 - 数据库导出：`craftdb-app/src/db_export.rs` 读取 `sqlite_schema` 生成可恢复 SQL；先建表、再写数据，最后建索引 / 触发器 / 视图，避免恢复时触发器重复写入；`table_xinfo` 用于跳过生成列
 - 新建表：`create_table_sql` 在内存里校验表名 / 列名 / 类型 / 复合主键 / 自增，并生成 DDL 预览；确认后用独立 SQLite 会话执行，刷新元数据并打开表数据页
 - 删除表 / 视图：确认弹窗后执行 `DROP TABLE/VIEW IF EXISTS`，刷新元数据，并关闭指向该对象的表数据标签；不依赖当前查询标签的连接
-- 连接配置：`ConnectionStore::export_json` 只导出名称 / 类型 / 目标 / 生产标记，不含本地 ID；`import_json` 重新分配 ID，并按「名称 + 目标」跳过重复项
+- 连接配置：`ConnectionStore::export_json` 只导出名称 / 类型 / 目标 / 生产标记 / 用户 / 默认库 / TLS，不含本地 ID 和密码；`import_json` 重新分配 ID，并按「名称 + 目标」跳过重复项
 
 查询线程模型：
 
@@ -57,6 +57,17 @@ MSSQL 适配：
 - TDS 类型映射到 `DbValue`：整数 / 浮点 / 布尔 / 字符串 / 二进制 / decimal / 日期时间 / GUID / XML；日期时间在驱动层格式化为可读文本。
 - 对象树、表数据编辑和数据库导出仍只对 SQLite 实现；MSSQL 先提供查询标签。
 
+MySQL / Percona 适配（MariaDB 暂缓）：
+
+- `MysqlSession` 持有一个同步 `mysql::Conn`，用 `Mutex` 串行化同一标签的查询；查询线程直接调用，不引入额外 runtime。
+- 参数化 SQL 直接使用 MySQL 原生 `?` 和 `mysql::Params::Positional`；值通过 `mysql::Value` 绑定，不拼接到 SQL。
+- 文本协议返回的 `Value::Bytes` 按列类型转换：整数 / 浮点解析成 `DbValue` 数字，`DECIMAL` 保持文本，字符集 63（binary）的字符串类型映射为 BLOB，其余 TEXT / JSON 映射为文本。
+- 二进制协议（`exec_iter`）的 `Date` / `Time` 在驱动层格式化；小数秒宽度取列 `decimals`，`TIME` 保留超过 24 小时和负值。
+- 取消用短连接执行 `KILL QUERY <connection_id>`，保留查询标签的物理连接；控制线程不阻塞 UI。
+- 连接设置可选 TLS（当前接受自签名证书，适合内网测试）；密码只保存在进程内。
+- 对象树读取当前默认库的 `information_schema.TABLES` / `COLUMNS`，显示表、视图、列和主键；元数据同时供编辑器补全使用。
+- 表数据编辑、`EXPLAIN FORMAT=JSON`、多库分组和 Showplan 仍待接入。
+
 表数据编辑：
 
 - 只对含主键的表启用；主键列只读。
@@ -74,8 +85,8 @@ MSSQL 适配：
 | 数据库 | crate | 备注 |
 | --- | --- | --- |
 | SQLite | rusqlite (bundled) | 已接入 MVP |
-| MySQL / Percona | mysql_async | 第二阶段 |
-| MariaDB | mysql_async / mariadb | 验证 ed25519 |
+| MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、当前库对象树已接入；多库、表数据、EXPLAIN JSON 待补 |
+| MariaDB | mysql | 暂缓适配（用户要求先不做） |
 | MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消已接入；命名实例、Showplan、对象树待补 |
 
 ## UI 控件边界
