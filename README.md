@@ -2,12 +2,14 @@
 
 用 Rust 重写的轻量级 Windows 桌面数据库客户端，目标是替代 `D:\Code\dbcraft`（Electron/TypeScript）。
 
-当前状态：**SQLite MVP 可运行**。MySQL / MariaDB / MSSQL、执行计划视图和完整的旧功能矩阵仍在迁移中。
+当前状态：**SQLite 与 MSSQL 查询已接入**。MySQL / MariaDB、MSSQL 对象树 / 表数据 / 执行计划，以及完整的旧功能矩阵仍在迁移中。
 
 ## 已实现
 
 - 便携数据目录：exe 同目录 `data/`，首次启动自动创建演示数据库
 - SQLite 连接：打开 `.db` / `.sqlite` / `.sqlite3`，连接配置持久化，可标记生产连接
+- MSSQL 连接：主机 / 端口 / 用户 / 密码 / 数据库；每标签独立连接，支持多语句、`GO` 分句、参数化查询与 `KILL` 取消
+  - 密码只保存在当前进程内；重启后通过「连接设置…」重新输入
 - 连接管理：重命名、复制连接、测试连接、导出 / 导入连接配置 JSON（不含 ID 和密码）
 - 对象树：库、表、视图、列、主键，右键新建查询 / 新建表 / 查看数据 / 查看 SQL / 刷新 / 移除
 - 新建表：列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，实时 SQL 预览，创建后自动刷新并打开表数据
@@ -45,6 +47,8 @@
 | 结果网格 | egui-selectable-table | 0.9 | MIT |
 | 执行计划图（spike） | egui-snarl | 0.13 | MIT/Apache |
 | SQLite | rusqlite (bundled) | 0.44 | MIT |
+| MSSQL | tiberius-ng | 0.13 | MIT/Apache |
+| MySQL（待接） | mysql | 28 | MIT/Apache |
 | 文件对话框 | rfd | 0.18 | MIT/Apache |
 
 0.37 是能同时拿到编辑器、网格、节点图全套的版本。所有 egui 系依赖必须在同一个 0.37 小版本上升级；控件通过适配层隔离，后续可整体升到 0.38。
@@ -127,6 +131,8 @@ crates/
 - `CRAFTDB_SMOKE=1`：第 70 帧自动退出
 - `CRAFTDB_AUTO_RUN=1`：第 8 帧执行当前标签
 - `CRAFTDB_SQL=<sql>`：覆盖新标签的默认 SQL
+- `CRAFTDB_OPEN_MSSQL=1`：用 `CRAFTDB_MSSQL_*` 环境变量创建并打开 MSSQL 标签
+- `CRAFTDB_SHOW_MSSQL_DIALOG=1`：启动时打开 MSSQL 连接窗口
 - `CRAFTDB_OPEN_SQL=<path>`：启动时打开 SQL 文件
 - `CRAFTDB_CURSOR=<line>:<col>`：启动时设置编辑器光标（0 基）
 - `CRAFTDB_AUTO_RUN_CURRENT=1`：第 8 帧执行选区 / 光标所在语句
@@ -147,8 +153,9 @@ crates/
 
 ## 已知限制 / 下一步
 
-- 仅 SQLite；MySQL / MariaDB / MSSQL 驱动待接入
-- 连接还没有分组、搜索和最近使用排序；导入时按「名称 + 路径」跳过重复项
+- MySQL / MariaDB 驱动待接入；MSSQL 目前只有查询标签，对象树、表数据、表设计、数据库导出和执行计划仍待接入
+- MSSQL 密码未持久化；重启后需要重新输入。连接还没有分组、搜索和最近使用排序
+- MySQL 测试库当前返回 1045（来源 IP 未授权），需要数据库侧放行后才能联调
 - 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
 - SQL 文件还没有草稿自动保存 / 崩溃恢复、拖入打开和最近文件的跨设备同步
 - 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑

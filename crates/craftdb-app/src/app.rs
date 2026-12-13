@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use craftdb_core::{DbError, DbValue, ParamStatement, Session, SqliteSession};
+use craftdb_core::{
+    DbError, DbValue, MssqlConfig, MssqlSession, ParamStatement, Session, SqliteSession,
+};
 use craftdb_export::{to_csv, to_insert_sql, to_json, to_xlsx};
 use craftdb_sql::{Dialect, check_statement, split_statements, statement_at};
 use craftdb_storage::{AppSettings, ConnectionKind, ConnectionStore, HistoryStore, ThemeMode};
@@ -29,6 +31,7 @@ pub struct CraftDbApp {
     settings: AppSettings,
     history: HistoryStore,
     connections: ConnectionStore,
+    mssql_configs: HashMap<u64, MssqlConfig>,
     metadata: HashMap<u64, Metadata>,
     tabs: Vec<QueryTab>,
     active_tab: Option<usize>,
@@ -46,6 +49,7 @@ pub struct CraftDbApp {
     filter_dialog: Option<FilterDraft>,
     create_table_dialog: Option<CreateTableDraft>,
     rename_dialog: Option<RenameDraft>,
+    mssql_dialog: Option<MssqlDraft>,
     cell_viewer: Option<CellViewer>,
     show_plan: bool,
     dark: bool,
@@ -64,6 +68,8 @@ pub struct CraftDbApp {
     auto_create_table_done: bool,
     auto_create_table_run: bool,
     auto_create_table_run_done: bool,
+    auto_mssql_dialog: bool,
+    auto_mssql_dialog_done: bool,
     auto_cell: bool,
     auto_cell_done: bool,
     auto_plan: bool,
@@ -77,7 +83,9 @@ struct QueryTab {
     file_path: Option<PathBuf>,
     connection_id: u64,
     connection_name: String,
-    session: Arc<SqliteSession>,
+    kind: ConnectionKind,
+    dialect: Dialect,
+    session: Arc<dyn Session>,
     editor: EditorState,
     job: Option<QueryJob>,
     results: Vec<ResultGrid>,
@@ -137,6 +145,7 @@ struct CellViewer {
 
 enum TreeAction {
     OpenFile,
+    OpenMssql,
     NewTab(u64),
     Refresh(u64),
     Remove(u64),
@@ -147,6 +156,7 @@ enum TreeAction {
     ExportDatabase(u64),
     CreateTable(u64),
     Rename(u64),
+    EditMssql(u64),
     Duplicate(u64),
     TestConnection(u64),
     ExportConnections,
@@ -251,6 +261,17 @@ struct RenameDraft {
     name: String,
 }
 
+struct MssqlDraft {
+    connection_id: Option<u64>,
+    name: String,
+    host: String,
+    port: String,
+    user: String,
+    password: String,
+    database: String,
+    error: Option<String>,
+}
+
 #[derive(Clone)]
 struct NewColumn {
     name: String,
@@ -291,6 +312,7 @@ impl CraftDbApp {
             settings,
             history,
             connections,
+            mssql_configs: HashMap::new(),
             metadata: HashMap::new(),
             tabs: Vec::new(),
             active_tab: None,
@@ -308,6 +330,7 @@ impl CraftDbApp {
             filter_dialog: None,
             create_table_dialog: None,
             rename_dialog: None,
+            mssql_dialog: None,
             cell_viewer: None,
             show_plan: false,
             dark: true,
@@ -326,6 +349,8 @@ impl CraftDbApp {
             auto_create_table_done: false,
             auto_create_table_run: std::env::var_os("CRAFTDB_AUTO_CREATE_TABLE").is_some(),
             auto_create_table_run_done: false,
+            auto_mssql_dialog: std::env::var_os("CRAFTDB_SHOW_MSSQL_DIALOG").is_some(),
+            auto_mssql_dialog_done: false,
             auto_cell: std::env::var_os("CRAFTDB_AUTO_CELL").is_some(),
             auto_cell_done: false,
             auto_plan: std::env::var_os("CRAFTDB_AUTO_PLAN").is_some(),
@@ -351,6 +376,34 @@ impl CraftDbApp {
         }
         if let Ok(path) = std::env::var("CRAFTDB_OPEN_SQL") {
             app.open_sql_path(PathBuf::from(path));
+        }
+        if std::env::var_os("CRAFTDB_OPEN_MSSQL").is_some()
+            && let (Ok(host), Ok(user), Ok(password)) = (
+                std::env::var("CRAFTDB_MSSQL_HOST"),
+                std::env::var("CRAFTDB_MSSQL_USER"),
+                std::env::var("CRAFTDB_MSSQL_PASSWORD"),
+            )
+        {
+            let port = std::env::var("CRAFTDB_MSSQL_PORT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1433);
+            let database = std::env::var("CRAFTDB_MSSQL_DATABASE").ok();
+            let name = unique_connection_name(app.connections.list(), "MSSQL 测试");
+            let id = app
+                .connections
+                .add(name, ConnectionKind::Mssql, format!("{host}:{port}"));
+            app.mssql_configs.insert(
+                id,
+                MssqlConfig {
+                    host,
+                    port,
+                    user,
+                    password,
+                    database,
+                },
+            );
+            app.create_tab(id);
         }
         if let Ok(cursor) = std::env::var("CRAFTDB_CURSOR")
             && let Some((line, col)) = parse_line_col(&cursor)
@@ -392,8 +445,10 @@ impl CraftDbApp {
     fn load_all_metadata(&mut self) {
         self.metadata.clear();
         for profile in self.connections.list().to_vec() {
-            self.metadata
-                .insert(profile.id, Metadata::load(&profile.target));
+            if matches!(profile.kind, ConnectionKind::Sqlite) {
+                self.metadata
+                    .insert(profile.id, Metadata::load(&profile.target));
+            }
         }
     }
 
@@ -437,6 +492,117 @@ impl CraftDbApp {
             .pick_file()
         {
             self.open_sqlite_path(path);
+        }
+    }
+
+    fn open_mssql_dialog(&mut self) {
+        self.mssql_dialog = Some(MssqlDraft {
+            connection_id: None,
+            name: "MSSQL".into(),
+            host: std::env::var("CRAFTDB_MSSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
+            port: std::env::var("CRAFTDB_MSSQL_PORT").unwrap_or_else(|_| "1433".into()),
+            user: std::env::var("CRAFTDB_MSSQL_USER").unwrap_or_else(|_| "sa".into()),
+            password: std::env::var("CRAFTDB_MSSQL_PASSWORD").unwrap_or_default(),
+            database: std::env::var("CRAFTDB_MSSQL_DATABASE").unwrap_or_else(|_| "master".into()),
+            error: None,
+        });
+    }
+
+    fn open_mssql_for_profile(&mut self, id: u64) {
+        let Some(profile) = self.connections.get(id) else {
+            return;
+        };
+        let (host, port) = profile
+            .target
+            .rsplit_once(':')
+            .map(|(host, port)| (host.to_string(), port.to_string()))
+            .unwrap_or_else(|| (profile.target.clone(), "1433".into()));
+        self.mssql_dialog = Some(MssqlDraft {
+            connection_id: Some(id),
+            name: profile.name.clone(),
+            host,
+            port,
+            user: profile.user.clone().unwrap_or_else(|| "sa".into()),
+            password: self
+                .mssql_configs
+                .get(&id)
+                .map(|config| config.password.clone())
+                .unwrap_or_default(),
+            database: profile.database.clone().unwrap_or_default(),
+            error: None,
+        });
+    }
+
+    fn connect_mssql_draft(&mut self, mut draft: MssqlDraft) {
+        let name = draft.name.trim().to_string();
+        let host = draft.host.trim().to_string();
+        let user = draft.user.trim().to_string();
+        let port: u16 = match draft.port.trim().parse() {
+            Ok(port) => port,
+            Err(_) => {
+                draft.error = Some("端口必须是 1-65535 的数字".into());
+                self.mssql_dialog = Some(draft);
+                return;
+            }
+        };
+        if name.is_empty() || host.is_empty() || user.is_empty() {
+            draft.error = Some("名称、主机和用户不能为空".into());
+            self.mssql_dialog = Some(draft);
+            return;
+        }
+        let database = {
+            let value = draft.database.trim();
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        };
+        let config = MssqlConfig {
+            host: host.clone(),
+            port,
+            user: user.clone(),
+            password: draft.password.clone(),
+            database: database.clone(),
+        };
+        match MssqlSession::connect(config.clone()) {
+            Ok(_) => {
+                let id = if let Some(id) = draft.connection_id {
+                    if let Some(profile) = self.connections.get_mut(id) {
+                        profile.name = name.clone();
+                        profile.target = format!("{host}:{port}");
+                        profile.user = Some(user);
+                        profile.database = database;
+                    }
+                    for tab in &mut self.tabs {
+                        if tab.connection_id == id {
+                            tab.connection_name = name.clone();
+                        }
+                    }
+                    id
+                } else {
+                    let name = unique_connection_name(self.connections.list(), &name);
+                    let id = self.connections.add(
+                        name.clone(),
+                        ConnectionKind::Mssql,
+                        format!("{host}:{port}"),
+                    );
+                    if let Some(profile) = self.connections.get_mut(id) {
+                        profile.user = Some(user);
+                        profile.database = database;
+                    }
+                    id
+                };
+                self.mssql_configs.insert(id, config);
+                self.save_connections();
+                self.mssql_dialog = None;
+                self.status = format!("已连接 {name}");
+                self.create_tab(id);
+            }
+            Err(error) => {
+                draft.error = Some(format!("连接失败：{error}"));
+                self.mssql_dialog = Some(draft);
+            }
         }
     }
 
@@ -577,11 +743,26 @@ impl CraftDbApp {
 
     fn create_tab(&mut self, connection_id: u64) -> Option<usize> {
         let profile = self.connections.get(connection_id)?.clone();
-        let session = match SqliteSession::open(&profile.target) {
-            Ok(session) => Arc::new(session),
-            Err(error) => {
-                self.status = format!("无法打开 {}：{error}", profile.target);
-                return None;
+        let session: Arc<dyn Session> = match profile.kind {
+            ConnectionKind::Sqlite => match SqliteSession::open(&profile.target) {
+                Ok(session) => Arc::new(session),
+                Err(error) => {
+                    self.status = format!("无法打开 {}：{error}", profile.target);
+                    return None;
+                }
+            },
+            ConnectionKind::Mssql => {
+                let Some(config) = self.mssql_configs.get(&connection_id).cloned() else {
+                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
+                    return None;
+                };
+                match MssqlSession::connect(config) {
+                    Ok(session) => Arc::new(session),
+                    Err(error) => {
+                        self.status = format!("无法连接 {}：{error}", profile.name);
+                        return None;
+                    }
+                }
             }
         };
 
@@ -606,12 +787,18 @@ impl CraftDbApp {
             .language("sql")
             .assist(Box::new(SqlAssist::new(catalog)));
 
+        let dialect = match profile.kind {
+            ConnectionKind::Sqlite => Dialect::Sqlite,
+            ConnectionKind::Mssql => Dialect::MsSql,
+        };
         self.tabs.push(QueryTab {
             id,
             title: format!("查询 {id}"),
             file_path: None,
             connection_id,
             connection_name: profile.name,
+            kind: profile.kind,
+            dialect,
             session,
             editor,
             job: None,
@@ -1105,6 +1292,10 @@ impl CraftDbApp {
 
     fn refresh_metadata(&mut self, id: u64) {
         if let Some(profile) = self.connections.get(id) {
+            if !matches!(profile.kind, ConnectionKind::Sqlite) {
+                self.status = "该连接类型暂未接入对象树".into();
+                return;
+            }
             self.metadata.insert(id, Metadata::load(&profile.target));
             self.status = format!("已刷新 {}", profile.name);
         }
@@ -1165,8 +1356,13 @@ impl CraftDbApp {
         if let Some(copy) = self.connections.get_mut(new_id) {
             copy.production = profile.production;
         }
-        self.metadata
-            .insert(new_id, Metadata::load(&profile.target));
+        if let Some(config) = self.mssql_configs.get(&id).cloned() {
+            self.mssql_configs.insert(new_id, config);
+        }
+        if matches!(profile.kind, ConnectionKind::Sqlite) {
+            self.metadata
+                .insert(new_id, Metadata::load(&profile.target));
+        }
         self.save_connections();
         self.status = format!("已复制连接为 {name}");
     }
@@ -1179,6 +1375,15 @@ impl CraftDbApp {
             ConnectionKind::Sqlite => SqliteSession::open(&profile.target)
                 .and_then(|session| session.execute("SELECT 1", 1))
                 .map(|_| ()),
+            ConnectionKind::Mssql => {
+                let Some(config) = self.mssql_configs.get(&id).cloned() else {
+                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                MssqlSession::connect(config)
+                    .and_then(|session| session.execute("SELECT 1", 1))
+                    .map(|_| ())
+            }
         };
         match result {
             Ok(()) => self.status = format!("连接正常：{}", profile.name),
@@ -1279,7 +1484,7 @@ impl CraftDbApp {
             } else {
                 let text = tab.editor.text();
                 let cursor = cursor_char_offset(&text, selection.head.line, selection.head.col);
-                statement_at(&text, Dialect::Sqlite, cursor).unwrap_or(text)
+                statement_at(&text, tab.dialect, cursor).unwrap_or(text)
             }
         };
         self.start_run_sql(index, sql);
@@ -1294,10 +1499,11 @@ impl CraftDbApp {
             return;
         }
 
+        let dialect = self.tabs[index].dialect;
         let mut warnings = Vec::new();
-        for statement in split_statements(&sql, Dialect::Sqlite) {
+        for statement in split_statements(&sql, dialect) {
             warnings.extend(
-                check_statement(&statement, Dialect::Sqlite)
+                check_statement(&statement, dialect)
                     .into_iter()
                     .map(|issue| issue.message),
             );
@@ -1332,11 +1538,12 @@ impl CraftDbApp {
         let session: Arc<dyn Session> = tab.session.clone();
         let max_rows = self.settings.max_result_rows;
         let ctx = self.ctx.clone();
+        let dialect = tab.dialect;
         let job = match params {
             Some(params) => {
-                QueryJob::start_with_params(session, sql, params, max_rows, Dialect::Sqlite, ctx)
+                QueryJob::start_with_params(session, sql, params, max_rows, dialect, ctx)
             }
-            None => QueryJob::start(session, sql, max_rows, Dialect::Sqlite, ctx),
+            None => QueryJob::start(session, sql, max_rows, dialect, ctx),
         };
         tab.results.clear();
         tab.selected_result = 0;
@@ -1547,6 +1754,9 @@ impl CraftDbApp {
             if ui.button("打开 SQLite…").clicked() {
                 action = Some(TreeAction::OpenFile);
             }
+            if ui.button("打开 MSSQL…").clicked() {
+                action = Some(TreeAction::OpenMssql);
+            }
         });
         ui.separator();
 
@@ -1597,6 +1807,9 @@ impl CraftDbApp {
                                 ui.weak("没有表或视图");
                             }
                         }
+                        None if matches!(profile.kind, ConnectionKind::Mssql) => {
+                            ui.weak("MSSQL 查询已可用；对象树待接入");
+                        }
                         None => {
                             ui.weak("元数据加载中…");
                         }
@@ -1608,7 +1821,8 @@ impl CraftDbApp {
                     action = Some(TreeAction::NewTab(profile.id));
                     ui.close();
                 }
-                if ui.button("新建表…").clicked() {
+                if matches!(profile.kind, ConnectionKind::Sqlite) && ui.button("新建表…").clicked()
+                {
                     action = Some(TreeAction::CreateTable(profile.id));
                     ui.close();
                 }
@@ -1616,13 +1830,20 @@ impl CraftDbApp {
                     action = Some(TreeAction::Refresh(profile.id));
                     ui.close();
                 }
-                if ui.button("导出数据库 SQL…").clicked() {
+                if matches!(profile.kind, ConnectionKind::Sqlite)
+                    && ui.button("导出数据库 SQL…").clicked()
+                {
                     action = Some(TreeAction::ExportDatabase(profile.id));
                     ui.close();
                 }
                 ui.separator();
                 if ui.button("重命名…").clicked() {
                     action = Some(TreeAction::Rename(profile.id));
+                    ui.close();
+                }
+                if matches!(profile.kind, ConnectionKind::Mssql) && ui.button("连接设置…").clicked()
+                {
+                    action = Some(TreeAction::EditMssql(profile.id));
                     ui.close();
                 }
                 if ui.button("复制连接").clicked() {
@@ -1658,6 +1879,7 @@ impl CraftDbApp {
 
         match action {
             Some(TreeAction::OpenFile) => self.open_sqlite_dialog(),
+            Some(TreeAction::OpenMssql) => self.open_mssql_dialog(),
             Some(TreeAction::NewTab(id)) => {
                 self.create_tab(id);
             }
@@ -1681,6 +1903,7 @@ impl CraftDbApp {
                 self.open_create_table_dialog(id);
             }
             Some(TreeAction::Rename(id)) => self.rename_connection(id),
+            Some(TreeAction::EditMssql(id)) => self.open_mssql_for_profile(id),
             Some(TreeAction::Duplicate(id)) => self.duplicate_connection(id),
             Some(TreeAction::TestConnection(id)) => self.test_connection(id),
             Some(TreeAction::ExportConnections) => self.export_connections_dialog(),
@@ -1934,8 +2157,10 @@ impl CraftDbApp {
                 {
                     format = true;
                 }
+                let can_plan = tab.dialect == Dialect::Sqlite;
                 if ui
-                    .add_enabled(!running, egui::Button::new("执行计划"))
+                    .add_enabled(!running && can_plan, egui::Button::new("执行计划"))
+                    .on_disabled_hover_text("执行计划目前仅支持 SQLite")
                     .clicked()
                 {
                     build_plan = true;
@@ -2021,6 +2246,11 @@ impl CraftDbApp {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
+        if !matches!(tab.kind, ConnectionKind::Sqlite) {
+            tab.plan = None;
+            tab.plan_error = Some("执行计划目前仅支持 SQLite".into());
+            return;
+        }
         let sql = tab.editor.text();
         let statements = split_statements(&sql, Dialect::Sqlite);
         let Some(statement) = statements.first() else {
@@ -2588,6 +2818,49 @@ impl CraftDbApp {
         }
     }
 
+    fn show_mssql_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.mssql_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut connect = false;
+        let mut cancelled = false;
+
+        egui::Window::new("MSSQL 连接")
+            .open(&mut open)
+            .default_pos(egui::pos2(300.0, 110.0))
+            .default_width(440.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(400.0);
+                mssql_field(ui, "名称", &mut draft.name, false);
+                mssql_field(ui, "主机", &mut draft.host, false);
+                mssql_field(ui, "端口", &mut draft.port, false);
+                mssql_field(ui, "用户", &mut draft.user, false);
+                mssql_field(ui, "密码", &mut draft.password, true);
+                mssql_field(ui, "数据库", &mut draft.database, false);
+                ui.weak("密码只保存在当前进程内；重启后需要重新输入。");
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("连接").clicked() {
+                        connect = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if connect {
+            self.connect_mssql_draft(draft);
+        } else if open && !cancelled {
+            self.mssql_dialog = Some(draft);
+        }
+    }
+
     fn show_rename_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.rename_dialog.take() else {
             return;
@@ -3080,6 +3353,7 @@ impl eframe::App for CraftDbApp {
         }
 
         let mut open_file = false;
+        let mut open_mssql = false;
         let mut import_connections = false;
         let mut export_database = false;
         let mut open_sql_dialog = false;
@@ -3113,6 +3387,10 @@ impl eframe::App for CraftDbApp {
                 ui.menu_button("文件", |ui| {
                     if ui.button("打开 SQLite 数据库…").clicked() {
                         open_file = true;
+                        ui.close();
+                    }
+                    if ui.button("打开 MSSQL 连接…").clicked() {
+                        open_mssql = true;
                         ui.close();
                     }
                     if ui.button("导入连接配置…").clicked() {
@@ -3224,6 +3502,9 @@ impl eframe::App for CraftDbApp {
         if open_file {
             self.open_sqlite_dialog();
         }
+        if open_mssql {
+            self.open_mssql_dialog();
+        }
         if import_connections {
             self.import_connections_dialog();
         }
@@ -3276,6 +3557,7 @@ impl eframe::App for CraftDbApp {
         self.show_filter_window(ui.ctx());
         self.show_create_table_window(ui.ctx());
         self.show_rename_window(ui.ctx());
+        self.show_mssql_window(ui.ctx());
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());
         self.show_drop_modal(ui.ctx());
@@ -3298,6 +3580,10 @@ impl eframe::App for CraftDbApp {
             if let Some(index) = self.active_tab {
                 self.open_filter_dialog(index);
             }
+        }
+        if self.auto_mssql_dialog && !self.auto_mssql_dialog_done && self.frame_count >= 12 {
+            self.auto_mssql_dialog_done = true;
+            self.open_mssql_dialog();
         }
         if self.auto_create_table && !self.auto_create_table_done && self.frame_count >= 12 {
             self.auto_create_table_done = true;
@@ -3446,6 +3732,15 @@ impl CellViewer {
             }
         }
     }
+}
+
+fn mssql_field(ui: &mut egui::Ui, label: &str, value: &mut String, password: bool) {
+    ui.horizontal(|ui| {
+        ui.add_sized([70.0, 20.0], egui::Label::new(egui::RichText::new(label)));
+        let edit = egui::TextEdit::singleline(value).desired_width(280.0);
+        ui.add(if password { edit.password(true) } else { edit });
+    });
+    ui.add_space(4.0);
 }
 
 fn file_label(path: &Path) -> String {

@@ -7,12 +7,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionKind {
     Sqlite,
+    Mssql,
 }
 
 impl ConnectionKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Sqlite => "SQLite",
+            Self::Mssql => "MSSQL",
         }
     }
 }
@@ -22,10 +24,14 @@ pub struct ConnectionProfile {
     pub id: u64,
     pub name: String,
     pub kind: ConnectionKind,
-    /// A file path for SQLite, later `host:port` for servers.
+    /// A file path for SQLite, `host:port` for servers.
     pub target: String,
     #[serde(default)]
     pub production: bool,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub database: Option<String>,
 }
 
 impl ConnectionProfile {
@@ -43,6 +49,10 @@ pub struct ConnectionExport {
     pub target: String,
     #[serde(default)]
     pub production: bool,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub database: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +82,8 @@ impl ConnectionStore {
             kind,
             target: target.into(),
             production: false,
+            user: None,
+            database: None,
         });
         id
     }
@@ -115,6 +127,8 @@ impl ConnectionStore {
                 kind: profile.kind,
                 target: profile.target.clone(),
                 production: profile.production,
+                user: profile.user.clone(),
+                database: profile.database.clone(),
             })
             .collect();
         serde_json::to_string_pretty(&items)
@@ -134,6 +148,8 @@ impl ConnectionStore {
             let id = self.add(item.name, item.kind, item.target);
             if let Some(profile) = self.get_mut(id) {
                 profile.production = item.production;
+                profile.user = item.user;
+                profile.database = item.database;
             }
             summary.added += 1;
         }

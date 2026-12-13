@@ -28,7 +28,7 @@ craftdb-app (eframe / egui)
 ## MVP 已实现
 
 - `craftdb-app`：便携数据目录、连接存储、对象树、多标签查询、设置、历史、危险语句确认
-- `craftdb-core`：SQLite 会话、结果值模型、`execute` / `execute_params` / `execute_params_batch` / `interrupt`
+- `craftdb-core`：SQLite / MSSQL 会话、结果值模型、`execute` / `execute_params` / `query_params` / `execute_params_batch` / `interrupt`
 - `craftdb-sql`：SQLite/MySQL/MariaDB/MSSQL 分句、注释与字符串掩码、危险语句检测、基础补全
 - `craftdb-export`：CSV / JSON / INSERT SQL / XLSX
 - `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
@@ -47,7 +47,15 @@ UI 线程 ──创建 QueryJob──> 后台线程 ──split_statements──
    └──────── channel(QueryEvent: Statement/Result/Error/Finished) ◄──┘
 ```
 
-取消通过 `Session::interrupt` + 原子取消标志完成；每个标签持有独立的 `SqliteSession`。
+取消通过 `Session::interrupt` + 原子取消标志完成；每个标签持有独立的物理会话。
+
+MSSQL 适配：
+
+- `MssqlSession` 内部持有一个小型 Tokio runtime 和 `tiberius-ng` 客户端，对外仍是同步 `Session`；查询线程用 `block_on` 驱动 TDS 请求。
+- 参数化 SQL 的 `?` 由 `craftdb-sql::mssql_placeholders` 转成 `@P1...`，只替换字符串 / 注释 / 方括号标识符之外的占位符。
+- 取消时用同一账号新建短连接并执行 `KILL <spid>`；取消后客户端查询返回错误，UI 标记为「已取消」。
+- TDS 类型映射到 `DbValue`：整数 / 浮点 / 布尔 / 字符串 / 二进制 / decimal / 日期时间 / GUID / XML；日期时间在驱动层格式化为可读文本。
+- 对象树、表数据编辑和数据库导出仍只对 SQLite 实现；MSSQL 先提供查询标签。
 
 表数据编辑：
 
@@ -68,7 +76,7 @@ UI 线程 ──创建 QueryJob──> 后台线程 ──split_statements──
 | SQLite | rusqlite (bundled) | 已接入 MVP |
 | MySQL / Percona | mysql_async | 第二阶段 |
 | MariaDB | mysql_async / mariadb | 验证 ed25519 |
-| MSSQL | mssql 或 tiberius-ng | 验证命名实例、取消、Showplan |
+| MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消已接入；命名实例、Showplan、对象树待补 |
 
 ## UI 控件边界
 
