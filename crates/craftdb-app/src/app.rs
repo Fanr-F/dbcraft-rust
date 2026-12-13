@@ -41,6 +41,7 @@ pub struct CraftDbApp {
     show_history: bool,
     show_object_search: bool,
     object_search: String,
+    connection_search: String,
     ddl_view: Option<DdlView>,
     history_search: String,
     pending_run: Option<PendingRun>,
@@ -353,6 +354,7 @@ impl CraftDbApp {
             show_history: std::env::var_os("CRAFTDB_SHOW_HISTORY").is_some(),
             show_object_search: std::env::var_os("CRAFTDB_SHOW_SEARCH").is_some(),
             object_search: String::new(),
+            connection_search: String::new(),
             ddl_view: None,
             history_search: String::new(),
             pending_run: None,
@@ -2068,9 +2070,35 @@ impl CraftDbApp {
                 }
             });
         });
+        ui.horizontal(|ui| {
+            ui.label("搜索");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.connection_search)
+                    .hint_text("连接名称或地址")
+                    .desired_width(f32::INFINITY),
+            );
+            if !self.connection_search.is_empty() && ui.small_button("×").clicked() {
+                self.connection_search.clear();
+            }
+        });
         ui.separator();
 
-        let profiles = self.connections.list().to_vec();
+        let needle = self.connection_search.trim().to_lowercase();
+        let profiles = self
+            .connections
+            .list()
+            .iter()
+            .filter(|profile| {
+                needle.is_empty()
+                    || profile.name.to_lowercase().contains(&needle)
+                    || profile.target.to_lowercase().contains(&needle)
+                    || profile.kind.label().to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if profiles.is_empty() && !needle.is_empty() {
+            ui.weak("没有匹配的连接");
+        }
         for profile in &profiles {
             let metadata = self.metadata.get(&profile.id);
             let header = format!("{}  ·  {}", profile.name, profile.kind.label());
