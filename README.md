@@ -2,7 +2,7 @@
 
 用 Rust 重写的轻量级 Windows 桌面数据库客户端，目标是替代 `D:\Code\dbcraft`（Electron/TypeScript）。
 
-当前状态：**SQLite、MySQL 与 MSSQL 查询已接入**，三种数据库的表数据浏览与编辑、MSSQL 对象树、MySQL 多库对象树和 EXPLAIN JSON 计划图已可用。MariaDB 暂缓，MSSQL DDL / Showplan，以及完整的旧功能矩阵仍在迁移中。
+当前状态：**SQLite、MySQL 与 MSSQL 查询已接入**，三种数据库的表数据浏览与编辑、对象树和计划图已可用。MariaDB 暂缓，MSSQL 多库 / 命名实例，以及完整的旧功能矩阵仍在迁移中。
 
 ## 已实现
 
@@ -17,6 +17,7 @@
   - 对象树读取当前库的 `INFORMATION_SCHEMA` 和 `sys`，按 schema 分组显示表 / 视图 / 列 / 主键 / 索引 / 外键
   - 表数据页支持分页、服务端排序、列级筛选（`OFFSET / FETCH`）、内联编辑、新增行和删除选中；标识符使用方括号，乐观锁比较 NULL
   - 「查看 SQL」从 `INFORMATION_SCHEMA` 生成建表 DDL，视图使用 `OBJECT_DEFINITION`
+  - `SET SHOWPLAN_XML ON` 的计划 XML 转换为节点图，显示物理 / 逻辑操作、估算行数和代价
   - 服务器密码只保存在当前进程内；重启后通过「连接设置…」重新输入
 - 连接管理：重命名、复制连接、测试连接、导出 / 导入连接配置 JSON（不含 ID 和密码）
 - 对象树：SQLite 显示库、表、视图、列、主键；MySQL 显示所有非系统库，并按库分组表、视图、列、主键、自增、索引、外键；MSSQL 按 schema 分组当前库的表、视图、列、主键、索引、外键
@@ -31,7 +32,7 @@
 - 执行：多语句按 `;` 拆分，遇错停止，F5 执行 / 取消，危险语句确认
   - Ctrl+Enter 执行选区；没有选区时执行光标所在语句
 - 格式化：sqlformat，按钮或 Shift+Alt+F
-- 执行计划：SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON`，节点图 + 缩放平移，Ctrl+Shift+E
+- 执行计划：SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL `SET SHOWPLAN_XML ON`，节点图 + 缩放平移，Ctrl+Shift+E
 - 结果网格：虚拟滚动、客户端排序、框选、Ctrl+C、列宽调整、长文本 hover
   - 多语句结果按语句顺序纵向堆叠，每块独立导出
   - 双击单元格打开完整内容查看器：文本 / JSON 支持换行与复制，BLOB 显示 Hex + ASCII
@@ -117,7 +118,7 @@ crates/
 | `Ctrl+O` | 打开 SQL 文件 |
 | `Ctrl+S` / `Ctrl+Shift+S` | 保存 / 另存 SQL 文件 |
 | `Shift+Alt+F` | 格式化 SQL |
-| `Ctrl+Shift+E` | 查看 SQLite / MySQL 执行计划 |
+| `Ctrl+Shift+E` | 查看 SQLite / MySQL / MSSQL 执行计划 |
 | `Ctrl+Shift+F` | 对象搜索 |
 | `Ctrl+Space` | 编辑器手动补全 |
 | `Ctrl+C` / `Ctrl+A` | 网格复制 / 全选行 |
@@ -169,13 +170,13 @@ crates/
 
 ## 已知限制 / 下一步
 
-- MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已有对象树、表数据编辑和 DDL 查看，Showplan 待补
+- MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已有对象树、表数据编辑、DDL 查看和 Showplan，命名实例 / 多库待补
 - 服务器密码未持久化；重启后需要重新输入。连接还没有分组、搜索和最近使用排序
 - MySQL 已在 8.4.7 真机验证查询、取消、类型映射、多库对象树、表数据编辑、批量回滚和 `EXPLAIN FORMAT=JSON`
 - 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
 - SQL 文件还没有草稿自动保存 / 崩溃恢复、拖入打开和最近文件的跨设备同步
 - 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑
-- 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON`，按编辑器第一条语句生成；MSSQL Showplan XML 待接入
+- 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，按编辑器第一条语句生成
 - 数据库导出目前只支持 SQLite，且只有「结构 + 数据」一种模式；大库同步写文件，尚未做进度条 / 流式取消
 - 表结构目前支持新建表（SQLite）、删除表 / 视图（SQLite）、查看 SQL（SQLite / MySQL / MSSQL），MySQL 可查看索引 / 外键；MSSQL 建表 DDL 由元数据生成，可能不包含索引 / 外键 / 触发器等全部属性；改表 / 索引 / 约束 / 触发器编辑还没有专门 UI
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义

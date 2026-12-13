@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键已接入；MSSQL 当前库对象树、表数据浏览 / 编辑、DDL 查看已接入；MariaDB 暂缓。便携单文件 exe 约 16.0 MB。
+SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键已接入；MSSQL 当前库对象树、表数据浏览 / 编辑、DDL 查看、Showplan 计划图已接入；MariaDB 暂缓。便携单文件 exe 约 16.0 MB。
 
 ## 已完成（按提交顺序）
 
@@ -35,6 +35,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 25. `abb1530` MSSQL 表数据编辑：方括号标识符、NULL 安全乐观锁（重复原值参数）、identity 主键省略、`simple_query` 事务控制
 26. `40b98e2` MSSQL DDL 查看：从 INFORMATION_SCHEMA 生成 CREATE TABLE，视图使用 OBJECT_DEFINITION，复用 DDL 窗口
 27. `45a73f8` MSSQL 索引 / 外键元数据：sys.indexes / index_columns、sys.foreign_keys / foreign_key_columns，对象树显示索引列、唯一性、外键目标与规则
+28. `8d57c2b` MSSQL Showplan XML 计划图：`SET SHOWPLAN_XML ON` 走 simple_query，解析 RelOp 层级并显示物理 / 逻辑操作、估算行数和子树代价
 
 ## 当前能力（第二批）
 
@@ -64,6 +65,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - MSSQL 批量事务改用 `simple_query` 执行 `BEGIN / COMMIT / ROLLBACK TRANSACTION`，避免 `sp_executesql` 返回 BEGIN/COMMIT 计数错误
 - MSSQL 查看 SQL：表由元数据生成 `CREATE TABLE`（IDENTITY / NULL / 默认值 / 主键），视图读 `OBJECT_DEFINITION`；生成 DDL 不含索引 / 外键 / 触发器
 - MSSQL 对象树读取 `sys.indexes` / `index_columns` 与 `sys.foreign_keys` / `foreign_key_columns`，显示索引列、唯一性、外键目标与 DELETE / UPDATE 规则
+- MSSQL 执行计划：`SET SHOWPLAN_XML ON` / `OFF` 必须走 `simple_query`；解析 `RelOp` 层级，节点显示 PhysicalOp / LogicalOp / EstimateRows / EstimatedTotalSubtreeCost
 - MySQL：连接窗口（主机 / 端口 / 用户 / 密码 / 默认库 / TLS）、每标签独立连接、参数化查询、`KILL QUERY` 取消
 - MySQL 类型映射：整数 / 无符号大整数 / 浮点 / decimal / 文本 / BLOB / VARBINARY / DATE / DATETIME(3) / TIME(6) / JSON / NULL
 - MySQL 对象树：读取所有非系统库的 `information_schema.SCHEMATA` / `TABLES` / `COLUMNS` / `STATISTICS` / 外键表，按库分组显示表、视图、列、主键、自增、索引、外键，并供编辑器补全
@@ -74,7 +76,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：76 个测试全部通过
+- `cargo test --workspace`：77 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -92,6 +94,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 编辑：首次更新 affected=1，原值过期 affected=0；批量事务第二行冲突时返回 `Conflict` 且第一行回滚；`DEFAULT VALUES` 插入 identity 行成功
   - DDL：`aaa_rename` 生成 CREATE TABLE，`v_aaa` 通过 OBJECT_DEFINITION 返回 CREATE VIEW 文本
   - 索引 / 外键元数据查询在真机成功执行，对象树加载 `fanr` 的索引信息
+  - Showplan：`SELECT * FROM dbo.aaa_rename WHERE id = 4` 返回 1 个 Table Scan 节点（估算 1 行、子树代价 0.0032864）
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 单元格查看器：文本 / BLOB Hex
@@ -109,6 +112,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - MSSQL 对象树、表数据、筛选与服务端排序（`mssql-fanr.png` / `mssql-table.png` / `mssql-filter.png`）
   - MSSQL 建表 DDL 与视图 DDL（`mssql-ddl.png` / `mssql-view-ddl.png`）
   - MSSQL 对象树加载索引 / 外键元数据（`mssql-index.png`）
+  - MSSQL Showplan 计划图（`mssql-plan2.png`）
   - 危险语句确认、取消执行、设置、历史、对象搜索、DDL
   - SQLite 执行计划节点图
   - 静态 release exe 启动与截图
@@ -117,7 +121,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 未验证 / 需要环境
 
-- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射 / 当前库对象树 / 索引外键元数据 / 表数据编辑 / DDL 查看；Showplan、命名实例尚未接入
+- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射 / 当前库对象树 / 索引外键元数据 / 表数据编辑 / DDL 查看 / Showplan；命名实例、多库尚未接入
 - MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 索引外键元数据 / 表数据编辑 / SHOW CREATE / `EXPLAIN FORMAT=JSON`；Showplan 尚未接入
 - MariaDB 暂缓（用户要求先不做）；Percona 还没有单独测试实例
 - 真实前台窗口下的启动时间、滚动帧率、内存
@@ -127,7 +131,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 ## 建议的下一步
 
 1. **MySQL 收尾**：表设计器、索引 / 外键编辑 UI；多库对象树、表数据、SHOW CREATE、EXPLAIN JSON、索引外键展示已完成；MariaDB 暂缓。
-2. **MSSQL 收尾**：多库；Showplan XML 解析、代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI。
+2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI。
 3. **连接管理收尾**：分组 / 拖拽、搜索、最近使用排序、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
 5. **表设计器**：已有新建 / 删除表；继续补改表 / 索引 / 约束 / 视图 / 触发器 UI、SQLite 整表重建。

@@ -32,7 +32,7 @@ craftdb-app (eframe / egui)
 - `craftdb-sql`：SQLite/MySQL/MariaDB/MSSQL 分句、注释与字符串掩码、危险语句检测、基础补全
 - `craftdb-export`：CSV / JSON / INSERT SQL / XLSX
 - `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
-- 执行计划：SQLite `EXPLAIN QUERY PLAN` 与 MySQL `EXPLAIN FORMAT=JSON` 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
+- 执行计划：SQLite `EXPLAIN QUERY PLAN`、MySQL `EXPLAIN FORMAT=JSON` 与 MSSQL Showplan XML 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
 - 结果区：多语句结果纵向堆叠，每块独立导出；每个结果块用独立 egui ID 隔离控件状态，双击单元格打开文本 / BLOB 查看器
 - 数据库导出：`craftdb-app/src/db_export.rs` 读取 `sqlite_schema` 生成可恢复 SQL；先建表、再写数据，最后建索引 / 触发器 / 视图，避免恢复时触发器重复写入；`table_xinfo` 用于跳过生成列
 - 新建表：`create_table_sql` 在内存里校验表名 / 列名 / 类型 / 复合主键 / 自增，并生成 DDL 预览；确认后用独立 SQLite 会话执行，刷新元数据并打开表数据页
@@ -58,7 +58,8 @@ MSSQL 适配：
 - 对象树读取当前库的 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` / 主键约束，以及 `sys.indexes` / `sys.foreign_keys` 的索引和外键，按 schema 分组；表数据页使用 `ORDER BY ... OFFSET ... FETCH NEXT`，无排序时用 `ORDER BY (SELECT NULL)`。
 - MSSQL 表数据支持浏览、排序、筛选、编辑、新增和删除；编辑 SQL 使用方括号标识符，批量事务控制走 `simple_query` 避免 `sp_executesql` 的 BEGIN/COMMIT 计数错误。
 - 「查看 SQL」对表从 `INFORMATION_SCHEMA` 元数据生成 `CREATE TABLE`（列、类型、IDENTITY、NULL、默认值、主键），对视图执行 `OBJECT_DEFINITION(OBJECT_ID(?))`。
-- MSSQL 数据库导出和 Showplan 待接入；生成的建表 DDL 不包含索引、外键和触发器。
+- 执行计划：先执行 `SET SHOWPLAN_XML ON`，再运行编辑器第一条语句取回 XML，最后 `SET SHOWPLAN_XML OFF`；这两个 SET 必须走 `simple_query`，否则 `sp_executesql` 结束后设置会失效。Showplan 解析只提取 `RelOp` 层级和物理 / 逻辑操作、估算行数、子树代价。
+- MSSQL 数据库导出待接入；生成的建表 DDL 不包含索引、外键和触发器。
 
 MySQL / Percona 适配（MariaDB 暂缓）：
 
@@ -94,7 +95,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 | SQLite | rusqlite (bundled) | 已接入 MVP |
 | MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON 已接入 |
 | MariaDB | mysql | 暂缓适配（用户要求先不做） |
-| MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消、当前库对象树、表数据浏览 / 编辑、DDL 查看已接入；命名实例、Showplan 待补 |
+| MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消、当前库对象树、表数据浏览 / 编辑、DDL 查看、Showplan 已接入；命名实例、多库待补 |
 
 ## UI 控件边界
 
@@ -102,7 +103,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - 执行入口：F5 执行整个编辑器脚本；Ctrl+Enter 优先执行选区，没有选区时用 `craftdb-sql::statement_at` 按光标字符偏移定位语句。
 - SQL 文件：文件路径保存在 `QueryTab.file_path`，最近文件保存在 `settings.json` 的 `recent_sql_files`（最多 10 条，不含内容）。
 - 网格：`egui-selectable-table` 负责虚拟滚动、选择、复制；单元格编辑、类型校验、乐观锁提交由 `craftdb-app` 的表格层实现。行数据第 0 列是隐藏的稳定序号，用于抵消控件内部 `HashMap` 迭代顺序，保证默认按 SQL 返回顺序展示，同时让服务端排序不会被客户端排序覆盖。
-- 执行计划：`egui-snarl` 负责画布与节点 UI；`plan_view.rs` 把 SQLite 行与 MySQL JSON 转成同一棵树。Showplan XML 解析、成本分析在 `craftdb-plan`（待建）。
+- 执行计划：`egui-snarl` 负责画布与节点 UI；`plan_view.rs` 把 SQLite 行、MySQL JSON 和 MSSQL Showplan XML 转成同一棵树。更细的成本分析和缺失索引分析在 `craftdb-plan`（待建）。
 
 ## 版本策略
 
