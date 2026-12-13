@@ -37,7 +37,7 @@
 - 结果网格：虚拟滚动、客户端排序、框选、Ctrl+C、列宽调整、长文本 hover
   - 多语句结果按语句顺序纵向堆叠，每块独立导出
   - 双击单元格打开完整内容查看器：文本 / JSON 支持换行与复制，BLOB 显示 Hex + ASCII
-- 导出：CSV（带 BOM）、JSON、INSERT SQL、XLSX（rust_xlsxwriter）
+- 导出：CSV（带 BOM）、JSON、INSERT SQL（按当前数据库方言引用标识符和 BLOB）、XLSX（rust_xlsxwriter）
 - 表数据页（SQLite / MySQL / MSSQL）：分页（50/200/500）、WHERE 条件、列级筛选、服务端多列排序、内联编辑、新增行、删除选中行
   - 列级筛选支持包含 / 等于 / 不等于 / 比较 / NULL，多条件 AND，值走参数绑定；LIKE 使用 `ESCAPE '!'` 转义 `%` / `_` / `!`
   - 列头点击排序；Shift+点击追加多列，列头显示方向与序号；可一键清除排序

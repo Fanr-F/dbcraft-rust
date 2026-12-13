@@ -40,10 +40,12 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 30. `ef1b2ce` MySQL / MSSQL 新建表：方言化 DDL、AUTO_INCREMENT / IDENTITY、库 / schema 限定、通过连接配置执行并自动打开表数据
 31. `591a304` MySQL / MSSQL 删除表 / 视图：方言化带库 / schema 的 `DROP ... IF EXISTS`，按库和名称关闭表数据标签
 32. `f8fb749` 连接最近使用排序：打开查询标签时写入 `last_used`，对象树按最近使用降序排列
+33. `829b461` 结果 INSERT SQL 按方言导出：SQLite 双引号 / MySQL 反引号 / MSSQL 方括号，MSSQL BLOB 使用 `0x...`
 
 ## 当前能力（第二批）
 
 - 结果区按语句顺序纵向堆叠，每个结果块独立导出 CSV / JSON / INSERT SQL / XLSX
+- INSERT SQL 导出按连接方言引用标识符（`"x"` / `` `x` `` / `[x]`），MSSQL BLOB 使用 `0x...`
 - 双击单元格打开查看器：文本支持换行与复制，BLOB 显示 Hex + ASCII，超大内容截断提示
 - 表数据列头点击走服务端 `ORDER BY`；Shift+点击追加多列，列头显示方向与序号
 - 表数据编辑、删除整批放入一个事务（SQLite / MySQL）；任一行影响 0 行（主键 + 原值乐观锁）或 SQL 错误时整体回滚
@@ -81,7 +83,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：80 个测试全部通过
+- `cargo test --workspace`：81 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
