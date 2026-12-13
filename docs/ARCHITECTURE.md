@@ -32,7 +32,7 @@ craftdb-app (eframe / egui)
 - `craftdb-sql`：SQLite/MySQL/MariaDB/MSSQL 分句、注释与字符串掩码、危险语句检测、基础补全
 - `craftdb-export`：CSV / JSON / INSERT SQL / XLSX
 - `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
-- 执行计划：SQLite `EXPLAIN QUERY PLAN` 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
+- 执行计划：SQLite `EXPLAIN QUERY PLAN` 与 MySQL `EXPLAIN FORMAT=JSON` 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
 - 结果区：多语句结果纵向堆叠，每块独立导出；每个结果块用独立 egui ID 隔离控件状态，双击单元格打开文本 / BLOB 查看器
 - 数据库导出：`craftdb-app/src/db_export.rs` 读取 `sqlite_schema` 生成可恢复 SQL；先建表、再写数据，最后建索引 / 触发器 / 视图，避免恢复时触发器重复写入；`table_xinfo` 用于跳过生成列
 - 新建表：`create_table_sql` 在内存里校验表名 / 列名 / 类型 / 复合主键 / 自增，并生成 DDL 预览；确认后用独立 SQLite 会话执行，刷新元数据并打开表数据页
@@ -69,7 +69,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - 表数据页复用 SQLite 的分页 / 排序 / 筛选 / 编辑流程，但标识符改用反引号，表名按库限定，乐观锁使用 MySQL 空值安全比较 `<=>`。
 - MySQL 有默认值的列在新增行时留空即从 `INSERT` 列列表中省略，让数据库执行 `DEFAULT`（避免把 `CURRENT_TIMESTAMP(3)` 当成字符串写入）。
 - 「查看 SQL」对表执行 `SHOW CREATE TABLE`，对视图执行 `SHOW CREATE VIEW`，提取 DDL 列显示；无需切换当前查询标签。
-- `EXPLAIN FORMAT=JSON`、多库分组和 Showplan 仍待接入。
+- `EXPLAIN FORMAT=JSON` 解析为 query block / table / operation 节点，显示访问方式、索引、扫描行数和代价；Showplan 仍待接入。
 
 表数据编辑：
 
@@ -89,7 +89,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 | 数据库 | crate | 备注 |
 | --- | --- | --- |
 | SQLite | rusqlite (bundled) | 已接入 MVP |
-| MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、多库对象树、表数据浏览 / 编辑、SHOW CREATE 已接入；EXPLAIN JSON 待补 |
+| MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON 已接入 |
 | MariaDB | mysql | 暂缓适配（用户要求先不做） |
 | MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消已接入；命名实例、Showplan、对象树待补 |
 
@@ -99,7 +99,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - 执行入口：F5 执行整个编辑器脚本；Ctrl+Enter 优先执行选区，没有选区时用 `craftdb-sql::statement_at` 按光标字符偏移定位语句。
 - SQL 文件：文件路径保存在 `QueryTab.file_path`，最近文件保存在 `settings.json` 的 `recent_sql_files`（最多 10 条，不含内容）。
 - 网格：`egui-selectable-table` 负责虚拟滚动、选择、复制；单元格编辑、类型校验、乐观锁提交由 `craftdb-app` 的表格层实现。行数据第 0 列是隐藏的稳定序号，用于抵消控件内部 `HashMap` 迭代顺序，保证默认按 SQL 返回顺序展示，同时让服务端排序不会被客户端排序覆盖。
-- 执行计划：`egui-snarl` 负责画布与节点 UI；树布局、Showplan XML 解析、成本分析在 `craftdb-plan`（待建）。
+- 执行计划：`egui-snarl` 负责画布与节点 UI；`plan_view.rs` 把 SQLite 行与 MySQL JSON 转成同一棵树。Showplan XML 解析、成本分析在 `craftdb-plan`（待建）。
 
 ## 版本策略
 
