@@ -444,6 +444,10 @@ impl CraftDbApp {
                 let table = app.table_ref(id, &table);
                 app.open_table(id, table);
             }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MSSQL_DDL") {
+                let table = app.table_ref(id, &table);
+                app.show_ddl(id, &table);
+            }
         }
         if std::env::var_os("CRAFTDB_OPEN_MYSQL").is_some()
             && let (Ok(host), Ok(user), Ok(password)) = (
@@ -3003,6 +3007,60 @@ impl CraftDbApp {
             return;
         };
         let name = table.name.as_str();
+        if profile.kind == ConnectionKind::Mssql {
+            let Some(metadata) = self.metadata.get(&connection_id) else {
+                self.status = "MSSQL 元数据尚未加载".into();
+                return;
+            };
+            let is_view = metadata.views.iter().any(|view| {
+                view.name.eq_ignore_ascii_case(name)
+                    && view.database.as_deref() == table.database.as_deref()
+            });
+            if is_view {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&connection_id).cloned()
+                else {
+                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                let object =
+                    quote_qualified_table(profile.kind, table.database.as_deref(), &table.name);
+                let ddl = match MssqlSession::connect(config) {
+                    Ok(session) => session.execute_params(
+                        "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
+                        &[DbValue::Text(object)],
+                    ),
+                    Err(error) => Err(error),
+                };
+                match ddl {
+                    Ok(result) => {
+                        let ddl = result
+                            .rows
+                            .first()
+                            .and_then(|row| row.first())
+                            .map(|value| value.display())
+                            .unwrap_or_else(|| "(没有可用的 DDL)".to_string());
+                        self.ddl_view = Some(DdlView {
+                            title: table.label(),
+                            source: "结构来自 OBJECT_DEFINITION".into(),
+                            sql: ddl,
+                        });
+                    }
+                    Err(error) => self.status = format!("读取 DDL 失败：{error}"),
+                }
+            } else if let Some(table_meta) =
+                metadata.find_table(table.database.as_deref(), &table.name)
+            {
+                self.ddl_view = Some(DdlView {
+                    title: table.label(),
+                    source: "结构来自 INFORMATION_SCHEMA".into(),
+                    sql: mssql_create_table_ddl(table_meta),
+                });
+            } else {
+                self.status = "没有找到表的列信息".into();
+            }
+            return;
+        }
         let result = match profile.kind {
             ConnectionKind::Sqlite => {
                 let Ok(session) = SqliteSession::open(&profile.target) else {
@@ -4238,7 +4296,10 @@ fn supports_inline_edit(kind: ConnectionKind) -> bool {
 }
 
 fn supports_ddl(kind: ConnectionKind) -> bool {
-    matches!(kind, ConnectionKind::Sqlite | ConnectionKind::Mysql)
+    matches!(
+        kind,
+        ConnectionKind::Sqlite | ConnectionKind::Mysql | ConnectionKind::Mssql
+    )
 }
 
 fn quote_identifier_for(kind: ConnectionKind, identifier: &str) -> String {
@@ -4255,6 +4316,47 @@ fn quote_qualified_table(kind: ConnectionKind, database: Option<&str>, table: &s
         Some(database) => format!("{}.{table}", quote_identifier_for(kind, database)),
         None => table,
     }
+}
+
+fn mssql_create_table_ddl(table: &TableMeta) -> String {
+    let mut lines = Vec::new();
+    for column in &table.columns {
+        let mut line = format!(
+            "    {} {}",
+            quote_identifier_for(ConnectionKind::Mssql, &column.name),
+            column.data_type
+        );
+        if column.auto_increment {
+            line.push_str(" IDENTITY(1,1)");
+        }
+        line.push_str(if column.not_null {
+            " NOT NULL"
+        } else {
+            " NULL"
+        });
+        if let Some(default) = &column.default_value {
+            line.push_str(&format!(" DEFAULT {default}"));
+        }
+        lines.push(line);
+    }
+    let primary_key = table
+        .columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .map(|column| quote_identifier_for(ConnectionKind::Mssql, &column.name))
+        .collect::<Vec<_>>();
+    if !primary_key.is_empty() {
+        lines.push(format!("    PRIMARY KEY ({})", primary_key.join(", ")));
+    }
+    format!(
+        "CREATE TABLE {} (\n{}\n);",
+        quote_qualified_table(
+            ConnectionKind::Mssql,
+            table.database.as_deref(),
+            &table.name
+        ),
+        lines.join(",\n")
+    )
 }
 
 fn select_preview_sql(kind: ConnectionKind, table: &TableRef) -> String {
@@ -4882,13 +4984,46 @@ mod app_tests {
     }
 
     #[test]
-    fn mysql_table_pages_support_inline_editing() {
+    fn server_table_pages_support_expected_actions() {
         assert!(supports_table_page(ConnectionKind::Mysql));
         assert!(supports_inline_edit(ConnectionKind::Mysql));
         assert!(supports_inline_edit(ConnectionKind::Sqlite));
         assert!(supports_table_page(ConnectionKind::Mssql));
         assert!(supports_inline_edit(ConnectionKind::Mssql));
-        assert!(!supports_ddl(ConnectionKind::Mssql));
+        assert!(supports_ddl(ConnectionKind::Mssql));
+    }
+
+    #[test]
+    fn builds_mssql_create_table_ddl() {
+        let table = TableMeta {
+            database: Some("dbo".into()),
+            name: "users".into(),
+            columns: vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    data_type: "int".into(),
+                    primary_key: true,
+                    not_null: true,
+                    auto_increment: true,
+                    default_value: None,
+                },
+                ColumnMeta {
+                    name: "name".into(),
+                    data_type: "nvarchar(100)".into(),
+                    primary_key: false,
+                    not_null: true,
+                    auto_increment: false,
+                    default_value: Some("('')".into()),
+                },
+            ],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+        };
+        let ddl = mssql_create_table_ddl(&table);
+        assert!(ddl.contains("CREATE TABLE [dbo].[users]"));
+        assert!(ddl.contains("[id] int IDENTITY(1,1) NOT NULL"));
+        assert!(ddl.contains("[name] nvarchar(100) NOT NULL DEFAULT ('')"));
+        assert!(ddl.contains("PRIMARY KEY ([id])"));
     }
 
     #[test]
