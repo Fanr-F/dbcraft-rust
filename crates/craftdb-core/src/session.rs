@@ -57,8 +57,39 @@ pub enum DbObjectKind {
 pub enum DbError {
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("row conflict: {0}")]
+    Conflict(String),
     #[error("{0}")]
     Other(String),
+}
+
+/// One parameterized statement inside an atomic batch.
+///
+/// `expect_affected` lets callers turn an optimistic-lock miss into a rollback
+/// instead of silently committing a partial edit.
+#[derive(Clone, Debug)]
+pub struct ParamStatement {
+    pub sql: String,
+    pub params: Vec<DbValue>,
+    pub expect_affected: Option<u64>,
+}
+
+impl ParamStatement {
+    pub fn new(sql: impl Into<String>, params: Vec<DbValue>) -> Self {
+        Self {
+            sql: sql.into(),
+            params,
+            expect_affected: None,
+        }
+    }
+
+    pub fn expect_one(sql: impl Into<String>, params: Vec<DbValue>) -> Self {
+        Self {
+            sql: sql.into(),
+            params,
+            expect_affected: Some(1),
+        }
+    }
 }
 
 /// A logical database connection.
@@ -78,6 +109,28 @@ pub trait Session: Send + Sync {
         Err(DbError::Other(
             "this session does not support parameterized execution".into(),
         ))
+    }
+
+    /// Executes several parameterized statements as one unit.
+    ///
+    /// The default implementation is sequential and not atomic; drivers that
+    /// support transactions should override it so a failure rolls back every
+    /// statement in the batch.
+    fn execute_params_batch(&self, statements: &[ParamStatement]) -> Result<u64, DbError> {
+        let mut affected_total = 0;
+        for statement in statements {
+            let result = self.execute_params(&statement.sql, &statement.params)?;
+            let affected = result.affected_rows.unwrap_or(0);
+            if let Some(expected) = statement.expect_affected
+                && affected != expected
+            {
+                return Err(DbError::Conflict(format!(
+                    "expected {expected} affected row(s), got {affected}"
+                )));
+            }
+            affected_total += affected;
+        }
+        Ok(affected_total)
     }
 
     fn interrupt(&self);

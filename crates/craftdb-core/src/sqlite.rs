@@ -5,7 +5,7 @@ use std::time::Instant;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, InterruptHandle};
 
-use crate::session::{DbError, QueryColumn, QueryResult, Session};
+use crate::session::{DbError, ParamStatement, QueryColumn, QueryResult, Session};
 use crate::value::DbValue;
 
 pub struct SqliteSession {
@@ -114,6 +114,34 @@ impl Session for SqliteSession {
         })
     }
 
+    fn execute_params_batch(&self, statements: &[ParamStatement]) -> Result<u64, DbError> {
+        let mut connection = self
+            .connection
+            .lock()
+            .map_err(|_| DbError::Other("SQLite connection lock poisoned".into()))?;
+        let transaction = connection.transaction()?;
+        let mut affected_total = 0;
+
+        for statement in statements {
+            let values: Vec<rusqlite::types::Value> =
+                statement.params.iter().map(to_sql_value).collect();
+            let affected =
+                transaction.execute(&statement.sql, rusqlite::params_from_iter(values))? as u64;
+            if let Some(expected) = statement.expect_affected
+                && affected != expected
+            {
+                // Dropping the transaction rolls back every earlier statement.
+                return Err(DbError::Conflict(format!(
+                    "expected {expected} affected row(s), got {affected}"
+                )));
+            }
+            affected_total += affected;
+        }
+
+        transaction.commit()?;
+        Ok(affected_total)
+    }
+
     fn interrupt(&self) {
         self.interrupt.interrupt();
     }
@@ -177,6 +205,84 @@ mod tests {
         let result = session.execute("SELECT id, name FROM t", 100).unwrap();
         assert_eq!(result.rows[0][0], DbValue::Integer(7));
         assert_eq!(result.rows[0][1], DbValue::Text("seven".into()));
+    }
+
+    #[test]
+    fn executes_parameter_batches_in_one_transaction() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)", 100)
+            .unwrap();
+        session
+            .execute("INSERT INTO t VALUES (1, 'a'), (2, 'b')", 100)
+            .unwrap();
+
+        let affected = session
+            .execute_params_batch(&[
+                ParamStatement::expect_one(
+                    "UPDATE t SET name = ? WHERE id = ?",
+                    vec![DbValue::Text("A".into()), DbValue::Integer(1)],
+                ),
+                ParamStatement::expect_one(
+                    "UPDATE t SET name = ? WHERE id = ?",
+                    vec![DbValue::Text("B".into()), DbValue::Integer(2)],
+                ),
+            ])
+            .unwrap();
+        assert_eq!(affected, 2);
+
+        let result = session
+            .execute("SELECT name FROM t ORDER BY id", 100)
+            .unwrap();
+        assert_eq!(result.rows[0][0], DbValue::Text("A".into()));
+        assert_eq!(result.rows[1][0], DbValue::Text("B".into()));
+    }
+
+    #[test]
+    fn rolls_back_a_batch_when_a_row_is_missing() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT)", 100)
+            .unwrap();
+        session
+            .execute("INSERT INTO t VALUES (1, 'a')", 100)
+            .unwrap();
+
+        let error = session
+            .execute_params_batch(&[
+                ParamStatement::expect_one(
+                    "UPDATE t SET name = ? WHERE id = ?",
+                    vec![DbValue::Text("changed".into()), DbValue::Integer(1)],
+                ),
+                ParamStatement::expect_one(
+                    "UPDATE t SET name = ? WHERE id = ?",
+                    vec![DbValue::Text("missing".into()), DbValue::Integer(99)],
+                ),
+            ])
+            .unwrap_err();
+        assert!(matches!(error, DbError::Conflict(_)));
+
+        let result = session.execute("SELECT name FROM t", 100).unwrap();
+        assert_eq!(result.rows[0][0], DbValue::Text("a".into()));
+    }
+
+    #[test]
+    fn rolls_back_a_batch_on_a_sql_error() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute("CREATE TABLE t (id INTEGER PRIMARY KEY)", 100)
+            .unwrap();
+
+        let error = session
+            .execute_params_batch(&[
+                ParamStatement::new("INSERT INTO t VALUES (?)", vec![DbValue::Integer(1)]),
+                ParamStatement::new("INSERT INTO t VALUES (?)", vec![DbValue::Integer(1)]),
+            ])
+            .unwrap_err();
+        assert!(matches!(error, DbError::Sqlite(_)));
+
+        let result = session.execute("SELECT COUNT(*) FROM t", 100).unwrap();
+        assert_eq!(result.rows[0][0], DbValue::Integer(0));
     }
 
     #[test]

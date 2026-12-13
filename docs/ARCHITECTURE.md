@@ -28,11 +28,12 @@ craftdb-app (eframe / egui)
 ## MVP 已实现
 
 - `craftdb-app`：便携数据目录、连接存储、对象树、多标签查询、设置、历史、危险语句确认
-- `craftdb-core`：SQLite 会话、结果值模型、`execute` / `execute_params` / `interrupt`
+- `craftdb-core`：SQLite 会话、结果值模型、`execute` / `execute_params` / `execute_params_batch` / `interrupt`
 - `craftdb-sql`：SQLite/MySQL/MariaDB/MSSQL 分句、注释与字符串掩码、危险语句检测、基础补全
-- `craftdb-export`：CSV / JSON / INSERT SQL
+- `craftdb-export`：CSV / JSON / INSERT SQL / XLSX
 - `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
 - 执行计划：SQLite `EXPLAIN QUERY PLAN` 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
+- 结果区：多语句结果纵向堆叠，每块独立导出；双击单元格打开文本 / BLOB 查看器
 
 查询线程模型：
 
@@ -48,10 +49,12 @@ UI 线程 ──创建 QueryJob──> 后台线程 ──split_statements──
 
 - 只对含主键的表启用；主键列只读。
 - 单元格用文本编辑，整数 / 实数按原类型解析，"NULL" 转为 NULL，BLOB 只读。
-- 保存时生成 `UPDATE "table" SET "col" = ? WHERE "pk" = ?`，通过 `execute_params` 绑定，不拼接值。
-- 更新影响 0 行时报错（行可能已被其他会话修改），成功后重新加载当前页。
+- 保存时生成 `UPDATE "table" SET "col" = ? WHERE "pk" = ? AND "col" IS ?`，通过 `execute_params_batch` 绑定，不拼接值。
+- 乐观锁同时匹配主键和被修改列的原值；任一行影响 0 行即返回 `DbError::Conflict`。
+- 一批编辑在一个 SQLite 事务中执行，任何冲突或 SQL 错误都会整体回滚，输入内容保留在网格中以便重试或放弃。
 - 新增行通过 `INSERT INTO ... VALUES (?, ...)`，自增 `INTEGER PRIMARY KEY` 自动省略；只有自增列时执行 `DEFAULT VALUES`。
-- 删除选中行通过主键 `DELETE FROM ... WHERE pk = ?`，逐行参数化执行，删除前弹确认框。
+- 删除选中行通过主键 `DELETE FROM ... WHERE pk = ?`，整批放入同一事务，删除前弹确认框。
+- 表数据页排序由服务端 `ORDER BY` 完成；网格列头只负责收集排序请求，不做当前页的客户端排序。
 
 ## 驱动
 
@@ -65,7 +68,7 @@ UI 线程 ──创建 QueryJob──> 后台线程 ──split_statements──
 ## UI 控件边界
 
 - 编辑器：`egui-pop-editors` 的 `AssistProvider` 是我们的 SQL 补全入口。补全内核在 `craftdb-sql`，不依赖 egui，便于单测和移植旧引擎。
-- 网格：`egui-selectable-table` 负责虚拟滚动、选择、复制；单元格编辑、类型校验、乐观锁提交由 `craftdb-app` 的表格层实现。
+- 网格：`egui-selectable-table` 负责虚拟滚动、选择、复制；单元格编辑、类型校验、乐观锁提交由 `craftdb-app` 的表格层实现。行数据第 0 列是隐藏的稳定序号，用于抵消控件内部 `HashMap` 迭代顺序，保证默认按 SQL 返回顺序展示，同时让服务端排序不会被客户端排序覆盖。
 - 执行计划：`egui-snarl` 负责画布与节点 UI；树布局、Showplan XML 解析、成本分析在 `craftdb-plan`（待建）。
 
 ## 版本策略

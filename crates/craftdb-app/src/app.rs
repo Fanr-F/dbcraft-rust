@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use craftdb_core::{DbValue, Session, SqliteSession};
+use craftdb_core::{DbError, DbValue, ParamStatement, Session, SqliteSession};
 use craftdb_export::{to_csv, to_insert_sql, to_json, to_xlsx};
 use craftdb_sql::{Dialect, check_statement, split_statements};
 use craftdb_storage::{AppSettings, ConnectionKind, ConnectionStore, HistoryStore, ThemeMode};
@@ -15,7 +15,7 @@ use crate::metadata::{Metadata, TableMeta, quote_identifier};
 use crate::paths;
 use crate::plan_view::PlanView;
 use crate::query::{QueryEvent, QueryJob};
-use crate::result_grid::ResultGrid;
+use crate::result_grid::{ResultGrid, SortSpec};
 use crate::sql_assist::SqlAssist;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -39,6 +39,7 @@ pub struct CraftDbApp {
     pending_run: Option<PendingRun>,
     pending_delete: Option<PendingDelete>,
     insert_dialog: Option<InsertDraft>,
+    cell_viewer: Option<CellViewer>,
     show_plan: bool,
     dark: bool,
     status: String,
@@ -48,6 +49,8 @@ pub struct CraftDbApp {
     smoke: bool,
     auto_run: bool,
     auto_run_done: bool,
+    auto_cell: bool,
+    auto_cell_done: bool,
     auto_plan: bool,
     auto_plan_done: bool,
     cancel_frame: Option<u64>,
@@ -103,6 +106,13 @@ struct InsertField {
     value: String,
 }
 
+struct CellViewer {
+    column: String,
+    text: String,
+    note: String,
+    wrap: bool,
+}
+
 enum TreeAction {
     OpenFile,
     NewTab(u64),
@@ -120,6 +130,7 @@ struct TableData {
     page: usize,
     page_size: usize,
     filter: String,
+    sort: Vec<SortSpec>,
     pk_columns: Vec<String>,
     editing: bool,
 }
@@ -167,6 +178,7 @@ impl CraftDbApp {
             pending_run: None,
             pending_delete: None,
             insert_dialog: None,
+            cell_viewer: None,
             show_plan: false,
             dark: true,
             status: "就绪".into(),
@@ -176,6 +188,8 @@ impl CraftDbApp {
             smoke: std::env::var_os("CRAFTDB_SMOKE").is_some(),
             auto_run: std::env::var_os("CRAFTDB_AUTO_RUN").is_some(),
             auto_run_done: false,
+            auto_cell: std::env::var_os("CRAFTDB_AUTO_CELL").is_some(),
+            auto_cell_done: false,
             auto_plan: std::env::var_os("CRAFTDB_AUTO_PLAN").is_some(),
             auto_plan_done: false,
             cancel_frame: std::env::var("CRAFTDB_CANCEL_FRAME")
@@ -384,7 +398,8 @@ impl CraftDbApp {
             .unwrap_or_default();
 
         let page_size = 200;
-        let sql = table_sql(&table, 0, page_size, "");
+        let sort = sort_from_env();
+        let sql = table_sql(&table, 0, page_size, "", &sort);
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.title = format!("表 {}", table);
             tab.table = Some(TableData {
@@ -392,6 +407,7 @@ impl CraftDbApp {
                 page: 0,
                 page_size,
                 filter: String::new(),
+                sort,
                 pk_columns,
                 editing: std::env::var_os("CRAFTDB_AUTO_EDIT").is_some(),
             });
@@ -410,7 +426,13 @@ impl CraftDbApp {
         let Some(table) = &tab.table else {
             return;
         };
-        let sql = table_sql(&table.table, table.page, table.page_size, &table.filter);
+        let sql = table_sql(
+            &table.table,
+            table.page,
+            table.page_size,
+            &table.filter,
+            &table.sort,
+        );
         let _ = tab.editor.set_text(None, &sql, "table");
         self.start_run(index);
     }
@@ -420,10 +442,10 @@ impl CraftDbApp {
             return;
         }
         let selected = self.tabs[index].selected_result;
-        let Some(grid) = self.tabs[index].results.get_mut(selected) else {
+        let Some(grid) = self.tabs[index].results.get(selected) else {
             return;
         };
-        let edits = grid.drain_edits();
+        let edits = grid.pending_edit_requests();
         if edits.is_empty() {
             return;
         }
@@ -432,29 +454,29 @@ impl CraftDbApp {
             return;
         }
 
+        let edit_count = edits.len();
+        let statements: Vec<ParamStatement> = edits
+            .iter()
+            .map(|edit| ParamStatement::expect_one(edit.sql(), edit.params()))
+            .collect();
         let session = self.tabs[index].session.clone();
-        let mut saved = 0usize;
-        for edit in &edits {
-            match session.execute_params(&edit.sql(), &edit.params()) {
-                Ok(result) => {
-                    if result.affected_rows == Some(0) {
-                        self.tabs[index].error =
-                            Some("未找到要更新的行（可能已被其他会话修改）".into());
-                        break;
-                    }
-                    saved += 1;
-                }
-                Err(error) => {
-                    self.tabs[index].error = Some(format!("保存失败：{error}"));
-                    break;
-                }
-            }
-        }
 
-        if saved > 0 {
-            self.status = format!("已保存 {saved} 处修改");
-            self.tabs[index].error = None;
-            self.run_table_query(index);
+        match session.execute_params_batch(&statements) {
+            Ok(_) => {
+                if let Some(grid) = self.tabs[index].results.get_mut(selected) {
+                    grid.clear_edits();
+                }
+                self.status = format!("已保存 {edit_count} 处修改（单事务）");
+                self.tabs[index].error = None;
+                self.run_table_query(index);
+            }
+            Err(DbError::Conflict(_)) => {
+                self.tabs[index].error =
+                    Some("未找到要更新的行（可能已被其他会话修改），本次修改已回滚".into());
+            }
+            Err(error) => {
+                self.tabs[index].error = Some(format!("保存失败（已回滚）：{error}"));
+            }
         }
     }
 
@@ -593,39 +615,41 @@ impl CraftDbApp {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == pending.tab_id) else {
             return;
         };
+        let statements: Vec<ParamStatement> = pending
+            .keys
+            .iter()
+            .map(|keys| {
+                let clauses = keys
+                    .iter()
+                    .map(|(column, _)| format!("{} = ?", quote_identifier(column)))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                let sql = format!(
+                    "DELETE FROM {} WHERE {clauses}",
+                    quote_identifier(&pending.table)
+                );
+                let params = keys
+                    .iter()
+                    .map(|(_, value)| value.clone())
+                    .collect::<Vec<_>>();
+                ParamStatement::expect_one(sql, params)
+            })
+            .collect();
         let session = self.tabs[index].session.clone();
-        let mut deleted = 0usize;
-        let mut delete_error = None;
 
-        for keys in &pending.keys {
-            let clauses = keys
-                .iter()
-                .map(|(column, _)| format!("{} = ?", quote_identifier(column)))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let sql = format!(
-                "DELETE FROM {} WHERE {clauses}",
-                quote_identifier(&pending.table)
-            );
-            let params = keys
-                .iter()
-                .map(|(_, value)| value.clone())
-                .collect::<Vec<_>>();
-            match session.execute_params(&sql, &params) {
-                Ok(result) => deleted += result.affected_rows.unwrap_or(0) as usize,
-                Err(db_error) => {
-                    delete_error = Some(format!("删除失败：{db_error}"));
-                    break;
-                }
+        match session.execute_params_batch(&statements) {
+            Ok(deleted) => {
+                self.status = format!("已删除 {deleted} 行（单事务）");
+                self.tabs[index].error = None;
+                self.run_table_query(index);
             }
-        }
-
-        if let Some(error) = delete_error {
-            self.tabs[index].error = Some(error);
-        } else {
-            self.status = format!("已删除 {deleted} 行");
-            self.tabs[index].error = None;
-            self.run_table_query(index);
+            Err(DbError::Conflict(_)) => {
+                self.tabs[index].error =
+                    Some("部分行已不存在（可能已被其他会话删除），本次删除已回滚".into());
+            }
+            Err(error) => {
+                self.tabs[index].error = Some(format!("删除失败（已回滚）：{error}"));
+            }
         }
     }
 
@@ -818,6 +842,10 @@ impl CraftDbApp {
                                 grid.set_editing(table.editing);
                             }
                             grid.set_result(&result);
+                            grid.set_statement(tab.current_sql.clone());
+                            if let Some(table) = &tab.table {
+                                grid.set_server_sort(&table.sort);
+                            }
                             tab.results.push(grid);
                             tab.selected_result = tab.results.len() - 1;
                             tab.summary = format!(
@@ -1135,6 +1163,27 @@ impl CraftDbApp {
                         table.page = 0;
                         reload_table = true;
                     }
+                    if !table.sort.is_empty() {
+                        ui.separator();
+                        let label = table
+                            .sort
+                            .iter()
+                            .map(|spec| {
+                                format!(
+                                    "{} {}",
+                                    spec.column,
+                                    if spec.descending { "↓" } else { "↑" }
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        ui.weak(format!("排序：{label}"));
+                        if ui.small_button("清除排序").clicked() {
+                            table.sort.clear();
+                            table.page = 0;
+                            reload_table = true;
+                        }
+                    }
                 });
 
                 ui.horizontal(|ui| {
@@ -1169,6 +1218,18 @@ impl CraftDbApp {
                             .clicked()
                         {
                             save_edits = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                editing && pending > 0 && tab.job.is_none(),
+                                egui::Button::new("放弃修改"),
+                            )
+                            .clicked()
+                        {
+                            if let Some(grid) = tab.results.get_mut(selected) {
+                                grid.clear_edits();
+                            }
+                            reload_table = true;
                         }
                         if !table.pk_columns.is_empty() {
                             ui.weak(format!("主键：{}", table.pk_columns.join(", ")));
@@ -1327,69 +1388,168 @@ impl CraftDbApp {
 
     fn show_results(&mut self, ui: &mut egui::Ui) {
         let mut export = None;
+        let mut activated_cell = None;
+        let mut sort_request = None;
 
         if let Some(index) = self.active_tab {
             if index >= self.tabs.len() {
                 self.active_tab = None;
                 return;
             }
-            let tab = &mut self.tabs[index];
-            let mut selected = tab.selected_result;
-            ui.horizontal(|ui| {
-                ui.strong("结果");
-                ui.separator();
-                let enabled = tab
-                    .results
-                    .get(selected)
-                    .is_some_and(ResultGrid::has_result);
-                if ui.add_enabled(enabled, egui::Button::new("CSV")).clicked() {
-                    export = export_request(tab, selected, ExportKind::Csv);
-                }
-                if ui.add_enabled(enabled, egui::Button::new("JSON")).clicked() {
-                    export = export_request(tab, selected, ExportKind::Json);
-                }
-                if ui.add_enabled(enabled, egui::Button::new("SQL")).clicked() {
-                    export = export_request(tab, selected, ExportKind::Sql);
-                }
-                if ui.add_enabled(enabled, egui::Button::new("XLSX")).clicked() {
-                    export = export_request(tab, selected, ExportKind::Xlsx);
-                }
-                ui.separator();
-                ui.label(&tab.summary);
-                if let Some(grid) = tab.results.get(selected)
-                    && grid.has_result()
-                {
-                    ui.weak(grid.summary());
-                }
-                if tab.results.len() > 1 {
+
+            {
+                let tab = &mut self.tabs[index];
+                ui.horizontal(|ui| {
+                    ui.strong("结果");
                     ui.separator();
-                    for (index, _) in tab.results.iter().enumerate() {
-                        if ui
-                            .selectable_label(index == selected, format!("结果 {}", index + 1))
-                            .clicked()
-                        {
-                            selected = index;
-                            tab.selected_result = index;
-                        }
+                    ui.label(&tab.summary);
+                    if tab.last_run_ms > 0.0 {
+                        ui.weak(format!("{:.1} ms", tab.last_run_ms));
                     }
+                    if !tab.results.is_empty() {
+                        ui.separator();
+                        ui.weak(format!("{} 个结果", tab.results.len()));
+                    }
+                    if tab.job.is_some() {
+                        ui.spinner();
+                    }
+                });
+                if let Some(error) = &tab.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
                 }
-            });
-            ui.separator();
-            if let Some(error) = &tab.error {
-                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                ui.separator();
+
+                if tab.results.is_empty() {
+                    if tab.job.is_some() {
+                        ui.weak("执行中…");
+                    } else {
+                        ui.weak("执行查询后显示结果");
+                    }
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for result_index in 0..tab.results.len() {
+                                let statement = tab.results[result_index].statement().to_string();
+                                let summary = tab.results[result_index].summary().to_string();
+                                let has_columns = tab.results[result_index].has_columns();
+                                let rows = tab.results[result_index].row_count();
+
+                                ui.horizontal(|ui| {
+                                    ui.strong(format!("结果 {}", result_index + 1));
+                                    if !statement.is_empty() {
+                                        ui.weak(sql_preview(&statement, 90));
+                                    }
+                                    ui.separator();
+                                    ui.weak(&summary);
+                                    if has_columns {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.menu_button("导出", |ui| {
+                                                    for (kind, label) in [
+                                                        (ExportKind::Csv, "CSV"),
+                                                        (ExportKind::Json, "JSON"),
+                                                        (ExportKind::Sql, "INSERT SQL"),
+                                                        (ExportKind::Xlsx, "Excel"),
+                                                    ] {
+                                                        if ui.button(label).clicked() {
+                                                            export = export_request(
+                                                                tab,
+                                                                result_index,
+                                                                kind,
+                                                            );
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
+                                            },
+                                        );
+                                    }
+                                });
+
+                                if has_columns {
+                                    let height = result_block_height(rows);
+                                    tab.results[result_index].show_sized(ui, height);
+                                    if let Some((column, value)) =
+                                        tab.results[result_index].take_activated_cell()
+                                    {
+                                        activated_cell = Some((column, value));
+                                    }
+                                    if let Some((column, shift)) =
+                                        tab.results[result_index].take_sort_request()
+                                    {
+                                        sort_request = Some((result_index, column, shift));
+                                    }
+                                }
+                                ui.add_space(10.0);
+                            }
+                        });
+                }
             }
-            if let Some(grid) = tab.results.get_mut(selected) {
-                grid.show(ui);
-            } else {
-                ui.weak("执行查询后显示结果");
+
+            if let Some(request) = export {
+                self.export(request);
+            }
+            if let Some((column, value)) = activated_cell {
+                self.cell_viewer = Some(CellViewer::from_value(column, value));
+            }
+            if let Some((result_index, column, shift)) = sort_request {
+                self.handle_sort_request(index, result_index, column, shift);
             }
         } else {
             ui.weak("没有打开的查询");
         }
+    }
 
-        if let Some(request) = export {
-            self.export(request);
+    fn handle_sort_request(
+        &mut self,
+        tab_index: usize,
+        result_index: usize,
+        column: String,
+        shift: bool,
+    ) {
+        if tab_index >= self.tabs.len() {
+            return;
         }
+        if self.tabs[tab_index].job.is_some() {
+            return;
+        }
+        if self.tabs[tab_index]
+            .results
+            .get(result_index)
+            .is_some_and(|grid| grid.pending_edits() > 0)
+        {
+            self.status = "请先保存或放弃修改后再排序".into();
+            return;
+        }
+        let Some(table) = self.tabs[tab_index].table.as_mut() else {
+            return;
+        };
+
+        if shift {
+            if let Some(existing) = table
+                .sort
+                .iter_mut()
+                .find(|spec| spec.column.eq_ignore_ascii_case(&column))
+            {
+                existing.descending = !existing.descending;
+            } else {
+                table.sort.push(SortSpec {
+                    column,
+                    descending: false,
+                });
+            }
+        } else if table.sort.len() == 1 && table.sort[0].column.eq_ignore_ascii_case(&column) {
+            table.sort[0].descending = !table.sort[0].descending;
+        } else {
+            table.sort = vec![SortSpec {
+                column,
+                descending: false,
+            }];
+        }
+        table.page = 0;
+        self.run_table_query(tab_index);
     }
 
     fn show_status(&mut self, ui: &mut egui::Ui) {
@@ -1714,6 +1874,52 @@ impl CraftDbApp {
         self.show_plan = open;
     }
 
+    fn show_cell_viewer_window(&mut self, ctx: &egui::Context) {
+        let mut open = true;
+        let mut copy = false;
+        if let Some(viewer) = self.cell_viewer.as_mut() {
+            egui::Window::new(format!("单元格 · {}", viewer.column))
+                .open(&mut open)
+                .default_pos(egui::pos2(360.0, 120.0))
+                .default_size([720.0, 480.0])
+                .resizable(true)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.weak(&viewer.note);
+                        if ui.button("复制").clicked() {
+                            copy = true;
+                        }
+                        ui.checkbox(&mut viewer.wrap, "自动换行");
+                    });
+                    ui.separator();
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let label =
+                                egui::Label::new(egui::RichText::new(&viewer.text).monospace())
+                                    .selectable(true);
+                            let label = if viewer.wrap {
+                                label.wrap()
+                            } else {
+                                label.extend()
+                            };
+                            ui.add(label);
+                        });
+                });
+        }
+        if copy {
+            let text = self
+                .cell_viewer
+                .as_ref()
+                .map(|viewer| viewer.text.clone())
+                .unwrap_or_default();
+            ctx.copy_text(text);
+        }
+        if !open {
+            self.cell_viewer = None;
+        }
+    }
+
     fn show_insert_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.insert_dialog.take() else {
             return;
@@ -1928,8 +2134,8 @@ impl eframe::App for CraftDbApp {
 
         egui::Panel::bottom("results")
             .resizable(true)
-            .default_size(320.0)
-            .min_size(120.0)
+            .default_size(360.0)
+            .min_size(260.0)
             .show(ui, |ui| self.show_results(ui));
 
         egui::Panel::left("objects")
@@ -1967,6 +2173,7 @@ impl eframe::App for CraftDbApp {
         self.show_object_search_window(ui.ctx());
         self.show_ddl_window(ui.ctx());
         self.show_plan_window(ui.ctx());
+        self.show_cell_viewer_window(ui.ctx());
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
@@ -1975,6 +2182,18 @@ impl eframe::App for CraftDbApp {
             self.auto_run_done = true;
             if let Some(index) = self.active_tab {
                 self.start_run(index);
+            }
+        }
+        if self.auto_cell && !self.auto_cell_done && self.frame_count >= 20 {
+            self.auto_cell_done = true;
+            if let Some(index) = self.active_tab
+                && let Some(grid) = self.tabs[index].results.first()
+            {
+                let column = grid.column_names().first().cloned();
+                let value = grid.rows().first().and_then(|row| row.first().cloned());
+                if let (Some(column), Some(value)) = (column, value) {
+                    self.cell_viewer = Some(CellViewer::from_value(column, value));
+                }
             }
         }
         if self.auto_plan && !self.auto_plan_done && self.frame_count >= 12 {
@@ -2001,6 +2220,134 @@ impl eframe::App for CraftDbApp {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
+}
+
+impl CellViewer {
+    fn from_value(column: String, value: DbValue) -> Self {
+        const MAX_TEXT_BYTES: usize = 64 * 1024;
+        const MAX_BLOB_BYTES: usize = 16 * 1024;
+
+        match value {
+            DbValue::Null => Self {
+                column,
+                text: "NULL".into(),
+                note: "NULL".into(),
+                wrap: true,
+            },
+            DbValue::Integer(value) => Self {
+                column,
+                text: value.to_string(),
+                note: "INTEGER".into(),
+                wrap: true,
+            },
+            DbValue::Real(value) => Self {
+                column,
+                text: value.to_string(),
+                note: "REAL".into(),
+                wrap: true,
+            },
+            DbValue::Text(text) => {
+                let chars = text.chars().count();
+                let bytes = text.len();
+                let truncated = bytes > MAX_TEXT_BYTES;
+                let mut text = if truncated {
+                    let mut end = MAX_TEXT_BYTES;
+                    while !text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    text[..end].to_string()
+                } else {
+                    text
+                };
+                if truncated {
+                    text.push_str("\n…（预览已截断）");
+                }
+                Self {
+                    column,
+                    text,
+                    note: format!(
+                        "TEXT · {chars} 字符 / {bytes} 字节{}",
+                        if truncated {
+                            " · 仅显示前 64 KB"
+                        } else {
+                            ""
+                        }
+                    ),
+                    wrap: true,
+                }
+            }
+            DbValue::Blob(bytes) => {
+                let truncated = bytes.len() > MAX_BLOB_BYTES;
+                let shown = &bytes[..bytes.len().min(MAX_BLOB_BYTES)];
+                let mut text = String::with_capacity(shown.len() * 4);
+                for (offset, chunk) in shown.chunks(16).enumerate() {
+                    let mut hex = String::with_capacity(48);
+                    let mut ascii = String::with_capacity(16);
+                    for byte in chunk {
+                        hex.push_str(&format!("{byte:02x} "));
+                        ascii.push(if byte.is_ascii_graphic() || *byte == b' ' {
+                            *byte as char
+                        } else {
+                            '.'
+                        });
+                    }
+                    text.push_str(&format!("{:08x}  {hex:<48}  {ascii}\n", offset * 16));
+                }
+                if truncated {
+                    text.push_str("\n…（预览已截断）");
+                }
+                Self {
+                    column,
+                    text,
+                    note: format!(
+                        "BLOB · {} 字节{}",
+                        bytes.len(),
+                        if truncated {
+                            " · 仅显示前 16 KB"
+                        } else {
+                            ""
+                        }
+                    ),
+                    wrap: false,
+                }
+            }
+        }
+    }
+}
+
+fn sort_from_env() -> Vec<SortSpec> {
+    let Ok(value) = std::env::var("CRAFTDB_TABLE_SORT") else {
+        return Vec::new();
+    };
+    value
+        .split(',')
+        .filter_map(|part| {
+            let mut pieces = part.split(':');
+            let column = pieces.next()?.trim();
+            if column.is_empty() {
+                return None;
+            }
+            Some(SortSpec {
+                column: column.to_string(),
+                descending: pieces
+                    .next()
+                    .is_some_and(|direction| direction.eq_ignore_ascii_case("desc")),
+            })
+        })
+        .collect()
+}
+
+fn result_block_height(rows: usize) -> f32 {
+    (rows as f32 * 24.0 + 40.0).clamp(80.0, 300.0)
+}
+
+fn sql_preview(sql: &str, max_chars: usize) -> String {
+    let collapsed = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut preview = collapsed.chars().take(max_chars).collect::<String>();
+    if collapsed.chars().count() > max_chars {
+        preview.push('…');
+    }
+    preview
 }
 
 fn show_table_group(
@@ -2090,11 +2437,30 @@ fn format_sql(sql: &str) -> String {
     sqlformat::format(sql, &sqlformat::QueryParams::None, &options)
 }
 
-fn table_sql(table: &str, page: usize, page_size: usize, filter: &str) -> String {
+fn table_sql(
+    table: &str,
+    page: usize,
+    page_size: usize,
+    filter: &str,
+    sort: &[SortSpec],
+) -> String {
     let mut sql = format!("SELECT *\nFROM {}\n", quote_identifier(table));
     if !filter.trim().is_empty() {
         sql.push_str("WHERE ");
         sql.push_str(filter.trim());
+        sql.push('\n');
+    }
+    if !sort.is_empty() {
+        sql.push_str("ORDER BY ");
+        for (index, spec) in sort.iter().enumerate() {
+            if index > 0 {
+                sql.push_str(", ");
+            }
+            sql.push_str(&quote_identifier(&spec.column));
+            if spec.descending {
+                sql.push_str(" DESC");
+            }
+        }
         sql.push('\n');
     }
     sql.push_str(&format!(
@@ -2188,6 +2554,27 @@ FROM n;
 #[cfg(test)]
 mod app_tests {
     use super::*;
+
+    #[test]
+    fn table_query_places_multi_column_sort_before_limit() {
+        let sql = table_sql(
+            "users",
+            2,
+            50,
+            "id > 0",
+            &[
+                SortSpec {
+                    column: "name".into(),
+                    descending: false,
+                },
+                SortSpec {
+                    column: "id".into(),
+                    descending: true,
+                },
+            ],
+        );
+        assert!(sql.contains("WHERE id > 0\nORDER BY \"name\", \"id\" DESC\nLIMIT 50 OFFSET 100;"));
+    }
 
     #[test]
     fn parses_insert_values_by_declared_type() {

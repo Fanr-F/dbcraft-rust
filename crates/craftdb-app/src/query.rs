@@ -136,6 +136,7 @@ impl QueryJob {
 fn format_error(error: &DbError) -> String {
     match error {
         DbError::Sqlite(error) => format!("SQLite: {error}"),
+        DbError::Conflict(message) => format!("冲突：{message}"),
         DbError::Other(message) => message.clone(),
     }
 }

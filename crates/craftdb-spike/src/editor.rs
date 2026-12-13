@@ -425,6 +425,7 @@ fn is_word_char(character: char) -> bool {
 fn format_db_error(error: &DbError) -> String {
     match error {
         DbError::Sqlite(error) => format!("SQLite: {error}"),
+        DbError::Conflict(message) => format!("冲突：{message}"),
         DbError::Other(message) => message.clone(),
     }
 }

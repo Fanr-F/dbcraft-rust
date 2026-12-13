@@ -8,9 +8,20 @@ use egui_selectable_table::{
     ColumnOperations, ColumnOrdering, SelectableRow, SelectableTable, SortOrder,
 };
 
+/// One column of a server-side `ORDER BY`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortSpec {
+    pub column: String,
+    pub descending: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct GridConfig {
     pub columns: Vec<QueryColumn>,
+    server_sort: bool,
+    sort_specs: Vec<(usize, bool)>,
+    pending_sort: Option<(usize, bool)>,
+    cell_activated: Option<(i64, usize)>,
     edit: Option<EditConfig>,
 }
 
@@ -30,6 +41,7 @@ pub struct EditRequest {
     pub table: String,
     pub column: String,
     pub value: DbValue,
+    pub original: DbValue,
     pub primary_key: Vec<(String, DbValue)>,
 }
 
@@ -41,16 +53,18 @@ impl EditRequest {
             .map(|(column, _)| format!("{} = ?", quote_identifier(column)))
             .collect();
         format!(
-            "UPDATE {} SET {} = ? WHERE {}",
+            "UPDATE {} SET {} = ? WHERE {} AND {} IS ?",
             quote_identifier(&self.table),
             quote_identifier(&self.column),
-            clauses.join(" AND ")
+            clauses.join(" AND "),
+            quote_identifier(&self.column)
         )
     }
 
     pub fn params(&self) -> Vec<DbValue> {
         let mut params = vec![self.value.clone()];
         params.extend(self.primary_key.iter().map(|(_, value)| value.clone()));
+        params.push(self.original.clone());
         params
     }
 }
@@ -62,6 +76,7 @@ fn quote_identifier(identifier: &str) -> String {
 pub struct ResultGrid {
     table: SelectableTable<Vec<DbValue>, ColumnId, GridConfig>,
     summary: String,
+    statement: String,
     has_result: bool,
     edit_target: Option<(String, Vec<String>)>,
     editing: bool,
@@ -72,6 +87,7 @@ impl Default for ResultGrid {
         Self {
             table: empty_table(),
             summary: String::new(),
+            statement: String::new(),
             has_result: false,
             edit_target: None,
             editing: false,
@@ -137,11 +153,18 @@ impl ResultGrid {
 
     pub fn set_result(&mut self, result: &QueryResult) {
         let columns = result.columns.clone();
-        let mut table = SelectableTable::new((0..columns.len()).map(ColumnId).collect())
-            .serial_column()
-            .horizontal_scroll()
-            .row_height(24.0)
-            .header_height(26.0);
+        // ColumnId(0) is reserved for the hidden stable-order key. Real
+        // columns start at 1 so the widget crate's default `sorted_by`
+        // preserves the SQL result order instead of sorting by column 0.
+        let mut table = SelectableTable::new(
+            (0..columns.len())
+                .map(|index| ColumnId(index + 1))
+                .collect(),
+        )
+        .serial_column()
+        .horizontal_scroll()
+        .row_height(24.0)
+        .header_height(26.0);
         let edit = self.edit_target.as_ref().map(|(_, pk_columns)| EditConfig {
             editing: self.editing,
             pk_indices: pk_indices(&columns, pk_columns),
@@ -151,9 +174,13 @@ impl ResultGrid {
         table.set_config(GridConfig {
             columns: columns.clone(),
             edit,
+            ..GridConfig::default()
         });
-        for row in &result.rows {
-            table.add_unsorted_row(row.clone());
+        for (ordinal, row) in result.rows.iter().enumerate() {
+            let mut data = Vec::with_capacity(row.len() + 1);
+            data.push(DbValue::Integer(ordinal as i64));
+            data.extend(row.iter().cloned());
+            table.add_unsorted_row(data);
         }
         table.recreate_rows();
 
@@ -186,8 +213,60 @@ impl ResultGrid {
         self.has_result
     }
 
+    pub fn has_columns(&self) -> bool {
+        !self.table.config.columns.is_empty()
+    }
+
     pub fn summary(&self) -> &str {
         &self.summary
+    }
+
+    pub fn set_statement(&mut self, statement: String) {
+        self.statement = statement;
+    }
+
+    pub fn statement(&self) -> &str {
+        &self.statement
+    }
+
+    /// Marks header clicks as server-side sort requests and shows the current
+    /// `ORDER BY` state. Used by the table-data page.
+    pub fn set_server_sort(&mut self, sort: &[SortSpec]) {
+        self.table.config.server_sort = true;
+        self.table.config.sort_specs = sort
+            .iter()
+            .filter_map(|spec| {
+                self.table
+                    .config
+                    .columns
+                    .iter()
+                    .position(|column| column.name.eq_ignore_ascii_case(&spec.column))
+                    .map(|index| (index + 1, spec.descending))
+            })
+            .collect();
+    }
+
+    /// Returns `(column name, shift-click)` for the last header click.
+    pub fn take_sort_request(&mut self) -> Option<(String, bool)> {
+        let (column, shift) = self.table.config.pending_sort.take()?;
+        let config_index = column.checked_sub(1)?;
+        let name = self.table.config.columns.get(config_index)?.name.clone();
+        Some((name, shift))
+    }
+
+    /// Returns the cell double-clicked since the last frame.
+    pub fn take_activated_cell(&mut self) -> Option<(String, DbValue)> {
+        let (row_id, column) = self.table.config.cell_activated.take()?;
+        let config_index = column.checked_sub(1)?;
+        let name = self.table.config.columns.get(config_index)?.name.clone();
+        let value = self
+            .table
+            .get_all_rows()
+            .get(&row_id)?
+            .row_data
+            .get(column)?
+            .clone();
+        Some((name, value))
     }
 
     pub fn row_count(&self) -> usize {
@@ -207,7 +286,7 @@ impl ResultGrid {
         self.table
             .get_displayed_rows()
             .iter()
-            .map(|row| row.row_data.clone())
+            .map(|row| row.row_data.iter().skip(1).cloned().collect())
             .collect()
     }
 
@@ -234,7 +313,7 @@ impl ResultGrid {
                     complete = false;
                     break;
                 };
-                let Some(value) = row.row_data.get(index) else {
+                let Some(value) = row.row_data.get(index + 1) else {
                     complete = false;
                     break;
                 };
@@ -247,28 +326,30 @@ impl ResultGrid {
         result
     }
 
-    /// Takes the edited cells and turns them into parameterized UPDATE data.
-    pub fn drain_edits(&mut self) -> Vec<EditRequest> {
+    /// Builds parameterized UPDATE data without clearing the edit buffers.
+    ///
+    /// The caller keeps the edits on screen when the transaction fails, so a
+    /// conflict can be resolved and retried instead of losing typed values.
+    pub fn pending_edit_requests(&self) -> Vec<EditRequest> {
         let Some((table_name, pk_columns)) = self.edit_target.clone() else {
             return Vec::new();
         };
+        let Some(edit) = self.table.config.edit.as_ref() else {
+            return Vec::new();
+        };
+        if !edit.editing {
+            return Vec::new();
+        }
         let columns = self.table.config.columns.clone();
         let mut pending = Vec::new();
-
-        if let Some(edit) = self.table.config.edit.as_mut() {
-            if !edit.editing {
-                return Vec::new();
-            }
-            let dirty: Vec<(i64, usize)> = edit.dirty.drain().collect();
-            for (row_id, column) in dirty {
-                if let Some(text) = edit
-                    .buffers
-                    .get(&row_id)
-                    .and_then(|buffer| buffer.get(column))
-                    .cloned()
-                {
-                    pending.push((row_id, column, text));
-                }
+        for &(row_id, column) in &edit.dirty {
+            if let Some(text) = edit
+                .buffers
+                .get(&row_id)
+                .and_then(|buffer| buffer.get(column))
+                .cloned()
+            {
+                pending.push((row_id, column, text));
             }
         }
 
@@ -277,7 +358,10 @@ impl ResultGrid {
             let Some(row) = self.table.get_all_rows().get(&row_id) else {
                 continue;
             };
-            let Some(column) = columns.get(column_index) else {
+            let Some(config_index) = column_index.checked_sub(1) else {
+                continue;
+            };
+            let Some(column) = columns.get(config_index) else {
                 continue;
             };
             let Some(original) = row.row_data.get(column_index) else {
@@ -298,7 +382,7 @@ impl ResultGrid {
                     missing = true;
                     break;
                 };
-                let Some(value) = row.row_data.get(index) else {
+                let Some(value) = row.row_data.get(index + 1) else {
                     missing = true;
                     break;
                 };
@@ -312,6 +396,7 @@ impl ResultGrid {
                 table: table_name.clone(),
                 column: column.name.clone(),
                 value: parse_edit_value(&text, original),
+                original: original.clone(),
                 primary_key,
             });
         }
@@ -319,9 +404,29 @@ impl ResultGrid {
         requests
     }
 
+    /// Clears typed edit buffers after a successful commit.
+    pub fn clear_edits(&mut self) {
+        if let Some(edit) = self.table.config.edit.as_mut() {
+            edit.dirty.clear();
+            edit.buffers.clear();
+        }
+    }
+
+    /// Takes the edited cells and turns them into parameterized UPDATE data.
+    #[cfg(test)]
+    pub fn drain_edits(&mut self) -> Vec<EditRequest> {
+        let requests = self.pending_edit_requests();
+        self.clear_edits();
+        requests
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) {
         if !self.has_result {
             ui.weak("执行查询后显示结果");
+            return;
+        }
+        if !self.has_columns() {
+            ui.label(&self.summary);
             return;
         }
 
@@ -337,6 +442,25 @@ impl ResultGrid {
             builder
         });
     }
+
+    /// Renders the grid into a fixed-height block, used when several statement
+    /// results are stacked vertically.
+    pub fn show_sized(&mut self, ui: &mut egui::Ui, height: f32) {
+        if !self.has_result {
+            ui.weak("执行查询后显示结果");
+            return;
+        }
+        if !self.has_columns() {
+            ui.label(&self.summary);
+            return;
+        }
+        let width = ui.available_width();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| self.show(ui),
+        );
+    }
 }
 
 fn empty_table() -> SelectableTable<Vec<DbValue>, ColumnId, GridConfig> {
@@ -349,6 +473,9 @@ fn empty_table() -> SelectableTable<Vec<DbValue>, ColumnId, GridConfig> {
 
 impl ColumnOrdering<Vec<DbValue>> for ColumnId {
     fn order_by(&self, left: &Vec<DbValue>, right: &Vec<DbValue>) -> Ordering {
+        // ColumnId(0) is the hidden row ordinal. Sorting by it restores the
+        // SQL result order after the widget crate round-trips rows through a
+        // HashMap.
         let left = left.get(self.0).unwrap_or(&DbValue::Null);
         let right = right.get(self.0).unwrap_or(&DbValue::Null);
         compare_values(left, right)
@@ -362,12 +489,38 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
         sort_order: Option<SortOrder>,
         table: &mut SelectableTable<Vec<DbValue>, ColumnId, GridConfig>,
     ) -> Option<egui::Response> {
-        let name = table
-            .config
-            .columns
-            .get(self.0)
-            .map(|column| column.name.as_str())
-            .unwrap_or("?");
+        let name = self
+            .0
+            .checked_sub(1)
+            .and_then(|index| table.config.columns.get(index))
+            .map(|column| column.name.clone())
+            .unwrap_or_else(|| "?".to_string());
+
+        if table.config.server_sort {
+            let found = table
+                .config
+                .sort_specs
+                .iter()
+                .enumerate()
+                .find(|(_, (index, _))| *index == self.0);
+            let mut label = name;
+            if let Some((position, (_, descending))) = found {
+                label.push_str(if *descending { " ▼" } else { " ▲" });
+                if table.config.sort_specs.len() > 1 {
+                    label.push_str(&(position + 1).to_string());
+                }
+            }
+            let active = found.is_some();
+            let response = ui.selectable_label(active, label);
+            if response.clicked() {
+                let shift = ui.ctx().input(|input| input.modifiers.shift);
+                table.config.pending_sort = Some((self.0, shift));
+            }
+            // Returning None keeps the widget crate from also sorting the
+            // current page in memory; the app re-runs the query with ORDER BY.
+            return None;
+        }
+
         let arrow = match sort_order {
             Some(SortOrder::Ascending) => " ▲",
             Some(SortOrder::Descending) => " ▼",
@@ -420,20 +573,29 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
         }
 
         let value = row.row_data.get(self.0).unwrap_or(&DbValue::Null);
-        match value {
-            DbValue::Null => ui.add(egui::Label::new(
-                egui::RichText::new("NULL").weak().italics(),
-            )),
+        let response = match value {
+            DbValue::Null => ui.add(
+                egui::Label::new(egui::RichText::new("NULL").weak().italics())
+                    .sense(egui::Sense::click()),
+            ),
             _ => {
                 let text = value.display();
-                let response = ui.add(egui::Label::new(text.clone()).truncate());
+                let response = ui.add(
+                    egui::Label::new(text.clone())
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                );
                 if text.chars().count() > 24 {
                     response.on_hover_text(text)
                 } else {
                     response
                 }
             }
+        };
+        if response.double_clicked() {
+            table.config.cell_activated = Some((row.id, self.0));
         }
+        response
     }
 
     fn column_text(&self, row: &Vec<DbValue>) -> String {
@@ -448,6 +610,7 @@ fn pk_indices(columns: &[QueryColumn], pk_columns: &[String]) -> Vec<usize> {
             columns
                 .iter()
                 .position(|column| column.name.eq_ignore_ascii_case(name))
+                .map(|index| index + 1)
         })
         .collect()
 }
@@ -543,18 +706,28 @@ mod tests {
         let edit = grid.table.config.edit.as_mut().unwrap();
         edit.buffers
             .entry(0)
-            .or_insert_with(|| vec!["1".into(), "old".into()])[1] = "new".into();
-        edit.dirty.insert((0, 1));
+            .or_insert_with(|| vec!["0".into(), "1".into(), "old".into()])[2] = "new".into();
+        edit.dirty.insert((0, 2));
 
         let requests = grid.drain_edits();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].table, "users");
         assert_eq!(requests[0].column, "name");
         assert_eq!(requests[0].value, DbValue::Text("new".into()));
+        assert_eq!(requests[0].original, DbValue::Text("old".into()));
         assert_eq!(
             requests[0].primary_key,
             vec![("id".to_string(), DbValue::Integer(1))]
         );
+        assert_eq!(
+            requests[0].params(),
+            vec![
+                DbValue::Text("new".into()),
+                DbValue::Integer(1),
+                DbValue::Text("old".into())
+            ]
+        );
+        assert!(requests[0].sql().contains("\"name\" IS ?"));
     }
 
     #[test]
@@ -608,8 +781,8 @@ mod tests {
         let edit = grid.table.config.edit.as_mut().unwrap();
         edit.buffers
             .entry(0)
-            .or_insert_with(|| vec!["1".into(), "old".into()])[1] = "new".into();
-        edit.dirty.insert((0, 1));
+            .or_insert_with(|| vec!["0".into(), "1".into(), "old".into()])[2] = "new".into();
+        edit.dirty.insert((0, 2));
 
         let requests = grid.drain_edits();
         assert_eq!(requests.len(), 1);
@@ -621,6 +794,72 @@ mod tests {
 
         let after = session.execute("SELECT name FROM users", 100).unwrap();
         assert_eq!(after.rows[0][0], DbValue::Text("new".into()));
+    }
+
+    #[test]
+    fn optimistic_lock_rejects_a_stale_cell() {
+        use craftdb_core::{Session, SqliteSession};
+
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
+                100,
+            )
+            .unwrap();
+        session
+            .execute("INSERT INTO users VALUES (1, 'old')", 100)
+            .unwrap();
+        let result = session.execute("SELECT id, name FROM users", 100).unwrap();
+
+        let mut grid = ResultGrid::default();
+        grid.set_editable("users".into(), vec!["id".into()]);
+        grid.set_editing(true);
+        grid.set_result(&result);
+        let edit = grid.table.config.edit.as_mut().unwrap();
+        edit.buffers
+            .entry(0)
+            .or_insert_with(|| vec!["0".into(), "1".into(), "old".into()])[2] = "mine".into();
+        edit.dirty.insert((0, 2));
+        let requests = grid.pending_edit_requests();
+
+        session
+            .execute("UPDATE users SET name = 'theirs' WHERE id = 1", 100)
+            .unwrap();
+        let updated = session
+            .execute_params(&requests[0].sql(), &requests[0].params())
+            .unwrap();
+        assert_eq!(updated.affected_rows, Some(0));
+
+        let after = session.execute("SELECT name FROM users", 100).unwrap();
+        assert_eq!(after.rows[0][0], DbValue::Text("theirs".into()));
+    }
+
+    #[test]
+    fn keeps_the_sql_result_order_by_default() {
+        let mut grid = ResultGrid::default();
+        grid.set_result(&QueryResult {
+            columns: vec![QueryColumn {
+                name: "id".into(),
+                declared_type: Some("INTEGER".into()),
+            }],
+            rows: vec![
+                vec![DbValue::Integer(3)],
+                vec![DbValue::Integer(1)],
+                vec![DbValue::Integer(2)],
+            ],
+            affected_rows: None,
+            elapsed: std::time::Duration::ZERO,
+            truncated: false,
+        });
+        assert_eq!(
+            grid.rows(),
+            vec![
+                vec![DbValue::Integer(3)],
+                vec![DbValue::Integer(1)],
+                vec![DbValue::Integer(2)]
+            ]
+        );
     }
 
     #[test]
@@ -637,7 +876,10 @@ mod tests {
             truncated: false,
         });
         assert_eq!(grid.column_names(), vec!["id".to_string()]);
-        assert_eq!(grid.rows().len(), 2);
+        assert_eq!(
+            grid.rows(),
+            vec![vec![DbValue::Integer(1)], vec![DbValue::Integer(2)]]
+        );
         assert_eq!(grid.row_count(), 2);
     }
 }
