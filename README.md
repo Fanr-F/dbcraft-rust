@@ -8,7 +8,8 @@
 
 - 便携数据目录：exe 同目录 `data/`，首次启动自动创建演示数据库
 - SQLite 连接：打开 `.db` / `.sqlite` / `.sqlite3`，连接配置持久化，可标记生产连接
-- 对象树：库、表、视图、列、主键，右键新建查询 / 查看数据 / 查看 SQL / 刷新 / 移除
+- 对象树：库、表、视图、列、主键，右键新建查询 / 新建表 / 查看数据 / 查看 SQL / 刷新 / 移除
+- 新建表：列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，实时 SQL 预览，创建后自动刷新并打开表数据
 - 数据库导出：连接右键「导出数据库 SQL…」，生成可恢复的结构 + 数据脚本（表、视图、索引、触发器；跳过生成列与 `sqlite_` 内部表）
 - 对象搜索：按名称搜索表与视图，可直接查询或打开表数据（Ctrl+Shift+F）
 - 多查询标签：每个标签独立物理连接，查询与取消互不阻塞
@@ -132,6 +133,8 @@ crates/
 - `CRAFTDB_TABLE_SORT=<col>[,<col>:desc]`：表数据页启动时设置服务端排序
 - `CRAFTDB_TABLE_FILTER=<col>:<op>:<value>[,...]`：表数据页启动时设置列筛选
 - `CRAFTDB_SHOW_FILTER=1`：启动时打开筛选条件窗口
+- `CRAFTDB_SHOW_CREATE_TABLE=1`：启动时打开新建表窗口
+- `CRAFTDB_AUTO_CREATE_TABLE=1`：第 20 帧用当前新建表草稿执行创建
 - `CRAFTDB_AUTO_CELL=1`：第 20 帧打开第一个结果的首个单元格查看器
 - `CRAFTDB_SHOW_SETTINGS=1` / `CRAFTDB_SHOW_HISTORY=1`：启动时打开对应窗口
 - `CRAFTDB_CANCEL_FRAME=<n>`：第 n 帧取消当前查询
@@ -148,6 +151,7 @@ crates/
 - 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑
 - 执行计划目前只支持 SQLite `EXPLAIN QUERY PLAN`，且按编辑器第一条语句生成；MSSQL Showplan XML / MySQL EXPLAIN JSON 待接入
 - 数据库导出目前只支持 SQLite，且只有「结构 + 数据」一种模式；大库同步写文件，尚未做进度条 / 流式取消
+- 表结构目前只能「新建表」；改表 / 删表 / 索引 / 约束 / 触发器还没有专门 UI，仍可用 SQL 完成
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义
 - 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
 - 未做代码签名与自动更新

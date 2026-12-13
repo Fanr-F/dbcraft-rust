@@ -43,6 +43,7 @@ pub struct CraftDbApp {
     pending_delete: Option<PendingDelete>,
     insert_dialog: Option<InsertDraft>,
     filter_dialog: Option<FilterDraft>,
+    create_table_dialog: Option<CreateTableDraft>,
     cell_viewer: Option<CellViewer>,
     show_plan: bool,
     dark: bool,
@@ -57,6 +58,10 @@ pub struct CraftDbApp {
     auto_run_current_done: bool,
     auto_filter: bool,
     auto_filter_done: bool,
+    auto_create_table: bool,
+    auto_create_table_done: bool,
+    auto_create_table_run: bool,
+    auto_create_table_run_done: bool,
     auto_cell: bool,
     auto_cell_done: bool,
     auto_plan: bool,
@@ -132,6 +137,7 @@ enum TreeAction {
     TableData(u64, String),
     ShowDdl(u64, String),
     ExportDatabase(u64),
+    CreateTable(u64),
 }
 
 #[derive(Clone)]
@@ -220,6 +226,23 @@ struct FilterDraft {
     columns: Vec<ColumnMeta>,
 }
 
+struct CreateTableDraft {
+    connection_id: u64,
+    name: String,
+    columns: Vec<NewColumn>,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct NewColumn {
+    name: String,
+    data_type: String,
+    primary_key: bool,
+    autoincrement: bool,
+    not_null: bool,
+    default_value: String,
+}
+
 #[derive(Clone, Copy)]
 enum ExportKind {
     Csv,
@@ -264,6 +287,7 @@ impl CraftDbApp {
             pending_delete: None,
             insert_dialog: None,
             filter_dialog: None,
+            create_table_dialog: None,
             cell_viewer: None,
             show_plan: false,
             dark: true,
@@ -278,6 +302,10 @@ impl CraftDbApp {
             auto_run_current_done: false,
             auto_filter: std::env::var_os("CRAFTDB_SHOW_FILTER").is_some(),
             auto_filter_done: false,
+            auto_create_table: std::env::var_os("CRAFTDB_SHOW_CREATE_TABLE").is_some(),
+            auto_create_table_done: false,
+            auto_create_table_run: std::env::var_os("CRAFTDB_AUTO_CREATE_TABLE").is_some(),
+            auto_create_table_run_done: false,
             auto_cell: std::env::var_os("CRAFTDB_AUTO_CELL").is_some(),
             auto_cell_done: false,
             auto_plan: std::env::var_os("CRAFTDB_AUTO_PLAN").is_some(),
@@ -779,6 +807,64 @@ impl CraftDbApp {
         table.filters = draft.filters;
         table.page = 0;
         self.run_table_query(index);
+    }
+
+    fn open_create_table_dialog(&mut self, connection_id: u64) {
+        if self.connections.get(connection_id).is_none() {
+            return;
+        }
+        self.create_table_dialog = Some(CreateTableDraft {
+            connection_id,
+            name: "new_table".into(),
+            columns: vec![
+                NewColumn {
+                    name: "id".into(),
+                    data_type: "INTEGER".into(),
+                    primary_key: true,
+                    autoincrement: true,
+                    not_null: true,
+                    default_value: String::new(),
+                },
+                NewColumn {
+                    name: "name".into(),
+                    data_type: "TEXT".into(),
+                    primary_key: false,
+                    autoincrement: false,
+                    not_null: true,
+                    default_value: String::new(),
+                },
+            ],
+            error: None,
+        });
+    }
+
+    fn create_table(&mut self, mut draft: CreateTableDraft) {
+        let sql = match create_table_sql(&draft) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.create_table_dialog = Some(draft);
+                return;
+            }
+        };
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let result =
+            SqliteSession::open(&profile.target).and_then(|session| session.execute(&sql, 10_000));
+        match result {
+            Ok(_) => {
+                let name = draft.name.trim().to_string();
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!("已创建表 {name}");
+                self.create_table_dialog = None;
+                self.open_table(draft.connection_id, name);
+            }
+            Err(error) => {
+                draft.error = Some(error.to_string());
+                self.create_table_dialog = Some(draft);
+            }
+        }
     }
 
     fn save_insert(&mut self, draft: InsertDraft) {
@@ -1335,6 +1421,10 @@ impl CraftDbApp {
                     action = Some(TreeAction::NewTab(profile.id));
                     ui.close();
                 }
+                if ui.button("新建表…").clicked() {
+                    action = Some(TreeAction::CreateTable(profile.id));
+                    ui.close();
+                }
                 if ui.button("刷新对象树").clicked() {
                     action = Some(TreeAction::Refresh(profile.id));
                     ui.close();
@@ -1381,6 +1471,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::ExportDatabase(id)) => {
                 self.export_database_sql(id);
+            }
+            Some(TreeAction::CreateTable(id)) => {
+                self.open_create_table_dialog(id);
             }
             None => {}
         }
@@ -2279,6 +2372,166 @@ impl CraftDbApp {
         }
     }
 
+    fn show_create_table_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.create_table_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut cancelled = false;
+
+        egui::Window::new("新建表")
+            .open(&mut open)
+            .default_pos(egui::pos2(260.0, 80.0))
+            .default_size([760.0, 540.0])
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.set_min_width(680.0);
+                ui.horizontal(|ui| {
+                    ui.label("表名");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(240.0)
+                            .hint_text("table_name"),
+                    );
+                });
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [110.0, 20.0],
+                                egui::Label::new(egui::RichText::new("列名").strong()),
+                            );
+                            ui.add_sized(
+                                [100.0, 20.0],
+                                egui::Label::new(egui::RichText::new("类型").strong()),
+                            );
+                            ui.add_sized(
+                                [52.0, 20.0],
+                                egui::Label::new(egui::RichText::new("主键").strong()),
+                            );
+                            ui.add_sized(
+                                [52.0, 20.0],
+                                egui::Label::new(egui::RichText::new("自增").strong()),
+                            );
+                            ui.add_sized(
+                                [82.0, 20.0],
+                                egui::Label::new(egui::RichText::new("NOT NULL").strong()),
+                            );
+                            ui.add_sized(
+                                [140.0, 20.0],
+                                egui::Label::new(egui::RichText::new("默认值").strong()),
+                            );
+                        });
+                        ui.separator();
+
+                        let mut remove = None;
+                        for (index, column) in draft.columns.iter_mut().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(
+                                    [110.0, 22.0],
+                                    egui::TextEdit::singleline(&mut column.name).hint_text("列名"),
+                                );
+                                ui.add_sized(
+                                    [100.0, 22.0],
+                                    egui::TextEdit::singleline(&mut column.data_type)
+                                        .hint_text("TEXT"),
+                                );
+                                ui.add_sized(
+                                    [52.0, 22.0],
+                                    egui::Checkbox::new(&mut column.primary_key, ""),
+                                );
+                                let can_auto = column.primary_key
+                                    && column.data_type.trim().eq_ignore_ascii_case("INTEGER");
+                                if !can_auto {
+                                    column.autoincrement = false;
+                                }
+                                ui.add_sized(
+                                    [52.0, 22.0],
+                                    egui::Checkbox::new(&mut column.autoincrement, ""),
+                                );
+                                ui.add_sized(
+                                    [82.0, 22.0],
+                                    egui::Checkbox::new(&mut column.not_null, ""),
+                                );
+                                ui.add_sized(
+                                    [140.0, 22.0],
+                                    egui::TextEdit::singleline(&mut column.default_value)
+                                        .hint_text("SQL 表达式"),
+                                );
+                                if ui.small_button("×").clicked() {
+                                    remove = Some(index);
+                                }
+                            });
+                        }
+                        if let Some(index) = remove {
+                            draft.columns.remove(index);
+                        }
+                    });
+
+                ui.horizontal(|ui| {
+                    if ui.button("添加列").clicked() {
+                        let next = draft.columns.len() + 1;
+                        draft.columns.push(NewColumn {
+                            name: format!("column_{next}"),
+                            data_type: "TEXT".into(),
+                            primary_key: false,
+                            autoincrement: false,
+                            not_null: false,
+                            default_value: String::new(),
+                        });
+                    }
+                    ui.weak("主键列可勾选自增；复合主键请勾选多列主键。");
+                });
+
+                ui.separator();
+                let sql = create_table_sql(&draft);
+                egui::CollapsingHeader::new("SQL 预览")
+                    .default_open(true)
+                    .show(ui, |ui| match &sql {
+                        Ok(sql) => {
+                            let mut preview = sql.clone();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut preview)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(7)
+                                    .interactive(false),
+                            );
+                        }
+                        Err(error) => {
+                            ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                        }
+                    });
+
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(sql.is_ok(), egui::Button::new("创建"))
+                        .clicked()
+                    {
+                        create = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if create {
+            self.create_table(draft);
+        } else if open && !cancelled {
+            self.create_table_dialog = Some(draft);
+        }
+    }
+
     fn show_filter_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.filter_dialog.take() else {
             return;
@@ -2719,6 +2972,7 @@ impl eframe::App for CraftDbApp {
         self.show_plan_window(ui.ctx());
         self.show_cell_viewer_window(ui.ctx());
         self.show_filter_window(ui.ctx());
+        self.show_create_table_window(ui.ctx());
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
@@ -2739,6 +2993,24 @@ impl eframe::App for CraftDbApp {
             self.auto_filter_done = true;
             if let Some(index) = self.active_tab {
                 self.open_filter_dialog(index);
+            }
+        }
+        if self.auto_create_table && !self.auto_create_table_done && self.frame_count >= 12 {
+            self.auto_create_table_done = true;
+            let connection_id = self
+                .active_tab
+                .and_then(|index| self.tabs.get(index))
+                .map(|tab| tab.connection_id)
+                .or_else(|| self.connections.list().first().map(|profile| profile.id));
+            if let Some(connection_id) = connection_id {
+                self.open_create_table_dialog(connection_id);
+            }
+        }
+        if self.auto_create_table_run && !self.auto_create_table_run_done && self.frame_count >= 20
+        {
+            self.auto_create_table_run_done = true;
+            if let Some(draft) = self.create_table_dialog.take() {
+                self.create_table(draft);
             }
         }
         if self.auto_cell && !self.auto_cell_done && self.frame_count >= 20 {
@@ -3125,6 +3397,82 @@ fn table_sql(
     (sql, params)
 }
 
+fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
+    let table = draft.name.trim();
+    if table.is_empty() {
+        return Err("表名不能为空".into());
+    }
+    if draft.columns.is_empty() {
+        return Err("至少需要一列".into());
+    }
+
+    let primary_keys = draft
+        .columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .count();
+    let mut seen = Vec::new();
+    let mut definitions = Vec::new();
+    for column in &draft.columns {
+        let name = column.name.trim();
+        if name.is_empty() {
+            return Err("列名不能为空".into());
+        }
+        let key = name.to_ascii_lowercase();
+        if seen.contains(&key) {
+            return Err(format!("列名重复：{name}"));
+        }
+        seen.push(key);
+
+        let data_type = column.data_type.trim();
+        if data_type.is_empty() {
+            return Err(format!("列 {name} 缺少类型"));
+        }
+        if column.autoincrement && !column.primary_key {
+            return Err("自增只能用于主键列".into());
+        }
+        if column.autoincrement && !data_type.eq_ignore_ascii_case("INTEGER") {
+            return Err("自增只能用于 INTEGER 主键".into());
+        }
+        if column.autoincrement && primary_keys > 1 {
+            return Err("复合主键不支持自增".into());
+        }
+
+        let mut definition = format!("    {} {data_type}", quote_identifier(name));
+        if column.primary_key && primary_keys == 1 {
+            definition.push_str(" PRIMARY KEY");
+        }
+        if column.autoincrement {
+            definition.push_str(" AUTOINCREMENT");
+        }
+        if column.not_null {
+            definition.push_str(" NOT NULL");
+        }
+        if !column.default_value.trim().is_empty() {
+            definition.push_str(" DEFAULT ");
+            definition.push_str(column.default_value.trim());
+        }
+        definitions.push(definition);
+    }
+
+    if primary_keys > 1 {
+        let keys = draft
+            .columns
+            .iter()
+            .filter(|column| column.primary_key)
+            .map(|column| quote_identifier(column.name.trim()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        definitions.push(format!("    PRIMARY KEY ({keys})"));
+    }
+
+    Ok(format!(
+        "CREATE TABLE {} (\n{}\n);",
+        quote_identifier(table),
+        definitions.join(",\n")
+    ))
+}
+
 fn default_filter_op(data_type: &str) -> FilterOp {
     if is_numeric_type(data_type) {
         FilterOp::Equals
@@ -3338,6 +3686,63 @@ mod app_tests {
         );
         assert!(!sql.contains("WHERE"));
         assert!(params.is_empty());
+    }
+
+    fn test_column(name: &str, data_type: &str, primary_key: bool) -> NewColumn {
+        NewColumn {
+            name: name.into(),
+            data_type: data_type.into(),
+            primary_key,
+            autoincrement: false,
+            not_null: primary_key,
+            default_value: String::new(),
+        }
+    }
+
+    #[test]
+    fn builds_create_table_sql() {
+        let mut id = test_column("id", "INTEGER", true);
+        id.autoincrement = true;
+        let draft = CreateTableDraft {
+            connection_id: 1,
+            name: "users".into(),
+            columns: vec![id, test_column("name", "TEXT", false)],
+            error: None,
+        };
+        let sql = create_table_sql(&draft).unwrap();
+        assert!(sql.starts_with("CREATE TABLE \"users\" ("));
+        assert!(sql.contains("\"id\" INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL"));
+        assert!(sql.ends_with(");"));
+    }
+
+    #[test]
+    fn builds_composite_primary_key() {
+        let draft = CreateTableDraft {
+            connection_id: 1,
+            name: "members".into(),
+            columns: vec![
+                test_column("team_id", "INTEGER", true),
+                test_column("user_id", "INTEGER", true),
+            ],
+            error: None,
+        };
+        let sql = create_table_sql(&draft).unwrap();
+        assert!(sql.contains("PRIMARY KEY (\"team_id\", \"user_id\")"));
+        assert!(!sql.contains("\"team_id\" INTEGER PRIMARY KEY"));
+    }
+
+    #[test]
+    fn rejects_duplicate_column_names() {
+        let draft = CreateTableDraft {
+            connection_id: 1,
+            name: "bad".into(),
+            columns: vec![
+                test_column("id", "INTEGER", true),
+                test_column("ID", "TEXT", false),
+            ],
+            error: None,
+        };
+        assert!(create_table_sql(&draft).is_err());
     }
 
     #[test]
