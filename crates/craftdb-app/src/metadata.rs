@@ -531,6 +531,146 @@ impl Metadata {
                 table.columns = columns;
             }
         }
+
+        match session.execute(
+            "SELECT s.name, t.name, i.name, i.is_unique, c.name \
+             FROM sys.tables t \
+             JOIN sys.schemas s ON s.schema_id = t.schema_id \
+             JOIN sys.indexes i ON i.object_id = t.object_id \
+             JOIN sys.index_columns ic \
+               ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+             JOIN sys.columns c \
+               ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+             WHERE i.name IS NOT NULL AND ic.is_included_column = 0 \
+             ORDER BY s.name, t.name, i.name, ic.key_ordinal",
+            1_000_000,
+        ) {
+            Ok(result) => {
+                let mut indexes: HashMap<(String, String), Vec<IndexMeta>> = HashMap::new();
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(schema)),
+                        Some(DbValue::Text(table)),
+                        Some(DbValue::Text(index)),
+                        Some(column),
+                    ) = (row.first(), row.get(1), row.get(2), row.get(4))
+                    else {
+                        continue;
+                    };
+                    let unique = matches!(row.get(3), Some(DbValue::Integer(value)) if *value != 0);
+                    let column = column.display();
+                    let list = indexes.entry((schema.clone(), table.clone())).or_default();
+                    if let Some(last) = list
+                        .last_mut()
+                        .filter(|item| item.name.as_str() == index.as_str())
+                    {
+                        last.columns.push(column);
+                    } else {
+                        list.push(IndexMeta {
+                            name: index.clone(),
+                            unique,
+                            columns: vec![column],
+                        });
+                    }
+                }
+                for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+                    let key = (
+                        table.database.clone().unwrap_or_default(),
+                        table.name.clone(),
+                    );
+                    if let Some(mut list) = indexes.remove(&key) {
+                        list.sort_by(|left, right| left.name.cmp(&right.name));
+                        table.indexes = list;
+                    }
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL 索引失败：{error}"));
+            }
+        }
+
+        match session.execute(
+            "SELECT ps.name, pt.name, fk.name, pc.name, rs.name, rt.name, rc.name, \
+                    fk.delete_referential_action_desc, fk.update_referential_action_desc \
+             FROM sys.foreign_keys fk \
+             JOIN sys.tables pt ON pt.object_id = fk.parent_object_id \
+             JOIN sys.schemas ps ON ps.schema_id = pt.schema_id \
+             JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+             JOIN sys.columns pc \
+               ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
+             JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id \
+             JOIN sys.schemas rs ON rs.schema_id = rt.schema_id \
+             JOIN sys.columns rc \
+               ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
+             ORDER BY ps.name, pt.name, fk.name, fkc.constraint_column_id",
+            1_000_000,
+        ) {
+            Ok(result) => {
+                let mut foreign_keys: HashMap<(String, String), Vec<ForeignKeyMeta>> =
+                    HashMap::new();
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(schema)),
+                        Some(DbValue::Text(table)),
+                        Some(DbValue::Text(constraint)),
+                        Some(column),
+                        Some(referenced_schema),
+                        Some(referenced_table),
+                        Some(referenced_column),
+                    ) = (
+                        row.first(),
+                        row.get(1),
+                        row.get(2),
+                        row.get(3),
+                        row.get(4),
+                        row.get(5),
+                        row.get(6),
+                    )
+                    else {
+                        continue;
+                    };
+                    let on_delete = row.get(7).map(DbValue::display).unwrap_or_default();
+                    let on_update = row.get(8).map(DbValue::display).unwrap_or_default();
+                    let referenced_table = format!(
+                        "{}.{}",
+                        referenced_schema.display(),
+                        referenced_table.display()
+                    );
+                    let list = foreign_keys
+                        .entry((schema.clone(), table.clone()))
+                        .or_default();
+                    if let Some(last) = list
+                        .last_mut()
+                        .filter(|item| item.name.as_str() == constraint.as_str())
+                    {
+                        last.columns.push(column.display());
+                        last.referenced_columns.push(referenced_column.display());
+                    } else {
+                        list.push(ForeignKeyMeta {
+                            name: constraint.clone(),
+                            columns: vec![column.display()],
+                            referenced_table,
+                            referenced_columns: vec![referenced_column.display()],
+                            on_delete,
+                            on_update,
+                        });
+                    }
+                }
+                for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+                    let key = (
+                        table.database.clone().unwrap_or_default(),
+                        table.name.clone(),
+                    );
+                    if let Some(mut list) = foreign_keys.remove(&key) {
+                        list.sort_by(|left, right| left.name.cmp(&right.name));
+                        table.foreign_keys = list;
+                    }
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL 外键失败：{error}"));
+            }
+        }
         metadata
     }
 
@@ -874,6 +1014,14 @@ mod tests {
                         DbValue::Null,
                     ],
                 ]
+            } else if sql.starts_with("SELECT s.name, t.name, i.name") {
+                vec![vec![
+                    DbValue::Text("dbo".into()),
+                    DbValue::Text("users".into()),
+                    DbValue::Text("PK_users".into()),
+                    DbValue::Integer(1),
+                    DbValue::Text("id".into()),
+                ]]
             } else {
                 Vec::new()
             };
@@ -900,6 +1048,9 @@ mod tests {
         assert_eq!(users.columns.len(), 2);
         assert!(users.columns[0].primary_key);
         assert!(users.columns[0].auto_increment);
+        assert_eq!(users.indexes.len(), 1);
+        assert!(users.indexes[0].unique);
+        assert_eq!(users.indexes[0].columns, vec!["id"]);
         assert_eq!(users.columns[1].data_type, "nvarchar(100)");
         assert_eq!(users.columns[1].default_value.as_deref(), Some("('')"));
         assert_eq!(metadata.views[0].name, "active_users");
