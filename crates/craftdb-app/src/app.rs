@@ -2188,7 +2188,6 @@ impl CraftDbApp {
         let temp = path.with_extension("sql.tmp");
         let target = profile.target.clone();
         let kind = profile.kind;
-        let metadata = self.metadata.get(&connection_id).cloned();
         let thread_path = path.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         let ctx = self.ctx.clone();
@@ -2220,10 +2219,9 @@ impl CraftDbApp {
                         };
                         let session =
                             MssqlSession::connect(config).map_err(|error| error.to_string())?;
-                        let metadata = match metadata {
-                            Some(metadata) => metadata,
-                            None => Metadata::load_mssql(&session),
-                        };
+                        // Reload instead of using the tree cache so the dump
+                        // reflects the database as it is now.
+                        let metadata = Metadata::load_mssql(&session);
                         crate::db_export::write_mssql_database(&session, &metadata, &mut writer)?;
                     }
                 }
