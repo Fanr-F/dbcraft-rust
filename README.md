@@ -2,7 +2,7 @@
 
 用 Rust 重写的轻量级 Windows 桌面数据库客户端，目标是替代 `D:\Code\dbcraft`（Electron/TypeScript）。
 
-当前状态：**SQLite、MySQL 与 MSSQL 查询已接入**，SQLite / MySQL 表数据浏览与编辑、MSSQL 对象树与只读表数据、MySQL 多库对象树和 EXPLAIN JSON 计划图已可用。MariaDB 暂缓，MSSQL 表数据编辑、Showplan，以及完整的旧功能矩阵仍在迁移中。
+当前状态：**SQLite、MySQL 与 MSSQL 查询已接入**，三种数据库的表数据浏览与编辑、MSSQL 对象树、MySQL 多库对象树和 EXPLAIN JSON 计划图已可用。MariaDB 暂缓，MSSQL DDL / Showplan，以及完整的旧功能矩阵仍在迁移中。
 
 ## 已实现
 
@@ -15,7 +15,7 @@
   - `EXPLAIN FORMAT=JSON` 转换为节点图，显示 query block、表访问方式、索引、扫描行数和代价
 - MSSQL 连接：主机 / 端口 / 用户 / 密码 / 数据库；每标签独立连接，支持多语句、`GO` 分句、参数化查询与 `KILL` 取消
   - 对象树读取当前库的 `INFORMATION_SCHEMA`，按 schema 分组显示表 / 视图 / 列 / 主键
-  - 表数据页支持分页、服务端排序和列级筛选（`OFFSET / FETCH`），当前为只读
+  - 表数据页支持分页、服务端排序、列级筛选（`OFFSET / FETCH`）、内联编辑、新增行和删除选中；标识符使用方括号，乐观锁比较 NULL
   - 服务器密码只保存在当前进程内；重启后通过「连接设置…」重新输入
 - 连接管理：重命名、复制连接、测试连接、导出 / 导入连接配置 JSON（不含 ID 和密码）
 - 对象树：SQLite 显示库、表、视图、列、主键；MySQL 显示所有非系统库，并按库分组表、视图、列、主键、自增、索引、外键；MSSQL 按 schema 分组当前库的表、视图、列、主键
@@ -35,13 +35,13 @@
   - 多语句结果按语句顺序纵向堆叠，每块独立导出
   - 双击单元格打开完整内容查看器：文本 / JSON 支持换行与复制，BLOB 显示 Hex + ASCII
 - 导出：CSV（带 BOM）、JSON、INSERT SQL、XLSX（rust_xlsxwriter）
-- 表数据页（SQLite / MySQL / MSSQL）：分页（50/200/500）、WHERE 条件、列级筛选、服务端多列排序；SQLite / MySQL 支持内联编辑、新增行、删除选中行，MSSQL 当前只读
+- 表数据页（SQLite / MySQL / MSSQL）：分页（50/200/500）、WHERE 条件、列级筛选、服务端多列排序、内联编辑、新增行、删除选中行
   - 列级筛选支持包含 / 等于 / 不等于 / 比较 / NULL，多条件 AND，值走参数绑定；LIKE 使用 `ESCAPE '!'` 转义 `%` / `_` / `!`
   - 列头点击排序；Shift+点击追加多列，列头显示方向与序号；可一键清除排序
-  - 标识符按方言引用：SQLite `"x"`、MySQL `` `x` ``
+  - 标识符按方言引用：SQLite `"x"`、MySQL `` `x` ``、MSSQL `[x]`
   - 编辑与删除使用参数化 SQL；主键列只读
   - 所有修改在单个事务中提交，任一行冲突或失败则整体回滚；可「放弃修改」
-  - 乐观锁按「主键 + 被修改列原值」匹配，避免覆盖其他会话的更新；SQLite 用 `IS ?`，MySQL 用 `<=> ?`
+  - 乐观锁按「主键 + 被修改列原值」匹配，避免覆盖其他会话的更新；SQLite 用 `IS ?`，MySQL 用 `<=> ?`，MSSQL 用 `col = ? OR (col IS NULL AND ? IS NULL)`
   - 自增主键在新增时自动省略；MySQL 有默认值的列留空即使用数据库默认值
 - 查询历史：搜索、插入编辑器、清空
 - 设置：深色 / 浅色 / 跟随系统、结果行数上限、历史条数
@@ -167,12 +167,12 @@ crates/
 
 ## 已知限制 / 下一步
 
-- MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已有对象树和只读表数据，编辑 / DDL / Showplan 待补
+- MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已有对象树、表数据编辑，DDL / Showplan 待补
 - 服务器密码未持久化；重启后需要重新输入。连接还没有分组、搜索和最近使用排序
 - MySQL 已在 8.4.7 真机验证查询、取消、类型映射、多库对象树、表数据编辑、批量回滚和 `EXPLAIN FORMAT=JSON`
 - 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
 - SQL 文件还没有草稿自动保存 / 崩溃恢复、拖入打开和最近文件的跨设备同步
-- 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑；MSSQL 表数据尚未开放编辑
+- 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑
 - 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON`，按编辑器第一条语句生成；MSSQL Showplan XML 待接入
 - 数据库导出目前只支持 SQLite，且只有「结构 + 数据」一种模式；大库同步写文件，尚未做进度条 / 流式取消
 - 表结构目前支持新建表（SQLite）、删除表 / 视图（SQLite）、查看 SQL（SQLite / MySQL），MySQL 可查看索引 / 外键；改表 / 索引 / 约束 / 触发器编辑还没有专门 UI，仍可用 SQL 完成

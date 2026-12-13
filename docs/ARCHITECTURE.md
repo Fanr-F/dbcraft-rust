@@ -56,7 +56,8 @@ MSSQL 适配：
 - 取消时用同一账号新建短连接并执行 `KILL <spid>`；取消后客户端查询返回错误，UI 标记为「已取消」。
 - TDS 类型映射到 `DbValue`：整数 / 浮点 / 布尔 / 字符串 / 二进制 / decimal / 日期时间 / GUID / XML；日期时间在驱动层格式化为可读文本。
 - 对象树读取当前库的 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` 和主键约束，按 schema 分组；表数据页使用 `ORDER BY ... OFFSET ... FETCH NEXT`，无排序时用 `ORDER BY (SELECT NULL)`。
-- MSSQL 表数据当前只读；编辑、DDL、数据库导出和 Showplan 待接入。
+- MSSQL 表数据支持浏览、排序、筛选、编辑、新增和删除；编辑 SQL 使用方括号标识符，批量事务控制走 `simple_query` 避免 `sp_executesql` 的 BEGIN/COMMIT 计数错误。
+- MSSQL DDL、数据库导出和 Showplan 待接入。
 
 MySQL / Percona 适配（MariaDB 暂缓）：
 
@@ -72,14 +73,14 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - 「查看 SQL」对表执行 `SHOW CREATE TABLE`，对视图执行 `SHOW CREATE VIEW`，提取 DDL 列显示；无需切换当前查询标签。
 - `EXPLAIN FORMAT=JSON` 解析为 query block / table / operation 节点，显示访问方式、索引、扫描行数和代价；Showplan 仍待接入。
 
-表数据编辑（SQLite / MySQL）：
+表数据编辑（SQLite / MySQL / MSSQL）：
 
-- SQLite / MySQL 均只对含主键的表启用；主键列只读。
+- SQLite / MySQL / MSSQL 均只对含主键的表启用；主键列只读。
 - 单元格用文本编辑，整数 / 实数按原类型解析，"NULL" 转为 NULL，BLOB 只读。
-- 保存时生成方言化 SQL：SQLite `UPDATE "table" SET "col" = ? WHERE "pk" = ? AND "col" IS ?`，MySQL ``UPDATE `db`.`table` SET `col` = ? WHERE `pk` = ? AND `col` <=> ?``；通过 `execute_params_batch` 绑定，不拼接值。
+- 保存时生成方言化 SQL：SQLite `UPDATE "table" SET "col" = ? WHERE "pk" = ? AND "col" IS ?`，MySQL ``UPDATE `db`.`table` SET `col` = ? WHERE `pk` = ? AND `col` <=> ?``，MSSQL `UPDATE [schema].[table] SET [col] = ? WHERE [pk] = ? AND ([col] = ? OR ([col] IS NULL AND ? IS NULL))`；通过 `execute_params_batch` 绑定，不拼接值。
 - 乐观锁同时匹配主键和被修改列的原值；任一行影响 0 行即返回 `DbError::Conflict`。MySQL 连接开启 `CLIENT_FOUND_ROWS`，保证值未变化时仍按匹配行计数。
-- 一批编辑在一个事务中执行，任何冲突或 SQL 错误都会整体回滚，输入内容保留在网格中以便重试或放弃；MySQL 用 `START TRANSACTION` / `COMMIT` / `ROLLBACK`。
-- 新增行通过 `INSERT INTO ... VALUES (?, ...)`，自增主键自动省略；SQLite 只有自增列时执行 `DEFAULT VALUES`，MySQL 为 `INSERT INTO ... () VALUES ()`。
+- 一批编辑在一个事务中执行，任何冲突或 SQL 错误都会整体回滚，输入内容保留在网格中以便重试或放弃；MySQL 用 `START TRANSACTION` / `COMMIT` / `ROLLBACK`，MSSQL 用 `BEGIN / COMMIT / ROLLBACK TRANSACTION`。
+- 新增行通过 `INSERT INTO ... VALUES (?, ...)`，自增 / identity 主键自动省略；SQLite / MSSQL 只有自增列时执行 `DEFAULT VALUES`，MySQL 为 `INSERT INTO ... () VALUES ()`。
 - MySQL 有默认值的列在留空时从列列表省略，使用数据库默认值；其余可空列留空按 NULL 写入。
 - 删除选中行通过主键 `DELETE FROM ... WHERE pk = ?`，整批放入同一事务，删除前弹确认框。
 - 表数据页排序由服务端 `ORDER BY` 完成；网格列头只负责收集排序请求，不做当前页的客户端排序。
@@ -92,7 +93,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 | SQLite | rusqlite (bundled) | 已接入 MVP |
 | MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON 已接入 |
 | MariaDB | mysql | 暂缓适配（用户要求先不做） |
-| MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消、当前库对象树、只读表数据已接入；编辑、命名实例、Showplan 待补 |
+| MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消、当前库对象树、表数据浏览 / 编辑已接入；命名实例、DDL、Showplan 待补 |
 
 ## UI 控件边界
 
