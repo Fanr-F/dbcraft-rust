@@ -1,9 +1,12 @@
 use std::io::Write;
 
 use craftdb_core::{DbValue, Session};
-use craftdb_export::to_insert_sql;
+use craftdb_export::{InsertDialect, to_insert_sql, to_insert_sql_parts};
 
-use crate::metadata::quote_identifier;
+use crate::metadata::{
+    ForeignKeyMeta, IndexMeta, Metadata, TableMeta, mssql_create_table_ddl, mssql_qualified,
+    quote_identifier, quote_mssql,
+};
 
 /// Writes a restorable SQL dump of a SQLite database.
 ///
@@ -78,6 +81,423 @@ pub fn write_sqlite_database(session: &dyn Session, out: &mut dyn Write) -> Resu
     Ok(())
 }
 
+/// Writes a restorable SQL dump of the MySQL databases selected by
+/// `database`. Passing `None` dumps every non-system database.
+///
+/// Table definitions come from `SHOW CREATE TABLE`, so indexes, generated
+/// columns and foreign keys keep their original form. Generated columns are
+/// left out of the data statements because MySQL refuses to insert into them.
+pub fn write_mysql_database(
+    session: &dyn Session,
+    database: Option<&str>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let databases = mysql_databases(session)?;
+    let databases: Vec<String> = match database.filter(|name| !name.is_empty()) {
+        Some(name) => databases
+            .into_iter()
+            .filter(|item| item.eq_ignore_ascii_case(name))
+            .collect(),
+        None => databases,
+    };
+    if databases.is_empty()
+        && let Some(name) = database.filter(|name| !name.is_empty())
+    {
+        return Err(format!("没有找到数据库 {name}"));
+    }
+    writeln!(out, "-- CraftDB MySQL database export").map_err(io_error)?;
+    writeln!(out, "SET NAMES utf8mb4;").map_err(io_error)?;
+    writeln!(out, "SET FOREIGN_KEY_CHECKS=0;").map_err(io_error)?;
+    writeln!(out).map_err(io_error)?;
+
+    let mut tables: Vec<(String, String)> = Vec::new();
+    let mut views: Vec<(String, String)> = Vec::new();
+    for database in &databases {
+        let quoted = mysql_quote(database);
+        let create = session.execute(&format!("SHOW CREATE DATABASE {quoted}"), 10);
+        let ddl = create
+            .ok()
+            .and_then(|result| first_text(&result, 1))
+            .unwrap_or_else(|| format!("CREATE DATABASE IF NOT EXISTS {quoted};"));
+        write_statement(out, &ddl)?;
+        writeln!(out, "USE {quoted};").map_err(io_error)?;
+        writeln!(out).map_err(io_error)?;
+
+        let objects = session
+            .query_params(
+                "SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES \
+                 WHERE TABLE_SCHEMA = ? ORDER BY TABLE_NAME",
+                &[DbValue::Text(database.clone())],
+                1_000_000,
+            )
+            .map_err(|error| error.to_string())?;
+        for row in objects.rows {
+            let Some(DbValue::Text(name)) = row.first() else {
+                continue;
+            };
+            let table_type = row.get(1).map(DbValue::display).unwrap_or_default();
+            if table_type.eq_ignore_ascii_case("VIEW") {
+                views.push((database.clone(), name.clone()));
+            } else {
+                tables.push((database.clone(), name.clone()));
+            }
+        }
+    }
+
+    for (database, table) in &tables {
+        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+        let ddl = mysql_show_create(session, "TABLE", database, table)?;
+        write_statement(out, &ddl)?;
+    }
+    writeln!(out).map_err(io_error)?;
+
+    for (database, table) in &tables {
+        let columns = mysql_data_columns(session, database, table)?;
+        if columns.is_empty() {
+            continue;
+        }
+        let select = format!(
+            "SELECT {} FROM {}.{}",
+            columns
+                .iter()
+                .map(|column| mysql_quote(column))
+                .collect::<Vec<_>>()
+                .join(", "),
+            mysql_quote(database),
+            mysql_quote(table)
+        );
+        let result = session
+            .execute(&select, usize::MAX)
+            .map_err(|error| error.to_string())?;
+        if result.rows.is_empty() {
+            continue;
+        }
+        let names = result
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect::<Vec<_>>();
+        let inserts = to_insert_sql_parts(
+            &[database.as_str(), table.as_str()],
+            &names,
+            &result.rows,
+            InsertDialect::Mysql,
+        );
+        out.write_all(inserts.as_bytes()).map_err(io_error)?;
+    }
+
+    for (database, view) in &views {
+        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+        let ddl = mysql_show_create(session, "VIEW", database, view)?;
+        write_statement(out, &strip_definer(&ddl))?;
+    }
+
+    writeln!(out).map_err(io_error)?;
+    writeln!(out, "SET FOREIGN_KEY_CHECKS=1;").map_err(io_error)?;
+    Ok(())
+}
+
+/// Writes a restorable SQL dump of the MSSQL database described by
+/// `metadata`. Tables are created first, then their rows, then indexes,
+/// foreign keys and finally views, so dependencies exist before they are used.
+pub fn write_mssql_database(
+    session: &dyn Session,
+    metadata: &Metadata,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    if let Some(error) = &metadata.error {
+        return Err(format!("MSSQL 元数据不完整：{error}"));
+    }
+    writeln!(out, "-- CraftDB MSSQL database export").map_err(io_error)?;
+    writeln!(out, "SET NOCOUNT ON;").map_err(io_error)?;
+    writeln!(out, "GO").map_err(io_error)?;
+    writeln!(out).map_err(io_error)?;
+
+    let mut tables = metadata.tables.clone();
+    tables.sort_by(|left, right| {
+        (left.database.as_deref(), &left.name).cmp(&(right.database.as_deref(), &right.name))
+    });
+
+    for table in &tables {
+        write_mssql_statement(out, &mssql_create_table_ddl(table))?;
+    }
+
+    for table in &tables {
+        write_mssql_table_data(session, table, out)?;
+    }
+
+    let mut wrote_objects = false;
+    for table in &tables {
+        for index in table.indexes.iter().filter(|index| !index.primary) {
+            write_mssql_statement(out, &mssql_index_ddl(table, index))?;
+            wrote_objects = true;
+        }
+    }
+    for table in &tables {
+        for foreign_key in &table.foreign_keys {
+            write_mssql_statement(out, &mssql_foreign_key_ddl(table, foreign_key))?;
+            wrote_objects = true;
+        }
+    }
+    if wrote_objects {
+        writeln!(out).map_err(io_error)?;
+    }
+
+    for view in &metadata.views {
+        let object = mssql_qualified(view.database.as_deref(), &view.name);
+        let result = session
+            .query_params(
+                "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
+                &[DbValue::Text(object)],
+                1,
+            )
+            .map_err(|error| error.to_string())?;
+        let Some(ddl) = first_text(&result, 0).filter(|ddl| !ddl.trim().is_empty()) else {
+            continue;
+        };
+        write_mssql_statement(out, &ddl)?;
+    }
+    Ok(())
+}
+
+fn mysql_databases(session: &dyn Session) -> Result<Vec<String>, String> {
+    let result = session
+        .execute(
+            "SELECT SCHEMA_NAME FROM information_schema.SCHEMATA \
+             WHERE SCHEMA_NAME NOT IN ('information_schema','mysql','performance_schema','sys') \
+             ORDER BY SCHEMA_NAME",
+            100_000,
+        )
+        .map_err(|error| error.to_string())?;
+    let mut databases = Vec::new();
+    for row in result.rows {
+        if let Some(DbValue::Text(name)) = row.first() {
+            databases.push(name.clone());
+        }
+    }
+    Ok(databases)
+}
+
+fn mysql_show_create(
+    session: &dyn Session,
+    kind: &str,
+    database: &str,
+    object: &str,
+) -> Result<String, String> {
+    let qualified = format!("{}.{}", mysql_quote(database), mysql_quote(object));
+    let result = session
+        .execute(&format!("SHOW CREATE {kind} {qualified}"), 10)
+        .map_err(|error| error.to_string())?;
+    first_text(&result, 1)
+        .ok_or_else(|| format!("SHOW CREATE {kind} {qualified} 没有返回 DDL"))
+}
+
+fn mysql_data_columns(
+    session: &dyn Session,
+    database: &str,
+    table: &str,
+) -> Result<Vec<String>, String> {
+    let result = session
+        .query_params(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+               AND (GENERATION_EXPRESSION IS NULL OR GENERATION_EXPRESSION = '') \
+             ORDER BY ORDINAL_POSITION",
+            &[
+                DbValue::Text(database.to_string()),
+                DbValue::Text(table.to_string()),
+            ],
+            100_000,
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(result
+        .rows
+        .into_iter()
+        .filter_map(|row| match row.into_iter().next() {
+            Some(DbValue::Text(name)) => Some(name),
+            _ => None,
+        })
+        .collect())
+}
+
+fn write_mssql_table_data(
+    session: &dyn Session,
+    table: &TableMeta,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let result = session
+        .query_params(
+            "SELECT c.COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS c \
+             WHERE c.TABLE_SCHEMA = ? AND c.TABLE_NAME = ? \
+               AND c.DATA_TYPE NOT IN ('timestamp','rowversion') \
+               AND COLUMNPROPERTY(OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + \
+                                             QUOTENAME(c.TABLE_NAME)), \
+                                  c.COLUMN_NAME, 'IsComputed') = 0 \
+             ORDER BY c.ORDINAL_POSITION",
+            &[
+                DbValue::Text(table.database.clone().unwrap_or_default()),
+                DbValue::Text(table.name.clone()),
+            ],
+            100_000,
+        )
+        .map_err(|error| error.to_string())?;
+    let columns = result
+        .rows
+        .into_iter()
+        .filter_map(|row| match row.into_iter().next() {
+            Some(DbValue::Text(name)) => Some(name),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if columns.is_empty() {
+        return Ok(());
+    }
+
+    let qualified = mssql_qualified(table.database.as_deref(), &table.name);
+    let select = format!(
+        "SELECT {} FROM {qualified}",
+        columns
+            .iter()
+            .map(|column| quote_mssql(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    let data = session
+        .execute(&select, usize::MAX)
+        .map_err(|error| error.to_string())?;
+    if data.rows.is_empty() {
+        return Ok(());
+    }
+
+    let identity = table.columns.iter().any(|column| column.auto_increment);
+    if identity {
+        writeln!(out, "SET IDENTITY_INSERT {qualified} ON;").map_err(io_error)?;
+    }
+    let names = data
+        .columns
+        .iter()
+        .map(|column| column.name.clone())
+        .collect::<Vec<_>>();
+    let parts = match table.database.as_deref() {
+        Some(schema) => vec![schema, table.name.as_str()],
+        None => vec![table.name.as_str()],
+    };
+    let inserts = to_insert_sql_parts(&parts, &names, &data.rows, InsertDialect::Mssql);
+    out.write_all(inserts.as_bytes()).map_err(io_error)?;
+    if identity {
+        writeln!(out, "SET IDENTITY_INSERT {qualified} OFF;").map_err(io_error)?;
+    }
+    writeln!(out, "GO").map_err(io_error)?;
+    Ok(())
+}
+
+fn mssql_index_ddl(table: &TableMeta, index: &IndexMeta) -> String {
+    format!(
+        "CREATE {}INDEX {} ON {} ({});",
+        if index.unique { "UNIQUE " } else { "" },
+        quote_mssql(&index.name),
+        mssql_qualified(table.database.as_deref(), &table.name),
+        index
+            .columns
+            .iter()
+            .map(|column| quote_mssql(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn mssql_foreign_key_ddl(table: &TableMeta, foreign_key: &ForeignKeyMeta) -> String {
+    let referenced = match foreign_key.referenced_table.split_once('.') {
+        Some((schema, name)) => mssql_qualified(Some(schema), name),
+        None => mssql_qualified(None, &foreign_key.referenced_table),
+    };
+    let mut sql = format!(
+        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+        mssql_qualified(table.database.as_deref(), &table.name),
+        quote_mssql(&foreign_key.name),
+        foreign_key
+            .columns
+            .iter()
+            .map(|column| quote_mssql(column))
+            .collect::<Vec<_>>()
+            .join(", "),
+        referenced,
+        foreign_key
+            .referenced_columns
+            .iter()
+            .map(|column| quote_mssql(column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    if let Some(action) = mssql_referential_action(&foreign_key.on_delete) {
+        sql.push_str(&format!(" ON DELETE {action}"));
+    }
+    if let Some(action) = mssql_referential_action(&foreign_key.on_update) {
+        sql.push_str(&format!(" ON UPDATE {action}"));
+    }
+    sql.push(';');
+    sql
+}
+
+fn mssql_referential_action(action: &str) -> Option<String> {
+    let action = action.trim().replace('_', " ");
+    if action.is_empty() || action.eq_ignore_ascii_case("NO ACTION") {
+        None
+    } else {
+        Some(action.to_ascii_uppercase())
+    }
+}
+
+fn write_mssql_statement(out: &mut dyn Write, sql: &str) -> Result<(), String> {
+    let sql = sql.trim();
+    if sql.is_empty() {
+        return Ok(());
+    }
+    if sql.ends_with(';') {
+        writeln!(out, "{sql}").map_err(io_error)?;
+    } else {
+        writeln!(out, "{sql};").map_err(io_error)?;
+    }
+    writeln!(out, "GO").map_err(io_error)
+}
+
+fn mysql_quote(identifier: &str) -> String {
+    format!("`{}`", identifier.replace('`', "``"))
+}
+
+/// Removes `DEFINER=`user`@`host`` from a `SHOW CREATE VIEW` statement so the
+/// dump can be restored by a different account.
+fn strip_definer(sql: &str) -> String {
+    let Some(start) = sql.find("DEFINER=") else {
+        return sql.to_string();
+    };
+    let rest = &sql[start + "DEFINER=".len()..];
+    let mut in_backtick = false;
+    let mut end = rest.len();
+    for (index, character) in rest.char_indices() {
+        match character {
+            '`' => in_backtick = !in_backtick,
+            ' ' | '\t' | '\n' | '\r' if !in_backtick => {
+                end = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let mut out = String::with_capacity(sql.len());
+    out.push_str(&sql[..start]);
+    out.push_str(rest[end..].trim_start());
+    out
+}
+
+fn first_text(result: &craftdb_core::QueryResult, index: usize) -> Option<String> {
+    result
+        .rows
+        .first()
+        .and_then(|row| row.get(index))
+        .map(DbValue::display)
+}
+
 fn visible_columns(session: &dyn Session, table: &str) -> Result<Vec<String>, String> {
     let pragma = format!("PRAGMA table_xinfo({})", quote_identifier(table));
     let result = session
@@ -115,10 +535,323 @@ fn io_error(error: std::io::Error) -> String {
     error.to_string()
 }
 
+/// Turns a connection or database name into a usable file stem.
+pub fn safe_file_stem(value: &str) -> String {
+    let cleaned = value
+        .chars()
+        .map(|character| {
+            if matches!(
+                character,
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            ) {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        "database".into()
+    } else {
+        cleaned.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use craftdb_core::SqliteSession;
+    use craftdb_core::{DbError, QueryColumn, QueryResult, SqliteSession};
+    use std::time::Duration;
+
+    fn result(columns: &[&str], rows: Vec<Vec<DbValue>>) -> QueryResult {
+        QueryResult {
+            columns: columns
+                .iter()
+                .map(|name| QueryColumn {
+                    name: (*name).to_string(),
+                    declared_type: None,
+                })
+                .collect(),
+            rows,
+            affected_rows: None,
+            elapsed: Duration::ZERO,
+            truncated: false,
+        }
+    }
+
+    struct FakeMysql;
+
+    impl Session for FakeMysql {
+        fn execute(&self, sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
+            let result = if sql.starts_with("SELECT SCHEMA_NAME") {
+                result(&["SCHEMA_NAME"], vec![vec![DbValue::Text("craftdb_test".into())]])
+            } else if sql.starts_with("SHOW CREATE DATABASE") {
+                result(
+                    &["Database", "Create Database"],
+                    vec![vec![
+                        DbValue::Text("craftdb_test".into()),
+                        DbValue::Text(
+                            "CREATE DATABASE `craftdb_test` /*!40100 DEFAULT CHARACTER SET utf8mb4 */"
+                                .into(),
+                        ),
+                    ]],
+                )
+            } else if sql.starts_with("SHOW CREATE TABLE") {
+                result(
+                    &["Table", "Create Table"],
+                    vec![vec![
+                        DbValue::Text("users".into()),
+                        DbValue::Text(
+                            "CREATE TABLE `users` (`id` int NOT NULL AUTO_INCREMENT, \
+                             `name` varchar(50), PRIMARY KEY (`id`)) ENGINE=InnoDB"
+                                .into(),
+                        ),
+                    ]],
+                )
+            } else if sql.starts_with("SHOW CREATE VIEW") {
+                result(
+                    &["View", "Create View"],
+                    vec![vec![
+                        DbValue::Text("active_users".into()),
+                        DbValue::Text(
+                            "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER \
+                             VIEW `active_users` AS select 1 AS `one`"
+                                .into(),
+                        ),
+                    ]],
+                )
+            } else if sql.starts_with("SELECT `id`, `name` FROM") {
+                result(
+                    &["id", "name"],
+                    vec![
+                        vec![DbValue::Integer(1), DbValue::Text("a'b".into())],
+                        vec![DbValue::Integer(2), DbValue::Null],
+                    ],
+                )
+            } else {
+                QueryResult::empty()
+            };
+            Ok(result)
+        }
+
+        fn query_params(
+            &self,
+            sql: &str,
+            _params: &[DbValue],
+            _max_rows: usize,
+        ) -> Result<QueryResult, DbError> {
+            let result = if sql.starts_with("SELECT TABLE_NAME, TABLE_TYPE") {
+                result(
+                    &["TABLE_NAME", "TABLE_TYPE"],
+                    vec![
+                        vec![
+                            DbValue::Text("active_users".into()),
+                            DbValue::Text("VIEW".into()),
+                        ],
+                        vec![
+                            DbValue::Text("users".into()),
+                            DbValue::Text("BASE TABLE".into()),
+                        ],
+                    ],
+                )
+            } else if sql.starts_with("SELECT COLUMN_NAME") {
+                result(
+                    &["COLUMN_NAME"],
+                    vec![
+                        vec![DbValue::Text("id".into())],
+                        vec![DbValue::Text("name".into())],
+                    ],
+                )
+            } else {
+                QueryResult::empty()
+            };
+            Ok(result)
+        }
+
+        fn interrupt(&self) {}
+    }
+
+    struct FakeMssql;
+
+    impl Session for FakeMssql {
+        fn execute(&self, sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
+            let result = if sql.starts_with("SELECT [id], [name] FROM") {
+                result(
+                    &["id", "name"],
+                    vec![
+                        vec![DbValue::Integer(1), DbValue::Text("a".into())],
+                        vec![DbValue::Integer(2), DbValue::Text("b".into())],
+                    ],
+                )
+            } else {
+                QueryResult::empty()
+            };
+            Ok(result)
+        }
+
+        fn query_params(
+            &self,
+            sql: &str,
+            _params: &[DbValue],
+            _max_rows: usize,
+        ) -> Result<QueryResult, DbError> {
+            let result = if sql.starts_with("SELECT c.COLUMN_NAME") {
+                result(
+                    &["COLUMN_NAME"],
+                    vec![
+                        vec![DbValue::Text("id".into())],
+                        vec![DbValue::Text("name".into())],
+                    ],
+                )
+            } else if sql.starts_with("SELECT OBJECT_DEFINITION") {
+                result(
+                    &["ddl"],
+                    vec![vec![DbValue::Text(
+                        "CREATE VIEW [dbo].[active_users] AS SELECT 1 AS one".into(),
+                    )]],
+                )
+            } else {
+                QueryResult::empty()
+            };
+            Ok(result)
+        }
+
+        fn interrupt(&self) {}
+    }
+
+    fn mssql_metadata() -> Metadata {
+        let users = TableMeta {
+            database: Some("dbo".into()),
+            name: "users".into(),
+            columns: vec![
+                crate::metadata::ColumnMeta {
+                    name: "id".into(),
+                    data_type: "int".into(),
+                    primary_key: true,
+                    not_null: true,
+                    auto_increment: true,
+                    default_value: None,
+                    computed: None,
+                    persisted: false,
+                },
+                crate::metadata::ColumnMeta {
+                    name: "name".into(),
+                    data_type: "nvarchar(50)".into(),
+                    primary_key: false,
+                    not_null: false,
+                    auto_increment: false,
+                    default_value: None,
+                    computed: None,
+                    persisted: false,
+                },
+            ],
+            indexes: vec![
+                crate::metadata::IndexMeta {
+                    name: "PK_users".into(),
+                    unique: true,
+                    primary: true,
+                    columns: vec!["id".into()],
+                },
+                crate::metadata::IndexMeta {
+                    name: "idx_name".into(),
+                    unique: false,
+                    primary: false,
+                    columns: vec!["name".into()],
+                },
+            ],
+            foreign_keys: vec![ForeignKeyMeta {
+                name: "fk_role".into(),
+                columns: vec!["name".into()],
+                referenced_table: "dbo.roles".into(),
+                referenced_columns: vec!["name".into()],
+                on_delete: "CASCADE".into(),
+                on_update: "NO_ACTION".into(),
+            }],
+        };
+        Metadata {
+            databases: vec!["dbo".into()],
+            current_database: Some("dbo".into()),
+            tables: vec![users],
+            views: vec![TableMeta {
+                database: Some("dbo".into()),
+                name: "active_users".into(),
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+            }],
+            error: None,
+        }
+    }
+
+    #[test]
+    fn strips_view_definer() {
+        let sql = "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select 1";
+        let stripped = strip_definer(sql);
+        assert!(!stripped.contains("DEFINER="));
+        assert!(stripped.contains("SQL SECURITY DEFINER VIEW `v`"));
+    }
+
+    #[test]
+    fn dumps_mysql_databases_tables_data_and_views() {
+        let mut bytes = Vec::new();
+        write_mysql_database(&FakeMysql, Some("craftdb_test"), &mut bytes).unwrap();
+        let sql = String::from_utf8(bytes).unwrap();
+
+        assert!(sql.contains("CREATE DATABASE `craftdb_test`"));
+        assert!(sql.contains("USE `craftdb_test`;"));
+        assert!(sql.contains("CREATE TABLE `users`"));
+        assert!(
+            sql.contains("INSERT INTO `craftdb_test`.`users` (`id`, `name`) VALUES (1, 'a''b');"),
+            "{sql}"
+        );
+        assert!(sql.contains("INSERT INTO `craftdb_test`.`users` (`id`, `name`) VALUES (2, NULL);"));
+        assert!(sql.contains("CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `active_users`"));
+        assert!(!sql.contains("DEFINER=`root`"));
+        assert!(sql.contains("SET FOREIGN_KEY_CHECKS=1;"));
+    }
+
+    #[test]
+    fn dumps_mssql_schema_data_indexes_keys_and_views() {
+        let mut bytes = Vec::new();
+        write_mssql_database(&FakeMssql, &mssql_metadata(), &mut bytes).unwrap();
+        let sql = String::from_utf8(bytes).unwrap();
+
+        assert!(sql.contains("CREATE TABLE [dbo].[users]"));
+        assert!(sql.contains("[id] int IDENTITY(1,1) NOT NULL"));
+        assert!(sql.contains("SET IDENTITY_INSERT [dbo].[users] ON;"));
+        assert!(sql.contains("INSERT INTO [dbo].[users] ([id], [name]) VALUES (1, 'a');"));
+        assert!(sql.contains("SET IDENTITY_INSERT [dbo].[users] OFF;"));
+        assert!(sql.contains("CREATE INDEX [idx_name] ON [dbo].[users] ([name]);"));
+        assert!(!sql.contains("CREATE INDEX [PK_users]"));
+        assert!(
+            sql.contains(
+                "ALTER TABLE [dbo].[users] ADD CONSTRAINT [fk_role] FOREIGN KEY ([name]) \
+                 REFERENCES [dbo].[roles] ([name]) ON DELETE CASCADE;"
+            ),
+            "{sql}"
+        );
+        assert!(sql.contains("CREATE VIEW [dbo].[active_users]"));
+        assert!(sql.contains("GO"));
+    }
+
+    #[test]
+    fn refuses_incomplete_mssql_metadata() {
+        let metadata = Metadata {
+            error: Some("读取 MSSQL 列失败：denied".into()),
+            ..Metadata::default()
+        };
+        let mut bytes = Vec::new();
+        let error = write_mssql_database(&FakeMssql, &metadata, &mut bytes).unwrap_err();
+        assert!(error.contains("读取 MSSQL 列失败"));
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn safe_file_stem_replaces_reserved_characters() {
+        assert_eq!(safe_file_stem("a/b:c"), "a_b_c");
+        assert_eq!(safe_file_stem("   "), "database");
+    }
 
     fn source_database() -> SqliteSession {
         let session = SqliteSession::open_in_memory().unwrap();

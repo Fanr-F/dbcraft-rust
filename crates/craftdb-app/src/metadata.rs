@@ -27,6 +27,7 @@ pub struct TableMeta {
 pub struct IndexMeta {
     pub name: String,
     pub unique: bool,
+    pub primary: bool,
     pub columns: Vec<String>,
 }
 
@@ -48,6 +49,9 @@ pub struct ColumnMeta {
     pub not_null: bool,
     pub auto_increment: bool,
     pub default_value: Option<String>,
+    /// MSSQL computed column expression, when the column is computed.
+    pub computed: Option<String>,
+    pub persisted: bool,
 }
 
 impl Metadata {
@@ -233,6 +237,8 @@ impl Metadata {
                     not_null,
                     auto_increment,
                     default_value,
+                    computed: None,
+                    persisted: false,
                 });
         }
 
@@ -273,6 +279,7 @@ impl Metadata {
                         Some(DbValue::Text(value)) => value == "0",
                         _ => false,
                     };
+                    let primary = index.eq_ignore_ascii_case("PRIMARY");
                     let list = indexes
                         .entry((database.clone(), table.clone()))
                         .or_default();
@@ -285,6 +292,7 @@ impl Metadata {
                         list.push(IndexMeta {
                             name: index.clone(),
                             unique,
+                            primary,
                             columns: vec![column],
                         });
                     }
@@ -471,13 +479,17 @@ impl Metadata {
         }
 
         let columns = match session.execute(
-            "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE, \
-                    CHARACTER_MAXIMUM_LENGTH, NUMERIC_PRECISION, NUMERIC_SCALE, \
-                    IS_NULLABLE, COLUMN_DEFAULT, \
-                    COLUMNPROPERTY(OBJECT_ID(QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME)), \
-                                   COLUMN_NAME, 'IsIdentity') AS is_identity \
-             FROM INFORMATION_SCHEMA.COLUMNS \
-             ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+            "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, \
+                    c.CHARACTER_MAXIMUM_LENGTH, c.NUMERIC_PRECISION, c.NUMERIC_SCALE, \
+                    c.IS_NULLABLE, c.COLUMN_DEFAULT, \
+                    COLUMNPROPERTY(OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)), \
+                                   c.COLUMN_NAME, 'IsIdentity') AS is_identity, \
+                    cc.definition, cc.is_persisted \
+             FROM INFORMATION_SCHEMA.COLUMNS c \
+             LEFT JOIN sys.computed_columns cc \
+               ON cc.object_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)) \
+              AND cc.name = c.COLUMN_NAME \
+             ORDER BY c.TABLE_SCHEMA, c.TABLE_NAME, c.ORDINAL_POSITION",
             1_000_000,
         ) {
             Ok(result) => result,
@@ -509,6 +521,14 @@ impl Metadata {
                 row.get(9),
                 Some(DbValue::Integer(value)) if *value != 0
             );
+            let computed = match row.get(10) {
+                Some(DbValue::Text(value)) if !value.is_empty() => Some(value.clone()),
+                _ => None,
+            };
+            let persisted = matches!(
+                row.get(11),
+                Some(DbValue::Integer(value)) if *value != 0
+            );
             columns_by_table
                 .entry((schema.clone(), table.clone()))
                 .or_default()
@@ -519,6 +539,8 @@ impl Metadata {
                     not_null,
                     auto_increment,
                     default_value,
+                    computed,
+                    persisted,
                 });
         }
 
@@ -533,7 +555,7 @@ impl Metadata {
         }
 
         match session.execute(
-            "SELECT s.name, t.name, i.name, i.is_unique, c.name \
+            "SELECT s.name, t.name, i.name, i.is_unique, c.name, i.is_primary_key \
              FROM sys.tables t \
              JOIN sys.schemas s ON s.schema_id = t.schema_id \
              JOIN sys.indexes i ON i.object_id = t.object_id \
@@ -558,6 +580,8 @@ impl Metadata {
                         continue;
                     };
                     let unique = matches!(row.get(3), Some(DbValue::Integer(value)) if *value != 0);
+                    let primary =
+                        matches!(row.get(5), Some(DbValue::Integer(value)) if *value != 0);
                     let column = column.display();
                     let list = indexes.entry((schema.clone(), table.clone())).or_default();
                     if let Some(last) = list
@@ -569,6 +593,7 @@ impl Metadata {
                         list.push(IndexMeta {
                             name: index.clone(),
                             unique,
+                            primary,
                             columns: vec![column],
                         });
                     }
@@ -764,6 +789,8 @@ fn load_columns(session: &SqliteSession, table: &str) -> Vec<ColumnMeta> {
                 not_null,
                 auto_increment: false,
                 default_value,
+                computed: None,
+                persisted: false,
             })
         })
         .collect()
@@ -771,6 +798,66 @@ fn load_columns(session: &SqliteSession, table: &str) -> Vec<ColumnMeta> {
 
 pub fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
+}
+
+pub fn quote_mssql(identifier: &str) -> String {
+    format!("[{}]", identifier.replace(']', "]]"))
+}
+
+/// A `CREATE TABLE` statement derived from MSSQL metadata. Computed columns
+/// keep their expression; indexes and foreign keys are emitted separately by
+/// the database exporter.
+pub fn mssql_create_table_ddl(table: &TableMeta) -> String {
+    let mut lines = Vec::new();
+    for column in &table.columns {
+        if let Some(expression) = &column.computed {
+            let mut line = format!("    {} AS {}", quote_mssql(&column.name), expression);
+            if column.persisted {
+                line.push_str(" PERSISTED");
+            }
+            lines.push(line);
+            continue;
+        }
+        let mut line = format!(
+            "    {} {}",
+            quote_mssql(&column.name),
+            column.data_type
+        );
+        if column.auto_increment {
+            line.push_str(" IDENTITY(1,1)");
+        }
+        line.push_str(if column.not_null {
+            " NOT NULL"
+        } else {
+            " NULL"
+        });
+        if let Some(default) = &column.default_value {
+            line.push_str(&format!(" DEFAULT {default}"));
+        }
+        lines.push(line);
+    }
+    let primary_key = table
+        .columns
+        .iter()
+        .filter(|column| column.primary_key)
+        .map(|column| quote_mssql(&column.name))
+        .collect::<Vec<_>>();
+    if !primary_key.is_empty() {
+        lines.push(format!("    PRIMARY KEY ({})", primary_key.join(", ")));
+    }
+    format!(
+        "CREATE TABLE {} (\n{}\n);",
+        mssql_qualified(table.database.as_deref(), &table.name),
+        lines.join(",\n")
+    )
+}
+
+pub fn mssql_qualified(schema: Option<&str>, name: &str) -> String {
+    let name = quote_mssql(name);
+    match schema.filter(|schema| !schema.is_empty()) {
+        Some(schema) => format!("{}.{}", quote_mssql(schema), name),
+        None => name,
+    }
 }
 
 #[cfg(test)]
@@ -929,6 +1016,7 @@ mod tests {
         assert_eq!(users.columns[0].data_type, "bigint unsigned");
         assert_eq!(users.indexes.len(), 2);
         assert!(users.indexes[0].unique);
+        assert!(users.indexes[0].primary);
         assert_eq!(users.indexes[0].columns, vec!["id"]);
         assert!(!users.indexes[1].unique);
         assert_eq!(metadata.views[0].name, "active_users");
@@ -975,7 +1063,7 @@ mod tests {
                     DbValue::Text("users".into()),
                     DbValue::Text("id".into()),
                 ]]
-            } else if sql.starts_with("SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, DATA_TYPE") {
+            } else if sql.starts_with("SELECT c.TABLE_SCHEMA") {
                 vec![
                     vec![
                         DbValue::Text("dbo".into()),
@@ -1000,6 +1088,8 @@ mod tests {
                         DbValue::Text("NO".into()),
                         DbValue::Null,
                         DbValue::Integer(1),
+                        DbValue::Null,
+                        DbValue::Null,
                     ],
                     vec![
                         DbValue::Text("dbo".into()),
@@ -1012,6 +1102,22 @@ mod tests {
                         DbValue::Text("NO".into()),
                         DbValue::Text("('')".into()),
                         DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Null,
+                    ],
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("users".into()),
+                        DbValue::Text("name_upper".into()),
+                        DbValue::Text("nvarchar".into()),
+                        DbValue::Integer(100),
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Text("YES".into()),
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Text("(upper([name]))".into()),
+                        DbValue::Integer(0),
                     ],
                 ]
             } else if sql.starts_with("SELECT s.name, t.name, i.name") {
@@ -1021,6 +1127,7 @@ mod tests {
                     DbValue::Text("PK_users".into()),
                     DbValue::Integer(1),
                     DbValue::Text("id".into()),
+                    DbValue::Integer(1),
                 ]]
             } else {
                 Vec::new()
@@ -1045,11 +1152,16 @@ mod tests {
         assert_eq!(metadata.tables.len(), 1);
         assert_eq!(metadata.views.len(), 1);
         let users = metadata.find_table(Some("dbo"), "users").unwrap();
-        assert_eq!(users.columns.len(), 2);
+        assert_eq!(users.columns.len(), 3);
         assert!(users.columns[0].primary_key);
         assert!(users.columns[0].auto_increment);
+        assert_eq!(
+            users.columns[2].computed.as_deref(),
+            Some("(upper([name]))")
+        );
         assert_eq!(users.indexes.len(), 1);
         assert!(users.indexes[0].unique);
+        assert!(users.indexes[0].primary);
         assert_eq!(users.indexes[0].columns, vec!["id"]);
         assert_eq!(users.columns[1].data_type, "nvarchar(100)");
         assert_eq!(users.columns[1].default_value.as_deref(), Some("('')"));

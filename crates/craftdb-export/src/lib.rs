@@ -134,6 +134,22 @@ pub fn to_insert_sql_dialect(
     rows: &[Vec<DbValue>],
     dialect: InsertDialect,
 ) -> String {
+    to_insert_sql_parts(&[table], columns, rows, dialect)
+}
+
+/// Like [`to_insert_sql_dialect`], but quotes each part of a qualified table
+/// name separately, e.g. `["db", "users"]` becomes `` `db`.`users` ``.
+pub fn to_insert_sql_parts(
+    table: &[&str],
+    columns: &[String],
+    rows: &[Vec<DbValue>],
+    dialect: InsertDialect,
+) -> String {
+    let table = table
+        .iter()
+        .map(|part| quote_identifier(part, dialect))
+        .collect::<Vec<_>>()
+        .join(".");
     let quoted_columns = columns
         .iter()
         .map(|column| quote_identifier(column, dialect))
@@ -147,10 +163,7 @@ pub fn to_insert_sql_dialect(
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(&format!(
-            "INSERT INTO {} ({}) VALUES ({});\n",
-            quote_identifier(table, dialect),
-            quoted_columns,
-            values
+            "INSERT INTO {table} ({quoted_columns}) VALUES ({values});\n"
         ));
     }
     out
@@ -238,6 +251,21 @@ mod tests {
         let mssql = to_insert_sql_dialect("a]b", &columns, &rows, InsertDialect::Mssql);
         assert!(mssql.contains("INSERT INTO [a]]b] ([id], [payload])"));
         assert!(mssql.contains("0xABCD"));
+    }
+
+    #[test]
+    fn insert_sql_quotes_qualified_table_parts() {
+        let columns = vec!["id".into()];
+        let rows = vec![vec![DbValue::Integer(1)]];
+        let mysql = to_insert_sql_parts(
+            &["craftdb_test", "users"],
+            &columns,
+            &rows,
+            InsertDialect::Mysql,
+        );
+        assert!(mysql.contains("INSERT INTO `craftdb_test`.`users` (`id`)"));
+        let mssql = to_insert_sql_parts(&["dbo", "users"], &columns, &rows, InsertDialect::Mssql);
+        assert!(mssql.contains("INSERT INTO [dbo].[users] ([id])"));
     }
 
     #[test]

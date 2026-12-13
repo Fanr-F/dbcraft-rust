@@ -17,7 +17,9 @@ use egui_pop_editors::selection::Selection;
 use egui_pop_editors::{CodeEditor, EditorState};
 
 use crate::fonts;
-use crate::metadata::{ColumnMeta, Metadata, TableMeta, quote_identifier};
+use crate::metadata::{
+    ColumnMeta, Metadata, TableMeta, mssql_create_table_ddl, quote_identifier,
+};
 use crate::paths;
 use crate::plan_view::PlanView;
 use crate::query::{QueryEvent, QueryJob};
@@ -52,6 +54,7 @@ pub struct CraftDbApp {
     create_table_dialog: Option<CreateTableDraft>,
     rename_dialog: Option<RenameDraft>,
     server_dialog: Option<ServerDraft>,
+    export_job: Option<ExportJob>,
     cell_viewer: Option<CellViewer>,
     show_plan: bool,
     dark: bool,
@@ -78,6 +81,8 @@ pub struct CraftDbApp {
     auto_cell_done: bool,
     auto_plan: bool,
     auto_plan_done: bool,
+    auto_export_sql: Option<PathBuf>,
+    auto_export_sql_done: bool,
     cancel_frame: Option<u64>,
 }
 
@@ -176,7 +181,7 @@ enum TreeAction {
     QueryTable(u64, TableRef),
     TableData(u64, TableRef),
     ShowDdl(u64, TableRef),
-    ExportDatabase(u64),
+    ExportDatabase(u64, Option<String>),
     CreateTable(u64),
     Rename(u64),
     EditServer(u64),
@@ -288,6 +293,11 @@ struct RenameDraft {
     name: String,
 }
 
+struct ExportJob {
+    receiver: std::sync::mpsc::Receiver<Result<(), String>>,
+    path: PathBuf,
+}
+
 #[derive(Clone)]
 enum ServerConfig {
     Mysql(MysqlConfig),
@@ -368,6 +378,7 @@ impl CraftDbApp {
             create_table_dialog: None,
             rename_dialog: None,
             server_dialog: None,
+            export_job: None,
             cell_viewer: None,
             show_plan: false,
             dark: true,
@@ -394,6 +405,8 @@ impl CraftDbApp {
             auto_cell_done: false,
             auto_plan: std::env::var_os("CRAFTDB_AUTO_PLAN").is_some(),
             auto_plan_done: false,
+            auto_export_sql: std::env::var_os("CRAFTDB_AUTO_EXPORT_SQL").map(PathBuf::from),
+            auto_export_sql_done: false,
             cancel_frame: std::env::var("CRAFTDB_CANCEL_FRAME")
                 .ok()
                 .and_then(|value| value.parse().ok()),
@@ -2078,18 +2091,50 @@ impl CraftDbApp {
         }
     }
 
-    fn export_database_sql(&mut self, connection_id: u64) {
+    fn export_database_sql(&mut self, connection_id: u64, database: Option<String>) {
+        if self.export_job.is_some() {
+            self.status = "已有导出任务在进行".into();
+            return;
+        }
         let Some(profile) = self.connections.get(connection_id).cloned() else {
             return;
         };
-        if !matches!(profile.kind, ConnectionKind::Sqlite) {
-            self.status = "当前仅支持导出 SQLite 数据库".into();
+        let server = match profile.kind {
+            ConnectionKind::Sqlite => None,
+            ConnectionKind::Mysql => match self.server_configs.get(&connection_id).cloned() {
+                Some(config @ ServerConfig::Mysql(_)) => Some(config),
+                _ => None,
+            },
+            ConnectionKind::Mssql => match self.server_configs.get(&connection_id).cloned() {
+                Some(config @ ServerConfig::Mssql(_)) => Some(config),
+                _ => None,
+            },
+        };
+        if !matches!(profile.kind, ConnectionKind::Sqlite) && server.is_none() {
+            self.status = format!(
+                "该 {} 连接缺少密码，请重新编辑连接",
+                profile.kind.label()
+            );
             return;
         }
-        let stem = Path::new(&profile.target)
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .unwrap_or("database");
+        let stem = match profile.kind {
+            ConnectionKind::Sqlite => Path::new(&profile.target)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("database")
+                .to_string(),
+            _ => database
+                .clone()
+                .filter(|database| !database.is_empty())
+                .or_else(|| {
+                    profile
+                        .database
+                        .clone()
+                        .filter(|database| !database.is_empty())
+                })
+                .unwrap_or_else(|| profile.name.clone()),
+        };
+        let stem = crate::db_export::safe_file_stem(&stem);
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{stem}.sql"))
             .add_filter("SQL 文件", &["sql"])
@@ -2098,26 +2143,127 @@ impl CraftDbApp {
         else {
             return;
         };
-        let temp = path.with_extension("sql.tmp");
-        let result = (|| -> Result<(), String> {
-            let session =
-                SqliteSession::open(&profile.target).map_err(|error| error.to_string())?;
-            let file = std::fs::File::create(&temp).map_err(|error| error.to_string())?;
-            let mut writer = BufWriter::new(file);
-            crate::db_export::write_sqlite_database(&session, &mut writer)?;
-            writer.flush().map_err(|error| error.to_string())?;
-            if path.exists() {
-                std::fs::remove_file(&path).map_err(|error| error.to_string())?;
-            }
-            std::fs::rename(&temp, &path).map_err(|error| error.to_string())?;
-            Ok(())
-        })();
+        self.start_database_export(connection_id, database, path);
+    }
 
-        match result {
-            Ok(()) => self.status = format!("已导出 {}", path.display()),
-            Err(error) => {
+    fn start_database_export(
+        &mut self,
+        connection_id: u64,
+        database: Option<String>,
+        path: PathBuf,
+    ) {
+        if self.export_job.is_some() {
+            self.status = "已有导出任务在进行".into();
+            return;
+        }
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        let server = match profile.kind {
+            ConnectionKind::Sqlite => None,
+            ConnectionKind::Mysql => match self.server_configs.get(&connection_id).cloned() {
+                Some(config @ ServerConfig::Mysql(_)) => Some(config),
+                _ => None,
+            },
+            ConnectionKind::Mssql => match self.server_configs.get(&connection_id).cloned() {
+                Some(config @ ServerConfig::Mssql(_)) => Some(config),
+                _ => None,
+            },
+        };
+        if !matches!(profile.kind, ConnectionKind::Sqlite) && server.is_none() {
+            self.status = format!(
+                "该 {} 连接缺少密码，请重新编辑连接",
+                profile.kind.label()
+            );
+            return;
+        }
+        let database = database
+            .filter(|database| !database.is_empty())
+            .or_else(|| {
+                profile
+                    .database
+                    .clone()
+                    .filter(|database| !database.is_empty())
+            });
+        let temp = path.with_extension("sql.tmp");
+        let target = profile.target.clone();
+        let kind = profile.kind;
+        let metadata = self.metadata.get(&connection_id).cloned();
+        let thread_path = path.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                let file = std::fs::File::create(&temp).map_err(|error| error.to_string())?;
+                let mut writer = BufWriter::new(file);
+                match kind {
+                    ConnectionKind::Sqlite => {
+                        let session =
+                            SqliteSession::open(&target).map_err(|error| error.to_string())?;
+                        crate::db_export::write_sqlite_database(&session, &mut writer)?;
+                    }
+                    ConnectionKind::Mysql => {
+                        let Some(ServerConfig::Mysql(config)) = server.clone() else {
+                            return Err("缺少 MySQL 连接配置".into());
+                        };
+                        let session =
+                            MysqlSession::connect(config).map_err(|error| error.to_string())?;
+                        crate::db_export::write_mysql_database(
+                            &session,
+                            database.as_deref(),
+                            &mut writer,
+                        )?;
+                    }
+                    ConnectionKind::Mssql => {
+                        let Some(ServerConfig::Mssql(config)) = server.clone() else {
+                            return Err("缺少 MSSQL 连接配置".into());
+                        };
+                        let session =
+                            MssqlSession::connect(config).map_err(|error| error.to_string())?;
+                        let metadata = match metadata {
+                            Some(metadata) => metadata,
+                            None => Metadata::load_mssql(&session),
+                        };
+                        crate::db_export::write_mssql_database(&session, &metadata, &mut writer)?;
+                    }
+                }
+                writer.flush().map_err(|error| error.to_string())?;
+                drop(writer);
+                if thread_path.exists() {
+                    std::fs::remove_file(&thread_path).map_err(|error| error.to_string())?;
+                }
+                std::fs::rename(&temp, &thread_path).map_err(|error| error.to_string())?;
+                Ok(())
+            })();
+            if result.is_err() {
                 let _ = std::fs::remove_file(&temp);
+            }
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        self.status = format!("正在导出 {}", path.display());
+        self.export_job = Some(ExportJob { receiver, path });
+    }
+
+    fn poll_export(&mut self) {
+        let Some(job) = self.export_job.as_ref() else {
+            return;
+        };
+        let outcome = job.receiver.try_recv();
+        let path = job.path.clone();
+        match outcome {
+            Ok(Ok(())) => {
+                self.export_job = None;
+                self.status = format!("已导出 {}", path.display());
+            }
+            Ok(Err(error)) => {
+                self.export_job = None;
                 self.status = format!("导出失败：{error}");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.export_job = None;
+                self.status = "导出线程已退出".into();
             }
         }
     }
@@ -2210,7 +2356,7 @@ impl CraftDbApp {
                                     let views = metadata.views.iter().filter(|view| {
                                         view.database.as_deref() == Some(database.as_str())
                                     });
-                                    egui::CollapsingHeader::new(database)
+                                    let group = egui::CollapsingHeader::new(database)
                                         .id_salt(("database-group", profile.id, database))
                                         .default_open(
                                             metadata.current_database.as_deref()
@@ -2242,6 +2388,17 @@ impl CraftDbApp {
                                                 &mut action,
                                             );
                                         });
+                                    if profile.kind == ConnectionKind::Mysql {
+                                        group.header_response.context_menu(|ui| {
+                                            if ui.button("导出此库 SQL…").clicked() {
+                                                action = Some(TreeAction::ExportDatabase(
+                                                    profile.id,
+                                                    Some(database.clone()),
+                                                ));
+                                                ui.close();
+                                            }
+                                        });
+                                    }
                                 }
                             } else {
                                 show_table_group(
@@ -2302,10 +2459,8 @@ impl CraftDbApp {
                     action = Some(TreeAction::Refresh(profile.id));
                     ui.close();
                 }
-                if matches!(profile.kind, ConnectionKind::Sqlite)
-                    && ui.button("导出数据库 SQL…").clicked()
-                {
-                    action = Some(TreeAction::ExportDatabase(profile.id));
+                if ui.button("导出数据库 SQL…").clicked() {
+                    action = Some(TreeAction::ExportDatabase(profile.id, None));
                     ui.close();
                 }
                 ui.separator();
@@ -2374,8 +2529,8 @@ impl CraftDbApp {
             Some(TreeAction::ShowDdl(id, name)) => {
                 self.show_ddl(id, &name);
             }
-            Some(TreeAction::ExportDatabase(id)) => {
-                self.export_database_sql(id);
+            Some(TreeAction::ExportDatabase(id, database)) => {
+                self.export_database_sql(id, database);
             }
             Some(TreeAction::CreateTable(id)) => {
                 self.open_create_table_dialog(id);
@@ -3980,6 +4135,7 @@ impl CraftDbApp {
 impl eframe::App for CraftDbApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs(ctx);
+        self.poll_export();
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -4179,7 +4335,7 @@ impl eframe::App for CraftDbApp {
                 .map(|tab| tab.connection_id)
                 .or_else(|| self.connections.list().first().map(|profile| profile.id));
             if let Some(connection_id) = connection_id {
-                self.export_database_sql(connection_id);
+                self.export_database_sql(connection_id, None);
             } else {
                 self.status = "请先打开一个数据库".into();
             }
@@ -4290,6 +4446,20 @@ impl eframe::App for CraftDbApp {
                 self.show_plan = true;
             }
         }
+        if !self.auto_export_sql_done
+            && self.frame_count >= 12
+            && let Some(path) = self.auto_export_sql.clone()
+        {
+            self.auto_export_sql_done = true;
+            let connection_id = self
+                .active_tab
+                .and_then(|index| self.tabs.get(index))
+                .map(|tab| tab.connection_id)
+                .or_else(|| self.connections.list().first().map(|profile| profile.id));
+            if let Some(connection_id) = connection_id {
+                self.start_database_export(connection_id, None, path);
+            }
+        }
 
         if self.frame_count == 40
             && let Some(path) = self.screenshot_path.clone()
@@ -4303,7 +4473,7 @@ impl eframe::App for CraftDbApp {
             });
         }
 
-        if self.smoke && self.frame_count >= 70 {
+        if self.smoke && self.frame_count >= 70 && self.export_job.is_none() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
@@ -4446,47 +4616,6 @@ fn quote_qualified_table(kind: ConnectionKind, database: Option<&str>, table: &s
         Some(database) => format!("{}.{table}", quote_identifier_for(kind, database)),
         None => table,
     }
-}
-
-fn mssql_create_table_ddl(table: &TableMeta) -> String {
-    let mut lines = Vec::new();
-    for column in &table.columns {
-        let mut line = format!(
-            "    {} {}",
-            quote_identifier_for(ConnectionKind::Mssql, &column.name),
-            column.data_type
-        );
-        if column.auto_increment {
-            line.push_str(" IDENTITY(1,1)");
-        }
-        line.push_str(if column.not_null {
-            " NOT NULL"
-        } else {
-            " NULL"
-        });
-        if let Some(default) = &column.default_value {
-            line.push_str(&format!(" DEFAULT {default}"));
-        }
-        lines.push(line);
-    }
-    let primary_key = table
-        .columns
-        .iter()
-        .filter(|column| column.primary_key)
-        .map(|column| quote_identifier_for(ConnectionKind::Mssql, &column.name))
-        .collect::<Vec<_>>();
-    if !primary_key.is_empty() {
-        lines.push(format!("    PRIMARY KEY ({})", primary_key.join(", ")));
-    }
-    format!(
-        "CREATE TABLE {} (\n{}\n);",
-        quote_qualified_table(
-            ConnectionKind::Mssql,
-            table.database.as_deref(),
-            &table.name
-        ),
-        lines.join(",\n")
-    )
 }
 
 fn select_preview_sql(kind: ConnectionKind, table: &TableRef) -> String {
@@ -5150,6 +5279,8 @@ mod app_tests {
                     not_null: true,
                     auto_increment: true,
                     default_value: None,
+                    computed: None,
+                    persisted: false,
                 },
                 ColumnMeta {
                     name: "name".into(),
@@ -5158,6 +5289,8 @@ mod app_tests {
                     not_null: true,
                     auto_increment: false,
                     default_value: Some("('')".into()),
+                    computed: None,
+                    persisted: false,
                 },
             ],
             indexes: Vec::new(),
