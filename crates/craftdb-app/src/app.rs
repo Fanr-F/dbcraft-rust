@@ -954,6 +954,9 @@ impl CraftDbApp {
             self.metadata.insert(connection_id, metadata);
         }
 
+        self.connections.mark_used(connection_id, now_millis());
+        self.save_connections();
+
         let catalog = self
             .metadata
             .get(&connection_id)
@@ -2147,7 +2150,7 @@ impl CraftDbApp {
         ui.separator();
 
         let needle = self.connection_search.trim().to_lowercase();
-        let profiles = self
+        let mut profiles = self
             .connections
             .list()
             .iter()
@@ -2159,6 +2162,12 @@ impl CraftDbApp {
             })
             .cloned()
             .collect::<Vec<_>>();
+        profiles.sort_by(|left, right| {
+            right
+                .last_used
+                .cmp(&left.last_used)
+                .then_with(|| left.id.cmp(&right.id))
+        });
         if profiles.is_empty() && !needle.is_empty() {
             ui.weak("没有匹配的连接");
         }
@@ -4994,6 +5003,13 @@ fn export_request(tab: &QueryTab, selected: usize, kind: ExportKind) -> Option<E
         rows: grid.rows(),
         default_name: format!("{}{}.{}", tab.title.replace(' ', "_"), suffix, extension),
     })
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn unique_connection_name(profiles: &[craftdb_storage::ConnectionProfile], base: &str) -> String {

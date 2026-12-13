@@ -37,6 +37,9 @@ pub struct ConnectionProfile {
     /// Whether a server connection must use TLS.
     #[serde(default)]
     pub tls: bool,
+    /// Milliseconds since the Unix epoch for the last opened tab.
+    #[serde(default)]
+    pub last_used: u64,
 }
 
 impl ConnectionProfile {
@@ -92,8 +95,15 @@ impl ConnectionStore {
             user: None,
             database: None,
             tls: false,
+            last_used: 0,
         });
         id
+    }
+
+    pub fn mark_used(&mut self, id: u64, at: u64) {
+        if let Some(profile) = self.get_mut(id) {
+            profile.last_used = at;
+        }
     }
 
     pub fn remove(&mut self, id: u64) -> Option<ConnectionProfile> {
@@ -198,6 +208,14 @@ mod tests {
         assert_eq!(store.find_by_target("DEMO.DB").unwrap().id, id);
         assert!(store.remove(id).is_some());
         assert!(store.list().is_empty());
+    }
+
+    #[test]
+    fn records_last_used_time() {
+        let mut store = ConnectionStore::default();
+        let id = store.add("demo", ConnectionKind::Sqlite, "demo.db");
+        store.mark_used(id, 42);
+        assert_eq!(store.get(id).unwrap().last_used, 42);
     }
 
     #[test]
