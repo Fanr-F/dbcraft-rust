@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-SQLite MVP 可日常使用，便携单文件 exe 约 13.7 MB。MySQL / MariaDB / MSSQL 尚未接入。
+SQLite 可日常使用，MSSQL 查询标签已接入并连上 SQL Server 2016；MySQL / MariaDB 仍待接入。便携单文件 exe 约 14 MB（接 MSSQL 后待重新测量）。
 
 ## 已完成（按提交顺序）
 
@@ -24,6 +24,7 @@ SQLite MVP 可日常使用，便携单文件 exe 约 13.7 MB。MySQL / MariaDB /
 14. `2e35ae2` 基础新建表设计器：列编辑、主键 / 自增 / NOT NULL / 默认值、DDL 预览
 15. `24b9473` 连接重命名 / 复制 / 测试 / 配置导入导出
 16. `f738801` 对象树删除表 / 视图（确认弹窗、刷新元数据、关闭表数据标签）
+17. `54ab315` MSSQL 查询接入：tiberius-ng、类型映射、参数化、KILL 取消、连接窗口、每标签方言
 
 ## 当前能力（第二批）
 
@@ -41,10 +42,14 @@ SQLite MVP 可日常使用，便携单文件 exe 约 13.7 MB。MySQL / MariaDB /
 - 新建表：连接右键「新建表…」，列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，校验并预览 DDL，创建后刷新对象树并打开表数据
 - 连接管理：重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项
 - 表 / 视图删除：右键确认后执行 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
+- MSSQL：连接窗口（主机 / 端口 / 用户 / 密码 / 数据库）、每标签独立连接、多语句、`GO` 分句、参数化查询
+- MSSQL 类型映射：整数、浮点、布尔、字符串、二进制、decimal、日期时间、GUID、XML；日期时间格式化为可读文本
+- MSSQL 取消：控制连接执行 `KILL <spid>`，实测 `WAITFOR DELAY` 在 422 ms 内取消
+- MSSQL 密码只在进程内保存，重启后通过「连接设置…」重新输入
 
 ## 验证情况
 
-- `cargo test --workspace`：55 个测试全部通过
+- `cargo test --workspace`：59 个测试全部通过
 - `cargo clippy --workspace --all-targets`：零警告
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
@@ -53,6 +58,7 @@ SQLite MVP 可日常使用，便携单文件 exe 约 13.7 MB。MySQL / MariaDB /
   - SQL 文件打开、最近文件、Ctrl+Enter 只执行光标所在语句
   - 表数据列级筛选窗口、多条件 AND、筛选结果 SQL
   - 新建表窗口、SQL 预览、创建后自动打开 `new_table` 数据页
+  - MSSQL 连接窗口、查询结果、`KILL` 取消（`mssql-dialog.png` / `mssql-query2.png` / `mssql-cancel.png`）
   - 危险语句确认、取消执行、设置、历史、对象搜索、DDL
   - SQLite 执行计划节点图
   - 静态 release exe 启动与截图
@@ -61,15 +67,17 @@ SQLite MVP 可日常使用，便携单文件 exe 约 13.7 MB。MySQL / MariaDB /
 
 ## 未验证 / 需要环境
 
-- MySQL / MariaDB / MSSQL：本机没有服务或 Docker，旧项目 `.env.local` 也没有可用主机
+- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射；对象树、表数据编辑、Showplan 尚未接入
+- MySQL 测试库 TCP 可达，但 `root` 从本机返回 1045（来源 IP 未授权），需要数据库侧建测试用户或放行
+- MariaDB / Percona 还没有测试实例
 - 真实前台窗口下的启动时间、滚动帧率、内存
 - 中文 IME、125%/150% DPI、多显示器
 - Excel / WPS 打开导出的 XLSX
 
 ## 建议的下一步
 
-1. **MySQL / MariaDB**：用 `mysql_async` 或 `mysql` crate；增加连接表单（host/port/user/password/database），验证取消、多结果、类型映射。需要一台测试库。
-2. **MSSQL**：`mssql` / `tiberius-ng`；命名实例、TLS、取消、Showplan XML。计划图已有 snarl 基础，需补 Showplan 解析和代价 / 缺失索引分析。
+1. **MySQL / MariaDB**：等待测试库授权；随后用 `mysql` crate 接连接表单、多库对象树、取消（`KILL QUERY`）、类型映射和 `EXPLAIN FORMAT=JSON`。
+2. **MSSQL 收尾**：对象树 / 多库 / 表数据编辑 / DDL 查看；Showplan XML 解析、代价 / 缺失索引分析；命名实例。
 3. **连接管理收尾**：分组 / 拖拽、搜索、最近使用排序、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
 5. **表设计器**：已有新建 / 删除表；继续补改表 / 索引 / 约束 / 视图 / 触发器 UI、SQLite 整表重建。
