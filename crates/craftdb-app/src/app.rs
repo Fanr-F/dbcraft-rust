@@ -276,6 +276,8 @@ struct FilterDraft {
 
 struct CreateTableDraft {
     connection_id: u64,
+    kind: ConnectionKind,
+    database: Option<String>,
     name: String,
     columns: Vec<NewColumn>,
     error: Option<String>,
@@ -1255,16 +1257,27 @@ impl CraftDbApp {
     }
 
     fn open_create_table_dialog(&mut self, connection_id: u64) {
-        if self.connections.get(connection_id).is_none() {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
             return;
-        }
+        };
+        let (id_type, name_type) = match profile.kind {
+            ConnectionKind::Sqlite => ("INTEGER", "TEXT"),
+            ConnectionKind::Mysql => ("BIGINT", "VARCHAR(255)"),
+            ConnectionKind::Mssql => ("INT", "NVARCHAR(255)"),
+        };
+        let database = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| metadata.current_database.clone());
         self.create_table_dialog = Some(CreateTableDraft {
             connection_id,
+            kind: profile.kind,
+            database,
             name: "new_table".into(),
             columns: vec![
                 NewColumn {
                     name: "id".into(),
-                    data_type: "INTEGER".into(),
+                    data_type: id_type.into(),
                     primary_key: true,
                     autoincrement: true,
                     not_null: true,
@@ -1272,7 +1285,7 @@ impl CraftDbApp {
                 },
                 NewColumn {
                     name: "name".into(),
-                    data_type: "TEXT".into(),
+                    data_type: name_type.into(),
                     primary_key: false,
                     autoincrement: false,
                     not_null: true,
@@ -1295,8 +1308,30 @@ impl CraftDbApp {
         let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
             return;
         };
-        let result =
-            SqliteSession::open(&profile.target).and_then(|session| session.execute(&sql, 10_000));
+        let result = match draft.kind {
+            ConnectionKind::Sqlite => SqliteSession::open(&profile.target)
+                .and_then(|session| session.execute(&sql, 10_000)),
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MySQL 连接缺少密码，请重新编辑连接".into());
+                    self.create_table_dialog = Some(draft);
+                    return;
+                };
+                MysqlSession::connect(config).and_then(|session| session.execute(&sql, 10_000))
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MSSQL 连接缺少密码，请重新编辑连接".into());
+                    self.create_table_dialog = Some(draft);
+                    return;
+                };
+                MssqlSession::connect(config).and_then(|session| session.execute(&sql, 10_000))
+            }
+        };
         match result {
             Ok(_) => {
                 let name = draft.name.trim().to_string();
@@ -1306,7 +1341,7 @@ impl CraftDbApp {
                 self.open_table(
                     draft.connection_id,
                     TableRef {
-                        database: None,
+                        database: draft.database.clone(),
                         name,
                     },
                 );
@@ -2216,8 +2251,7 @@ impl CraftDbApp {
                     action = Some(TreeAction::NewTab(profile.id));
                     ui.close();
                 }
-                if matches!(profile.kind, ConnectionKind::Sqlite) && ui.button("新建表…").clicked()
-                {
+                if ui.button("新建表…").clicked() {
                     action = Some(TreeAction::CreateTable(profile.id));
                     ui.close();
                 }
@@ -4790,6 +4824,7 @@ fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
         return Err("至少需要一列".into());
     }
 
+    let kind = draft.kind;
     let primary_keys = draft
         .columns
         .iter()
@@ -4815,19 +4850,22 @@ fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
         if column.autoincrement && !column.primary_key {
             return Err("自增只能用于主键列".into());
         }
-        if column.autoincrement && !data_type.eq_ignore_ascii_case("INTEGER") {
-            return Err("自增只能用于 INTEGER 主键".into());
+        if column.autoincrement && !data_type.to_ascii_uppercase().contains("INT") {
+            return Err("自增只能用于整数主键".into());
         }
         if column.autoincrement && primary_keys > 1 {
             return Err("复合主键不支持自增".into());
         }
 
-        let mut definition = format!("    {} {data_type}", quote_identifier(name));
-        if column.primary_key && primary_keys == 1 {
-            definition.push_str(" PRIMARY KEY");
-        }
+        let mut definition = format!("    {} {data_type}", quote_identifier_for(kind, name));
         if column.autoincrement {
-            definition.push_str(" AUTOINCREMENT");
+            match kind {
+                ConnectionKind::Sqlite => definition.push_str(" PRIMARY KEY AUTOINCREMENT"),
+                ConnectionKind::Mysql => definition.push_str(" AUTO_INCREMENT"),
+                ConnectionKind::Mssql => definition.push_str(" IDENTITY(1,1)"),
+            }
+        } else if column.primary_key && primary_keys == 1 && kind == ConnectionKind::Sqlite {
+            definition.push_str(" PRIMARY KEY");
         }
         if column.not_null {
             definition.push_str(" NOT NULL");
@@ -4839,12 +4877,16 @@ fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
         definitions.push(definition);
     }
 
-    if primary_keys > 1 {
+    let needs_table_primary_key = match kind {
+        ConnectionKind::Sqlite => primary_keys > 1,
+        _ => primary_keys > 0,
+    };
+    if needs_table_primary_key {
         let keys = draft
             .columns
             .iter()
             .filter(|column| column.primary_key)
-            .map(|column| quote_identifier(column.name.trim()))
+            .map(|column| quote_identifier_for(kind, column.name.trim()))
             .collect::<Vec<_>>()
             .join(", ");
         definitions.push(format!("    PRIMARY KEY ({keys})"));
@@ -4852,7 +4894,7 @@ fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
 
     Ok(format!(
         "CREATE TABLE {} (\n{}\n);",
-        quote_identifier(table),
+        quote_qualified_table(kind, draft.database.as_deref(), table),
         definitions.join(",\n")
     ))
 }
@@ -5238,6 +5280,8 @@ mod app_tests {
         id.autoincrement = true;
         let draft = CreateTableDraft {
             connection_id: 1,
+            kind: ConnectionKind::Sqlite,
+            database: None,
             name: "users".into(),
             columns: vec![id, test_column("name", "TEXT", false)],
             error: None,
@@ -5249,9 +5293,47 @@ mod app_tests {
     }
 
     #[test]
+    fn builds_mysql_create_table_sql() {
+        let mut id = test_column("id", "BIGINT", true);
+        id.autoincrement = true;
+        let draft = CreateTableDraft {
+            connection_id: 1,
+            kind: ConnectionKind::Mysql,
+            database: Some("shop".into()),
+            name: "users".into(),
+            columns: vec![id, test_column("name", "VARCHAR(255)", false)],
+            error: None,
+        };
+        let sql = create_table_sql(&draft).unwrap();
+        assert!(sql.starts_with("CREATE TABLE `shop`.`users` ("));
+        assert!(sql.contains("`id` BIGINT AUTO_INCREMENT NOT NULL"));
+        assert!(sql.contains("PRIMARY KEY (`id`)"));
+    }
+
+    #[test]
+    fn builds_mssql_create_table_sql() {
+        let mut id = test_column("id", "INT", true);
+        id.autoincrement = true;
+        let draft = CreateTableDraft {
+            connection_id: 1,
+            kind: ConnectionKind::Mssql,
+            database: Some("dbo".into()),
+            name: "users".into(),
+            columns: vec![id, test_column("name", "NVARCHAR(255)", false)],
+            error: None,
+        };
+        let sql = create_table_sql(&draft).unwrap();
+        assert!(sql.starts_with("CREATE TABLE [dbo].[users] ("));
+        assert!(sql.contains("[id] INT IDENTITY(1,1) NOT NULL"));
+        assert!(sql.contains("PRIMARY KEY ([id])"));
+    }
+
+    #[test]
     fn builds_composite_primary_key() {
         let draft = CreateTableDraft {
             connection_id: 1,
+            kind: ConnectionKind::Sqlite,
+            database: None,
             name: "members".into(),
             columns: vec![
                 test_column("team_id", "INTEGER", true),
@@ -5268,6 +5350,8 @@ mod app_tests {
     fn rejects_duplicate_column_names() {
         let draft = CreateTableDraft {
             connection_id: 1,
+            kind: ConnectionKind::Sqlite,
+            database: None,
             name: "bad".into(),
             columns: vec![
                 test_column("id", "INTEGER", true),
