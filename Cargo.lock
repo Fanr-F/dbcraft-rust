@@ -511,6 +511,7 @@ dependencies = [
  "egui_extras",
  "png",
  "rfd",
+ "serde_json",
  "sqlformat",
  "winres",
 ]

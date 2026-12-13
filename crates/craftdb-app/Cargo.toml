@@ -24,6 +24,7 @@ egui-selectable-table.workspace = true
 egui-snarl.workspace = true
 png = "0.18"
 rfd.workspace = true
+serde_json.workspace = true
 sqlformat.workspace = true
 
 [build-dependencies]

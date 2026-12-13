@@ -2509,10 +2509,10 @@ impl CraftDbApp {
                 {
                     format = true;
                 }
-                let can_plan = tab.dialect == Dialect::Sqlite;
+                let can_plan = matches!(tab.dialect, Dialect::Sqlite | Dialect::MySql);
                 if ui
                     .add_enabled(!running && can_plan, egui::Button::new("执行计划"))
-                    .on_disabled_hover_text("执行计划目前仅支持 SQLite")
+                    .on_disabled_hover_text("执行计划目前支持 SQLite / MySQL")
                     .clicked()
                 {
                     build_plan = true;
@@ -2598,23 +2598,45 @@ impl CraftDbApp {
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        if !matches!(tab.kind, ConnectionKind::Sqlite) {
+        if !matches!(tab.kind, ConnectionKind::Sqlite | ConnectionKind::Mysql) {
             tab.plan = None;
-            tab.plan_error = Some("执行计划目前仅支持 SQLite".into());
+            tab.plan_error = Some("执行计划目前支持 SQLite / MySQL".into());
             return;
         }
         let sql = tab.editor.text();
-        let statements = split_statements(&sql, Dialect::Sqlite);
+        let statements = split_statements(&sql, tab.dialect);
         let Some(statement) = statements.first() else {
             tab.plan = None;
             tab.plan_error = Some("没有可分析的语句".into());
             return;
         };
-        let explain = format!("EXPLAIN QUERY PLAN {statement}");
+        let explain = match tab.kind {
+            ConnectionKind::Mysql => format!("EXPLAIN FORMAT=JSON {statement}"),
+            _ => format!("EXPLAIN QUERY PLAN {statement}"),
+        };
         match tab.session.execute(&explain, 5_000) {
             Ok(result) => {
-                tab.plan = Some(PlanView::from_rows(&result.rows));
-                tab.plan_error = None;
+                let plan = if tab.kind == ConnectionKind::Mysql {
+                    result
+                        .rows
+                        .first()
+                        .and_then(|row| row.first())
+                        .map(|value| value.display())
+                        .ok_or_else(|| "EXPLAIN 没有返回 JSON".to_string())
+                        .and_then(|json| PlanView::from_mysql_json(&json))
+                } else {
+                    Ok(PlanView::from_rows(&result.rows))
+                };
+                match plan {
+                    Ok(plan) => {
+                        tab.plan = Some(plan);
+                        tab.plan_error = None;
+                    }
+                    Err(error) => {
+                        tab.plan = None;
+                        tab.plan_error = Some(error);
+                    }
+                }
             }
             Err(error) => {
                 tab.plan = None;

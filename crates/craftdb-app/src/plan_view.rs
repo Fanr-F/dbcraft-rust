@@ -56,6 +56,30 @@ impl PlanView {
             });
         }
 
+        Self::from_defs(defs)
+    }
+
+    /// Builds a view from MySQL's `EXPLAIN FORMAT=JSON` output.
+    pub fn from_mysql_json(text: &str) -> Result<Self, String> {
+        let value: serde_json::Value = serde_json::from_str(text)
+            .map_err(|error| format!("解析 EXPLAIN JSON 失败：{error}"))?;
+        let Some(query_block) = value.get("query_block") else {
+            return Err("EXPLAIN JSON 中没有 query_block".into());
+        };
+        let mut defs = Vec::new();
+        let mut next_id = 1;
+        let root = next_id;
+        next_id += 1;
+        defs.push(PlanDef {
+            id: root,
+            parent: 0,
+            detail: mysql_query_block_detail(query_block),
+        });
+        collect_mysql_children(query_block, root, &mut defs, &mut next_id);
+        Ok(Self::from_defs(defs))
+    }
+
+    fn from_defs(defs: Vec<PlanDef>) -> Self {
         let mut by_parent: HashMap<i64, Vec<PlanDef>> = HashMap::new();
         let ids: HashSet<i64> = defs.iter().map(|def| def.id).collect();
         let mut roots = Vec::new();
@@ -102,6 +126,127 @@ impl PlanView {
             .id_salt("explain-plan-graph")
             .style(SnarlStyle::new())
             .show(&mut self.snarl, &mut self.viewer, ui);
+    }
+}
+
+fn mysql_query_block_detail(query_block: &serde_json::Value) -> String {
+    let mut detail = "query_block".to_string();
+    if let Some(select_id) = query_block
+        .get("select_id")
+        .and_then(|value| value.as_u64())
+    {
+        detail.push_str(&format!(" #{select_id}"));
+    }
+    if let Some(cost) = query_block
+        .pointer("/cost_info/query_cost")
+        .and_then(|value| value.as_str())
+    {
+        detail.push_str(&format!("\ncost: {cost}"));
+    }
+    detail
+}
+
+fn mysql_table_detail(table: &serde_json::Value) -> String {
+    let mut title = "table".to_string();
+    if let Some(name) = table.get("table_name").and_then(|value| value.as_str()) {
+        title.push(' ');
+        title.push_str(name);
+    }
+    let mut access = Vec::new();
+    if let Some(value) = table.get("access_type").and_then(|value| value.as_str()) {
+        access.push(format!("access: {value}"));
+    }
+    if let Some(value) = table.get("key").and_then(|value| value.as_str()) {
+        access.push(format!("key: {value}"));
+    }
+    let mut stats = Vec::new();
+    if let Some(value) = table
+        .get("rows_examined_per_scan")
+        .and_then(|value| value.as_u64())
+    {
+        stats.push(format!("rows: {value}"));
+    }
+    if let Some(value) = table
+        .pointer("/cost_info/read_cost")
+        .and_then(|value| value.as_str())
+    {
+        stats.push(format!("cost: {value}"));
+    }
+    if let Some(value) = table.get("filtered").and_then(|value| value.as_str()) {
+        stats.push(format!("filtered: {value}%"));
+    }
+    [title, access.join(" · "), stats.join(" · ")]
+        .into_iter()
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn collect_mysql_children(
+    object: &serde_json::Value,
+    parent: i64,
+    defs: &mut Vec<PlanDef>,
+    next_id: &mut i64,
+) {
+    for key in [
+        "table",
+        "ordering_operation",
+        "grouping_operation",
+        "duplicates_removal",
+        "materialized_from_subquery",
+        "union_result",
+    ] {
+        if let Some(value) = object.get(key) {
+            let detail = if key == "table" {
+                mysql_table_detail(value)
+            } else {
+                let mut detail = key.to_string();
+                if value
+                    .get("using_filesort")
+                    .and_then(|value| value.as_bool())
+                    == Some(true)
+                {
+                    detail.push_str("\nusing filesort");
+                }
+                if value
+                    .get("using_temporary_table")
+                    .and_then(|value| value.as_bool())
+                    == Some(true)
+                {
+                    detail.push_str("\nusing temporary table");
+                }
+                detail
+            };
+            let id = *next_id;
+            *next_id += 1;
+            defs.push(PlanDef { id, parent, detail });
+            collect_mysql_children(value, id, defs, next_id);
+        }
+    }
+
+    if let Some(nested) = object.get("nested_loop").and_then(|value| value.as_array()) {
+        for item in nested {
+            collect_mysql_children(item, parent, defs, next_id);
+        }
+    }
+
+    if let Some(query_block) = object.get("query_block") {
+        let id = *next_id;
+        *next_id += 1;
+        defs.push(PlanDef {
+            id,
+            parent,
+            detail: mysql_query_block_detail(query_block),
+        });
+        collect_mysql_children(query_block, id, defs, next_id);
+    }
+
+    for key in ["attached_subqueries", "query_specifications"] {
+        if let Some(items) = object.get(key).and_then(|value| value.as_array()) {
+            for item in items {
+                collect_mysql_children(item, parent, defs, next_id);
+            }
+        }
     }
 }
 
@@ -230,6 +375,33 @@ impl SnarlViewer<PlanNode> for PlanViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_nodes_from_mysql_json() {
+        let json = r#"{
+            "query_block": {
+                "select_id": 1,
+                "cost_info": { "query_cost": "1.20" },
+                "nested_loop": [
+                    { "table": {
+                        "table_name": "users",
+                        "access_type": "ALL",
+                        "rows_examined_per_scan": 2,
+                        "cost_info": { "read_cost": "0.25" }
+                    }},
+                    { "table": {
+                        "table_name": "orders",
+                        "access_type": "ref",
+                        "key": "idx_user",
+                        "rows_examined_per_scan": 1
+                    }}
+                ]
+            }
+        }"#;
+        let view = PlanView::from_mysql_json(json).unwrap();
+        assert_eq!(view.node_count, 3);
+        assert_eq!(view.snarl.wires().count(), 2);
+    }
 
     #[test]
     fn builds_nodes_from_sqlite_rows() {
