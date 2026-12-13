@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验证，MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE 已接入；MariaDB 暂缓。便携单文件 exe 约 15.9 MB。
+SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键已接入；MSSQL 当前库对象树与只读表数据已接入；MariaDB 暂缓。便携单文件 exe 约 15.9 MB。
 
 ## 已完成（按提交顺序）
 
@@ -31,6 +31,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 21. `b764144` MySQL 多库对象树：读取所有非系统 schema，按库分组表 / 视图；表数据、预览、DDL、插入、删除、编辑 SQL 全部按库限定
 22. `4319048` MySQL `EXPLAIN FORMAT=JSON` 计划图：query_block / table / operation 节点，显示访问方式、索引、扫描行数与代价
 23. `8fbfa64` MySQL 索引 / 外键元数据：STATISTICS、KEY_COLUMN_USAGE、REFERENTIAL_CONSTRAINTS，对象树显示索引列、唯一性、外键目标与 ON DELETE / UPDATE 规则
+24. `9dcfe46` MSSQL 对象树与只读表数据：INFORMATION_SCHEMA 按 schema 分组表 / 视图 / 列 / 主键，表数据使用 OFFSET / FETCH 分页、服务端排序和筛选
 
 ## 当前能力（第二批）
 
@@ -54,6 +55,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 - MSSQL 类型映射：整数、浮点、布尔、字符串、二进制、decimal、日期时间、GUID、XML；日期时间格式化为可读文本
 - MSSQL 取消：控制连接执行 `KILL <spid>`，实测 `WAITFOR DELAY` 在 422 ms 内取消
 - MSSQL 密码只在进程内保存，重启后通过「连接设置…」重新输入
+- MSSQL 对象树读取当前库 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` 和主键约束，按 schema 分组
+- MSSQL 表数据页复用分页 / 排序 / 筛选 UI，SQL 使用 `[schema].[table]`、`ORDER BY (SELECT NULL)` 和 `OFFSET / FETCH`；当前只读
 - MySQL：连接窗口（主机 / 端口 / 用户 / 密码 / 默认库 / TLS）、每标签独立连接、参数化查询、`KILL QUERY` 取消
 - MySQL 类型映射：整数 / 无符号大整数 / 浮点 / decimal / 文本 / BLOB / VARBINARY / DATE / DATETIME(3) / TIME(6) / JSON / NULL
 - MySQL 对象树：读取所有非系统库的 `information_schema.SCHEMATA` / `TABLES` / `COLUMNS` / `STATISTICS` / 外键表，按库分组显示表、视图、列、主键、自增、索引、外键，并供编辑器补全
@@ -64,7 +67,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 
 ## 验证情况
 
-- `cargo test --workspace`：72 个测试全部通过
+- `cargo test --workspace`：74 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -75,6 +78,10 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
   - 多库对象树列出 `craftdb_test` / `fanr` / `iptv` 等非系统库；打开 `craftdb_test.craftdb_probe` 时 SQL 和结果均为带库限定查询
   - 索引 / 外键元数据查询在真机成功执行，对象树加载 `craftdb_probe` 的 PRIMARY 索引
   - `EXPLAIN FORMAT=JSON` 对 `WHERE id = 4` 生成 2 个节点：query_block（cost 1.00）与 table craftdb_probe（access const、key PRIMARY）
+- MSSQL 2016（`192.168.0.52`，`fanr` 库）：
+  - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
+  - 表数据页 `SELECT * FROM [dbo].[aaa_rename] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 200 ROWS ONLY` 返回 4 行
+  - 列级筛选 `[cc] LIKE ? ESCAPE '!'` 与 `ORDER BY [id] DESC` 在真机执行成功
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 单元格查看器：文本 / BLOB Hex
@@ -89,6 +96,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
   - MySQL 多库对象树与带库限定的表数据页（`mysql-multidb.png`）
   - MySQL `EXPLAIN FORMAT=JSON` 节点图（`mysql-plan.png`）
   - MySQL 多库对象树加载索引元数据（`mysql-index.png`）
+  - MSSQL 对象树、只读表数据、筛选与服务端排序（`mssql-fanr.png` / `mssql-table.png` / `mssql-filter.png`）
   - 危险语句确认、取消执行、设置、历史、对象搜索、DDL
   - SQLite 执行计划节点图
   - 静态 release exe 启动与截图
@@ -97,7 +105,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 
 ## 未验证 / 需要环境
 
-- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射；对象树、表数据编辑、Showplan 尚未接入
+- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射 / 当前库对象树 / 只读表数据；表数据编辑、DDL、Showplan 尚未接入
 - MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 索引外键元数据 / 表数据编辑 / SHOW CREATE / `EXPLAIN FORMAT=JSON`；Showplan 尚未接入
 - MariaDB 暂缓（用户要求先不做）；Percona 还没有单独测试实例
 - 真实前台窗口下的启动时间、滚动帧率、内存
@@ -107,7 +115,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 查询标签均已真机验�
 ## 建议的下一步
 
 1. **MySQL 收尾**：表设计器、索引 / 外键编辑 UI；多库对象树、表数据、SHOW CREATE、EXPLAIN JSON、索引外键展示已完成；MariaDB 暂缓。
-2. **MSSQL 收尾**：对象树 / 多库 / 表数据编辑 / DDL 查看；Showplan XML 解析、代价 / 缺失索引分析；命名实例。
+2. **MSSQL 收尾**：表数据编辑 / 多库 / DDL 查看；Showplan XML 解析、代价 / 缺失索引分析；命名实例。
 3. **连接管理收尾**：分组 / 拖拽、搜索、最近使用排序、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
 5. **表设计器**：已有新建 / 删除表；继续补改表 / 索引 / 约束 / 视图 / 触发器 UI、SQLite 整表重建。

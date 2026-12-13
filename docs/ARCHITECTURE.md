@@ -55,7 +55,8 @@ MSSQL 适配：
 - 参数化 SQL 的 `?` 由 `craftdb-sql::mssql_placeholders` 转成 `@P1...`，只替换字符串 / 注释 / 方括号标识符之外的占位符。
 - 取消时用同一账号新建短连接并执行 `KILL <spid>`；取消后客户端查询返回错误，UI 标记为「已取消」。
 - TDS 类型映射到 `DbValue`：整数 / 浮点 / 布尔 / 字符串 / 二进制 / decimal / 日期时间 / GUID / XML；日期时间在驱动层格式化为可读文本。
-- 对象树、表数据编辑和数据库导出仍只对 SQLite 实现；MSSQL 先提供查询标签。
+- 对象树读取当前库的 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` 和主键约束，按 schema 分组；表数据页使用 `ORDER BY ... OFFSET ... FETCH NEXT`，无排序时用 `ORDER BY (SELECT NULL)`。
+- MSSQL 表数据当前只读；编辑、DDL、数据库导出和 Showplan 待接入。
 
 MySQL / Percona 适配（MariaDB 暂缓）：
 
@@ -71,7 +72,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - 「查看 SQL」对表执行 `SHOW CREATE TABLE`，对视图执行 `SHOW CREATE VIEW`，提取 DDL 列显示；无需切换当前查询标签。
 - `EXPLAIN FORMAT=JSON` 解析为 query block / table / operation 节点，显示访问方式、索引、扫描行数和代价；Showplan 仍待接入。
 
-表数据编辑：
+表数据编辑（SQLite / MySQL）：
 
 - SQLite / MySQL 均只对含主键的表启用；主键列只读。
 - 单元格用文本编辑，整数 / 实数按原类型解析，"NULL" 转为 NULL，BLOB 只读。
@@ -91,7 +92,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 | SQLite | rusqlite (bundled) | 已接入 MVP |
 | MySQL / Percona | mysql | 查询、参数化、取消、可选 TLS、多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON 已接入 |
 | MariaDB | mysql | 暂缓适配（用户要求先不做） |
-| MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消已接入；命名实例、Showplan、对象树待补 |
+| MSSQL | tiberius-ng (native-tls/schannel) | 查询、取消、当前库对象树、只读表数据已接入；编辑、命名实例、Showplan 待补 |
 
 ## UI 控件边界
 
