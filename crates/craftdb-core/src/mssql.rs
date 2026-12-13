@@ -130,7 +130,14 @@ impl MssqlSession {
 
 impl Session for MssqlSession {
     fn execute(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
-        if returns_rows(sql) {
+        // SHOWPLAN is session-scoped. `client.execute` wraps the statement in
+        // sp_executesql, which would turn the setting off when that batch ends.
+        if sql
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("SET SHOWPLAN_XML")
+            || returns_rows(sql)
+        {
             self.run_query(sql, &[], max_rows)
         } else {
             self.run_execute(sql, &[])

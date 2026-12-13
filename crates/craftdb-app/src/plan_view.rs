@@ -79,6 +79,50 @@ impl PlanView {
         Ok(Self::from_defs(defs))
     }
 
+    /// Builds a view from SQL Server's `SET SHOWPLAN_XML ON` output.
+    ///
+    /// Only the `RelOp` hierarchy is needed, so a small tag scanner is used
+    /// instead of pulling in an XML parser dependency.
+    pub fn from_mssql_showplan_xml(xml: &str) -> Result<Self, String> {
+        let mut defs = Vec::new();
+        let mut stack: Vec<i64> = Vec::new();
+        let mut next_id = 1;
+        let mut pos = 0;
+        while let Some(offset) = xml[pos..].find('<') {
+            let start = pos + offset;
+            let Some(end_offset) = xml[start..].find('>') else {
+                break;
+            };
+            let end = start + end_offset;
+            let tag = &xml[start + 1..end];
+            if tag.starts_with("/RelOp") {
+                stack.pop();
+            } else if tag.starts_with("RelOp")
+                && tag[5..]
+                    .chars()
+                    .next()
+                    .is_none_or(|next| next.is_whitespace() || next == '/')
+            {
+                let id = next_id;
+                next_id += 1;
+                let parent = stack.last().copied().unwrap_or(0);
+                defs.push(PlanDef {
+                    id,
+                    parent,
+                    detail: mssql_relop_detail(tag),
+                });
+                if !tag.trim_end().ends_with('/') {
+                    stack.push(id);
+                }
+            }
+            pos = end + 1;
+        }
+        if defs.is_empty() {
+            return Err("Showplan XML 中没有 RelOp 节点".into());
+        }
+        Ok(Self::from_defs(defs))
+    }
+
     fn from_defs(defs: Vec<PlanDef>) -> Self {
         let mut by_parent: HashMap<i64, Vec<PlanDef>> = HashMap::new();
         let ids: HashSet<i64> = defs.iter().map(|def| def.id).collect();
@@ -250,6 +294,48 @@ fn collect_mysql_children(
     }
 }
 
+fn mssql_relop_detail(tag: &str) -> String {
+    let physical = xml_attr(tag, "PhysicalOp").unwrap_or_else(|| "RelOp".into());
+    let logical = xml_attr(tag, "LogicalOp");
+    let mut lines = vec![match logical {
+        Some(logical) if !logical.eq_ignore_ascii_case(&physical) => {
+            format!("{physical}\nlogical: {logical}")
+        }
+        _ => physical,
+    }];
+    let mut stats = Vec::new();
+    if let Some(rows) = xml_attr(tag, "EstimateRows") {
+        stats.push(format!("rows: {rows}"));
+    }
+    if let Some(cost) = xml_attr(tag, "EstimatedTotalSubtreeCost") {
+        stats.push(format!("cost: {cost}"));
+    }
+    if !stats.is_empty() {
+        lines.push(stats.join(" · "));
+    }
+    lines.join("\n")
+}
+
+fn xml_attr(tag: &str, name: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let needle = format!("{name}={quote}");
+        if let Some(start) = tag.find(&needle) {
+            let value_start = start + needle.len();
+            if let Some(end) = tag[value_start..].find(quote) {
+                return Some(
+                    tag[value_start..value_start + end]
+                        .replace("&quot;", "\"")
+                        .replace("&apos;", "'")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&amp;", "&"),
+                );
+            }
+        }
+    }
+    None
+}
+
 fn insert_subtree(
     snarl: &mut Snarl<PlanNode>,
     def: &PlanDef,
@@ -399,6 +485,27 @@ mod tests {
             }
         }"#;
         let view = PlanView::from_mysql_json(json).unwrap();
+        assert_eq!(view.node_count, 3);
+        assert_eq!(view.snarl.wires().count(), 2);
+    }
+
+    #[test]
+    fn builds_nodes_from_mssql_showplan_xml() {
+        let xml = r#"<?xml version="1.0"?>
+        <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+          <BatchSequence><Batch><Statements><StmtSimple><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Nested Loops" LogicalOp="Inner Join"
+                   EstimateRows="2" EstimatedTotalSubtreeCost="0.01">
+              <RelOp NodeId="1" PhysicalOp="Clustered Index Scan"
+                     LogicalOp="Clustered Index Scan" EstimateRows="2">
+                <OutputList />
+              </RelOp>
+              <RelOp NodeId="2" PhysicalOp="Clustered Index Seek"
+                     LogicalOp="Clustered Index Seek" EstimateRows="1" />
+            </RelOp>
+          </QueryPlan></StmtSimple></Statements></Batch></BatchSequence>
+        </ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
         assert_eq!(view.node_count, 3);
         assert_eq!(view.snarl.wires().count(), 2);
     }
