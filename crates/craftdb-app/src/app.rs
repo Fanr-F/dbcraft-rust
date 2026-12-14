@@ -6454,14 +6454,20 @@ impl eframe::App for CraftDbApp {
         let mut quit = false;
         let mut toggle_theme = false;
 
-        let (open_key, save_key, save_as_key) = ui.ctx().input(|input| {
+        let (open_key, save_key, save_as_key, close_tab_key) = ui.ctx().input(|input| {
             let ctrl = input.modifiers.ctrl;
             (
                 ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::O),
                 ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::S),
                 ctrl && input.modifiers.shift && input.key_pressed(egui::Key::S),
+                ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::W),
             )
         });
+        if close_tab_key
+            && let Some(index) = self.active_tab
+        {
+            self.close_tab(index);
+        }
         if open_key {
             open_sql_dialog = true;
         }
