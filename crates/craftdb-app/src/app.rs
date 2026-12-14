@@ -1089,6 +1089,22 @@ impl CraftDbApp {
         }
     }
 
+    fn open_dropped_files(&mut self, ctx: &egui::Context) {
+        let paths = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect::<Vec<_>>()
+        });
+        for path in paths {
+            if is_sql_path(&path) {
+                self.open_sql_path(path);
+            }
+        }
+    }
+
     fn open_sql_path(&mut self, path: PathBuf) {
         let path = std::fs::canonicalize(&path).unwrap_or(path);
         if let Some(index) = self
@@ -6337,6 +6353,7 @@ impl eframe::App for CraftDbApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs(ctx);
         self.poll_export();
+        self.open_dropped_files(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -6846,6 +6863,16 @@ fn select_preview_sql(kind: ConnectionKind, table: &TableRef) -> String {
         ConnectionKind::Mssql => format!("SELECT TOP 100 *\nFROM {identifier};\n"),
         _ => format!("SELECT *\nFROM {identifier}\nLIMIT 100;\n"),
     }
+}
+
+fn is_sql_path(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("sql" | "txt")
+    )
 }
 
 fn file_label(path: &Path) -> String {
@@ -8594,6 +8621,16 @@ mod app_tests {
             "ALTER TABLE [dbo].[orders] DROP CONSTRAINT [fk_user];"
         );
         assert!(drop_foreign_key_sql(ConnectionKind::Sqlite, None, "orders", "fk_user").is_err());
+    }
+
+    #[test]
+    fn accepts_sql_and_text_drops_only() {
+        assert!(is_sql_path(Path::new("query.sql")));
+        assert!(is_sql_path(Path::new("QUERY.SQL")));
+        assert!(is_sql_path(Path::new("notes.txt")));
+        assert!(!is_sql_path(Path::new("database.db")));
+        assert!(!is_sql_path(Path::new("query.sql.bak")));
+        assert!(!is_sql_path(Path::new("query")));
     }
 
     #[test]
