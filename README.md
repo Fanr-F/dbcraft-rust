@@ -32,10 +32,10 @@
 - 新建表：列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，实时 SQL 预览，创建后自动刷新并打开表数据
   - 方言化 DDL：SQLite `AUTOINCREMENT`、MySQL `AUTO_INCREMENT`、MSSQL `IDENTITY(1,1)`；MySQL / MSSQL 使用库 / schema 限定名
 - 删除表 / 视图：对象树右键确认删除，使用方言化、带库 / schema 的 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
-- 数据库导出：连接右键「导出数据库 SQL…」，在后台线程生成可恢复的结构 + 数据脚本，先写临时文件再原子替换
+- 数据库导出：连接右键 / 库分组右键「导出数据库 SQL…」先选择内容（仅结构 / 仅数据 / 结构 + 数据），再在后台线程生成脚本，先写临时文件再原子替换
   - SQLite：表、数据、索引、触发器、视图；跳过生成列与 `sqlite_` 内部表
   - MySQL：`SHOW CREATE TABLE / VIEW` 保留原始结构；默认只导出连接的默认库，未设置默认库时导出全部非系统库；库分组右键可导出指定库；跳过生成列，视图 / 函数 / 存储过程 / 触发器 / 事件去掉 `DEFINER`；函数、存储过程、触发器与事件用 `DELIMITER ;;` 包裹
-  - MSSQL：导出当前库，保留 IDENTITY 值（`SET IDENTITY_INSERT`）、计算列、索引和外键；视图、函数、存储过程与触发器使用 `OBJECT_DEFINITION`
+  - MSSQL：导出当前库，保留 IDENTITY 值（`SET IDENTITY_INSERT`）、计算列、索引、外键和 CHECK 约束；视图、函数、存储过程与触发器使用 `OBJECT_DEFINITION`
   - 导出期间状态栏显示进行中，完成后提示路径；失败会删除临时文件
 - 对象搜索：按名称搜索表与视图，可直接查询或打开表数据（Ctrl+Shift+F）
 - 多查询标签：每个标签独立物理连接，查询与取消互不阻塞
@@ -195,6 +195,8 @@ crates/
 - `CRAFTDB_SHOW_SYSTEM=1`：启动时临时开启「显示系统数据库」
 - `CRAFTDB_CANCEL_FRAME=<n>`：第 n 帧取消当前查询
 - `CRAFTDB_AUTO_EXPORT_SQL=<path>`：第 12 帧把当前连接导出到指定 SQL 文件（用于导出冒烟测试）
+- `CRAFTDB_EXPORT_MODE=schema|data|both`：配合自动导出选择仅结构 / 仅数据 / 结构 + 数据（默认 both）
+- `CRAFTDB_SHOW_EXPORT=1` / `CRAFTDB_SHOW_MYSQL_EXPORT=1` / `CRAFTDB_SHOW_MSSQL_EXPORT=1`：启动时打开导出内容窗口
 
 ## Spike 结果
 
@@ -209,7 +211,7 @@ crates/
 - SQL 文件还没有草稿自动保存 / 崩溃恢复、拖入打开和最近文件的跨设备同步
 - 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑
 - 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，按编辑器第一条语句生成
-- 数据库导出只支持「结构 + 数据」一种模式；已在后台线程写文件，但还没有逐表进度和流式取消；超大库会一次性读入内存
+- 数据库导出支持「仅结构 / 仅数据 / 结构 + 数据」三种模式；已在后台线程写文件，但还没有逐表进度和流式取消；超大库会一次性读入内存
 - MySQL 导出暂不包含用户与权限；MSSQL 导出暂不包含同义词、包含列 / 筛选条件的索引；MSSQL「查看 SQL」仍是由元数据生成的简化 DDL
 - 表结构目前支持新建表、新建视图、删除表 / 视图、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除（MySQL / MSSQL）、表注释（MySQL / MSSQL）、触发器新建 / 查看 / 删除（三种数据库）；SQLite 修改列类型 / 外键 / CHECK 约束编辑需重建表；已有视图的定义编辑还没有专门 UI
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义

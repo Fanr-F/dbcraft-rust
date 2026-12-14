@@ -58,6 +58,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 48. CHECK 约束：MySQL 读 `TABLE_CONSTRAINTS` + `CHECK_CONSTRAINTS`，MSSQL 读 `sys.check_constraints`；对象树显示「CHECK 约束 (n)」与表达式；表右键「新建 CHECK 约束…」实时预览 `ALTER TABLE ... ADD CONSTRAINT ... CHECK (...)`，约束行右键「删除 CHECK 约束…」；MySQL `DROP CHECK`、MSSQL `DROP CONSTRAINT`，SQLite 提示需重建表
 49. 新建视图：连接右键「新建视图…」打开名称 + `SELECT` 定义窗口并实时预览；MySQL 库分组右键可在指定库创建；SQLite / MySQL / MSSQL 分别生成 `CREATE VIEW "name" AS ...` / 带库限定 / 带 schema 限定并执行，创建后刷新对象树
 50. 新建触发器：表右键「新建触发器…」填写名称、时机（按方言过滤：SQLite BEFORE / AFTER / INSTEAD OF，MySQL BEFORE / AFTER，MSSQL AFTER / INSTEAD OF）、事件和触发器体，实时预览并执行；SQLite 自动包裹 `BEGIN ... END`，MySQL 使用 `FOR EACH ROW`，MSSQL 使用 `AS BEGIN ... END`，创建后刷新对象树
+51. 数据库导出模式：连接 / 库分组右键先打开「导出数据库 SQL」选择仅结构、仅数据或结构 + 数据；三种导出器按模式跳过数据或结构段，仅数据保留 `USE`；同时 MSSQL 生成的建表 DDL 补上 `CONSTRAINT ... CHECK (...)`
 
 ## 当前能力（第二批）
 
@@ -74,10 +75,10 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - 表数据查询走 `Session::query_params`，筛选值不拼接进 SQL
 - MySQL 表数据页复用分页 / 排序 / 筛选 / 编辑流程，标识符使用反引号；编辑 SQL 使用 `<=>` 做空值安全乐观锁
 - MySQL 自增列在新增行时自动省略；有默认值的列留空即从 INSERT 列列表省略，让数据库执行 `DEFAULT`
-- 数据库导出：连接右键或文件菜单生成可恢复 SQL，在后台线程写临时文件，成功后原子替换目标；状态栏提示进行中 / 完成 / 失败
+- 数据库导出：连接右键或文件菜单先选择仅结构 / 仅数据 / 结构 + 数据，再在后台线程写临时文件，成功后原子替换目标；状态栏提示进行中 / 完成 / 失败
   - SQLite：先建表再写数据，最后建索引 / 触发器 / 视图；`table_xinfo` 跳过生成列和隐藏列
   - MySQL：`SHOW CREATE DATABASE / TABLE / VIEW / FUNCTION / PROCEDURE / TRIGGER / EVENT` 保留原始结构；默认导出连接的默认库，未设置默认库时导出全部非系统库；库分组右键可导出指定库；`GENERATION_EXPRESSION` 过滤生成列，视图与例程 / 事件去掉 `DEFINER`；函数 / 存储过程 / 触发器 / 事件使用 `DELIMITER ;;` 包裹，放在数据之后
-  - MSSQL：导出当前库；表 DDL 含计算列 `AS (...)` / `PERSISTED` 与 `IDENTITY(1,1)`；数据前后使用 `SET IDENTITY_INSERT`；索引跳过主键索引；外键单独 `ALTER TABLE`；视图 / 函数 / 存储过程 / 触发器使用 `OBJECT_DEFINITION`，按函数 → 视图 → 存储过程 → 触发器写出；元数据不完整时拒绝导出
+  - MSSQL：导出当前库；表 DDL 含计算列 `AS (...)` / `PERSISTED`、`IDENTITY(1,1)` 与 CHECK 约束；数据前后使用 `SET IDENTITY_INSERT`；索引跳过主键索引；外键单独 `ALTER TABLE`；视图 / 函数 / 存储过程 / 触发器使用 `OBJECT_DEFINITION`，按函数 → 视图 → 存储过程 → 触发器写出；元数据不完整时拒绝导出
 - MSSQL 批量语句：`SET SHOWPLAN_XML`、`SET IDENTITY_INSERT`、`CREATE / ALTER VIEW / PROCEDURE / FUNCTION / TRIGGER` 走 `simple_query`，避免 `sp_executesql` 的批作用域限制
 - 新建视图：连接右键「新建视图…」填写名称与 `SELECT` 定义并预览 `CREATE VIEW ... AS ...`；MySQL 库分组右键可在指定库创建；创建后刷新对象树
 - 新建表：连接右键「新建表…」，列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，校验并预览 DDL，创建后刷新对象树并打开表数据
@@ -113,7 +114,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：108 个测试全部通过
+- `cargo test --workspace`：109 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -135,6 +136,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 表注释：`ALTER TABLE craftdb_auto COMMENT = 'probe comment'` 后 `TABLE_COMMENT` 读取正确，随后清空
   - 事件导出：创建 `craftdb_ev_probe` 后导出，生成 `DELIMITER ;;` 包裹的 `CREATE EVENT`，无 `DEFINER`，事件体完整
   - 触发器：在 `craftdb_auto` 创建 `trg_craftdb_probe` 后对象树显示「触发器 (1) · AFTER INSERT」（`mysql-triggers-tree.png`）；`SHOW CREATE TRIGGER` 窗口显示完整定义（`mysql-trigger.png`）
+  - 导出模式：仅数据导出只含 `USE` 与 `INSERT`；仅结构导出含 `CREATE DATABASE / TABLE / VIEW / TRIGGER` 且无 `INSERT`（`mysql-data.sql` / `mysql-schema.sql`）
   - CHECK 约束：`craftdb_probe` 添加 `chk_craftdb_probe CHECK (name <> '')` 后对象树显示「CHECK 约束 (1)」及表达式（`mysql-checks-tree.png`）；新建窗口可预览名称与表达式（`mysql-check-dialog.png`）
   - 新建视图：创建 `v_craftdb_probe` 后对象树出现视图节点，「查看 SQL」通过 `SHOW CREATE VIEW` 显示定义（`mysql-view-ddl.png`）；新建视图窗口含名称、定义与预览（`mysql-create-view-dialog.png`）
   - 新建触发器：按对话框生成的 `CREATE TRIGGER ... BEFORE UPDATE ... FOR EACH ROW` 创建 `trg_craftdb_new`，对象树「触发器 (2)」显示 BEFORE UPDATE / AFTER INSERT（`mysql-trigger-new-tree.png`）；新建触发器窗口含时机 / 事件下拉与触发器体（`mysql-trigger-dialog.png`）
@@ -162,6 +164,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - CHECK 约束：`dbo.craftdb_auto` 添加 `CK_craftdb_probe CHECK (note IS NULL OR note <> '')` 后对象树显示「CHECK 约束 (1)」及定义（`mssql-checks-tree.png`）
   - 新建视图：`CREATE OR ALTER VIEW dbo.v_craftdb_probe` 成功，对象树出现视图节点，`OBJECT_DEFINITION` 返回 `CREATE VIEW` 文本（`mssql-view-ddl2.png`）
   - 新建触发器：按对话框模板生成 `CREATE TRIGGER [dbo].[trg_craftdb_new] ... AS BEGIN ... END` 并创建成功，对象树「触发器 (2)」显示 AFTER DELETE / AFTER INSERT（`mssql-trigger-new-tree.png`）
+  - 导出模式：仅结构导出含 `CREATE TABLE`、`CONSTRAINT [CK_craftdb_probe] CHECK (...)`、视图与触发器且无 `INSERT`；仅数据导出不含结构（`mssql-schema.sql` / `mssql-data.sql`）
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 连接分组：`本地 (1)` / `生产 (2)` 折叠分组，未分组连接排在最后（`groups.png`）
@@ -185,6 +188,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - MySQL / MSSQL CHECK 约束元数据与新建窗口（`mysql-checks-tree.png` / `mysql-check-dialog.png` / `mssql-checks-tree.png`）
   - 新建视图窗口与 MySQL / MSSQL 视图 DDL（`mysql-create-view-dialog.png` / `mysql-view-ddl.png` / `mssql-view-ddl2.png`）
   - 新建触发器窗口与 MySQL / MSSQL 触发器结果（`mysql-trigger-dialog.png` / `mysql-trigger-new-tree.png` / `mssql-trigger-new-tree.png`）
+  - 导出内容选择窗口：仅结构 / 仅数据 / 结构 + 数据（`mysql-export-dialog.png`）
   - MSSQL 对象树、表数据、筛选与服务端排序（`mssql-fanr.png` / `mssql-table.png` / `mssql-filter.png`）
   - MSSQL 建表 DDL 与视图 DDL（`mssql-ddl.png` / `mssql-view-ddl.png`）
   - MSSQL 对象树加载索引 / 外键元数据（`mssql-index.png`）
