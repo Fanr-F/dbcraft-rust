@@ -3776,11 +3776,13 @@ impl CraftDbApp {
         let max_rows = self.settings.max_result_rows;
         let ctx = self.ctx.clone();
         let dialect = tab.dialect;
+        let timeout = (self.settings.query_timeout_secs > 0)
+            .then(|| Duration::from_secs(self.settings.query_timeout_secs));
         let job = match params {
-            Some(params) => {
-                QueryJob::start_with_params(session, sql, params, max_rows, dialect, ctx)
-            }
-            None => QueryJob::start(session, sql, max_rows, dialect, ctx),
+            Some(params) => QueryJob::start_with_params(
+                session, sql, params, max_rows, dialect, ctx, timeout,
+            ),
+            None => QueryJob::start(session, sql, max_rows, dialect, ctx, timeout),
         };
         tab.results.clear();
         tab.selected_result = 0;
@@ -5421,6 +5423,14 @@ impl CraftDbApp {
                         egui::DragValue::new(&mut draft.history_limit)
                             .range(20..=5_000)
                             .speed(10.0),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("查询超时（秒，0 表示不限）");
+                    ui.add(
+                        egui::DragValue::new(&mut draft.query_timeout_secs)
+                            .range(0..=3_600)
+                            .speed(1.0),
                     );
                 });
                 ui.add_space(8.0);

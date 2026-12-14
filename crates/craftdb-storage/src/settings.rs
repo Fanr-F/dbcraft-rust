@@ -31,6 +31,9 @@ pub struct AppSettings {
     pub show_system_objects: bool,
     #[serde(default)]
     pub custom_snippets: Vec<CustomSnippet>,
+    /// Cancels a running query after this many seconds. `0` disables it.
+    #[serde(default)]
+    pub query_timeout_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -42,6 +45,7 @@ impl Default for AppSettings {
             recent_sql_files: Vec::new(),
             show_system_objects: false,
             custom_snippets: Vec::new(),
+            query_timeout_secs: 0,
         }
     }
 }
@@ -78,6 +82,7 @@ mod tests {
         assert!(settings.recent_sql_files.is_empty());
         assert!(!settings.show_system_objects);
         assert!(settings.custom_snippets.is_empty());
+        assert_eq!(settings.query_timeout_secs, 0);
     }
 
     #[test]

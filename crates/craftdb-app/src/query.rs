@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use craftdb_core::{DbError, DbValue, QueryResult, Session};
 use craftdb_sql::{Dialect, split_statements};
@@ -41,8 +41,9 @@ impl QueryJob {
         max_rows: usize,
         dialect: Dialect,
         ctx: egui::Context,
+        timeout: Option<Duration>,
     ) -> Self {
-        Self::start_inner(session, sql, None, max_rows, dialect, ctx)
+        Self::start_inner(session, sql, None, max_rows, dialect, ctx, timeout)
     }
 
     /// Runs a single parameterized statement, used by the filtered table page.
@@ -53,8 +54,9 @@ impl QueryJob {
         max_rows: usize,
         dialect: Dialect,
         ctx: egui::Context,
+        timeout: Option<Duration>,
     ) -> Self {
-        Self::start_inner(session, sql, Some(params), max_rows, dialect, ctx)
+        Self::start_inner(session, sql, Some(params), max_rows, dialect, ctx, timeout)
     }
 
     fn start_inner(
@@ -64,13 +66,40 @@ impl QueryJob {
         max_rows: usize,
         dialect: Dialect,
         ctx: egui::Context,
+        timeout: Option<Duration>,
     ) -> Self {
         let (sender, receiver) = channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel_flag.clone();
+        let worker_timed_out = timed_out.clone();
         let worker_session = session.clone();
+        let worker_finished = finished.clone();
+
+        if let Some(timeout) = timeout {
+            let watchdog_cancel = cancel_flag.clone();
+            let watchdog_timed_out = timed_out.clone();
+            let watchdog_finished = finished.clone();
+            let watchdog_session = session.clone();
+            thread::spawn(move || {
+                let deadline = Instant::now() + timeout;
+                while Instant::now() < deadline {
+                    if watchdog_finished.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if !watchdog_finished.load(Ordering::Relaxed) {
+                    watchdog_timed_out.store(true, Ordering::Relaxed);
+                    watchdog_cancel.store(true, Ordering::Relaxed);
+                    watchdog_session.interrupt();
+                }
+            });
+        }
 
         thread::spawn(move || {
+            let _finished = FinishedGuard(worker_finished);
             let started = Instant::now();
             let statements = split_statements(&sql, dialect);
             if statements.is_empty() {
@@ -92,7 +121,7 @@ impl QueryJob {
                 if worker_cancel.load(Ordering::Relaxed) {
                     let _ = sender.send(QueryEvent::Error {
                         index,
-                        message: "已取消".into(),
+                        message: cancel_message(&worker_timed_out),
                         cancelled: true,
                     });
                     let _ = sender.send(QueryEvent::Finished {
@@ -122,7 +151,7 @@ impl QueryJob {
                         if worker_cancel.load(Ordering::Relaxed) {
                             let _ = sender.send(QueryEvent::Error {
                                 index,
-                                message: "已取消".into(),
+                                message: cancel_message(&worker_timed_out),
                                 cancelled: true,
                             });
                             let _ = sender.send(QueryEvent::Finished {
@@ -137,7 +166,7 @@ impl QueryJob {
                     Err(error) => {
                         let cancelled = worker_cancel.load(Ordering::Relaxed);
                         let message = if cancelled {
-                            "已取消".to_string()
+                            cancel_message(&worker_timed_out)
                         } else {
                             format_error(&error)
                         };
@@ -177,10 +206,73 @@ impl QueryJob {
     }
 }
 
+struct FinishedGuard(Arc<AtomicBool>);
+
+impl Drop for FinishedGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn cancel_message(timed_out: &AtomicBool) -> String {
+    if timed_out.load(Ordering::Relaxed) {
+        "查询超时（已取消）".into()
+    } else {
+        "已取消".into()
+    }
+}
+
 fn format_error(error: &DbError) -> String {
     match error {
         DbError::Sqlite(error) => format!("SQLite: {error}"),
         DbError::Conflict(message) => format!("冲突：{message}"),
         DbError::Other(message) => message.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SlowSession;
+
+    impl Session for SlowSession {
+        fn execute(&self, _sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
+            thread::sleep(Duration::from_millis(200));
+            Ok(QueryResult::empty())
+        }
+
+        fn interrupt(&self) {}
+    }
+
+    #[test]
+    fn times_out_a_slow_query() {
+        let job = QueryJob::start(
+            Arc::new(SlowSession),
+            "SELECT 1".into(),
+            100,
+            Dialect::Sqlite,
+            egui::Context::default(),
+            Some(Duration::from_millis(30)),
+        );
+        let mut message = None;
+        while let Ok(event) = job.receiver.recv_timeout(Duration::from_secs(2)) {
+            match event {
+                QueryEvent::Error {
+                    message: text,
+                    cancelled,
+                    ..
+                } => {
+                    assert!(cancelled);
+                    message = Some(text);
+                }
+                QueryEvent::Finished { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(
+            message.as_ref().is_some_and(|message| message.contains("超时")),
+            "{message:?}"
+        );
     }
 }

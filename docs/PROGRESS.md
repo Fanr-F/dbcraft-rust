@@ -93,6 +93,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 79. 自定义 SQL 片段：设置窗口可增删短码与片段体，支持 JSON 数组导入 / 导出；内置片段加入 `{{cursor}}` 跳转点；输入短码按 Tab 展开，`{{selection}}` 插入选中文本，多个 `{{cursor}}` 依次 Tab 跳转，编辑后按文本长度差校正剩余跳转点；完成列表同时包含自定义片段
 80. 对象定义正文搜索：对象搜索窗口新增「搜索定义正文」，350ms 防抖后在后台线程按连接查询 SQLite `sqlite_schema`、MySQL `information_schema.VIEWS / ROUTINES / TRIGGERS`、MSSQL `sys.sql_modules / sys.triggers`；结果附命中上下文片段，可直接查询或打开定义
 81. 执行计划视图与分析：计划窗口支持节点图 / 树 / 原始 / 表格四种视图；搜索框在节点图中高亮命中、树视图只保留命中及祖先、表格按详情过滤；点击任意节点的标题或表格行显示完整节点文本、代价与占比；可复制原始计划或保存为文件；解析 `cost:` / `cost=` 计算相对代价占比，MSSQL 显示 parallel 标记，实际计划继续显示真实行数 / 时间
+82. 查询超时：设置窗口新增「查询超时（秒，0 表示不限）」；`QueryJob` 启动看门狗线程，到点后设置取消标志并调用 `Session::interrupt`（MySQL `KILL QUERY`、MSSQL `KILL`、SQLite interrupt），worker 收到结果后按超时标记返回「查询超时（已取消）」；普通取消仍显示「已取消」
 
 ## 当前能力（第二批）
 
@@ -148,7 +149,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：154 个测试全部通过
+- `cargo test --workspace`：155 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -192,6 +193,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 片段：单测覆盖自定义片段进入补全、`{{selection}}` / 多个 `{{cursor}}` 展开、短码识别、内置与自定义片段查找；设置结构单测覆盖片段持久化
   - 定义搜索：单测在临时 SQLite 库创建 `needle_table` / `needle_view` 并按定义正文命中，大小写不敏感且结果带单行摘要
   - 计划视图：单测覆盖 `cost:` / `cost=` 解析、搜索命中节点与树视图祖先保留、MySQL JSON / ANALYZE 与 MSSQL Showplan 节点、真实计数器与 parallel 标记；SQLite 演示库截图确认视图切换、搜索、复制 / 保存按钮与节点图（`plan-view-modes.png`）
+  - 查询超时：单测用 200ms 慢会话 + 30ms 超时，确认看门狗触发后返回「查询超时（已取消）」并结束任务；设置结构测试覆盖超时字段持久化
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
