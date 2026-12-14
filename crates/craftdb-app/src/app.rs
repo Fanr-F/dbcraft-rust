@@ -44,6 +44,7 @@ pub struct CraftDbApp {
     next_tab_id: u64,
     show_settings: bool,
     show_history: bool,
+    confirm_clear_history: bool,
     show_object_search: bool,
     object_search: String,
     connection_search: String,
@@ -536,6 +537,7 @@ impl CraftDbApp {
             next_tab_id: 0,
             show_settings: std::env::var_os("CRAFTDB_SHOW_SETTINGS").is_some(),
             show_history: std::env::var_os("CRAFTDB_SHOW_HISTORY").is_some(),
+            confirm_clear_history: false,
             show_object_search: std::env::var_os("CRAFTDB_SHOW_SEARCH").is_some(),
             object_search: String::new(),
             connection_search: String::new(),
@@ -4387,8 +4389,7 @@ impl CraftDbApp {
         self.show_history = open;
         self.history_search = search;
         if clear {
-            self.history = HistoryStore::default();
-            self.save_history();
+            self.confirm_clear_history = true;
         }
         if let Some(sql) = new_tab_sql {
             let connection_id = self
@@ -4406,6 +4407,36 @@ impl CraftDbApp {
             && let Some(tab) = self.tabs.get(index)
         {
             let _ = tab.editor.set_text(None, &sql, "history");
+        }
+    }
+
+    fn show_clear_history_modal(&mut self, ctx: &egui::Context) {
+        if !self.confirm_clear_history {
+            return;
+        }
+        let mut decision = None;
+        egui::Modal::new(egui::Id::unique("confirm-clear-history")).show(ctx, |ui| {
+            ui.heading("清空查询历史");
+            ui.label("将删除全部查询历史，此操作不可撤销。");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("清空").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+        match decision {
+            Some(true) => {
+                self.history = HistoryStore::default();
+                self.save_history();
+                self.status = "已清空查询历史".into();
+                self.confirm_clear_history = false;
+            }
+            Some(false) => self.confirm_clear_history = false,
+            None => {}
         }
     }
 
@@ -6687,6 +6718,7 @@ impl eframe::App for CraftDbApp {
         self.show_foreign_key_drop_modal(ui.ctx());
         self.show_check_drop_modal(ui.ctx());
         self.show_trigger_drop_modal(ui.ctx());
+        self.show_clear_history_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
         if self.auto_run && !self.auto_run_done && self.frame_count >= 8 {
