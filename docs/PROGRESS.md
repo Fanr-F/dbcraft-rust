@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键、数据库导出已接入；MSSQL 当前库对象树、表数据浏览 / 编辑、DDL 查看、Showplan 计划图、数据库导出已接入；MariaDB 暂缓。便携单文件 exe 约 16.0 MB。
+SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键、含例程 / 触发器的数据库导出已接入；MSSQL 当前库对象树、表数据浏览 / 编辑、DDL 查看、Showplan 计划图、含例程 / 触发器的数据库导出已接入；MariaDB 暂缓。便携单文件 exe 约 16.0 MB。
 
 ## 已完成（按提交顺序）
 
@@ -43,6 +43,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 33. `829b461` 结果 INSERT SQL 按方言导出：SQLite 双引号 / MySQL 反引号 / MSSQL 方括号，MSSQL BLOB 使用 `0x...`
 34. `194edda` MSSQL 批作用域语句改走 `simple_query`：`SET IDENTITY_INSERT` 与 `CREATE VIEW` 不再被 `sp_executesql` 截断作用域或拒绝
 35. `943f312` MySQL / MSSQL 数据库导出：后台线程 + 临时文件原子替换；MySQL 使用 `SHOW CREATE`、跳过生成列、去掉视图 `DEFINER`、按默认库或对象树指定库导出；MSSQL 保留 IDENTITY、计算列、索引、外键与视图定义
+36. `7d845fa` MSSQL 脚本分句：`CREATE / ALTER VIEW / PROCEDURE / FUNCTION / TRIGGER` 定义体内的分号不再拆开，按 `GO` 保持为单个批
+37. `40010a3` MySQL / MSSQL 例程与触发器导出：MySQL 使用 `SHOW CREATE FUNCTION / PROCEDURE / TRIGGER` 并以 `DELIMITER ;;` 包裹；MSSQL 从 `sys.objects` 读取函数、存储过程、触发器定义并按函数 → 视图 → 存储过程 → 触发器顺序写出
 
 ## 当前能力（第二批）
 
@@ -61,8 +63,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - MySQL 自增列在新增行时自动省略；有默认值的列留空即从 INSERT 列列表省略，让数据库执行 `DEFAULT`
 - 数据库导出：连接右键或文件菜单生成可恢复 SQL，在后台线程写临时文件，成功后原子替换目标；状态栏提示进行中 / 完成 / 失败
   - SQLite：先建表再写数据，最后建索引 / 触发器 / 视图；`table_xinfo` 跳过生成列和隐藏列
-  - MySQL：`SHOW CREATE DATABASE / TABLE / VIEW` 保留原始结构；默认导出连接的默认库，未设置默认库时导出全部非系统库；库分组右键可导出指定库；`GENERATION_EXPRESSION` 过滤生成列，视图去掉 `DEFINER`
-  - MSSQL：导出当前库；表 DDL 含计算列 `AS (...)` / `PERSISTED` 与 `IDENTITY(1,1)`；数据前后使用 `SET IDENTITY_INSERT`；索引跳过主键索引；外键单独 `ALTER TABLE`；视图使用 `OBJECT_DEFINITION`；元数据不完整时拒绝导出
+  - MySQL：`SHOW CREATE DATABASE / TABLE / VIEW / FUNCTION / PROCEDURE / TRIGGER` 保留原始结构；默认导出连接的默认库，未设置默认库时导出全部非系统库；库分组右键可导出指定库；`GENERATION_EXPRESSION` 过滤生成列，视图与例程去掉 `DEFINER`；函数 / 存储过程 / 触发器使用 `DELIMITER ;;` 包裹，放在数据之后
+  - MSSQL：导出当前库；表 DDL 含计算列 `AS (...)` / `PERSISTED` 与 `IDENTITY(1,1)`；数据前后使用 `SET IDENTITY_INSERT`；索引跳过主键索引；外键单独 `ALTER TABLE`；视图 / 函数 / 存储过程 / 触发器使用 `OBJECT_DEFINITION`，按函数 → 视图 → 存储过程 → 触发器写出；元数据不完整时拒绝导出
 - MSSQL 批量语句：`SET SHOWPLAN_XML`、`SET IDENTITY_INSERT`、`CREATE / ALTER VIEW / PROCEDURE / FUNCTION / TRIGGER` 走 `simple_query`，避免 `sp_executesql` 的批作用域限制
 - 新建表：连接右键「新建表…」，列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，校验并预览 DDL，创建后刷新对象树并打开表数据
 - 新建表支持 SQLite / MySQL / MSSQL：自增语法依次为 `AUTOINCREMENT` / `AUTO_INCREMENT` / `IDENTITY(1,1)`，MySQL / MSSQL 使用带库 / schema 的限定名执行
@@ -89,7 +91,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：88 个测试全部通过
+- `cargo test --workspace`：89 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -101,6 +103,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 索引 / 外键元数据查询在真机成功执行，对象树加载 `craftdb_probe` 的 PRIMARY 索引
   - `EXPLAIN FORMAT=JSON` 对 `WHERE id = 4` 生成 2 个节点：query_block（cost 1.00）与 table craftdb_probe（access const、key PRIMARY）
   - 数据库导出：`craftdb_test` 生成 3 个表、1 行 `craftdb_probe` 数据与视图脚本；改库名后在临时库恢复，表数 / 视图数 / 行数一致，随后删除临时库
+  - 例程 / 触发器导出：创建 `craftdb_fn_double`、`craftdb_proc_noop` 与 `craftdb_trg_auto` 后导出，脚本含 `DELIMITER ;;` 且无 `DEFINER`；恢复后函数 / 存储过程 2 个、触发器 1 个、数据行数与源库一致
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
   - 表数据页 `SELECT * FROM [dbo].[aaa_rename] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 200 ROWS ONLY` 返回 4 行
@@ -113,6 +116,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 自动新建表：在 `fanr` 的 `dbo` 创建 `new_table`，带 `INT IDENTITY(1,1)` 与主键，自动打开表数据页
   - 数据库导出：`fanr` 生成 5 个表、`test` 2537 行、`aaa_rename` 4 行、1 个视图的脚本；恢复到临时库后表数 / 行数 / 视图数一致，随后删除临时库
   - 计算列导出：`computed_probe` 的 DDL 为 `[b] AS ([a]*(2)) PERSISTED`，数据 INSERT 不含 `b`，恢复后 identity 值与计算值正确
+  - 例程 / 触发器导出：创建函数、存储过程与 `AFTER INSERT` 触发器后导出，脚本按函数 → 存储过程 → 触发器排列；恢复后 3 个模块与表数据均一致
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 单元格查看器：文本 / BLOB Hex
@@ -139,9 +143,9 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 未验证 / 需要环境
 
-- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射 / 当前库对象树 / 索引外键元数据 / 表数据编辑 / DDL 查看 / Showplan / 数据库导出；命名实例、多库尚未接入
-- MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 索引外键元数据 / 表数据编辑 / SHOW CREATE / `EXPLAIN FORMAT=JSON` / 数据库导出；Showplan 尚未接入
-- MySQL 导出暂不含触发器 / 存储过程 / 事件；MSSQL 导出暂不含触发器 / 存储过程 / 同义词 / 包含列与筛选索引
+- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射 / 当前库对象树 / 索引外键元数据 / 表数据编辑 / DDL 查看 / Showplan / 含例程与触发器的数据库导出；命名实例、多库尚未接入
+- MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 索引外键元数据 / 表数据编辑 / SHOW CREATE / `EXPLAIN FORMAT=JSON` / 含例程与触发器的数据库导出；Showplan 尚未接入
+- MySQL 导出暂不含事件（EVENT）、用户与权限；MSSQL 导出暂不含同义词、包含列与筛选索引
 - MariaDB 暂缓（用户要求先不做）；Percona 还没有单独测试实例
 - 真实前台窗口下的启动时间、滚动帧率、内存
 - 中文 IME、125%/150% DPI、多显示器
@@ -149,8 +153,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 建议的下一步
 
-1. **MySQL 收尾**：表设计器、索引 / 外键编辑 UI、触发器 / 存储过程 / 事件导出；多库对象树、表数据、SHOW CREATE、EXPLAIN JSON、索引外键展示、数据库导出已完成；MariaDB 暂缓。
-2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；触发器 / 存储过程导出。
+1. **MySQL 收尾**：表设计器、索引 / 外键编辑 UI、事件（EVENT）导出；多库对象树、表数据、SHOW CREATE、EXPLAIN JSON、索引外键展示、含例程与触发器的数据库导出已完成；MariaDB 暂缓。
+2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；同义词 / 包含列索引导出。
 3. **连接管理收尾**：分组 / 拖拽、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
 5. **表设计器**：已有三种数据库的新建表、删除表 / 视图；继续补改表 / 索引 / 约束 / 视图 / 触发器 UI、SQLite 整表重建。
