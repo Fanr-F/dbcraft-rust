@@ -68,6 +68,7 @@ pub struct CraftDbApp {
     view_dialog: Option<ViewDraft>,
     pending_trigger_drop: Option<PendingTriggerDrop>,
     trigger_dialog: Option<TriggerDraft>,
+    tab_rename_dialog: Option<TabRenameDraft>,
     table_comment_dialog: Option<TableCommentDraft>,
     rename_dialog: Option<RenameDraft>,
     group_dialog: Option<GroupDraft>,
@@ -242,6 +243,11 @@ struct ViewDraft {
     name: String,
     query: String,
     error: Option<String>,
+}
+
+struct TabRenameDraft {
+    tab_id: u64,
+    name: String,
 }
 
 struct TriggerDraft {
@@ -554,6 +560,7 @@ impl CraftDbApp {
             view_dialog: None,
             pending_trigger_drop: None,
             trigger_dialog: None,
+            tab_rename_dialog: None,
             table_comment_dialog: None,
             rename_dialog: None,
             group_dialog: None,
@@ -3579,6 +3586,7 @@ impl CraftDbApp {
         let mut activate = None;
         let mut close = None;
         let mut new_tab = false;
+        let mut rename_tab = None;
 
         ui.horizontal(|ui| {
             egui::ScrollArea::horizontal()
@@ -3587,8 +3595,15 @@ impl CraftDbApp {
                     ui.horizontal(|ui| {
                         for (index, tab) in self.tabs.iter().enumerate() {
                             let selected = self.active_tab == Some(index);
-                            if ui.selectable_label(selected, tab_title(tab)).clicked() {
+                            let response = ui.selectable_label(selected, tab_title(tab));
+                            if response.clicked() {
                                 activate = Some(index);
+                            }
+                            if response.double_clicked() {
+                                rename_tab = Some(TabRenameDraft {
+                                    tab_id: tab.id,
+                                    name: tab.title.clone(),
+                                });
                             }
                             if ui.small_button("×").clicked() {
                                 close = Some(index);
@@ -3611,6 +3626,50 @@ impl CraftDbApp {
         }
         if new_tab {
             self.new_query();
+        }
+        if let Some(draft) = rename_tab {
+            self.tab_rename_dialog = Some(draft);
+        }
+    }
+
+    fn show_tab_rename_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.tab_rename_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancelled = false;
+        egui::Window::new("重命名标签")
+            .open(&mut open)
+            .default_width(360.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.name)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("留空恢复默认名称"),
+                );
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        save = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if save {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == draft.tab_id) {
+                let name = draft.name.trim();
+                tab.title = if name.is_empty() {
+                    format!("查询 {}", tab.id)
+                } else {
+                    name.to_string()
+                };
+            }
+        } else if open && !cancelled {
+            self.tab_rename_dialog = Some(draft);
         }
     }
 
@@ -6603,6 +6662,7 @@ impl eframe::App for CraftDbApp {
         self.show_check_window(ui.ctx());
         self.show_export_window(ui.ctx());
         self.show_trigger_window(ui.ctx());
+        self.show_tab_rename_window(ui.ctx());
         self.show_view_window(ui.ctx());
         self.show_table_comment_window(ui.ctx());
         self.show_rename_window(ui.ctx());
