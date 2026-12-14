@@ -37,6 +37,9 @@ pub struct ConnectionProfile {
     /// Whether a server connection must use TLS.
     #[serde(default)]
     pub tls: bool,
+    /// Optional object-tree group name.
+    #[serde(default)]
+    pub group: Option<String>,
     /// Milliseconds since the Unix epoch for the last opened tab.
     #[serde(default)]
     pub last_used: u64,
@@ -63,6 +66,8 @@ pub struct ConnectionExport {
     pub database: Option<String>,
     #[serde(default)]
     pub tls: bool,
+    #[serde(default)]
+    pub group: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -95,6 +100,7 @@ impl ConnectionStore {
             user: None,
             database: None,
             tls: false,
+            group: None,
             last_used: 0,
         });
         id
@@ -148,6 +154,7 @@ impl ConnectionStore {
                 user: profile.user.clone(),
                 database: profile.database.clone(),
                 tls: profile.tls,
+                group: profile.group.clone(),
             })
             .collect();
         serde_json::to_string_pretty(&items)
@@ -170,6 +177,7 @@ impl ConnectionStore {
                 profile.user = item.user;
                 profile.database = item.database;
                 profile.tls = item.tls;
+                profile.group = item.group;
             }
             summary.added += 1;
         }
@@ -224,6 +232,7 @@ mod tests {
         let id = source.add("demo", ConnectionKind::Sqlite, "demo.db");
         source.get_mut(id).unwrap().production = true;
         source.get_mut(id).unwrap().tls = true;
+        source.get_mut(id).unwrap().group = Some("本地".into());
         let json = source.export_json().unwrap();
         assert!(!json.contains("\"id\""));
 
@@ -233,6 +242,7 @@ mod tests {
         assert_eq!(target.list()[0].name, "demo");
         assert!(target.list()[0].production);
         assert!(target.list()[0].tls);
+        assert_eq!(target.list()[0].group.as_deref(), Some("本地"));
 
         let summary = target.import_json(&json).unwrap();
         assert_eq!(summary.skipped, 1);

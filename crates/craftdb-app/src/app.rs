@@ -10,7 +10,9 @@ use craftdb_core::{
 };
 use craftdb_export::{InsertDialect, to_csv, to_insert_sql_dialect, to_json, to_xlsx};
 use craftdb_sql::{Dialect, check_statement, split_statements, statement_at};
-use craftdb_storage::{AppSettings, ConnectionKind, ConnectionStore, HistoryStore, ThemeMode};
+use craftdb_storage::{
+    AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, HistoryStore, ThemeMode,
+};
 use eframe::egui;
 use egui_pop_editors::buffer::Pos;
 use egui_pop_editors::selection::Selection;
@@ -53,6 +55,7 @@ pub struct CraftDbApp {
     filter_dialog: Option<FilterDraft>,
     create_table_dialog: Option<CreateTableDraft>,
     rename_dialog: Option<RenameDraft>,
+    group_dialog: Option<GroupDraft>,
     server_dialog: Option<ServerDraft>,
     export_job: Option<ExportJob>,
     cell_viewer: Option<CellViewer>,
@@ -184,6 +187,7 @@ enum TreeAction {
     ExportDatabase(u64, Option<String>),
     CreateTable(u64),
     Rename(u64),
+    Group(u64),
     EditServer(u64),
     Duplicate(u64),
     TestConnection(u64),
@@ -293,6 +297,11 @@ struct RenameDraft {
     name: String,
 }
 
+struct GroupDraft {
+    connection_id: u64,
+    group: String,
+}
+
 struct ExportJob {
     receiver: std::sync::mpsc::Receiver<Result<(), String>>,
     path: PathBuf,
@@ -308,6 +317,7 @@ struct ServerDraft {
     connection_id: Option<u64>,
     kind: ConnectionKind,
     name: String,
+    group: String,
     host: String,
     port: String,
     user: String,
@@ -377,6 +387,7 @@ impl CraftDbApp {
             filter_dialog: None,
             create_table_dialog: None,
             rename_dialog: None,
+            group_dialog: None,
             server_dialog: None,
             export_job: None,
             cell_viewer: None,
@@ -640,6 +651,7 @@ impl CraftDbApp {
             connection_id: None,
             kind,
             name: name.into(),
+            group: String::new(),
             host,
             port,
             user,
@@ -678,6 +690,7 @@ impl CraftDbApp {
             connection_id: Some(id),
             kind: profile.kind,
             name: profile.name.clone(),
+            group: profile.group.clone().unwrap_or_default(),
             host,
             port,
             user: profile.user.clone().unwrap_or_else(|| default_user.into()),
@@ -707,6 +720,14 @@ impl CraftDbApp {
         }
         let database = {
             let value = draft.database.trim();
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        };
+        let group = {
+            let value = draft.group.trim();
             if value.is_empty() {
                 None
             } else {
@@ -746,6 +767,7 @@ impl CraftDbApp {
                         profile.user = Some(user.clone());
                         profile.database = database.clone();
                         profile.tls = draft.kind == ConnectionKind::Mysql && draft.tls;
+                        profile.group = group.clone();
                     }
                     for tab in &mut self.tabs {
                         if tab.connection_id == id {
@@ -763,6 +785,7 @@ impl CraftDbApp {
                         profile.user = Some(user.clone());
                         profile.database = database.clone();
                         profile.tls = draft.kind == ConnectionKind::Mysql && draft.tls;
+                        profile.group = group.clone();
                     }
                     id
                 };
@@ -1688,6 +1711,36 @@ impl CraftDbApp {
         });
     }
 
+    fn group_connection(&mut self, id: u64) {
+        let Some(profile) = self.connections.get(id) else {
+            return;
+        };
+        self.group_dialog = Some(GroupDraft {
+            connection_id: id,
+            group: profile.group.clone().unwrap_or_default(),
+        });
+    }
+
+    fn apply_group(&mut self, draft: GroupDraft) {
+        let group = {
+            let value = draft.group.trim();
+            if value.is_empty() {
+                None
+            } else {
+                Some(value.to_string())
+            }
+        };
+        if let Some(profile) = self.connections.get_mut(draft.connection_id) {
+            profile.group = group.clone();
+        }
+        self.save_connections();
+        self.status = match group {
+            Some(name) => format!("已移动到分组 {name}"),
+            None => "已移出分组".into(),
+        };
+        self.group_dialog = None;
+    }
+
     fn apply_rename(&mut self, draft: RenameDraft) {
         let name = draft.name.trim();
         if name.is_empty() {
@@ -1721,6 +1774,7 @@ impl CraftDbApp {
             copy.user = profile.user.clone();
             copy.database = profile.database.clone();
             copy.tls = profile.tls;
+            copy.group = profile.group.clone();
         }
         if let Some(config) = self.server_configs.get(&id).cloned() {
             self.server_configs.insert(new_id, config);
@@ -2290,7 +2344,7 @@ impl CraftDbApp {
             ui.label("搜索");
             ui.add(
                 egui::TextEdit::singleline(&mut self.connection_search)
-                    .hint_text("连接名称或地址")
+                    .hint_text("连接名称、地址或分组")
                     .desired_width(f32::INFINITY),
             );
             if !self.connection_search.is_empty() && ui.small_button("×").clicked() {
@@ -2309,6 +2363,10 @@ impl CraftDbApp {
                     || profile.name.to_lowercase().contains(&needle)
                     || profile.target.to_lowercase().contains(&needle)
                     || profile.kind.label().to_lowercase().contains(&needle)
+                    || profile
+                        .group
+                        .as_deref()
+                        .is_some_and(|group| group.to_lowercase().contains(&needle))
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -2321,186 +2379,31 @@ impl CraftDbApp {
         if profiles.is_empty() && !needle.is_empty() {
             ui.weak("没有匹配的连接");
         }
-        for profile in &profiles {
-            let metadata = self.metadata.get(&profile.id);
-            let header = format!("{}  ·  {}", profile.name, profile.kind.label());
-            let response = egui::CollapsingHeader::new(header)
-                .id_salt(("connection", profile.id))
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.add(egui::Label::new(
-                        egui::RichText::new(&profile.target).weak().small(),
-                    ));
-                    if profile.production {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(220, 150, 60),
-                            egui::RichText::new("生产连接").small(),
-                        );
-                    }
-                    ui.add_space(4.0);
-
-                    match metadata {
-                        Some(metadata) => {
-                            if let Some(error) = &metadata.error {
-                                ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
-                            }
-                            if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
-                                && !metadata.databases.is_empty()
-                            {
-                                for database in &metadata.databases {
-                                    let tables = metadata.tables.iter().filter(|table| {
-                                        table.database.as_deref() == Some(database.as_str())
-                                    });
-                                    let views = metadata.views.iter().filter(|view| {
-                                        view.database.as_deref() == Some(database.as_str())
-                                    });
-                                    let group = egui::CollapsingHeader::new(database)
-                                        .id_salt(("database-group", profile.id, database))
-                                        .default_open(
-                                            metadata.current_database.as_deref()
-                                                == Some(database.as_str()),
-                                        )
-                                        .show(ui, |ui| {
-                                            show_table_group(
-                                                ui,
-                                                &TableGroup {
-                                                    connection_id: profile.id,
-                                                    kind: profile.kind,
-                                                    database: Some(database),
-                                                    label: "表",
-                                                    is_view: false,
-                                                },
-                                                tables,
-                                                &mut action,
-                                            );
-                                            show_table_group(
-                                                ui,
-                                                &TableGroup {
-                                                    connection_id: profile.id,
-                                                    kind: profile.kind,
-                                                    database: Some(database),
-                                                    label: "视图",
-                                                    is_view: true,
-                                                },
-                                                views,
-                                                &mut action,
-                                            );
-                                        });
-                                    if profile.kind == ConnectionKind::Mysql {
-                                        group.header_response.context_menu(|ui| {
-                                            if ui.button("导出此库 SQL…").clicked() {
-                                                action = Some(TreeAction::ExportDatabase(
-                                                    profile.id,
-                                                    Some(database.clone()),
-                                                ));
-                                                ui.close();
-                                            }
-                                        });
-                                    }
-                                }
-                            } else {
-                                show_table_group(
+        let groups = group_connections(&profiles);
+        let metadata = &self.metadata;
+        for (group, members) in groups {
+            match group {
+                Some(name) => {
+                    egui::CollapsingHeader::new(format!("{name} ({})", members.len()))
+                        .id_salt(("connection-group", &name))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            for profile in members {
+                                show_connection_entry(
                                     ui,
-                                    &TableGroup {
-                                        connection_id: profile.id,
-                                        kind: profile.kind,
-                                        database: None,
-                                        label: "表",
-                                        is_view: false,
-                                    },
-                                    metadata.tables.iter(),
+                                    profile,
+                                    metadata.get(&profile.id),
                                     &mut action,
                                 );
-                                show_table_group(
-                                    ui,
-                                    &TableGroup {
-                                        connection_id: profile.id,
-                                        kind: profile.kind,
-                                        database: None,
-                                        label: "视图",
-                                        is_view: true,
-                                    },
-                                    metadata.views.iter(),
-                                    &mut action,
-                                );
-                                if metadata.tables.is_empty()
-                                    && metadata.views.is_empty()
-                                    && metadata.error.is_none()
-                                {
-                                    ui.weak("没有表或视图");
-                                }
                             }
-                        }
-                        None if matches!(
-                            profile.kind,
-                            ConnectionKind::Mysql | ConnectionKind::Mssql
-                        ) =>
-                        {
-                            ui.weak(format!("{} 查询已可用；对象树待接入", profile.kind.label()));
-                        }
-                        None => {
-                            ui.weak("元数据加载中…");
-                        }
+                        });
+                }
+                None => {
+                    for profile in members {
+                        show_connection_entry(ui, profile, metadata.get(&profile.id), &mut action);
                     }
-                });
-
-            response.header_response.context_menu(|ui| {
-                if ui.button("新建查询").clicked() {
-                    action = Some(TreeAction::NewTab(profile.id));
-                    ui.close();
                 }
-                if ui.button("新建表…").clicked() {
-                    action = Some(TreeAction::CreateTable(profile.id));
-                    ui.close();
-                }
-                if ui.button("刷新对象树").clicked() {
-                    action = Some(TreeAction::Refresh(profile.id));
-                    ui.close();
-                }
-                if ui.button("导出数据库 SQL…").clicked() {
-                    action = Some(TreeAction::ExportDatabase(profile.id, None));
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("重命名…").clicked() {
-                    action = Some(TreeAction::Rename(profile.id));
-                    ui.close();
-                }
-                if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
-                    && ui.button("连接设置…").clicked()
-                {
-                    action = Some(TreeAction::EditServer(profile.id));
-                    ui.close();
-                }
-                if ui.button("复制连接").clicked() {
-                    action = Some(TreeAction::Duplicate(profile.id));
-                    ui.close();
-                }
-                if ui.button("测试连接").clicked() {
-                    action = Some(TreeAction::TestConnection(profile.id));
-                    ui.close();
-                }
-                if ui.button("导出连接配置…").clicked() {
-                    action = Some(TreeAction::ExportConnections);
-                    ui.close();
-                }
-                ui.separator();
-                if ui
-                    .button(if profile.production {
-                        "取消生产标记"
-                    } else {
-                        "标记为生产连接"
-                    })
-                    .clicked()
-                {
-                    action = Some(TreeAction::ToggleProduction(profile.id));
-                    ui.close();
-                }
-                if ui.button("移除连接").clicked() {
-                    action = Some(TreeAction::Remove(profile.id));
-                    ui.close();
-                }
-            });
+            }
         }
 
         match action {
@@ -2534,6 +2437,7 @@ impl CraftDbApp {
                 self.open_create_table_dialog(id);
             }
             Some(TreeAction::Rename(id)) => self.rename_connection(id),
+            Some(TreeAction::Group(id)) => self.group_connection(id),
             Some(TreeAction::EditServer(id)) => self.open_server_for_profile(id),
             Some(TreeAction::Duplicate(id)) => self.duplicate_connection(id),
             Some(TreeAction::TestConnection(id)) => self.test_connection(id),
@@ -3637,6 +3541,7 @@ impl CraftDbApp {
             .show(ctx, |ui| {
                 ui.set_min_width(400.0);
                 server_field(ui, "名称", &mut draft.name, false);
+                server_field(ui, "分组", &mut draft.group, false);
                 server_field(ui, "主机", &mut draft.host, false);
                 server_field(ui, "端口", &mut draft.port, false);
                 server_field(ui, "用户", &mut draft.user, false);
@@ -3707,6 +3612,45 @@ impl CraftDbApp {
             self.apply_rename(draft);
         } else if open && !cancelled {
             self.rename_dialog = Some(draft);
+        }
+    }
+
+    fn show_group_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.group_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancelled = false;
+
+        egui::Window::new("连接分组")
+            .open(&mut open)
+            .default_width(420.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("分组");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.group)
+                            .desired_width(260.0)
+                            .hint_text("留空表示不分组"),
+                    );
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        save = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if save {
+            self.apply_group(draft);
+        } else if open && !cancelled {
+            self.group_dialog = Some(draft);
         }
     }
 
@@ -4375,6 +4319,7 @@ impl eframe::App for CraftDbApp {
         self.show_filter_window(ui.ctx());
         self.show_create_table_window(ui.ctx());
         self.show_rename_window(ui.ctx());
+        self.show_group_window(ui.ctx());
         self.show_server_window(ui.ctx());
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());
@@ -4738,6 +4683,220 @@ fn sql_preview(sql: &str, max_chars: usize) -> String {
         preview.push('…');
     }
     preview
+}
+
+/// Groups connections by their optional group name. Named groups sort
+/// alphabetically before the ungrouped section, and members keep their input
+/// order (recently used first).
+fn group_connections(
+    profiles: &[ConnectionProfile],
+) -> Vec<(Option<String>, Vec<&ConnectionProfile>)> {
+    let mut groups: Vec<(Option<String>, Vec<&ConnectionProfile>)> = Vec::new();
+    for profile in profiles {
+        let key = profile.group.clone().filter(|group| !group.is_empty());
+        if let Some((_, members)) = groups.iter_mut().find(|(group, _)| *group == key) {
+            members.push(profile);
+        } else {
+            groups.push((key, vec![profile]));
+        }
+    }
+    groups.sort_by(|(left, _), (right, _)| match (left, right) {
+        (Some(left), Some(right)) => left.to_lowercase().cmp(&right.to_lowercase()),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+    groups
+}
+
+fn show_connection_entry(
+    ui: &mut egui::Ui,
+    profile: &ConnectionProfile,
+    metadata: Option<&Metadata>,
+    action: &mut Option<TreeAction>,
+) {
+    let header = format!("{}  ·  {}", profile.name, profile.kind.label());
+    let response = egui::CollapsingHeader::new(header)
+        .id_salt(("connection", profile.id))
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(
+                egui::RichText::new(&profile.target).weak().small(),
+            ));
+            if profile.production {
+                ui.colored_label(
+                    egui::Color32::from_rgb(220, 150, 60),
+                    egui::RichText::new("生产连接").small(),
+                );
+            }
+            ui.add_space(4.0);
+
+            match metadata {
+                Some(metadata) => {
+                    if let Some(error) = &metadata.error {
+                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                    }
+                    if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
+                        && !metadata.databases.is_empty()
+                    {
+                        for database in &metadata.databases {
+                            let tables = metadata.tables.iter().filter(|table| {
+                                table.database.as_deref() == Some(database.as_str())
+                            });
+                            let views = metadata.views.iter().filter(|view| {
+                                view.database.as_deref() == Some(database.as_str())
+                            });
+                            let group = egui::CollapsingHeader::new(database)
+                                .id_salt(("database-group", profile.id, database))
+                                .default_open(
+                                    metadata.current_database.as_deref()
+                                        == Some(database.as_str()),
+                                )
+                                .show(ui, |ui| {
+                                    show_table_group(
+                                        ui,
+                                        &TableGroup {
+                                            connection_id: profile.id,
+                                            kind: profile.kind,
+                                            database: Some(database),
+                                            label: "表",
+                                            is_view: false,
+                                        },
+                                        tables,
+                                        action,
+                                    );
+                                    show_table_group(
+                                        ui,
+                                        &TableGroup {
+                                            connection_id: profile.id,
+                                            kind: profile.kind,
+                                            database: Some(database),
+                                            label: "视图",
+                                            is_view: true,
+                                        },
+                                        views,
+                                        action,
+                                    );
+                                });
+                            if profile.kind == ConnectionKind::Mysql {
+                                group.header_response.context_menu(|ui| {
+                                    if ui.button("导出此库 SQL…").clicked() {
+                                        *action = Some(TreeAction::ExportDatabase(
+                                            profile.id,
+                                            Some(database.clone()),
+                                        ));
+                                        ui.close();
+                                    }
+                                });
+                            }
+                        }
+                    } else {
+                        show_table_group(
+                            ui,
+                            &TableGroup {
+                                connection_id: profile.id,
+                                kind: profile.kind,
+                                database: None,
+                                label: "表",
+                                is_view: false,
+                            },
+                            metadata.tables.iter(),
+                            action,
+                        );
+                        show_table_group(
+                            ui,
+                            &TableGroup {
+                                connection_id: profile.id,
+                                kind: profile.kind,
+                                database: None,
+                                label: "视图",
+                                is_view: true,
+                            },
+                            metadata.views.iter(),
+                            action,
+                        );
+                        if metadata.tables.is_empty()
+                            && metadata.views.is_empty()
+                            && metadata.error.is_none()
+                        {
+                            ui.weak("没有表或视图");
+                        }
+                    }
+                }
+                None if matches!(
+                    profile.kind,
+                    ConnectionKind::Mysql | ConnectionKind::Mssql
+                ) =>
+                {
+                    ui.weak(format!("{} 查询已可用；对象树待接入", profile.kind.label()));
+                }
+                None => {
+                    ui.weak("元数据加载中…");
+                }
+            }
+        });
+
+    response.header_response.context_menu(|ui| {
+        if ui.button("新建查询").clicked() {
+            *action = Some(TreeAction::NewTab(profile.id));
+            ui.close();
+        }
+        if ui.button("新建表…").clicked() {
+            *action = Some(TreeAction::CreateTable(profile.id));
+            ui.close();
+        }
+        if ui.button("刷新对象树").clicked() {
+            *action = Some(TreeAction::Refresh(profile.id));
+            ui.close();
+        }
+        if ui.button("导出数据库 SQL…").clicked() {
+            *action = Some(TreeAction::ExportDatabase(profile.id, None));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("重命名…").clicked() {
+            *action = Some(TreeAction::Rename(profile.id));
+            ui.close();
+        }
+        if ui.button("分组…").clicked() {
+            *action = Some(TreeAction::Group(profile.id));
+            ui.close();
+        }
+        if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
+            && ui.button("连接设置…").clicked()
+        {
+            *action = Some(TreeAction::EditServer(profile.id));
+            ui.close();
+        }
+        if ui.button("复制连接").clicked() {
+            *action = Some(TreeAction::Duplicate(profile.id));
+            ui.close();
+        }
+        if ui.button("测试连接").clicked() {
+            *action = Some(TreeAction::TestConnection(profile.id));
+            ui.close();
+        }
+        if ui.button("导出连接配置…").clicked() {
+            *action = Some(TreeAction::ExportConnections);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button(if profile.production {
+                "取消生产标记"
+            } else {
+                "标记为生产连接"
+            })
+            .clicked()
+        {
+            *action = Some(TreeAction::ToggleProduction(profile.id));
+            ui.close();
+        }
+        if ui.button("移除连接").clicked() {
+            *action = Some(TreeAction::Remove(profile.id));
+            ui.close();
+        }
+    });
 }
 
 struct TableGroup<'a> {
@@ -5205,6 +5364,52 @@ FROM n;
 #[cfg(test)]
 mod app_tests {
     use super::*;
+
+    fn profile(id: u64, name: &str, group: Option<&str>) -> ConnectionProfile {
+        ConnectionProfile {
+            id,
+            name: name.into(),
+            kind: ConnectionKind::Sqlite,
+            target: format!("{name}.db"),
+            production: false,
+            user: None,
+            database: None,
+            tls: false,
+            group: group.map(str::to_string),
+            last_used: 0,
+        }
+    }
+
+    #[test]
+    fn groups_connections_by_name() {
+        let profiles = vec![
+            profile(1, "a", None),
+            profile(2, "b", Some("工作")),
+            profile(3, "c", Some("本地")),
+            profile(4, "d", Some("工作")),
+        ];
+        let groups = group_connections(&profiles);
+        let summary = groups
+            .iter()
+            .map(|(group, members)| {
+                (
+                    group.as_deref(),
+                    members
+                        .iter()
+                        .map(|profile| profile.name.as_str())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            summary,
+            vec![
+                (Some("工作"), vec!["b", "d"]),
+                (Some("本地"), vec!["c"]),
+                (None, vec!["a"]),
+            ]
+        );
+    }
 
     #[test]
     fn quotes_server_identifiers_for_preview_queries() {
