@@ -7256,6 +7256,10 @@ fn show_connection_entry(
             *action = Some(TreeAction::Duplicate(profile.id));
             ui.close();
         }
+        if ui.button("复制地址").clicked() {
+            ui.ctx().copy_text(profile.target.clone());
+            ui.close();
+        }
         if ui.button("测试连接").clicked() {
             *action = Some(TreeAction::TestConnection(profile.id));
             ui.close();
