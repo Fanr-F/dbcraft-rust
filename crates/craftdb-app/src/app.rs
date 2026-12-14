@@ -327,6 +327,7 @@ enum TreeAction {
     AddCheck(u64, TableRef),
     DropCheck(u64, TableRef, String),
     CreateView(u64, Option<String>),
+    MoveToGroup(u64, Option<String>),
     ShowTrigger(u64, TableRef, String),
     DropTrigger(u64, TableRef, String),
     CreateTrigger(u64, TableRef),
@@ -2716,6 +2717,22 @@ impl CraftDbApp {
         });
     }
 
+    fn move_to_group(&mut self, connection_id: u64, group: Option<String>) {
+        let group = group.filter(|group| !group.is_empty());
+        let Some(profile) = self.connections.get_mut(connection_id) else {
+            return;
+        };
+        if profile.group == group {
+            return;
+        }
+        profile.group = group.clone();
+        self.save_connections();
+        self.status = match group {
+            Some(name) => format!("已移动到分组 {name}"),
+            None => "已移出分组".into(),
+        };
+    }
+
     fn apply_group(&mut self, draft: GroupDraft) {
         let group = {
             let value = draft.group.trim();
@@ -3403,19 +3420,25 @@ impl CraftDbApp {
         for (group, members) in groups {
             match group {
                 Some(name) => {
-                    egui::CollapsingHeader::new(format!("{name} ({})", members.len()))
-                        .id_salt(("connection-group", &name))
-                        .default_open(true)
-                        .show(ui, |ui| {
-                            for profile in members {
-                                show_connection_entry(
-                                    ui,
-                                    profile,
-                                    metadata.get(&profile.id),
-                                    &mut action,
-                                );
-                            }
-                        });
+                    let group_response =
+                        egui::CollapsingHeader::new(format!("{name} ({})", members.len()))
+                            .id_salt(("connection-group", &name))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                for profile in members {
+                                    show_connection_entry(
+                                        ui,
+                                        profile,
+                                        metadata.get(&profile.id),
+                                        &mut action,
+                                    );
+                                }
+                            });
+                    if let Some(id) =
+                        group_response.header_response.dnd_release_payload::<u64>()
+                    {
+                        action = Some(TreeAction::MoveToGroup(*id, Some(name.clone())));
+                    }
                 }
                 None => {
                     for profile in members {
@@ -3499,6 +3522,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::CreateView(id, database)) => {
                 self.open_view_dialog(id, database);
+            }
+            Some(TreeAction::MoveToGroup(id, group)) => {
+                self.move_to_group(id, group);
             }
             Some(TreeAction::ShowTrigger(id, table, trigger)) => {
                 self.show_trigger_sql(id, &table, &trigger);
@@ -7147,6 +7173,12 @@ fn show_connection_entry(
             ui.close();
         }
     });
+
+    let header = &response.header_response;
+    header.dnd_set_drag_payload(profile.id);
+    if let Some(id) = header.dnd_release_payload::<u64>() {
+        *action = Some(TreeAction::MoveToGroup(*id, profile.group.clone()));
+    }
 }
 
 struct TableGroup<'a> {
