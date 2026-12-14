@@ -4,7 +4,7 @@
 
 未完成功能与优先级见 [`prd/ROADMAP.md`](../prd/ROADMAP.md)。
 
-当前阶段：**P2**（P0 / P1 已全部完成）。P1 收尾完成：CTE / 派生表 / 跨库 / `sys` / DBCC / 通配符补全、自定义片段与 Tab 展开、对象定义正文搜索。
+当前阶段：**P2**（P0 / P1 已全部完成）。已完成计划窗口的多视图、节点搜索、属性面板、原始计划复制 / 保存；下一步是缺失索引、计划对比与网格 / 事务相关能力。
 
 ## 当前状态
 
@@ -92,6 +92,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 78. 上下文补全扩展：解析 WITH CTE（显式列名、`*` 与 `table.*` 展开、表达式别名）和 `FROM / JOIN (SELECT ...) alias` 派生表并推断输出列；`db.` / `schema.` 限定符列出命名空间内的表；MSSQL `sys.` 提供系统视图及常用列，`DBCC` 后提供 CHECKDB / CHECKTABLE / FREEPROCCACHE 等命令
 79. 自定义 SQL 片段：设置窗口可增删短码与片段体，支持 JSON 数组导入 / 导出；内置片段加入 `{{cursor}}` 跳转点；输入短码按 Tab 展开，`{{selection}}` 插入选中文本，多个 `{{cursor}}` 依次 Tab 跳转，编辑后按文本长度差校正剩余跳转点；完成列表同时包含自定义片段
 80. 对象定义正文搜索：对象搜索窗口新增「搜索定义正文」，350ms 防抖后在后台线程按连接查询 SQLite `sqlite_schema`、MySQL `information_schema.VIEWS / ROUTINES / TRIGGERS`、MSSQL `sys.sql_modules / sys.triggers`；结果附命中上下文片段，可直接查询或打开定义
+81. 执行计划视图与分析：计划窗口支持节点图 / 树 / 原始 / 表格四种视图；搜索框在节点图中高亮命中、树视图只保留命中及祖先、表格按详情过滤；点击任意节点的标题或表格行显示完整节点文本、代价与占比；可复制原始计划或保存为文件；解析 `cost:` / `cost=` 计算相对代价占比，MSSQL 显示 parallel 标记，实际计划继续显示真实行数 / 时间
 
 ## 当前能力（第二批）
 
@@ -147,7 +148,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：152 个测试全部通过
+- `cargo test --workspace`：154 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -190,6 +191,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 补全：单测覆盖 CTE SELECT 列、`*` 展开、显式 CTE 列名、派生表别名、`db.` 命名空间表、MSSQL `sys.` 视图 / 列与 `DBCC` 命令
   - 片段：单测覆盖自定义片段进入补全、`{{selection}}` / 多个 `{{cursor}}` 展开、短码识别、内置与自定义片段查找；设置结构单测覆盖片段持久化
   - 定义搜索：单测在临时 SQLite 库创建 `needle_table` / `needle_view` 并按定义正文命中，大小写不敏感且结果带单行摘要
+  - 计划视图：单测覆盖 `cost:` / `cost=` 解析、搜索命中节点与树视图祖先保留、MySQL JSON / ANALYZE 与 MSSQL Showplan 节点、真实计数器与 parallel 标记；SQLite 演示库截图确认视图切换、搜索、复制 / 保存按钮与节点图（`plan-view-modes.png`）
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
@@ -244,6 +246,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 对象搜索命中存储过程与触发器（`object-search-routines.png` / `object-search-triggers.png`）
   - MySQL 视图定义编辑窗口（`mysql-edit-view.png`）
   - SQLite 重建表窗口：原始建表语句、可编辑列定义与重建脚本预览（`sqlite-rebuild.png`）
+  - 计划窗口多视图：节点图 / 树 / 原始 / 表格切换、搜索、复制与保存原始计划（`plan-view-modes.png`）
   - 导出内容选择窗口：仅结构 / 仅数据 / 结构 + 数据（`mysql-export-dialog.png`）
   - MSSQL 对象树、表数据、筛选与服务端排序（`mssql-fanr.png` / `mssql-table.png` / `mssql-filter.png`）
   - MSSQL 建表 DDL 与视图 DDL（`mssql-ddl.png` / `mssql-view-ddl.png`）

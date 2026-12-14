@@ -57,6 +57,8 @@
 - 格式化：sqlformat，按钮或 Shift+Alt+F
 - 执行计划：SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL `SET SHOWPLAN_XML ON`，节点图 + 缩放平移，Ctrl+Shift+E
   - 「实际计划」按钮对 MySQL 使用 `EXPLAIN ANALYZE`、对 MSSQL 使用 `SET STATISTICS XML ON`；执行前二次确认，节点显示真实行数 / 时间，SQLite 不提供实际计划
+  - 计划窗口支持节点图 / 树 / 原始 / 表格四种视图，搜索框高亮或过滤命中节点，点击节点查看完整属性；可复制原始计划或保存为文件
+  - 节点显示绝对代价与相对总代价占比；MSSQL 显示 parallel 标记
 - 结果网格：虚拟滚动、客户端排序、框选、Ctrl+C、列宽调整、长文本 hover
   - 多语句结果按语句顺序纵向堆叠，每块独立导出
   - 双击单元格打开完整内容查看器：文本 / JSON 支持换行与复制，BLOB 显示 Hex + ASCII
@@ -237,7 +239,7 @@ crates/
 - 补全已覆盖 FROM / JOIN 列作用域、别名、CTE / 派生表、跨库命名空间、MSSQL `sys.` / `DBCC` 与通配符展开；仍缺使用频率 / 收藏排序、临时表 / 表变量补全；转到定义已支持表 / 视图 / 例程 / 列名（F12）
 - SQL 文件还没有草稿自动保存 / 崩溃恢复；拖入打开已支持；最近文件的跨设备同步不做
 - 表数据尚未支持列隐藏 / 固定、列宽自适应，以及无主键表的 rowid 编辑
-- 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，按编辑器第一条语句生成；MySQL / MSSQL 另有实际计划（`EXPLAIN ANALYZE` / `SET STATISTICS XML ON`），需要二次确认并会真正执行语句，SQLite 没有实际计划
+- 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，按编辑器第一条语句生成；MySQL / MSSQL 另有实际计划（`EXPLAIN ANALYZE` / `SET STATISTICS XML ON`），需要二次确认并会真正执行语句，SQLite 没有实际计划；计划窗口已有图 / 树 / 原始 / 表格视图、搜索与节点属性，尚未支持 SVG 导出、计划对比、缺失索引建议和完整 CPU / 读取 / 等待属性
 - 数据库导出支持「仅结构 / 仅数据 / 结构 + 数据」三种模式、按表 / 视图 / 例程 / 触发器勾选、逐表进度与取消；行数据按 500 行一批流式写入，单表内存占用有上限
 - MySQL 导出暂不包含用户与权限；MSSQL 导出暂不包含同义词、包含列 / 筛选条件的索引；MSSQL「查看 SQL」仍是由元数据生成的简化 DDL
 - 表结构目前支持新建表、新建视图、编辑视图定义、删除表 / 视图、重命名表、清空表、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除（MySQL / MSSQL）、表注释（MySQL / MSSQL）、触发器新建 / 查看 / 删除（三种数据库）；SQLite 修改列类型 / 外键 / CHECK 约束编辑通过「重建表…」向导完成

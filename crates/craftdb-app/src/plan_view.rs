@@ -4,16 +4,41 @@ use craftdb_core::DbValue;
 use egui_snarl::ui::{PinInfo, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
 
-#[derive(Clone, Debug)]
-struct PlanNode {
-    detail: String,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanMode {
+    Graph,
+    Tree,
+    Raw,
+    Table,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
+struct PlanNode {
+    id: i64,
+    detail: String,
+    share: Option<f64>,
+    matched: bool,
+    selected: bool,
+}
+
+#[derive(Clone, Debug)]
 struct PlanDef {
     id: i64,
     parent: i64,
     detail: String,
+    cost: Option<f64>,
+}
+
+impl PlanDef {
+    fn new(id: i64, parent: i64, detail: String) -> Self {
+        let cost = parse_cost(&detail);
+        Self {
+            id,
+            parent,
+            detail,
+            cost,
+        }
+    }
 }
 
 struct LayoutCtx<'a> {
@@ -22,12 +47,22 @@ struct LayoutCtx<'a> {
     count: usize,
     visited: HashSet<i64>,
     id_map: HashMap<i64, NodeId>,
+    total_cost: Option<f64>,
 }
 
 pub struct PlanView {
     snarl: Snarl<PlanNode>,
     viewer: PlanViewer,
     node_count: usize,
+    mode: PlanMode,
+    search: String,
+    raw: String,
+    defs: Vec<PlanDef>,
+    roots: Vec<i64>,
+    children: HashMap<i64, Vec<i64>>,
+    total_cost: Option<f64>,
+    selected: Option<i64>,
+    notice: Option<String>,
 }
 
 impl PlanView {
@@ -49,14 +84,14 @@ impl PlanView {
                     _ => "?".to_string(),
                 },
             };
-            defs.push(PlanDef {
-                id: *id,
-                parent: *parent,
-                detail,
-            });
+            defs.push(PlanDef::new(*id, *parent, detail));
         }
-
-        Self::from_defs(defs)
+        let raw = defs
+            .iter()
+            .map(|def| format!("{} {}", def.id, def.detail))
+            .collect::<Vec<_>>()
+            .join("\n");
+        Self::from_defs(defs, raw)
     }
 
     /// Builds a view from MySQL's `EXPLAIN FORMAT=JSON` output.
@@ -70,13 +105,13 @@ impl PlanView {
         let mut next_id = 1;
         let root = next_id;
         next_id += 1;
-        defs.push(PlanDef {
-            id: root,
-            parent: 0,
-            detail: mysql_query_block_detail(query_block),
-        });
+        defs.push(PlanDef::new(
+            root,
+            0,
+            mysql_query_block_detail(query_block),
+        ));
         collect_mysql_children(query_block, root, &mut defs, &mut next_id);
-        Ok(Self::from_defs(defs))
+        Ok(Self::from_defs(defs, text.to_string()))
     }
 
     /// Builds a view from MySQL's `EXPLAIN ANALYZE` text output.
@@ -103,17 +138,13 @@ impl PlanView {
             let parent = stack.last().map(|(_, id)| *id).unwrap_or(0);
             let id = next_id;
             next_id += 1;
-            defs.push(PlanDef {
-                id,
-                parent,
-                detail: detail.trim().to_string(),
-            });
+            defs.push(PlanDef::new(id, parent, detail.trim().to_string()));
             stack.push((depth, id));
         }
         if defs.is_empty() {
             return Err("EXPLAIN ANALYZE 没有返回计划节点".into());
         }
-        Ok(Self::from_defs(defs))
+        Ok(Self::from_defs(defs, text.to_string()))
     }
 
     /// Builds a view from SQL Server's `SET SHOWPLAN_XML ON` output.
@@ -145,11 +176,7 @@ impl PlanView {
                 let id = next_id;
                 next_id += 1;
                 let parent = stack.last().copied().unwrap_or(0);
-                defs.push(PlanDef {
-                    id,
-                    parent,
-                    detail: mssql_relop_detail(tag),
-                });
+                defs.push(PlanDef::new(id, parent, mssql_relop_detail(tag)));
                 if !tag.trim_end().ends_with('/') {
                     stack.push(id);
                 }
@@ -177,18 +204,26 @@ impl PlanView {
         if defs.is_empty() {
             return Err("Showplan XML 中没有 RelOp 节点".into());
         }
-        Ok(Self::from_defs(defs))
+        Ok(Self::from_defs(defs, xml.to_string()))
     }
 
-    fn from_defs(defs: Vec<PlanDef>) -> Self {
+    fn from_defs(defs: Vec<PlanDef>, raw: String) -> Self {
         let mut by_parent: HashMap<i64, Vec<PlanDef>> = HashMap::new();
+        let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
         let ids: HashSet<i64> = defs.iter().map(|def| def.id).collect();
+        let total_cost = defs
+            .iter()
+            .filter_map(|def| def.cost)
+            .fold(None, |total: Option<f64>, cost| {
+                Some(total.map_or(cost, |total| total.max(cost)))
+            });
         let mut roots = Vec::new();
-        for def in defs {
+        for def in &defs {
             if def.parent == 0 || !ids.contains(&def.parent) {
-                roots.push(def);
+                roots.push(def.id);
             } else {
-                by_parent.entry(def.parent).or_default().push(def);
+                by_parent.entry(def.parent).or_default().push(def.clone());
+                children.entry(def.parent).or_default().push(def.id);
             }
         }
 
@@ -200,15 +235,27 @@ impl PlanView {
             count: 0,
             visited: HashSet::new(),
             id_map: HashMap::new(),
+            total_cost,
         };
         for root in &roots {
-            insert_subtree(&mut snarl, root, 0, &mut layout);
+            if let Some(def) = defs.iter().find(|def| def.id == *root) {
+                insert_subtree(&mut snarl, def, 0, &mut layout);
+            }
         }
 
         Self {
             snarl,
             viewer,
             node_count: layout.count,
+            mode: PlanMode::Graph,
+            search: String::new(),
+            raw,
+            defs,
+            roots,
+            children,
+            total_cost,
+            selected: None,
+            notice: None,
         }
     }
 
@@ -217,17 +264,271 @@ impl PlanView {
             ui.weak("没有可显示的计划节点");
             return;
         }
-        ui.horizontal(|ui| {
-            ui.weak(format!("{} 个节点", self.node_count));
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.mode, PlanMode::Graph, "节点图");
+            ui.selectable_value(&mut self.mode, PlanMode::Tree, "树");
+            ui.selectable_value(&mut self.mode, PlanMode::Raw, "原始");
+            ui.selectable_value(&mut self.mode, PlanMode::Table, "表格");
             ui.separator();
-            ui.weak("滚轮缩放 / 拖拽空白平移");
+            ui.label("搜索");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text("节点名称 / 属性")
+                        .desired_width(180.0),
+                )
+                .changed()
+            {
+                self.apply_search();
+            }
+            ui.separator();
+            ui.weak(format!("{} 个节点", self.node_count));
+            if !self.search.is_empty() {
+                let matched = self.snarl.nodes().filter(|node| node.matched).count();
+                ui.weak(format!("{matched} 个命中"));
+            }
+            if let Some(cost) = self.total_cost {
+                ui.separator();
+                ui.weak(format!("总代价 {cost:.4}"));
+            }
+        });
+        ui.horizontal(|ui| {
+            if ui.button("复制原始计划").clicked() {
+                ui.ctx().copy_text(self.raw.clone());
+                self.notice = Some("已复制原始计划".into());
+            }
+            if ui.button("保存原始计划…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("execution-plan.txt")
+                    .add_filter("文本", &["txt", "xml", "json"])
+                    .set_title("保存执行计划")
+                    .save_file()
+            {
+                self.notice = Some(match std::fs::write(&path, &self.raw) {
+                    Ok(()) => format!("已保存 {}", path.display()),
+                    Err(error) => format!("保存失败：{error}"),
+                });
+            }
+            if let Some(notice) = &self.notice {
+                ui.weak(notice);
+            }
         });
         ui.separator();
-        SnarlWidget::new()
-            .id_salt("explain-plan-graph")
-            .style(SnarlStyle::new())
-            .show(&mut self.snarl, &mut self.viewer, ui);
+
+        match self.mode {
+            PlanMode::Graph => {
+                ui.weak("滚轮缩放 / 拖拽空白平移；点击节点查看完整属性");
+                SnarlWidget::new()
+                    .id_salt("explain-plan-graph")
+                    .style(SnarlStyle::new())
+                    .show(&mut self.snarl, &mut self.viewer, ui);
+                self.selected = self
+                    .snarl
+                    .nodes()
+                    .find(|node| node.selected)
+                    .map(|node| node.id);
+            }
+            PlanMode::Tree => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for root in self.roots.clone() {
+                            self.show_tree_node(ui, root);
+                        }
+                    });
+            }
+            PlanMode::Raw => {
+                let mut raw = self.raw.clone();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut raw)
+                                .code_editor()
+                                .desired_rows(24)
+                                .desired_width(f32::INFINITY)
+                                .interactive(false),
+                        );
+                    });
+            }
+            PlanMode::Table => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Grid::new("plan-node-table")
+                            .striped(true)
+                            .num_columns(5)
+                            .show(ui, |ui| {
+                                ui.strong("节点");
+                                ui.strong("父");
+                                ui.strong("代价");
+                                ui.strong("占比");
+                                ui.strong("详情");
+                                ui.end_row();
+                                let needle = self.search.to_lowercase();
+                                for def in &self.defs {
+                                    if !needle.is_empty()
+                                        && !def.detail.to_lowercase().contains(&needle)
+                                    {
+                                        continue;
+                                    }
+                                    let label = ui.selectable_label(
+                                        self.selected == Some(def.id),
+                                        plan_title(&def.detail, 56),
+                                    );
+                                    if label.clicked() {
+                                        self.selected = Some(def.id);
+                                    }
+                                    ui.label(def.parent.to_string());
+                                    ui.label(
+                                        def.cost
+                                            .map(|cost| format!("{cost:.4}"))
+                                            .unwrap_or_else(|| "-".into()),
+                                    );
+                                    ui.label(
+                                        self.share(def.cost)
+                                            .map(|share| format!("{share:.1}%"))
+                                            .unwrap_or_else(|| "-".into()),
+                                    );
+                                    ui.label(one_line(&def.detail)).on_hover_text(&def.detail);
+                                    ui.end_row();
+                                }
+                            });
+                    });
+            }
+        }
+
+        if let Some(selected) = self.selected
+            && let Some(def) = self.defs.iter().find(|def| def.id == selected)
+        {
+            ui.separator();
+            ui.strong(format!("节点 {} 属性", def.id));
+            ui.add(
+                egui::Label::new(egui::RichText::new(&def.detail).monospace().size(12.0))
+                    .wrap()
+                    .selectable(true),
+            );
+            if let Some(cost) = def.cost {
+                ui.weak(match self.share(Some(cost)) {
+                    Some(share) => format!("代价 {cost:.4} · 占总代价 {share:.1}%"),
+                    None => format!("代价 {cost:.4}"),
+                });
+            }
+        }
     }
+
+    fn share(&self, cost: Option<f64>) -> Option<f64> {
+        let total = self.total_cost?;
+        let cost = cost?;
+        (total > 0.0).then(|| cost / total * 100.0)
+    }
+
+    fn apply_search(&mut self) {
+        let needle = self.search.to_lowercase();
+        for node in self.snarl.nodes_mut() {
+            node.matched = !needle.is_empty() && node.detail.to_lowercase().contains(&needle);
+        }
+    }
+
+    fn show_tree_node(&mut self, ui: &mut egui::Ui, id: i64) {
+        if !self.tree_visible(id) {
+            return;
+        }
+        let Some(def) = self.defs.iter().find(|def| def.id == id).cloned() else {
+            return;
+        };
+        let children = self.children.get(&id).cloned().unwrap_or_default();
+        if children.is_empty() {
+            let label = ui.selectable_label(
+                self.selected == Some(id),
+                format!("{} · {}", def.id, plan_title(&def.detail, 90)),
+            );
+            if label.clicked() {
+                self.selected = Some(id);
+            }
+            if !self.search.is_empty() && self.def_matches(&def) {
+                ui.weak("  搜索命中");
+            }
+            return;
+        }
+        let response = egui::CollapsingHeader::new(format!(
+            "{} · {}",
+            def.id,
+            plan_title(&def.detail, 90)
+        ))
+        .id_salt(("plan-tree", id))
+        .default_open(true)
+        .show(ui, |ui| {
+            for child in children {
+                self.show_tree_node(ui, child);
+            }
+        });
+        if response.header_response.clicked() {
+            self.selected = Some(id);
+        }
+    }
+
+    fn tree_visible(&self, id: i64) -> bool {
+        if self.search.is_empty() {
+            return true;
+        }
+        self.def_matches_id(id)
+            || self
+                .children
+                .get(&id)
+                .is_some_and(|children| children.iter().any(|child| self.tree_visible(*child)))
+    }
+
+    fn def_matches(&self, def: &PlanDef) -> bool {
+        self.search.is_empty() || def.detail.to_lowercase().contains(&self.search.to_lowercase())
+    }
+
+    fn def_matches_id(&self, id: i64) -> bool {
+        self.defs
+            .iter()
+            .find(|def| def.id == id)
+            .is_some_and(|def| self.def_matches(def))
+    }
+}
+
+fn one_line(detail: &str) -> String {
+    detail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn plan_title(detail: &str, limit: usize) -> String {
+    let first = detail.lines().next().unwrap_or("");
+    let title: String = first.chars().take(limit).collect();
+    if first.chars().count() > limit {
+        format!("{title}…")
+    } else {
+        title
+    }
+}
+
+/// Reads the first `cost: 1.2` or `cost=1.2` marker in a node detail.
+fn parse_cost(detail: &str) -> Option<f64> {
+    let lower = detail.to_ascii_lowercase();
+    for marker in ["cost: ", "cost="] {
+        if let Some(position) = lower.find(marker) {
+            let rest = &lower[position + marker.len()..];
+            let number: String = rest
+                .chars()
+                .take_while(|character| {
+                    character.is_ascii_digit()
+                        || matches!(character, '.' | 'e' | '-' | '+')
+                })
+                .collect();
+            if let Ok(value) = number.parse::<f64>() {
+                return Some(value);
+            }
+        }
+    }
+    None
 }
 
 fn mysql_query_block_detail(query_block: &serde_json::Value) -> String {
@@ -320,7 +621,7 @@ fn collect_mysql_children(
             };
             let id = *next_id;
             *next_id += 1;
-            defs.push(PlanDef { id, parent, detail });
+            defs.push(PlanDef::new(id, parent, detail));
             collect_mysql_children(value, id, defs, next_id);
         }
     }
@@ -334,11 +635,11 @@ fn collect_mysql_children(
     if let Some(query_block) = object.get("query_block") {
         let id = *next_id;
         *next_id += 1;
-        defs.push(PlanDef {
+        defs.push(PlanDef::new(
             id,
             parent,
-            detail: mysql_query_block_detail(query_block),
-        });
+            mysql_query_block_detail(query_block),
+        ));
         collect_mysql_children(query_block, id, defs, next_id);
     }
 
@@ -366,6 +667,9 @@ fn mssql_relop_detail(tag: &str) -> String {
     }
     if let Some(cost) = xml_attr(tag, "EstimatedTotalSubtreeCost") {
         stats.push(format!("cost: {cost}"));
+    }
+    if xml_attr(tag, "Parallel").as_deref() == Some("1") {
+        stats.push("parallel".into());
     }
     if !stats.is_empty() {
         lines.push(stats.join(" · "));
@@ -420,8 +724,16 @@ fn insert_subtree(
         (child_centers[0] + child_centers[child_centers.len() - 1]) / 2.0
     };
 
+    let share = layout
+        .total_cost
+        .filter(|total| *total > 0.0)
+        .and_then(|total| def.cost.map(|cost| cost / total * 100.0));
     let node = PlanNode {
+        id: def.id,
         detail: def.detail.clone(),
+        share,
+        matched: false,
+        selected: false,
     };
     let id = snarl.insert_node(egui::pos2(center_x - 140.0, center_y), node);
     layout.id_map.insert(def.id, id);
@@ -450,12 +762,7 @@ struct PlanViewer;
 
 impl SnarlViewer<PlanNode> for PlanViewer {
     fn title(&mut self, node: &PlanNode) -> String {
-        let title: String = node.detail.chars().take(48).collect();
-        if node.detail.chars().count() > 48 {
-            format!("{title}…")
-        } else {
-            title
-        }
+        plan_title(&node.detail, 48)
     }
 
     fn inputs(&mut self, _node: &PlanNode) -> usize {
@@ -509,9 +816,29 @@ impl SnarlViewer<PlanNode> for PlanViewer {
         ui: &mut egui::Ui,
         snarl: &mut Snarl<PlanNode>,
     ) {
-        let detail = snarl[node_id].detail.clone();
+        let (detail, share, matched, selected) = {
+            let node = &snarl[node_id];
+            (node.detail.clone(), node.share, node.matched, node.selected)
+        };
         ui.set_min_width(250.0);
-        ui.label(egui::RichText::new(detail).size(12.0));
+        let detail = match share {
+            Some(share) => format!("{detail}\n占比: {share:.1}%"),
+            None => detail,
+        };
+        let mut text = egui::RichText::new(&detail).size(12.0);
+        if matched {
+            text = text.color(egui::Color32::from_rgb(120, 200, 255));
+        }
+        if selected {
+            text = text.strong();
+        }
+        let response = ui.add(egui::Label::new(text).selectable(false).sense(egui::Sense::click()));
+        if response.clicked() {
+            for node in snarl.nodes_mut() {
+                node.selected = false;
+            }
+            snarl[node_id].selected = true;
+        }
     }
 }
 
@@ -544,6 +871,7 @@ mod tests {
         let view = PlanView::from_mysql_json(json).unwrap();
         assert_eq!(view.node_count, 3);
         assert_eq!(view.snarl.wires().count(), 2);
+        assert_eq!(view.total_cost, Some(1.2));
     }
 
     #[test]
@@ -568,27 +896,12 @@ mod tests {
     }
 
     #[test]
-    fn builds_nodes_from_mysql_explain_analyze() {
-        let text = "-> Nested loop inner join  (cost=0.70 rows=1) (actual time=0.065..0.072 rows=1 loops=1)\n    -> Filter: (o.user_id = u.id)  (cost=0.35 rows=1) (actual time=0.020..0.025 rows=1 loops=1)\n        -> Table scan on o  (cost=0.35 rows=1) (actual time=0.012..0.020 rows=1 loops=1)\n    -> Single-row index lookup on u using PRIMARY (id=o.user_id)  (cost=0.35 rows=1) (actual time=0.010..0.011 rows=1 loops=1)\n";
-        let view = PlanView::from_mysql_analyze(text).unwrap();
-        assert_eq!(view.node_count, 4);
-        assert_eq!(view.snarl.wires().count(), 3);
-        let details: Vec<String> = view.snarl.nodes().map(|node| node.detail.clone()).collect();
-        assert!(details.iter().any(|detail| detail.starts_with("Nested loop")));
-        assert!(
-            details
-                .iter()
-                .any(|detail| detail.contains("actual time=0.010..0.011"))
-        );
-    }
-
-    #[test]
     fn adds_actual_counters_to_mssql_nodes() {
         let xml = r#"<?xml version="1.0"?>
         <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
           <BatchSequence><Batch><Statements><StmtSimple><QueryPlan>
             <RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
-                   EstimateRows="2" EstimatedTotalSubtreeCost="0.01">
+                   EstimateRows="2" EstimatedTotalSubtreeCost="0.01" Parallel="1">
               <RunTimeInformation>
                 <RunTimeCountersPerThread Thread="0" ActualRows="2" ActualExecutions="1"
                                           ActualTotalTime="0.04" />
@@ -600,6 +913,26 @@ mod tests {
         let detail = view.snarl.nodes().next().unwrap().detail.clone();
         assert!(detail.contains("actual rows: 2"));
         assert!(detail.contains("actual time: 0.04 ms"));
+        assert!(detail.contains("parallel"));
+    }
+
+    #[test]
+    fn builds_nodes_from_mysql_explain_analyze() {
+        let text = "-> Nested loop inner join  (cost=0.70 rows=1) (actual time=0.065..0.072 rows=1 loops=1)\n    -> Filter: (o.user_id = u.id)  (cost=0.35 rows=1) (actual time=0.020..0.025 rows=1 loops=1)\n        -> Table scan on o  (cost=0.35 rows=1) (actual time=0.012..0.020 rows=1 loops=1)\n    -> Single-row index lookup on u using PRIMARY (id=o.user_id)  (cost=0.35 rows=1) (actual time=0.010..0.011 rows=1 loops=1)\n";
+        let view = PlanView::from_mysql_analyze(text).unwrap();
+        assert_eq!(view.node_count, 4);
+        assert_eq!(view.snarl.wires().count(), 3);
+        let details: Vec<String> = view.snarl.nodes().map(|node| node.detail.clone()).collect();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.starts_with("Nested loop"))
+        );
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("actual time=0.010..0.011"))
+        );
     }
 
     #[test]
@@ -621,5 +954,39 @@ mod tests {
         let view = PlanView::from_rows(&rows);
         assert_eq!(view.node_count, 2);
         assert_eq!(view.snarl.wires().count(), 1);
+    }
+
+    #[test]
+    fn parses_plan_cost_markers() {
+        assert_eq!(parse_cost("scan\ncost: 0.2500"), Some(0.25));
+        assert_eq!(parse_cost("Nested loop (cost=1.20 rows=1)"), Some(1.2));
+        assert_eq!(parse_cost("SCAN users"), None);
+    }
+
+    #[test]
+    fn search_marks_matching_nodes_and_filters_tree() {
+        let rows = vec![
+            vec![
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN users".into()),
+            ],
+            vec![
+                DbValue::Integer(2),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Text("SEARCH orders USING INDEX".into()),
+            ],
+        ];
+        let mut view = PlanView::from_rows(&rows);
+        view.search = "orders".into();
+        view.apply_search();
+        assert!(view.tree_visible(1));
+        assert!(view.tree_visible(2));
+        assert!(view.snarl.nodes().any(|node| node.matched));
+        view.search = "missing".into();
+        view.apply_search();
+        assert!(!view.tree_visible(1));
     }
 }
