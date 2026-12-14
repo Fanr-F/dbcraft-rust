@@ -30,6 +30,7 @@ pub struct TableMeta {
     pub columns: Vec<ColumnMeta>,
     pub indexes: Vec<IndexMeta>,
     pub foreign_keys: Vec<ForeignKeyMeta>,
+    pub check_constraints: Vec<CheckMeta>,
     pub triggers: Vec<TriggerMeta>,
 }
 
@@ -51,6 +52,13 @@ pub struct ForeignKeyMeta {
     pub referenced_columns: Vec<String>,
     pub on_delete: String,
     pub on_update: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckMeta {
+    pub name: String,
+    /// Constraint expression as reported by the catalog.
+    pub expression: String,
 }
 
 #[derive(Clone, Debug)]
@@ -126,7 +134,8 @@ impl Metadata {
                 } else {
                     load_sqlite_foreign_keys(session, name)
                 },
-                triggers: Vec::new(),
+                check_constraints: Vec::new(),
+            triggers: Vec::new(),
             };
             if kind == "view" {
                 metadata.views.push(table);
@@ -248,7 +257,8 @@ impl Metadata {
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
-                triggers: Vec::new(),
+                check_constraints: Vec::new(),
+            triggers: Vec::new(),
             };
             if table_type.eq_ignore_ascii_case("VIEW")
                 || table_type.eq_ignore_ascii_case("SYSTEM VIEW")
@@ -468,6 +478,53 @@ impl Metadata {
 
         match session.execute(
             &format!(
+                "SELECT tc.TABLE_SCHEMA, tc.TABLE_NAME, tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
+                 FROM information_schema.TABLE_CONSTRAINTS tc \
+                 JOIN information_schema.CHECK_CONSTRAINTS cc \
+                   ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA \
+                  AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+                 WHERE tc.CONSTRAINT_TYPE = 'CHECK' AND {} \
+                 ORDER BY tc.TABLE_SCHEMA, tc.TABLE_NAME, tc.CONSTRAINT_NAME",
+                schema_filter("tc.TABLE_SCHEMA", include_system)
+            ),
+            1_000_000,
+        ) {
+            Ok(result) => {
+                let mut checks: HashMap<(String, String), Vec<CheckMeta>> = HashMap::new();
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(database)),
+                        Some(DbValue::Text(table)),
+                        Some(DbValue::Text(name)),
+                    ) = (row.first(), row.get(1), row.get(2))
+                    else {
+                        continue;
+                    };
+                    checks
+                        .entry((database.clone(), table.clone()))
+                        .or_default()
+                        .push(CheckMeta {
+                            name: name.clone(),
+                            expression: row.get(3).map(DbValue::display).unwrap_or_default(),
+                        });
+                }
+                for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+                    let key = (
+                        table.database.clone().unwrap_or_default(),
+                        table.name.clone(),
+                    );
+                    if let Some(list) = checks.remove(&key) {
+                        table.check_constraints = list;
+                    }
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MySQL CHECK 约束失败：{error}"));
+            }
+        }
+
+        match session.execute(
+            &format!(
                 "SELECT TRIGGER_SCHEMA, EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_TIMING, \
                         EVENT_MANIPULATION \
                  FROM information_schema.TRIGGERS \
@@ -579,7 +636,8 @@ impl Metadata {
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
-                triggers: Vec::new(),
+                check_constraints: Vec::new(),
+            triggers: Vec::new(),
             };
             if table_type.eq_ignore_ascii_case("VIEW") {
                 metadata.views.push(table);
@@ -839,6 +897,48 @@ impl Metadata {
             }
             Err(error) => {
                 metadata.error = Some(format!("读取 MSSQL 外键失败：{error}"));
+            }
+        }
+
+        match session.execute(
+            "SELECT s.name, t.name, ck.name, ck.definition \
+             FROM sys.check_constraints ck \
+             JOIN sys.tables t ON t.object_id = ck.parent_object_id \
+             JOIN sys.schemas s ON s.schema_id = t.schema_id \
+             ORDER BY s.name, t.name, ck.name",
+            1_000_000,
+        ) {
+            Ok(result) => {
+                let mut checks: HashMap<(String, String), Vec<CheckMeta>> = HashMap::new();
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(schema)),
+                        Some(DbValue::Text(table)),
+                        Some(DbValue::Text(name)),
+                    ) = (row.first(), row.get(1), row.get(2))
+                    else {
+                        continue;
+                    };
+                    checks
+                        .entry((schema.clone(), table.clone()))
+                        .or_default()
+                        .push(CheckMeta {
+                            name: name.clone(),
+                            expression: row.get(3).map(DbValue::display).unwrap_or_default(),
+                        });
+                }
+                for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+                    let key = (
+                        table.database.clone().unwrap_or_default(),
+                        table.name.clone(),
+                    );
+                    if let Some(list) = checks.remove(&key) {
+                        table.check_constraints = list;
+                    }
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL CHECK 约束失败：{error}"));
             }
         }
 
@@ -1329,6 +1429,13 @@ mod tests {
                     DbValue::Text("CASCADE".into()),
                     DbValue::Text("RESTRICT".into()),
                 ]]
+            } else if sql.starts_with("SELECT tc.TABLE_SCHEMA") {
+                vec![vec![
+                    DbValue::Text("craftdb_test".into()),
+                    DbValue::Text("users".into()),
+                    DbValue::Text("chk_users_name".into()),
+                    DbValue::Text("(`name` <> '')".into()),
+                ]]
             } else if sql.starts_with("SELECT TRIGGER_SCHEMA") {
                 vec![vec![
                     DbValue::Text("craftdb_test".into()),
@@ -1392,6 +1499,9 @@ mod tests {
         assert_eq!(orders.foreign_keys[0].columns, vec!["user_id"]);
         assert_eq!(orders.foreign_keys[0].referenced_table, "users");
         assert_eq!(orders.foreign_keys[0].on_delete, "CASCADE");
+        assert_eq!(users.check_constraints.len(), 1);
+        assert_eq!(users.check_constraints[0].name, "chk_users_name");
+        assert_eq!(users.check_constraints[0].expression, "(`name` <> '')");
         assert_eq!(orders.triggers.len(), 1);
         assert_eq!(orders.triggers[0].name, "trg_orders_ai");
         assert_eq!(orders.triggers[0].timing, "AFTER");
@@ -1495,6 +1605,13 @@ mod tests {
                     DbValue::Integer(1),
                     DbValue::Integer(0),
                 ]]
+            } else if sql.starts_with("SELECT s.name, t.name, ck.name") {
+                vec![vec![
+                    DbValue::Text("dbo".into()),
+                    DbValue::Text("users".into()),
+                    DbValue::Text("CK_users_name".into()),
+                    DbValue::Text("([name]<>'')".into()),
+                ]]
             } else if sql.starts_with("SELECT s.name, t.name, tr.name") {
                 vec![
                     vec![
@@ -1548,6 +1665,9 @@ mod tests {
         assert_eq!(users.indexes[0].columns, vec!["id"]);
         assert_eq!(users.columns[1].data_type, "nvarchar(100)");
         assert_eq!(users.columns[1].default_value.as_deref(), Some("('')"));
+        assert_eq!(users.check_constraints.len(), 1);
+        assert_eq!(users.check_constraints[0].name, "CK_users_name");
+        assert_eq!(users.check_constraints[0].expression, "([name]<>'')");
         assert_eq!(users.triggers.len(), 1);
         assert_eq!(users.triggers[0].name, "trg_users_au");
         assert_eq!(users.triggers[0].timing, "AFTER");

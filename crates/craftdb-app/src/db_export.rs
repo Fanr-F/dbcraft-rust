@@ -1030,6 +1030,7 @@ mod tests {
                 on_delete: "CASCADE".into(),
                 on_update: "NO_ACTION".into(),
             }],
+            check_constraints: Vec::new(),
             triggers: Vec::new(),
         };
         Metadata {
@@ -1043,7 +1044,8 @@ mod tests {
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
-                triggers: Vec::new(),
+                check_constraints: Vec::new(),
+            triggers: Vec::new(),
             }],
             error: None,
         }

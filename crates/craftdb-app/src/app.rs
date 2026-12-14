@@ -62,6 +62,8 @@ pub struct CraftDbApp {
     modify_column_dialog: Option<ModifyColumnDraft>,
     foreign_key_dialog: Option<ForeignKeyDraft>,
     pending_foreign_key_drop: Option<PendingForeignKeyDrop>,
+    check_dialog: Option<CheckDraft>,
+    pending_check_drop: Option<PendingCheckDrop>,
     pending_trigger_drop: Option<PendingTriggerDrop>,
     table_comment_dialog: Option<TableCommentDraft>,
     rename_dialog: Option<RenameDraft>,
@@ -222,6 +224,20 @@ struct PendingTriggerDrop {
     name: String,
 }
 
+struct CheckDraft {
+    connection_id: u64,
+    table: TableRef,
+    name: String,
+    expression: String,
+    error: Option<String>,
+}
+
+struct PendingCheckDrop {
+    connection_id: u64,
+    table: TableRef,
+    name: String,
+}
+
 struct TableCommentDraft {
     connection_id: u64,
     table: TableRef,
@@ -286,6 +302,8 @@ enum TreeAction {
     ModifyColumn(u64, TableRef),
     AddForeignKey(u64, TableRef),
     DropForeignKey(u64, TableRef, String),
+    AddCheck(u64, TableRef),
+    DropCheck(u64, TableRef, String),
     ShowTrigger(u64, TableRef, String),
     DropTrigger(u64, TableRef, String),
     EditTableComment(u64, TableRef),
@@ -500,6 +518,8 @@ impl CraftDbApp {
             modify_column_dialog: None,
             foreign_key_dialog: None,
             pending_foreign_key_drop: None,
+            check_dialog: None,
+            pending_check_drop: None,
             pending_trigger_drop: None,
             table_comment_dialog: None,
             rename_dialog: None,
@@ -582,6 +602,10 @@ impl CraftDbApp {
                 let table = app.table_ref(first, &table);
                 app.open_table_comment_dialog(first, table);
             }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_CHECK") {
+                let table = app.table_ref(first, &table);
+                app.open_check_dialog(first, table);
+            }
         }
         if let Ok(path) = std::env::var("CRAFTDB_OPEN_SQL") {
             app.open_sql_path(PathBuf::from(path));
@@ -630,6 +654,10 @@ impl CraftDbApp {
             {
                 let table = app.table_ref(id, table);
                 app.show_trigger_sql(id, &table, trigger);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MSSQL_CHECK") {
+                let table = app.table_ref(id, &table);
+                app.open_check_dialog(id, table);
             }
         }
         if std::env::var_os("CRAFTDB_OPEN_MYSQL").is_some()
@@ -687,6 +715,10 @@ impl CraftDbApp {
             {
                 let table = app.table_ref(id, table);
                 app.show_trigger_sql(id, &table, trigger);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_CHECK") {
+                let table = app.table_ref(id, &table);
+                app.open_check_dialog(id, table);
             }
         }
         if let Ok(cursor) = std::env::var("CRAFTDB_CURSOR")
@@ -2036,6 +2068,82 @@ impl CraftDbApp {
         }
     }
 
+    fn open_check_dialog(&mut self, connection_id: u64, table: TableRef) {
+        self.check_dialog = Some(CheckDraft {
+            connection_id,
+            table,
+            name: String::new(),
+            expression: String::new(),
+            error: None,
+        });
+    }
+
+    fn add_check(&mut self, mut draft: CheckDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let sql = match add_check_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            draft.name.trim(),
+            draft.expression.trim(),
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.check_dialog = Some(draft);
+                return;
+            }
+        };
+        match self.run_admin_sql(draft.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!(
+                    "已在 {} 创建 CHECK 约束 {}",
+                    draft.table.label(),
+                    draft.name.trim()
+                );
+                self.check_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.check_dialog = Some(draft);
+            }
+        }
+    }
+
+    fn execute_check_drop(&mut self, pending: PendingCheckDrop) {
+        let Some(profile) = self.connections.get(pending.connection_id).cloned() else {
+            return;
+        };
+        let sql = match drop_check_sql(
+            profile.kind,
+            pending.table.database.as_deref(),
+            &pending.table.name,
+            &pending.name,
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                self.status = format!("删除 CHECK 约束失败：{error}");
+                return;
+            }
+        };
+        match self.run_admin_sql(pending.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(pending.connection_id);
+                self.status = format!(
+                    "已删除 CHECK 约束 {}（{}）",
+                    pending.name,
+                    pending.table.label()
+                );
+            }
+            Err(error) => {
+                self.status = format!("删除 CHECK 约束失败：{error}");
+            }
+        }
+    }
+
     fn open_table_comment_dialog(&mut self, connection_id: u64, table: TableRef) {
         let comment = self
             .metadata
@@ -3182,6 +3290,16 @@ impl CraftDbApp {
             }
             Some(TreeAction::DropForeignKey(id, table, name)) => {
                 self.pending_foreign_key_drop = Some(PendingForeignKeyDrop {
+                    connection_id: id,
+                    table,
+                    name,
+                });
+            }
+            Some(TreeAction::AddCheck(id, table)) => {
+                self.open_check_dialog(id, table);
+            }
+            Some(TreeAction::DropCheck(id, table, name)) => {
+                self.pending_check_drop = Some(PendingCheckDrop {
                     connection_id: id,
                     table,
                     name,
@@ -5088,6 +5206,117 @@ impl CraftDbApp {
         }
     }
 
+    fn show_check_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.check_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview = add_check_sql(
+            kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            draft.name.trim(),
+            draft.expression.trim(),
+        )
+        .ok();
+
+        egui::Window::new("新建 CHECK 约束")
+            .open(&mut open)
+            .default_width(560.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(340.0)
+                            .hint_text("chk_users_age"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("表达式");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.expression)
+                            .desired_width(340.0)
+                            .hint_text("age >= 0"),
+                    );
+                });
+                if kind == ConnectionKind::Sqlite {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 70),
+                        "SQLite 需要重建表才能添加 CHECK 约束。",
+                    );
+                }
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let enabled = kind != ConnectionKind::Sqlite;
+                    if ui.add_enabled(enabled, egui::Button::new("创建")).clicked() {
+                        create = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if create {
+            self.add_check(draft);
+        } else if open && !cancelled {
+            self.check_dialog = Some(draft);
+        }
+    }
+
+    fn show_check_drop_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_check_drop.take() else {
+            return;
+        };
+        let mut decision = None;
+
+        egui::Modal::new(egui::Id::unique("confirm-drop-check")).show(ctx, |ui| {
+            ui.heading("删除 CHECK 约束");
+            ui.label(format!(
+                "将从 {} 删除 CHECK 约束「{}」，此操作不可撤销。",
+                pending.table.label(),
+                pending.name
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("删除").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => self.execute_check_drop(pending),
+            Some(false) => {}
+            None => self.pending_check_drop = Some(pending),
+        }
+    }
+
     fn show_foreign_key_drop_modal(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_foreign_key_drop.take() else {
             return;
@@ -5889,6 +6118,7 @@ impl eframe::App for CraftDbApp {
         self.show_rename_column_window(ui.ctx());
         self.show_modify_column_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
+        self.show_check_window(ui.ctx());
         self.show_table_comment_window(ui.ctx());
         self.show_rename_window(ui.ctx());
         self.show_group_window(ui.ctx());
@@ -5898,6 +6128,7 @@ impl eframe::App for CraftDbApp {
         self.show_drop_modal(ui.ctx());
         self.show_index_drop_modal(ui.ctx());
         self.show_foreign_key_drop_modal(ui.ctx());
+        self.show_check_drop_modal(ui.ctx());
         self.show_trigger_drop_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
@@ -6592,6 +6823,34 @@ fn show_table_group<'a, I>(
                                 }
                             });
                         }
+                        if !table.check_constraints.is_empty() {
+                            egui::CollapsingHeader::new(format!(
+                                "CHECK 约束 ({})",
+                                table.check_constraints.len()
+                            ))
+                            .id_salt((connection_id, database, label, &table.name, "checks"))
+                            .default_open(std::env::var_os("CRAFTDB_EXPAND_TABLES").is_some())
+                            .show(ui, |ui| {
+                                for check in &table.check_constraints {
+                                    let row = ui.horizontal(|ui| {
+                                        ui.label(&check.name);
+                                        ui.weak(&check.expression);
+                                    });
+                                    if kind != ConnectionKind::Sqlite {
+                                        row.response.context_menu(|ui| {
+                                            if ui.button("删除 CHECK 约束…").clicked() {
+                                                *action = Some(TreeAction::DropCheck(
+                                                    connection_id,
+                                                    table_ref.clone(),
+                                                    check.name.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                        });
+                                    }
+                                }
+                            });
+                        }
                         if !table.triggers.is_empty() {
                             egui::CollapsingHeader::new(format!(
                                 "触发器 ({})",
@@ -6664,6 +6923,10 @@ fn show_table_group<'a, I>(
                     }
                     if !is_view && ui.button("新建外键…").clicked() {
                         *action = Some(TreeAction::AddForeignKey(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
+                    if !is_view && ui.button("新建 CHECK 约束…").clicked() {
+                        *action = Some(TreeAction::AddCheck(connection_id, table_ref.clone()));
                         ui.close();
                     }
                     if !is_view
@@ -7068,6 +7331,45 @@ fn quote_reference(
             quote_identifier_for(kind, table)
         )),
         _ => Err("引用表应写成 table 或 schema.table".into()),
+    }
+}
+
+fn add_check_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    name: &str,
+    expression: &str,
+) -> Result<String, String> {
+    if kind == ConnectionKind::Sqlite {
+        return Err("SQLite 需要重建表才能添加 CHECK 约束".into());
+    }
+    if name.trim().is_empty() {
+        return Err("约束名不能为空".into());
+    }
+    if expression.trim().is_empty() {
+        return Err("CHECK 表达式不能为空".into());
+    }
+    Ok(format!(
+        "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
+        quote_qualified_table(kind, database, table),
+        quote_identifier_for(kind, name.trim()),
+        expression.trim()
+    ))
+}
+
+fn drop_check_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    name: &str,
+) -> Result<String, String> {
+    let table = quote_qualified_table(kind, database, table);
+    let name = quote_identifier_for(kind, name);
+    match kind {
+        ConnectionKind::Sqlite => Err("SQLite 需要重建表才能删除 CHECK 约束".into()),
+        ConnectionKind::Mysql => Ok(format!("ALTER TABLE {table} DROP CHECK {name};")),
+        ConnectionKind::Mssql => Ok(format!("ALTER TABLE {table} DROP CONSTRAINT {name};")),
     }
 }
 
@@ -7717,6 +8019,49 @@ mod app_tests {
     }
 
     #[test]
+    fn builds_check_constraint_sql() {
+        assert_eq!(
+            add_check_sql(ConnectionKind::Mysql, Some("db"), "users", "chk_age", "age >= 0")
+                .unwrap(),
+            "ALTER TABLE `db`.`users` ADD CONSTRAINT `chk_age` CHECK (age >= 0);"
+        );
+        assert_eq!(
+            add_check_sql(
+                ConnectionKind::Mssql,
+                Some("dbo"),
+                "users",
+                "chk_age",
+                "age >= 0"
+            )
+            .unwrap(),
+            "ALTER TABLE [dbo].[users] ADD CONSTRAINT [chk_age] CHECK (age >= 0);"
+        );
+        assert!(
+            add_check_sql(
+                ConnectionKind::Sqlite,
+                None,
+                "users",
+                "chk_age",
+                "age >= 0"
+            )
+            .is_err()
+        );
+        assert!(
+            add_check_sql(ConnectionKind::Mysql, None, "users", "", "age >= 0").is_err()
+        );
+        assert!(add_check_sql(ConnectionKind::Mysql, None, "users", "chk_age", " ").is_err());
+        assert_eq!(
+            drop_check_sql(ConnectionKind::Mysql, Some("db"), "users", "chk_age").unwrap(),
+            "ALTER TABLE `db`.`users` DROP CHECK `chk_age`;"
+        );
+        assert_eq!(
+            drop_check_sql(ConnectionKind::Mssql, Some("dbo"), "users", "chk_age").unwrap(),
+            "ALTER TABLE [dbo].[users] DROP CONSTRAINT [chk_age];"
+        );
+        assert!(drop_check_sql(ConnectionKind::Sqlite, None, "users", "chk_age").is_err());
+    }
+
+    #[test]
     fn builds_and_runs_drop_trigger_sql() {
         assert_eq!(
             drop_trigger_sql(ConnectionKind::Sqlite, None, "trg_users_ai"),
@@ -7952,6 +8297,7 @@ mod app_tests {
             ],
             indexes: Vec::new(),
             foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
             triggers: Vec::new(),
         };
         let ddl = mssql_create_table_ddl(&table);
