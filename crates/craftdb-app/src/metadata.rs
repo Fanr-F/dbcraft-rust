@@ -28,6 +28,8 @@ pub struct IndexMeta {
     pub name: String,
     pub unique: bool,
     pub primary: bool,
+    /// Primary-key and constraint-backed indexes cannot be dropped directly.
+    pub droppable: bool,
     pub columns: Vec<String>,
 }
 
@@ -93,7 +95,11 @@ impl Metadata {
                 database: None,
                 name: name.clone(),
                 columns: load_columns(session, name),
-                indexes: Vec::new(),
+                indexes: if kind == "view" {
+                    Vec::new()
+                } else {
+                    load_sqlite_indexes(session, name)
+                },
                 foreign_keys: Vec::new(),
             };
             if kind == "view" {
@@ -293,6 +299,7 @@ impl Metadata {
                             name: index.clone(),
                             unique,
                             primary,
+                            droppable: !primary,
                             columns: vec![column],
                         });
                     }
@@ -555,7 +562,8 @@ impl Metadata {
         }
 
         match session.execute(
-            "SELECT s.name, t.name, i.name, i.is_unique, c.name, i.is_primary_key \
+            "SELECT s.name, t.name, i.name, i.is_unique, c.name, i.is_primary_key, \
+                    i.is_unique_constraint \
              FROM sys.tables t \
              JOIN sys.schemas s ON s.schema_id = t.schema_id \
              JOIN sys.indexes i ON i.object_id = t.object_id \
@@ -582,6 +590,8 @@ impl Metadata {
                     let unique = matches!(row.get(3), Some(DbValue::Integer(value)) if *value != 0);
                     let primary =
                         matches!(row.get(5), Some(DbValue::Integer(value)) if *value != 0);
+                    let unique_constraint =
+                        matches!(row.get(6), Some(DbValue::Integer(value)) if *value != 0);
                     let column = column.display();
                     let list = indexes.entry((schema.clone(), table.clone())).or_default();
                     if let Some(last) = list
@@ -594,6 +604,7 @@ impl Metadata {
                             name: index.clone(),
                             unique,
                             primary,
+                            droppable: !primary && !unique_constraint,
                             columns: vec![column],
                         });
                     }
@@ -792,6 +803,53 @@ fn load_columns(session: &SqliteSession, table: &str) -> Vec<ColumnMeta> {
                 computed: None,
                 persisted: false,
             })
+        })
+        .collect()
+}
+
+fn load_sqlite_indexes(session: &SqliteSession, table: &str) -> Vec<IndexMeta> {
+    let sql = format!("PRAGMA index_list({})", quote_identifier(table));
+    let Ok(result) = session.execute(&sql, 10_000) else {
+        return Vec::new();
+    };
+    let mut indexes = Vec::new();
+    for row in result.rows {
+        let Some(DbValue::Text(name)) = row.get(1) else {
+            continue;
+        };
+        // Only indexes created explicitly with CREATE INDEX are droppable;
+        // primary-key and UNIQUE-constraint indexes are owned by the schema.
+        let origin = match row.get(3) {
+            Some(DbValue::Text(value)) => value.as_str(),
+            _ => "",
+        };
+        if origin != "c" {
+            continue;
+        }
+        let unique = matches!(row.get(2), Some(DbValue::Integer(value)) if *value != 0);
+        indexes.push(IndexMeta {
+            name: name.clone(),
+            unique,
+            primary: false,
+            droppable: true,
+            columns: load_sqlite_index_columns(session, name),
+        });
+    }
+    indexes.sort_by(|left, right| left.name.cmp(&right.name));
+    indexes
+}
+
+fn load_sqlite_index_columns(session: &SqliteSession, index: &str) -> Vec<String> {
+    let sql = format!("PRAGMA index_info({})", quote_identifier(index));
+    let Ok(result) = session.execute(&sql, 10_000) else {
+        return Vec::new();
+    };
+    result
+        .rows
+        .into_iter()
+        .filter_map(|row| match row.get(2) {
+            Some(DbValue::Text(name)) => Some(name.clone()),
+            _ => None,
         })
         .collect()
 }
@@ -1128,6 +1186,7 @@ mod tests {
                     DbValue::Integer(1),
                     DbValue::Text("id".into()),
                     DbValue::Integer(1),
+                    DbValue::Integer(0),
                 ]]
             } else {
                 Vec::new()
@@ -1176,6 +1235,7 @@ mod tests {
             .with_connection(|connection| {
                 connection.execute_batch(
                     "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\
+                     CREATE INDEX idx_users_name ON users(name);\
                      CREATE VIEW active_users AS SELECT * FROM users;",
                 )?;
                 Ok(())
@@ -1186,6 +1246,9 @@ mod tests {
         assert_eq!(metadata.tables[0].name, "users");
         assert_eq!(metadata.tables[0].columns.len(), 2);
         assert!(metadata.tables[0].columns[0].primary_key);
+        assert_eq!(metadata.tables[0].indexes.len(), 1);
+        assert_eq!(metadata.tables[0].indexes[0].name, "idx_users_name");
+        assert!(metadata.tables[0].indexes[0].droppable);
         assert_eq!(metadata.views.len(), 1);
         assert_eq!(metadata.catalog().tables.len(), 2);
     }

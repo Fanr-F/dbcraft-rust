@@ -54,6 +54,8 @@ pub struct CraftDbApp {
     insert_dialog: Option<InsertDraft>,
     filter_dialog: Option<FilterDraft>,
     create_table_dialog: Option<CreateTableDraft>,
+    index_dialog: Option<IndexDraft>,
+    pending_index_drop: Option<PendingIndexDrop>,
     rename_dialog: Option<RenameDraft>,
     group_dialog: Option<GroupDraft>,
     server_dialog: Option<ServerDraft>,
@@ -137,6 +139,21 @@ struct PendingDrop {
     is_view: bool,
 }
 
+struct PendingIndexDrop {
+    connection_id: u64,
+    table: TableRef,
+    index: String,
+}
+
+struct IndexDraft {
+    connection_id: u64,
+    table: TableRef,
+    name: String,
+    columns: String,
+    unique: bool,
+    error: Option<String>,
+}
+
 struct InsertDraft {
     tab_id: u64,
     database: Option<String>,
@@ -186,6 +203,8 @@ enum TreeAction {
     ShowDdl(u64, TableRef),
     ExportDatabase(u64, Option<String>),
     CreateTable(u64),
+    CreateIndex(u64, TableRef),
+    DropIndex(u64, TableRef, String),
     Rename(u64),
     Group(u64),
     EditServer(u64),
@@ -386,6 +405,8 @@ impl CraftDbApp {
             insert_dialog: None,
             filter_dialog: None,
             create_table_dialog: None,
+            index_dialog: None,
+            pending_index_drop: None,
             rename_dialog: None,
             group_dialog: None,
             server_dialog: None,
@@ -438,6 +459,10 @@ impl CraftDbApp {
                 let table = app.table_ref(first, &table);
                 app.show_ddl(first, &table);
             }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_INDEX") {
+                let table = app.table_ref(first, &table);
+                app.open_index_dialog(first, table);
+            }
         }
         if let Ok(path) = std::env::var("CRAFTDB_OPEN_SQL") {
             app.open_sql_path(PathBuf::from(path));
@@ -476,6 +501,10 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MSSQL_DDL") {
                 let table = app.table_ref(id, &table);
                 app.show_ddl(id, &table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MSSQL_INDEX") {
+                let table = app.table_ref(id, &table);
+                app.open_index_dialog(id, table);
             }
         }
         if std::env::var_os("CRAFTDB_OPEN_MYSQL").is_some()
@@ -523,6 +552,10 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_DDL") {
                 let table = app.table_ref(id, &table);
                 app.show_ddl(id, &table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_INDEX") {
+                let table = app.table_ref(id, &table);
+                app.open_index_dialog(id, table);
             }
         }
         if let Ok(cursor) = std::env::var("CRAFTDB_CURSOR")
@@ -1389,6 +1422,121 @@ impl CraftDbApp {
             Err(error) => {
                 draft.error = Some(error.to_string());
                 self.create_table_dialog = Some(draft);
+            }
+        }
+    }
+
+    fn open_index_dialog(&mut self, connection_id: u64, table: TableRef) {
+        self.index_dialog = Some(IndexDraft {
+            connection_id,
+            table,
+            name: String::new(),
+            columns: String::new(),
+            unique: false,
+            error: None,
+        });
+    }
+
+    fn create_index(&mut self, mut draft: IndexDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let columns = parse_index_columns(&draft.columns);
+        let sql = match create_index_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            draft.name.trim(),
+            &columns,
+            draft.unique,
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.index_dialog = Some(draft);
+                return;
+            }
+        };
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => SqliteSession::open(&profile.target)
+                .and_then(|session| session.execute(&sql, 10_000)),
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MySQL 连接缺少密码，请重新编辑连接".into());
+                    self.index_dialog = Some(draft);
+                    return;
+                };
+                MysqlSession::connect(config).and_then(|session| session.execute(&sql, 10_000))
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MSSQL 连接缺少密码，请重新编辑连接".into());
+                    self.index_dialog = Some(draft);
+                    return;
+                };
+                MssqlSession::connect(config).and_then(|session| session.execute(&sql, 10_000))
+            }
+        };
+        match result {
+            Ok(_) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!("已在 {} 创建索引 {}", draft.table.label(), draft.name.trim());
+                self.index_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error.to_string());
+                self.index_dialog = Some(draft);
+            }
+        }
+    }
+
+    fn execute_index_drop(&mut self, pending: PendingIndexDrop) {
+        let Some(profile) = self.connections.get(pending.connection_id).cloned() else {
+            return;
+        };
+        let sql = drop_index_sql(
+            profile.kind,
+            pending.table.database.as_deref(),
+            &pending.table.name,
+            &pending.index,
+        );
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => SqliteSession::open(&profile.target)
+                .and_then(|session| session.execute(&sql, 10)),
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&pending.connection_id).cloned()
+                else {
+                    self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                MysqlSession::connect(config).and_then(|session| session.execute(&sql, 10))
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&pending.connection_id).cloned()
+                else {
+                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                MssqlSession::connect(config).and_then(|session| session.execute(&sql, 10))
+            }
+        };
+        match result {
+            Ok(_) => {
+                self.refresh_metadata(pending.connection_id);
+                self.status = format!(
+                    "已删除索引 {}（{}）",
+                    pending.index,
+                    pending.table.label()
+                );
+            }
+            Err(error) => {
+                self.status = format!("删除索引失败：{error}");
             }
         }
     }
@@ -2435,6 +2583,16 @@ impl CraftDbApp {
             }
             Some(TreeAction::CreateTable(id)) => {
                 self.open_create_table_dialog(id);
+            }
+            Some(TreeAction::CreateIndex(id, table)) => {
+                self.open_index_dialog(id, table);
+            }
+            Some(TreeAction::DropIndex(id, table, index)) => {
+                self.pending_index_drop = Some(PendingIndexDrop {
+                    connection_id: id,
+                    table,
+                    index,
+                });
             }
             Some(TreeAction::Rename(id)) => self.rename_connection(id),
             Some(TreeAction::Group(id)) => self.group_connection(id),
@@ -3654,6 +3812,113 @@ impl CraftDbApp {
         }
     }
 
+    fn show_index_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.index_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let columns = parse_index_columns(&draft.columns);
+        let preview = create_index_sql(
+            kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            draft.name.trim(),
+            &columns,
+            draft.unique,
+        )
+        .ok();
+
+        egui::Window::new("新建索引")
+            .open(&mut open)
+            .default_width(520.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(320.0)
+                            .hint_text("idx_table_column"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("列");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.columns)
+                            .desired_width(320.0)
+                            .hint_text("col1, col2"),
+                    );
+                });
+                ui.checkbox(&mut draft.unique, "唯一索引");
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("创建").clicked() {
+                        create = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if create {
+            self.create_index(draft);
+        } else if open && !cancelled {
+            self.index_dialog = Some(draft);
+        }
+    }
+
+    fn show_index_drop_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_index_drop.take() else {
+            return;
+        };
+        let mut decision = None;
+
+        egui::Modal::new(egui::Id::unique("confirm-drop-index")).show(ctx, |ui| {
+            ui.heading("删除索引");
+            ui.label(format!(
+                "将从 {} 删除索引「{}」，此操作不可撤销。",
+                pending.table.label(),
+                pending.index
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("删除").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => self.execute_index_drop(pending),
+            Some(false) => {}
+            None => self.pending_index_drop = Some(pending),
+        }
+    }
+
     fn show_create_table_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.create_table_dialog.take() else {
             return;
@@ -4318,12 +4583,14 @@ impl eframe::App for CraftDbApp {
         self.show_cell_viewer_window(ui.ctx());
         self.show_filter_window(ui.ctx());
         self.show_create_table_window(ui.ctx());
+        self.show_index_window(ui.ctx());
         self.show_rename_window(ui.ctx());
         self.show_group_window(ui.ctx());
         self.show_server_window(ui.ctx());
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());
         self.show_drop_modal(ui.ctx());
+        self.show_index_drop_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
         if self.auto_run && !self.auto_run_done && self.frame_count >= 8 {
@@ -4955,13 +5222,28 @@ fn show_table_group<'a, I>(
                                 .id_salt((connection_id, database, label, &table.name, "indexes"))
                                 .show(ui, |ui| {
                                     for index in &table.indexes {
-                                        ui.horizontal(|ui| {
+                                        let row = ui.horizontal(|ui| {
                                             if index.unique {
                                                 ui.weak("UNIQUE");
                                             }
                                             ui.label(&index.name);
                                             ui.weak(index.columns.join(", "));
+                                            if index.primary {
+                                                ui.weak("PK");
+                                            }
                                         });
+                                        if index.droppable {
+                                            row.response.context_menu(|ui| {
+                                                if ui.button("删除索引…").clicked() {
+                                                    *action = Some(TreeAction::DropIndex(
+                                                        connection_id,
+                                                        table_ref.clone(),
+                                                        index.name.clone(),
+                                                    ));
+                                                    ui.close();
+                                                }
+                                            });
+                                        }
                                     }
                                 });
                         }
@@ -5001,6 +5283,10 @@ fn show_table_group<'a, I>(
                     }
                     if supports_ddl(kind) && ui.button("查看 SQL").clicked() {
                         *action = Some(TreeAction::ShowDdl(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
+                    if !is_view && ui.button("新建索引…").clicked() {
+                        *action = Some(TreeAction::CreateIndex(connection_id, table_ref.clone()));
                         ui.close();
                     }
                     if ui.button("复制名称").clicked() {
@@ -5140,6 +5426,69 @@ fn table_sql(
         )),
     }
     (sql, params)
+}
+
+fn parse_index_columns(input: &str) -> Vec<String> {
+    input
+        .split(',')
+        .map(|column| {
+            column
+                .trim()
+                .trim_matches(|character| matches!(character, '"' | '`' | '[' | ']'))
+                .trim()
+                .to_string()
+        })
+        .filter(|column| !column.is_empty())
+        .collect()
+}
+
+fn create_index_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    name: &str,
+    columns: &[String],
+    unique: bool,
+) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err("索引名不能为空".into());
+    }
+    if columns.is_empty() {
+        return Err("至少需要一列".into());
+    }
+    Ok(format!(
+        "CREATE {}INDEX {} ON {} ({});",
+        if unique { "UNIQUE " } else { "" },
+        quote_identifier_for(kind, name.trim()),
+        quote_qualified_table(kind, database, table),
+        columns
+            .iter()
+            .map(|column| quote_identifier_for(kind, column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+}
+
+fn drop_index_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    name: &str,
+) -> String {
+    let index = quote_identifier_for(kind, name);
+    match kind {
+        ConnectionKind::Sqlite => format!("DROP INDEX IF EXISTS {index};"),
+        ConnectionKind::Mysql => {
+            format!(
+                "DROP INDEX {index} ON {};",
+                quote_qualified_table(kind, database, table)
+            )
+        }
+        ConnectionKind::Mssql => format!(
+            "DROP INDEX IF EXISTS {index} ON {};",
+            quote_qualified_table(kind, database, table)
+        ),
+    }
 }
 
 fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
@@ -5408,6 +5757,110 @@ mod app_tests {
                 (Some("本地"), vec!["c"]),
                 (None, vec!["a"]),
             ]
+        );
+    }
+
+    #[test]
+    fn builds_index_sql_for_each_dialect() {
+        let columns = vec!["name".to_string(), "created_at".to_string()];
+        let sqlite = create_index_sql(
+            ConnectionKind::Sqlite,
+            None,
+            "users",
+            "idx_users_name",
+            &columns,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            sqlite,
+            "CREATE UNIQUE INDEX \"idx_users_name\" ON \"users\" (\"name\", \"created_at\");"
+        );
+        let mysql = create_index_sql(
+            ConnectionKind::Mysql,
+            Some("craftdb_test"),
+            "users",
+            "idx_users_name",
+            &columns,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            mysql,
+            "CREATE INDEX `idx_users_name` ON `craftdb_test`.`users` (`name`, `created_at`);"
+        );
+        let mssql = create_index_sql(
+            ConnectionKind::Mssql,
+            Some("dbo"),
+            "users",
+            "idx_users_name",
+            &columns,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            mssql,
+            "CREATE UNIQUE INDEX [idx_users_name] ON [dbo].[users] ([name], [created_at]);"
+        );
+        assert!(create_index_sql(ConnectionKind::Sqlite, None, "users", "", &columns, false).is_err());
+        assert!(create_index_sql(ConnectionKind::Sqlite, None, "users", "idx", &[], false).is_err());
+    }
+
+    #[test]
+    fn builds_drop_index_sql_for_each_dialect() {
+        assert_eq!(
+            drop_index_sql(ConnectionKind::Sqlite, None, "users", "idx"),
+            "DROP INDEX IF EXISTS \"idx\";"
+        );
+        assert_eq!(
+            drop_index_sql(ConnectionKind::Mysql, Some("db"), "users", "idx"),
+            "DROP INDEX `idx` ON `db`.`users`;"
+        );
+        assert_eq!(
+            drop_index_sql(ConnectionKind::Mssql, Some("dbo"), "users", "idx"),
+            "DROP INDEX IF EXISTS [idx] ON [dbo].[users];"
+        );
+    }
+
+    #[test]
+    fn creates_and_drops_sqlite_indexes() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let create = create_index_sql(
+            ConnectionKind::Sqlite,
+            None,
+            "users",
+            "idx_users_name",
+            &["name".into()],
+            true,
+        )
+        .unwrap();
+        session.execute(&create, 10).unwrap();
+        let listed = session.execute("PRAGMA index_list(users)", 10).unwrap();
+        assert!(listed.rows.iter().any(|row| {
+            row.get(1) == Some(&DbValue::Text("idx_users_name".into()))
+        }));
+
+        let drop = drop_index_sql(ConnectionKind::Sqlite, None, "users", "idx_users_name");
+        session.execute(&drop, 10).unwrap();
+        let listed = session.execute("PRAGMA index_list(users)", 10).unwrap();
+        assert!(!listed.rows.iter().any(|row| {
+            row.get(1) == Some(&DbValue::Text("idx_users_name".into()))
+        }));
+    }
+
+    #[test]
+    fn parses_index_column_lists() {
+        assert_eq!(
+            parse_index_columns(" `a` , \"b\", [c], , "),
+            vec!["a", "b", "c"]
         );
     }
 
