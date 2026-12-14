@@ -4,7 +4,7 @@
 
 ## 当前状态
 
-SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键、含例程 / 触发器的数据库导出已接入；MSSQL 当前库对象树、表数据浏览 / 编辑、DDL 查看、Showplan 计划图、含例程 / 触发器的数据库导出已接入；连接支持搜索、最近使用排序与分组；MariaDB 暂缓。便携单文件 exe 约 16.0 MB。
+SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键、含例程 / 触发器的数据库导出已接入；MSSQL 当前库对象树、表数据浏览 / 编辑、DDL 查看、Showplan 计划图、含例程 / 触发器的数据库导出已接入；连接支持搜索、最近使用排序与分组；三种数据库支持新建 / 删除索引；MariaDB 暂缓。便携单文件 exe 约 16.0 MB。
 
 ## 已完成（按提交顺序）
 
@@ -46,6 +46,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 36. `7d845fa` MSSQL 脚本分句：`CREATE / ALTER VIEW / PROCEDURE / FUNCTION / TRIGGER` 定义体内的分号不再拆开，按 `GO` 保持为单个批
 37. `40010a3` MySQL / MSSQL 例程与触发器导出：MySQL 使用 `SHOW CREATE FUNCTION / PROCEDURE / TRIGGER` 并以 `DELIMITER ;;` 包裹；MSSQL 从 `sys.objects` 读取函数、存储过程、触发器定义并按函数 → 视图 → 存储过程 → 触发器顺序写出
 38. `5650296` 连接分组：`ConnectionProfile` / 连接导出 JSON 增加 `group`；SQLite 右键「分组…」、MySQL / MSSQL 连接窗口增加分组字段；对象树按分组折叠，未分组连接排在最后，搜索也匹配分组名
+39. `3e74e00` 索引管理：表右键「新建索引…」实时预览方言化 SQL；索引行右键「删除索引…」二次确认；SQLite 读取 `PRAGMA index_list` 显式索引，主键 / 约束索引标记为不可删除
 
 ## 当前能力（第二批）
 
@@ -92,7 +93,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：90 个测试全部通过
+- `cargo test --workspace`：94 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -105,6 +106,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - `EXPLAIN FORMAT=JSON` 对 `WHERE id = 4` 生成 2 个节点：query_block（cost 1.00）与 table craftdb_probe（access const、key PRIMARY）
   - 数据库导出：`craftdb_test` 生成 3 个表、1 行 `craftdb_probe` 数据与视图脚本；改库名后在临时库恢复，表数 / 视图数 / 行数一致，随后删除临时库
   - 例程 / 触发器导出：创建 `craftdb_fn_double`、`craftdb_proc_noop` 与 `craftdb_trg_auto` 后导出，脚本含 `DELIMITER ;;` 且无 `DEFINER`；恢复后函数 / 存储过程 2 个、触发器 1 个、数据行数与源库一致
+  - 索引 SQL：`CREATE UNIQUE INDEX ... ON \`craftdb_test\`.\`craftdb_idx_probe\`` 与 `DROP INDEX ... ON ...` 真机执行成功，`information_schema.STATISTICS` 计数 1 → 0
+  - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
   - 表数据页 `SELECT * FROM [dbo].[aaa_rename] ORDER BY (SELECT NULL) OFFSET 0 ROWS FETCH NEXT 200 ROWS ONLY` 返回 4 行
@@ -118,9 +121,11 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 数据库导出：`fanr` 生成 5 个表、`test` 2537 行、`aaa_rename` 4 行、1 个视图的脚本；恢复到临时库后表数 / 行数 / 视图数一致，随后删除临时库
   - 计算列导出：`computed_probe` 的 DDL 为 `[b] AS ([a]*(2)) PERSISTED`，数据 INSERT 不含 `b`，恢复后 identity 值与计算值正确
   - 例程 / 触发器导出：创建函数、存储过程与 `AFTER INSERT` 触发器后导出，脚本按函数 → 存储过程 → 触发器排列；恢复后 3 个模块与表数据均一致
+  - 索引 SQL：`CREATE UNIQUE INDEX [idx_name] ON [dbo].[craftdb_idx_probe]` 与 `DROP INDEX IF EXISTS ... ON ...` 在 SQL Server 2016 执行成功，`sys.indexes` 计数 1 → 0
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 连接分组：`本地 (1)` / `生产 (2)` 折叠分组，未分组连接排在最后（`groups.png`）
+  - 新建索引窗口：表名、名称、列、唯一性与 SQL 预览（`index-dialog.png`）
   - 单元格查看器：文本 / BLOB Hex
   - 表数据分页、编辑模式、新增行对话框、服务端多列排序、主键只读
   - SQL 文件打开、最近文件、Ctrl+Enter 只执行光标所在语句
@@ -159,7 +164,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；同义词 / 包含列索引导出。
 3. **连接管理收尾**：拖拽调整分组 / 顺序、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
-5. **表设计器**：已有三种数据库的新建表、删除表 / 视图；继续补改表 / 索引 / 约束 / 视图 / 触发器 UI、SQLite 整表重建。
+5. **表设计器**：已有三种数据库的新建表、删除表 / 视图、新建 / 删除索引；继续补改列、约束 / 视图 / 触发器 UI、SQLite 整表重建。
 6. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。
 7. **分发**：CJK 字体子集、代码签名、自动更新 / 安装包。
 
