@@ -59,6 +59,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 49. 新建视图：连接右键「新建视图…」打开名称 + `SELECT` 定义窗口并实时预览；MySQL 库分组右键可在指定库创建；SQLite / MySQL / MSSQL 分别生成 `CREATE VIEW "name" AS ...` / 带库限定 / 带 schema 限定并执行，创建后刷新对象树
 50. 新建触发器：表右键「新建触发器…」填写名称、时机（按方言过滤：SQLite BEFORE / AFTER / INSTEAD OF，MySQL BEFORE / AFTER，MSSQL AFTER / INSTEAD OF）、事件和触发器体，实时预览并执行；SQLite 自动包裹 `BEGIN ... END`，MySQL 使用 `FOR EACH ROW`，MSSQL 使用 `AS BEGIN ... END`，创建后刷新对象树
 51. 数据库导出模式：连接 / 库分组右键先打开「导出数据库 SQL」选择仅结构、仅数据或结构 + 数据；三种导出器按模式跳过数据或结构段，仅数据保留 `USE`；同时 MSSQL 生成的建表 DDL 补上 `CONSTRAINT ... CHECK (...)`
+52. 拖拽换组：连接标题使用 egui 拖拽载荷，拖到分组标题或组内连接上即写入目标分组并保存连接配置；分组标题和连接标题都接受释放
 
 ## 当前能力（第二批）
 
@@ -90,7 +91,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - CHECK 约束：对象树表节点下显示名称与表达式；MySQL 从 `information_schema.TABLE_CONSTRAINTS` / `CHECK_CONSTRAINTS` 读取，MSSQL 从 `sys.check_constraints` 读取；新建使用 `ALTER TABLE ... ADD CONSTRAINT ... CHECK (...)`，删除分别使用 `DROP CHECK` / `DROP CONSTRAINT`；SQLite 提示需重建表
 - 新建触发器：表右键「新建触发器…」选择时机 / 事件并填写触发器体，实时预览；SQLite 包裹 `BEGIN ... END`，MySQL 使用 `FOR EACH ROW`，MSSQL 使用 `AS BEGIN ... END`；时机选项按方言过滤
 - 触发器：对象树表节点下显示名称、时机（BEFORE / AFTER / INSTEAD OF）与事件；SQLite 从 `sqlite_schema.sql` 头部解析，MySQL 读 `information_schema.TRIGGERS`，MSSQL 读 `sys.triggers` + `sys.trigger_events`（多事件合并为 `INSERT/UPDATE`）；查看定义分别使用 `sqlite_schema.sql`、`SHOW CREATE TRIGGER` 第 3 列、`OBJECT_DEFINITION`；删除使用 `DROP TRIGGER`，MySQL 按库、MSSQL 按 schema 限定
-- 连接管理：对象树按名称 / 地址 / 类型 / 分组搜索，并按 `last_used` 最近使用排序；连接可设置分组（服务端连接窗口或右键「分组…」），对象树按分组折叠，未分组连接排在最后；重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项，分组随配置一起导出 / 导入
+- 连接管理：对象树按名称 / 地址 / 类型 / 分组搜索，并按 `last_used` 最近使用排序；连接可设置分组（服务端连接窗口或右键「分组…」），连接标题可拖到分组标题或组内连接上换组，对象树按分组折叠，未分组连接排在最后；重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项，分组随配置一起导出 / 导入
 - 系统数据库：设置中「显示系统数据库（MySQL）」开启后，`information_schema` / `mysql` / `performance_schema` / `sys` 也显示在对象树；切换时刷新所有 MySQL 元数据
 - 表 / 视图删除：三种数据库右键确认后执行方言化、带库 / schema 的 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
 - MSSQL：连接窗口（主机 / 端口 / 用户 / 密码 / 数据库）、每标签独立连接、多语句、`GO` 分句、参数化查询
@@ -213,7 +214,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 1. **MySQL 收尾**：表设计器、外键 / 约束编辑 UI；多库对象树、表数据、SHOW CREATE、EXPLAIN JSON、索引外键展示、含例程 / 触发器 / 事件的数据库导出已完成；MariaDB 暂缓。
 2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；同义词 / 包含列索引导出。
-3. **连接管理收尾**：拖拽调整分组 / 顺序。
+3. **连接管理收尾**：拖拽排序（拖拽换组已完成）。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
 5. **表设计器**：已有三种数据库的新建表、新建视图、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除、表注释、触发器新建 / 查看 / 删除；继续补已有视图定义编辑、SQLite 整表重建。
 6. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。
