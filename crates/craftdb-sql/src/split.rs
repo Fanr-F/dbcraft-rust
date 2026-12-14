@@ -73,6 +73,12 @@ fn split_chars(chars: &[char], dialect: Dialect) -> Vec<(usize, usize)> {
         }
 
         if matches_at(&masked, i, &delimiter) {
+            // T-SQL routine and trigger bodies contain semicolons. Keep a
+            // definition in one piece until its GO batch ends.
+            if dialect.is_mssql() && is_mssql_definition(&masked, start, i) {
+                i += delimiter.len();
+                continue;
+            }
             push_segment(chars, start, i, &mut statements);
             i += delimiter.len();
             start = i;
@@ -84,6 +90,29 @@ fn split_chars(chars: &[char], dialect: Dialect) -> Vec<(usize, usize)> {
 
     push_segment(chars, start, chars.len(), &mut statements);
     statements
+}
+
+/// True when the text from `start` begins a `CREATE` / `ALTER` definition for
+/// a view, routine or trigger, whose body may contain semicolons.
+fn is_mssql_definition(masked: &[char], start: usize, end: usize) -> bool {
+    let text: String = masked[start..end].iter().collect();
+    let mut words = text.split_whitespace().map(|word| {
+        word.trim_matches(|character: char| !character.is_alphanumeric() && character != '_')
+            .to_ascii_uppercase()
+    });
+    let first = words.next().unwrap_or_default();
+    if first != "CREATE" && first != "ALTER" {
+        return false;
+    }
+    let mut second = words.next().unwrap_or_default();
+    if second == "OR" {
+        words.next();
+        second = words.next().unwrap_or_default();
+    }
+    matches!(
+        second.as_str(),
+        "TRIGGER" | "PROCEDURE" | "PROC" | "FUNCTION" | "VIEW"
+    )
 }
 
 fn skip_newline(chars: &[char], line_end: usize) -> usize {
@@ -160,6 +189,21 @@ mod tests {
         assert_eq!(parts[0].trim(), "SELECT 1");
         assert_eq!(parts[1].trim(), "SELECT 2");
         assert_eq!(parts[2].trim(), "SELECT 3");
+    }
+
+    #[test]
+    fn keeps_mssql_definition_bodies_together() {
+        let sql = "CREATE TRIGGER dbo.trg ON dbo.t AFTER INSERT AS \
+                   BEGIN SET NOCOUNT ON; SELECT 1; END\nGO\nSELECT 1;";
+        let parts = split_statements(sql, Dialect::MsSql);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].contains("SELECT 1; END"));
+        assert_eq!(parts[1], "SELECT 1");
+
+        let sql = "CREATE OR ALTER PROCEDURE dbo.p AS BEGIN SELECT 1; END\nGO";
+        let parts = split_statements(sql, Dialect::MsSql);
+        assert_eq!(parts.len(), 1, "{parts:?}");
+        assert!(parts[0].contains("SELECT 1; END"));
     }
 
     #[test]
