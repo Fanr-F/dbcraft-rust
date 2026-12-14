@@ -18,6 +18,7 @@ use egui_pop_editors::buffer::Pos;
 use egui_pop_editors::selection::Selection;
 use egui_pop_editors::{CodeEditor, EditorState};
 
+use crate::db_export::ExportMode;
 use crate::fonts;
 use crate::metadata::{
     ColumnMeta, Metadata, TableMeta, mssql_create_table_ddl, quote_identifier,
@@ -72,6 +73,7 @@ pub struct CraftDbApp {
     group_dialog: Option<GroupDraft>,
     server_dialog: Option<ServerDraft>,
     export_job: Option<ExportJob>,
+    export_dialog: Option<ExportDraft>,
     cell_viewer: Option<CellViewer>,
     show_plan: bool,
     dark: bool,
@@ -445,6 +447,12 @@ struct GroupDraft {
     group: String,
 }
 
+struct ExportDraft {
+    connection_id: u64,
+    database: Option<String>,
+    mode: ExportMode,
+}
+
 struct ExportJob {
     receiver: std::sync::mpsc::Receiver<Result<(), String>>,
     path: PathBuf,
@@ -550,6 +558,7 @@ impl CraftDbApp {
             group_dialog: None,
             server_dialog: None,
             export_job: None,
+            export_dialog: None,
             cell_viewer: None,
             show_plan: false,
             dark: true,
@@ -634,6 +643,9 @@ impl CraftDbApp {
                 let table = app.table_ref(first, &table);
                 app.open_trigger_dialog(first, table);
             }
+            if std::env::var_os("CRAFTDB_SHOW_EXPORT").is_some() {
+                app.open_export_dialog(first, None);
+            }
             if std::env::var_os("CRAFTDB_SHOW_CREATE_VIEW").is_some() {
                 let database = app
                     .metadata
@@ -697,6 +709,9 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MSSQL_TRIGGER_DIALOG") {
                 let table = app.table_ref(id, &table);
                 app.open_trigger_dialog(id, table);
+            }
+            if std::env::var_os("CRAFTDB_SHOW_MSSQL_EXPORT").is_some() {
+                app.open_export_dialog(id, None);
             }
             if std::env::var_os("CRAFTDB_SHOW_MSSQL_CREATE_VIEW").is_some() {
                 let database = app
@@ -769,6 +784,13 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_TRIGGER_DIALOG") {
                 let table = app.table_ref(id, &table);
                 app.open_trigger_dialog(id, table);
+            }
+            if std::env::var_os("CRAFTDB_SHOW_MYSQL_EXPORT").is_some() {
+                let database = app
+                    .metadata
+                    .get(&id)
+                    .and_then(|metadata| metadata.current_database.clone());
+                app.open_export_dialog(id, database);
             }
             if std::env::var_os("CRAFTDB_SHOW_MYSQL_CREATE_VIEW").is_some() {
                 let database = app
@@ -3118,7 +3140,24 @@ impl CraftDbApp {
         }
     }
 
-    fn export_database_sql(&mut self, connection_id: u64, database: Option<String>) {
+    fn open_export_dialog(&mut self, connection_id: u64, database: Option<String>) {
+        if self.export_job.is_some() {
+            self.status = "已有导出任务在进行".into();
+            return;
+        }
+        self.export_dialog = Some(ExportDraft {
+            connection_id,
+            database,
+            mode: ExportMode::SchemaAndData,
+        });
+    }
+
+    fn export_database_sql(
+        &mut self,
+        connection_id: u64,
+        database: Option<String>,
+        mode: ExportMode,
+    ) {
         if self.export_job.is_some() {
             self.status = "已有导出任务在进行".into();
             return;
@@ -3170,7 +3209,7 @@ impl CraftDbApp {
         else {
             return;
         };
-        self.start_database_export(connection_id, database, path);
+        self.start_database_export(connection_id, database, path, mode);
     }
 
     fn start_database_export(
@@ -3178,6 +3217,7 @@ impl CraftDbApp {
         connection_id: u64,
         database: Option<String>,
         path: PathBuf,
+        mode: ExportMode,
     ) {
         if self.export_job.is_some() {
             self.status = "已有导出任务在进行".into();
@@ -3226,7 +3266,7 @@ impl CraftDbApp {
                     ConnectionKind::Sqlite => {
                         let session =
                             SqliteSession::open(&target).map_err(|error| error.to_string())?;
-                        crate::db_export::write_sqlite_database(&session, &mut writer)?;
+                        crate::db_export::write_sqlite_database(&session, &mut writer, mode)?;
                     }
                     ConnectionKind::Mysql => {
                         let Some(ServerConfig::Mysql(config)) = server.clone() else {
@@ -3238,6 +3278,7 @@ impl CraftDbApp {
                             &session,
                             database.as_deref(),
                             &mut writer,
+                            mode,
                         )?;
                     }
                     ConnectionKind::Mssql => {
@@ -3249,7 +3290,12 @@ impl CraftDbApp {
                         // Reload instead of using the tree cache so the dump
                         // reflects the database as it is now.
                         let metadata = Metadata::load_mssql(&session);
-                        crate::db_export::write_mssql_database(&session, &metadata, &mut writer)?;
+                        crate::db_export::write_mssql_database(
+                            &session,
+                            &metadata,
+                            &mut writer,
+                            mode,
+                        )?;
                     }
                 }
                 writer.flush().map_err(|error| error.to_string())?;
@@ -3404,7 +3450,7 @@ impl CraftDbApp {
                 self.show_ddl(id, &name);
             }
             Some(TreeAction::ExportDatabase(id, database)) => {
-                self.export_database_sql(id, database);
+                self.open_export_dialog(id, database);
             }
             Some(TreeAction::CreateTable(id)) => {
                 self.open_create_table_dialog(id);
@@ -5358,6 +5404,61 @@ impl CraftDbApp {
         }
     }
 
+    fn show_export_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.export_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut export = false;
+        let mut cancelled = false;
+        let connection = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.name.clone())
+            .unwrap_or_default();
+
+        egui::Window::new("导出数据库 SQL")
+            .open(&mut open)
+            .default_width(480.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(match &draft.database {
+                    Some(database) => format!("{connection} · {database}"),
+                    None => connection.clone(),
+                });
+                ui.label("导出内容");
+                ui.radio_value(
+                    &mut draft.mode,
+                    ExportMode::Schema,
+                    "仅结构（表 / 视图 / 索引 / 触发器 / 例程）",
+                );
+                ui.radio_value(&mut draft.mode, ExportMode::Data, "仅数据（INSERT 语句）");
+                ui.radio_value(
+                    &mut draft.mode,
+                    ExportMode::SchemaAndData,
+                    "结构 + 数据（可恢复完整脚本）",
+                );
+                if draft.mode == ExportMode::Data {
+                    ui.weak("仅数据脚本假定目标表已经存在。");
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("选择文件并导出").clicked() {
+                        export = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if export {
+            self.export_database_sql(draft.connection_id, draft.database, draft.mode);
+        } else if open && !cancelled {
+            self.export_dialog = Some(draft);
+        }
+    }
+
     fn show_trigger_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.trigger_dialog.take() else {
             return;
@@ -6394,7 +6495,7 @@ impl eframe::App for CraftDbApp {
                 .map(|tab| tab.connection_id)
                 .or_else(|| self.connections.list().first().map(|profile| profile.id));
             if let Some(connection_id) = connection_id {
-                self.export_database_sql(connection_id, None);
+                self.open_export_dialog(connection_id, None);
             } else {
                 self.status = "请先打开一个数据库".into();
             }
@@ -6442,6 +6543,7 @@ impl eframe::App for CraftDbApp {
         self.show_modify_column_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
+        self.show_export_window(ui.ctx());
         self.show_trigger_window(ui.ctx());
         self.show_view_window(ui.ctx());
         self.show_table_comment_window(ui.ctx());
@@ -6531,7 +6633,12 @@ impl eframe::App for CraftDbApp {
                 .map(|tab| tab.connection_id)
                 .or_else(|| self.connections.list().first().map(|profile| profile.id));
             if let Some(connection_id) = connection_id {
-                self.start_database_export(connection_id, None, path);
+                let mode = match std::env::var("CRAFTDB_EXPORT_MODE").as_deref() {
+                    Ok("schema") => ExportMode::Schema,
+                    Ok("data") => ExportMode::Data,
+                    _ => ExportMode::SchemaAndData,
+                };
+                self.start_database_export(connection_id, None, path, mode);
             }
         }
 
@@ -8877,7 +8984,10 @@ mod app_tests {
             ],
             indexes: Vec::new(),
             foreign_keys: Vec::new(),
-            check_constraints: Vec::new(),
+            check_constraints: vec![crate::metadata::CheckMeta {
+                name: "CK_users_name".into(),
+                expression: "([name]<>'')".into(),
+            }],
             triggers: Vec::new(),
         };
         let ddl = mssql_create_table_ddl(&table);
@@ -8885,6 +8995,7 @@ mod app_tests {
         assert!(ddl.contains("[id] int IDENTITY(1,1) NOT NULL"));
         assert!(ddl.contains("[name] nvarchar(100) NOT NULL DEFAULT ('')"));
         assert!(ddl.contains("PRIMARY KEY ([id])"));
+        assert!(ddl.contains("CONSTRAINT [CK_users_name] CHECK ([name]<>'')"));
     }
 
     #[test]

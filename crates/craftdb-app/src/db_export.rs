@@ -8,11 +8,33 @@ use crate::metadata::{
     quote_identifier, quote_mssql,
 };
 
+/// Which sections of a database a dump should include.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportMode {
+    Schema,
+    Data,
+    SchemaAndData,
+}
+
+impl ExportMode {
+    pub fn includes_schema(self) -> bool {
+        matches!(self, Self::Schema | Self::SchemaAndData)
+    }
+
+    pub fn includes_data(self) -> bool {
+        matches!(self, Self::Data | Self::SchemaAndData)
+    }
+}
+
 /// Writes a restorable SQL dump of a SQLite database.
 ///
 /// Tables are created first, then their rows, then indexes, triggers and
 /// views. Deferring triggers avoids re-firing them while the data is restored.
-pub fn write_sqlite_database(session: &dyn Session, out: &mut dyn Write) -> Result<(), String> {
+pub fn write_sqlite_database(
+    session: &dyn Session,
+    out: &mut dyn Write,
+    mode: ExportMode,
+) -> Result<(), String> {
     let objects = session
         .execute(
             "SELECT type, name, sql FROM sqlite_schema \
@@ -44,36 +66,42 @@ pub fn write_sqlite_database(session: &dyn Session, out: &mut dyn Write) -> Resu
     writeln!(out, "PRAGMA foreign_keys=OFF;").map_err(io_error)?;
     writeln!(out, "BEGIN TRANSACTION;").map_err(io_error)?;
 
-    for (_, sql) in &tables {
-        write_statement(out, sql)?;
-    }
-    for (name, _) in &tables {
-        let columns = visible_columns(session, name)?;
-        if columns.is_empty() {
-            continue;
+    if mode.includes_schema() {
+        for (_, sql) in &tables {
+            write_statement(out, sql)?;
         }
-        let select = format!(
-            "SELECT {} FROM {}",
-            columns
-                .iter()
-                .map(|column| quote_identifier(column))
-                .collect::<Vec<_>>()
-                .join(", "),
-            quote_identifier(name)
-        );
-        let result = session
-            .execute(&select, usize::MAX)
-            .map_err(|error| error.to_string())?;
-        let column_names = result
-            .columns
-            .iter()
-            .map(|column| column.name.clone())
-            .collect::<Vec<_>>();
-        let inserts = to_insert_sql(name, &column_names, &result.rows);
-        out.write_all(inserts.as_bytes()).map_err(io_error)?;
     }
-    for sql in indexes.iter().chain(triggers.iter()).chain(views.iter()) {
-        write_statement(out, sql)?;
+    if mode.includes_data() {
+        for (name, _) in &tables {
+            let columns = visible_columns(session, name)?;
+            if columns.is_empty() {
+                continue;
+            }
+            let select = format!(
+                "SELECT {} FROM {}",
+                columns
+                    .iter()
+                    .map(|column| quote_identifier(column))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                quote_identifier(name)
+            );
+            let result = session
+                .execute(&select, usize::MAX)
+                .map_err(|error| error.to_string())?;
+            let column_names = result
+                .columns
+                .iter()
+                .map(|column| column.name.clone())
+                .collect::<Vec<_>>();
+            let inserts = to_insert_sql(name, &column_names, &result.rows);
+            out.write_all(inserts.as_bytes()).map_err(io_error)?;
+        }
+    }
+    if mode.includes_schema() {
+        for sql in indexes.iter().chain(triggers.iter()).chain(views.iter()) {
+            write_statement(out, sql)?;
+        }
     }
 
     writeln!(out, "COMMIT;").map_err(io_error)?;
@@ -93,6 +121,7 @@ pub fn write_mysql_database(
     session: &dyn Session,
     database: Option<&str>,
     out: &mut dyn Write,
+    mode: ExportMode,
 ) -> Result<(), String> {
     let databases = mysql_databases(session)?;
     let databases: Vec<String> = match database.filter(|name| !name.is_empty()) {
@@ -119,12 +148,14 @@ pub fn write_mysql_database(
     let mut events: Vec<(String, String)> = Vec::new();
     for database in &databases {
         let quoted = mysql_quote(database);
-        let create = session.execute(&format!("SHOW CREATE DATABASE {quoted}"), 10);
-        let ddl = create
-            .ok()
-            .and_then(|result| first_text(&result, 1))
-            .unwrap_or_else(|| format!("CREATE DATABASE IF NOT EXISTS {quoted};"));
-        write_statement(out, &ddl)?;
+        if mode.includes_schema() {
+            let create = session.execute(&format!("SHOW CREATE DATABASE {quoted}"), 10);
+            let ddl = create
+                .ok()
+                .and_then(|result| first_text(&result, 1))
+                .unwrap_or_else(|| format!("CREATE DATABASE IF NOT EXISTS {quoted};"));
+            write_statement(out, &ddl)?;
+        }
         writeln!(out, "USE {quoted};").map_err(io_error)?;
         writeln!(out).map_err(io_error)?;
 
@@ -142,30 +173,36 @@ pub fn write_mysql_database(
             };
             let table_type = row.get(1).map(DbValue::display).unwrap_or_default();
             if table_type.eq_ignore_ascii_case("VIEW") {
-                views.push((database.clone(), name.clone()));
+                if mode.includes_schema() {
+                    views.push((database.clone(), name.clone()));
+                }
             } else {
                 tables.push((database.clone(), name.clone()));
             }
         }
-        for ddl in mysql_routines(session, database)? {
-            routines.push((database.clone(), ddl));
-        }
-        for ddl in mysql_triggers(session, database)? {
-            triggers.push((database.clone(), ddl));
-        }
-        for ddl in mysql_events(session, database)? {
-            events.push((database.clone(), ddl));
+        if mode.includes_schema() {
+            for ddl in mysql_routines(session, database)? {
+                routines.push((database.clone(), ddl));
+            }
+            for ddl in mysql_triggers(session, database)? {
+                triggers.push((database.clone(), ddl));
+            }
+            for ddl in mysql_events(session, database)? {
+                events.push((database.clone(), ddl));
+            }
         }
     }
 
-    for (database, table) in &tables {
-        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
-        let ddl = mysql_show_create(session, "TABLE", database, table)?;
-        write_statement(out, &ddl)?;
+    if mode.includes_schema() {
+        for (database, table) in &tables {
+            writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+            let ddl = mysql_show_create(session, "TABLE", database, table)?;
+            write_statement(out, &ddl)?;
+        }
+        writeln!(out).map_err(io_error)?;
     }
-    writeln!(out).map_err(io_error)?;
 
-    for (database, table) in &tables {
+    for (database, table) in tables.iter().filter(|_| mode.includes_data()) {
         let columns = mysql_data_columns(session, database, table)?;
         if columns.is_empty() {
             continue;
@@ -200,25 +237,27 @@ pub fn write_mysql_database(
         out.write_all(inserts.as_bytes()).map_err(io_error)?;
     }
 
-    for (database, ddl) in &routines {
-        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
-        write_mysql_delimited(out, ddl)?;
-    }
+    if mode.includes_schema() {
+        for (database, ddl) in &routines {
+            writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+            write_mysql_delimited(out, ddl)?;
+        }
 
-    for (database, view) in &views {
-        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
-        let ddl = mysql_show_create(session, "VIEW", database, view)?;
-        write_statement(out, &strip_definer(&ddl))?;
-    }
+        for (database, view) in &views {
+            writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+            let ddl = mysql_show_create(session, "VIEW", database, view)?;
+            write_statement(out, &strip_definer(&ddl))?;
+        }
 
-    for (database, ddl) in &triggers {
-        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
-        write_mysql_delimited(out, ddl)?;
-    }
+        for (database, ddl) in &triggers {
+            writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+            write_mysql_delimited(out, ddl)?;
+        }
 
-    for (database, ddl) in &events {
-        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
-        write_mysql_delimited(out, ddl)?;
+        for (database, ddl) in &events {
+            writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+            write_mysql_delimited(out, ddl)?;
+        }
     }
 
     writeln!(out).map_err(io_error)?;
@@ -233,6 +272,7 @@ pub fn write_mssql_database(
     session: &dyn Session,
     metadata: &Metadata,
     out: &mut dyn Write,
+    mode: ExportMode,
 ) -> Result<(), String> {
     if let Some(error) = &metadata.error {
         return Err(format!("MSSQL 元数据不完整：{error}"));
@@ -247,50 +287,56 @@ pub fn write_mssql_database(
         (left.database.as_deref(), &left.name).cmp(&(right.database.as_deref(), &right.name))
     });
 
-    for table in &tables {
-        write_mssql_statement(out, &mssql_create_table_ddl(table))?;
-    }
-
-    for table in &tables {
-        write_mssql_table_data(session, table, out)?;
-    }
-
-    let mut wrote_objects = false;
-    for table in &tables {
-        for index in table.indexes.iter().filter(|index| !index.primary) {
-            write_mssql_statement(out, &mssql_index_ddl(table, index))?;
-            wrote_objects = true;
+    if mode.includes_schema() {
+        for table in &tables {
+            write_mssql_statement(out, &mssql_create_table_ddl(table))?;
         }
     }
-    for table in &tables {
-        for foreign_key in &table.foreign_keys {
-            write_mssql_statement(out, &mssql_foreign_key_ddl(table, foreign_key))?;
-            wrote_objects = true;
+
+    if mode.includes_data() {
+        for table in &tables {
+            write_mssql_table_data(session, table, out)?;
         }
     }
-    if wrote_objects {
-        writeln!(out).map_err(io_error)?;
+
+    if mode.includes_schema() {
+        let mut wrote_objects = false;
+        for table in &tables {
+            for index in table.indexes.iter().filter(|index| !index.primary) {
+                write_mssql_statement(out, &mssql_index_ddl(table, index))?;
+                wrote_objects = true;
+            }
+        }
+        for table in &tables {
+            for foreign_key in &table.foreign_keys {
+                write_mssql_statement(out, &mssql_foreign_key_ddl(table, foreign_key))?;
+                wrote_objects = true;
+            }
+        }
+        if wrote_objects {
+            writeln!(out).map_err(io_error)?;
+        }
+
+        write_mssql_definitions(session, "'FN','IF','TF'", out)?;
+
+        for view in &metadata.views {
+            let object = mssql_qualified(view.database.as_deref(), &view.name);
+            let result = session
+                .query_params(
+                    "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
+                    &[DbValue::Text(object)],
+                    1,
+                )
+                .map_err(|error| error.to_string())?;
+            let Some(ddl) = first_text(&result, 0).filter(|ddl| !ddl.trim().is_empty()) else {
+                continue;
+            };
+            write_mssql_statement(out, &ddl)?;
+        }
+
+        write_mssql_definitions(session, "'P'", out)?;
+        write_mssql_definitions(session, "'TR'", out)?;
     }
-
-    write_mssql_definitions(session, "'FN','IF','TF'", out)?;
-
-    for view in &metadata.views {
-        let object = mssql_qualified(view.database.as_deref(), &view.name);
-        let result = session
-            .query_params(
-                "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
-                &[DbValue::Text(object)],
-                1,
-            )
-            .map_err(|error| error.to_string())?;
-        let Some(ddl) = first_text(&result, 0).filter(|ddl| !ddl.trim().is_empty()) else {
-            continue;
-        };
-        write_mssql_statement(out, &ddl)?;
-    }
-
-    write_mssql_definitions(session, "'P'", out)?;
-    write_mssql_definitions(session, "'TR'", out)?;
     Ok(())
 }
 
@@ -1030,7 +1076,10 @@ mod tests {
                 on_delete: "CASCADE".into(),
                 on_update: "NO_ACTION".into(),
             }],
-            check_constraints: Vec::new(),
+            check_constraints: vec![crate::metadata::CheckMeta {
+                name: "CK_users_name".into(),
+                expression: "([name]<>'')".into(),
+            }],
             triggers: Vec::new(),
         };
         Metadata {
@@ -1062,7 +1111,13 @@ mod tests {
     #[test]
     fn dumps_mysql_databases_tables_data_and_views() {
         let mut bytes = Vec::new();
-        write_mysql_database(&FakeMysql, Some("craftdb_test"), &mut bytes).unwrap();
+        write_mysql_database(
+            &FakeMysql,
+            Some("craftdb_test"),
+            &mut bytes,
+            ExportMode::SchemaAndData,
+        )
+        .unwrap();
         let sql = String::from_utf8(bytes).unwrap();
 
         assert!(sql.contains("CREATE DATABASE `craftdb_test`"));
@@ -1086,13 +1141,59 @@ mod tests {
     }
 
     #[test]
+    fn export_modes_include_only_requested_sections() {
+        let mut schema = Vec::new();
+        write_mysql_database(&FakeMysql, Some("craftdb_test"), &mut schema, ExportMode::Schema)
+            .unwrap();
+        let schema = String::from_utf8(schema).unwrap();
+        assert!(schema.contains("CREATE TABLE `users`"));
+        assert!(!schema.contains("INSERT INTO `craftdb_test`.`users`"));
+
+        let mut data = Vec::new();
+        write_mysql_database(&FakeMysql, Some("craftdb_test"), &mut data, ExportMode::Data)
+            .unwrap();
+        let data = String::from_utf8(data).unwrap();
+        assert!(data.contains("INSERT INTO `craftdb_test`.`users`"));
+        assert!(!data.contains("CREATE TABLE `users`"));
+        assert!(!data.contains("CREATE DATABASE"));
+        assert!(!data.contains("CREATE TRIGGER"));
+
+        let mut schema = Vec::new();
+        write_mssql_database(
+            &FakeMssql,
+            &mssql_metadata(),
+            &mut schema,
+            ExportMode::Schema,
+        )
+        .unwrap();
+        let schema = String::from_utf8(schema).unwrap();
+        assert!(schema.contains("CREATE TABLE [dbo].[users]"));
+        assert!(!schema.contains("INSERT INTO [dbo].[users]"));
+
+        let mut data = Vec::new();
+        write_mssql_database(&FakeMssql, &mssql_metadata(), &mut data, ExportMode::Data).unwrap();
+        let data = String::from_utf8(data).unwrap();
+        assert!(data.contains("INSERT INTO [dbo].[users]"));
+        assert!(!data.contains("CREATE TABLE [dbo].[users]"));
+        assert!(!data.contains("CREATE INDEX"));
+        assert!(!data.contains("CREATE VIEW"));
+    }
+
+    #[test]
     fn dumps_mssql_schema_data_indexes_keys_and_views() {
         let mut bytes = Vec::new();
-        write_mssql_database(&FakeMssql, &mssql_metadata(), &mut bytes).unwrap();
+        write_mssql_database(
+            &FakeMssql,
+            &mssql_metadata(),
+            &mut bytes,
+            ExportMode::SchemaAndData,
+        )
+        .unwrap();
         let sql = String::from_utf8(bytes).unwrap();
 
         assert!(sql.contains("CREATE TABLE [dbo].[users]"));
         assert!(sql.contains("[id] int IDENTITY(1,1) NOT NULL"));
+        assert!(sql.contains("CONSTRAINT [CK_users_name] CHECK ([name]<>'')"));
         assert!(sql.contains("SET IDENTITY_INSERT [dbo].[users] ON;"));
         assert!(sql.contains("INSERT INTO [dbo].[users] ([id], [name]) VALUES (1, 'a');"));
         assert!(sql.contains("SET IDENTITY_INSERT [dbo].[users] OFF;"));
@@ -1119,7 +1220,13 @@ mod tests {
             ..Metadata::default()
         };
         let mut bytes = Vec::new();
-        let error = write_mssql_database(&FakeMssql, &metadata, &mut bytes).unwrap_err();
+        let error = write_mssql_database(
+            &FakeMssql,
+            &metadata,
+            &mut bytes,
+            ExportMode::SchemaAndData,
+        )
+        .unwrap_err();
         assert!(error.contains("读取 MSSQL 列失败"));
         assert!(bytes.is_empty());
     }
@@ -1155,7 +1262,7 @@ mod tests {
     fn dumps_schema_data_indexes_triggers_and_views() {
         let source = source_database();
         let mut bytes = Vec::new();
-        write_sqlite_database(&source, &mut bytes).unwrap();
+        write_sqlite_database(&source, &mut bytes, ExportMode::SchemaAndData).unwrap();
         let sql = String::from_utf8(bytes).unwrap();
 
         assert!(sql.contains("CREATE TABLE users"));
@@ -1189,5 +1296,19 @@ mod tests {
             .execute("SELECT COUNT(*) FROM active_users", 100)
             .unwrap();
         assert_eq!(view.rows[0][0], DbValue::Integer(2));
+
+        let mut schema = Vec::new();
+        write_sqlite_database(&source, &mut schema, ExportMode::Schema).unwrap();
+        let schema = String::from_utf8(schema).unwrap();
+        assert!(schema.contains("CREATE TABLE users"));
+        assert!(schema.contains("CREATE VIEW active_users"));
+        assert!(!schema.contains("INSERT INTO \"users\""));
+
+        let mut data = Vec::new();
+        write_sqlite_database(&source, &mut data, ExportMode::Data).unwrap();
+        let data = String::from_utf8(data).unwrap();
+        assert!(data.contains("INSERT INTO \"users\""));
+        assert!(!data.contains("CREATE TABLE users"));
+        assert!(!data.contains("CREATE VIEW"));
     }
 }

@@ -1289,6 +1289,18 @@ pub fn mssql_create_table_ddl(table: &TableMeta) -> String {
     if !primary_key.is_empty() {
         lines.push(format!("    PRIMARY KEY ({})", primary_key.join(", ")));
     }
+    for check in &table.check_constraints {
+        let expression = check.expression.trim();
+        let expression = if expression.starts_with('(') {
+            expression.to_string()
+        } else {
+            format!("({expression})")
+        };
+        lines.push(format!(
+            "    CONSTRAINT {} CHECK {expression}",
+            quote_mssql(&check.name)
+        ));
+    }
     format!(
         "CREATE TABLE {} (\n{}\n);",
         mssql_qualified(table.database.as_deref(), &table.name),
