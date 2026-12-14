@@ -57,6 +57,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 47. 触发器查看与删除：SQLite 读 `sqlite_schema` 并从定义头部解析时机 / 事件，MySQL 读 `information_schema.TRIGGERS`，MSSQL 读 `sys.triggers` / `sys.trigger_events`；对象树表节点下显示「触发器 (n)」，右键「查看定义」用 `sqlite_schema.sql` / `SHOW CREATE TRIGGER` / `OBJECT_DEFINITION` 打开只读 SQL 窗口，「删除触发器…」确认后执行方言化 `DROP TRIGGER`
 48. CHECK 约束：MySQL 读 `TABLE_CONSTRAINTS` + `CHECK_CONSTRAINTS`，MSSQL 读 `sys.check_constraints`；对象树显示「CHECK 约束 (n)」与表达式；表右键「新建 CHECK 约束…」实时预览 `ALTER TABLE ... ADD CONSTRAINT ... CHECK (...)`，约束行右键「删除 CHECK 约束…」；MySQL `DROP CHECK`、MSSQL `DROP CONSTRAINT`，SQLite 提示需重建表
 49. 新建视图：连接右键「新建视图…」打开名称 + `SELECT` 定义窗口并实时预览；MySQL 库分组右键可在指定库创建；SQLite / MySQL / MSSQL 分别生成 `CREATE VIEW "name" AS ...` / 带库限定 / 带 schema 限定并执行，创建后刷新对象树
+50. 新建触发器：表右键「新建触发器…」填写名称、时机（按方言过滤：SQLite BEFORE / AFTER / INSTEAD OF，MySQL BEFORE / AFTER，MSSQL AFTER / INSTEAD OF）、事件和触发器体，实时预览并执行；SQLite 自动包裹 `BEGIN ... END`，MySQL 使用 `FOR EACH ROW`，MSSQL 使用 `AS BEGIN ... END`，创建后刷新对象树
 
 ## 当前能力（第二批）
 
@@ -86,6 +87,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - 外键管理：表右键「新建外键…」填写名称、本地列、引用表 / 列、ON DELETE / UPDATE 并预览 `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`；外键行右键「删除外键…」（MySQL `DROP FOREIGN KEY`、MSSQL `DROP CONSTRAINT`）；SQLite 用 `PRAGMA foreign_key_list` 显示，编辑需重建表
 - 表注释：MySQL `ALTER TABLE ... COMMENT = '...'`；MSSQL 用 `MS_Description` 扩展属性，存在则 `sp_updateextendedproperty`，否则 `sp_addextendedproperty`，留空用 `sp_dropextendedproperty`；元数据读取 MSSQL `sys.extended_properties`；SQLite 不支持
 - CHECK 约束：对象树表节点下显示名称与表达式；MySQL 从 `information_schema.TABLE_CONSTRAINTS` / `CHECK_CONSTRAINTS` 读取，MSSQL 从 `sys.check_constraints` 读取；新建使用 `ALTER TABLE ... ADD CONSTRAINT ... CHECK (...)`，删除分别使用 `DROP CHECK` / `DROP CONSTRAINT`；SQLite 提示需重建表
+- 新建触发器：表右键「新建触发器…」选择时机 / 事件并填写触发器体，实时预览；SQLite 包裹 `BEGIN ... END`，MySQL 使用 `FOR EACH ROW`，MSSQL 使用 `AS BEGIN ... END`；时机选项按方言过滤
 - 触发器：对象树表节点下显示名称、时机（BEFORE / AFTER / INSTEAD OF）与事件；SQLite 从 `sqlite_schema.sql` 头部解析，MySQL 读 `information_schema.TRIGGERS`，MSSQL 读 `sys.triggers` + `sys.trigger_events`（多事件合并为 `INSERT/UPDATE`）；查看定义分别使用 `sqlite_schema.sql`、`SHOW CREATE TRIGGER` 第 3 列、`OBJECT_DEFINITION`；删除使用 `DROP TRIGGER`，MySQL 按库、MSSQL 按 schema 限定
 - 连接管理：对象树按名称 / 地址 / 类型 / 分组搜索，并按 `last_used` 最近使用排序；连接可设置分组（服务端连接窗口或右键「分组…」），对象树按分组折叠，未分组连接排在最后；重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项，分组随配置一起导出 / 导入
 - 系统数据库：设置中「显示系统数据库（MySQL）」开启后，`information_schema` / `mysql` / `performance_schema` / `sys` 也显示在对象树；切换时刷新所有 MySQL 元数据
@@ -111,7 +113,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：107 个测试全部通过
+- `cargo test --workspace`：108 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -135,6 +137,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 触发器：在 `craftdb_auto` 创建 `trg_craftdb_probe` 后对象树显示「触发器 (1) · AFTER INSERT」（`mysql-triggers-tree.png`）；`SHOW CREATE TRIGGER` 窗口显示完整定义（`mysql-trigger.png`）
   - CHECK 约束：`craftdb_probe` 添加 `chk_craftdb_probe CHECK (name <> '')` 后对象树显示「CHECK 约束 (1)」及表达式（`mysql-checks-tree.png`）；新建窗口可预览名称与表达式（`mysql-check-dialog.png`）
   - 新建视图：创建 `v_craftdb_probe` 后对象树出现视图节点，「查看 SQL」通过 `SHOW CREATE VIEW` 显示定义（`mysql-view-ddl.png`）；新建视图窗口含名称、定义与预览（`mysql-create-view-dialog.png`）
+  - 新建触发器：按对话框生成的 `CREATE TRIGGER ... BEFORE UPDATE ... FOR EACH ROW` 创建 `trg_craftdb_new`，对象树「触发器 (2)」显示 BEFORE UPDATE / AFTER INSERT（`mysql-trigger-new-tree.png`）；新建触发器窗口含时机 / 事件下拉与触发器体（`mysql-trigger-dialog.png`）
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
@@ -158,6 +161,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 触发器：在 `dbo.craftdb_auto` 创建 `trg_craftdb_probe` 后对象树显示「触发器 (1) · AFTER INSERT」（`mssql-triggers-tree.png`）；定义窗口通过 `OBJECT_DEFINITION` 显示 `CREATE TRIGGER`（`mssql-trigger.png`）
   - CHECK 约束：`dbo.craftdb_auto` 添加 `CK_craftdb_probe CHECK (note IS NULL OR note <> '')` 后对象树显示「CHECK 约束 (1)」及定义（`mssql-checks-tree.png`）
   - 新建视图：`CREATE OR ALTER VIEW dbo.v_craftdb_probe` 成功，对象树出现视图节点，`OBJECT_DEFINITION` 返回 `CREATE VIEW` 文本（`mssql-view-ddl2.png`）
+  - 新建触发器：按对话框模板生成 `CREATE TRIGGER [dbo].[trg_craftdb_new] ... AS BEGIN ... END` 并创建成功，对象树「触发器 (2)」显示 AFTER DELETE / AFTER INSERT（`mssql-trigger-new-tree.png`）
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 连接分组：`本地 (1)` / `生产 (2)` 折叠分组，未分组连接排在最后（`groups.png`）
@@ -180,6 +184,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - MSSQL 触发器元数据与定义窗口（`mssql-triggers-tree.png` / `mssql-trigger.png`）
   - MySQL / MSSQL CHECK 约束元数据与新建窗口（`mysql-checks-tree.png` / `mysql-check-dialog.png` / `mssql-checks-tree.png`）
   - 新建视图窗口与 MySQL / MSSQL 视图 DDL（`mysql-create-view-dialog.png` / `mysql-view-ddl.png` / `mssql-view-ddl2.png`）
+  - 新建触发器窗口与 MySQL / MSSQL 触发器结果（`mysql-trigger-dialog.png` / `mysql-trigger-new-tree.png` / `mssql-trigger-new-tree.png`）
   - MSSQL 对象树、表数据、筛选与服务端排序（`mssql-fanr.png` / `mssql-table.png` / `mssql-filter.png`）
   - MSSQL 建表 DDL 与视图 DDL（`mssql-ddl.png` / `mssql-view-ddl.png`）
   - MSSQL 对象树加载索引 / 外键元数据（`mssql-index.png`）
@@ -206,7 +211,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；同义词 / 包含列索引导出。
 3. **连接管理收尾**：拖拽调整分组 / 顺序。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
-5. **表设计器**：已有三种数据库的新建表、新建视图、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除、表注释、触发器查看 / 删除；继续补已有视图定义编辑、新建触发器 UI、SQLite 整表重建。
+5. **表设计器**：已有三种数据库的新建表、新建视图、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除、表注释、触发器新建 / 查看 / 删除；继续补已有视图定义编辑、SQLite 整表重建。
 6. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。
 7. **分发**：CJK 字体子集、代码签名、自动更新 / 安装包。
 

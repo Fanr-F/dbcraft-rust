@@ -27,7 +27,7 @@
 - 外键管理：表右键「新建外键…」填写名称、本地列、引用表 / 列和 ON DELETE / UPDATE 动作并预览 SQL；外键行右键「删除外键…」二次确认；MySQL 使用 `DROP FOREIGN KEY`，MSSQL 使用 `DROP CONSTRAINT`，SQLite 显示外键但提示需要重建表才能编辑
 - 表注释：MySQL 使用 `ALTER TABLE ... COMMENT`；MSSQL 通过 `MS_Description` 扩展属性增删改（`sp_addextendedproperty` / `sp_updateextendedproperty` / `sp_dropextendedproperty`）；留空即删除注释；SQLite 不支持
 - CHECK 约束：MySQL 读取 `TABLE_CONSTRAINTS` + `CHECK_CONSTRAINTS`，MSSQL 读取 `sys.check_constraints`；表右键「新建 CHECK 约束…」填写名称与表达式并预览 `ALTER TABLE ... ADD CONSTRAINT ... CHECK (...)`；约束行右键「删除 CHECK 约束…」，MySQL 使用 `DROP CHECK`、MSSQL 使用 `DROP CONSTRAINT`；SQLite 提示需要重建表
-- 触发器：表节点下按触发器分组显示名称、时机（BEFORE / AFTER / INSTEAD OF）与事件（INSERT / UPDATE / DELETE）；右键「查看定义」用 SQLite `sqlite_schema.sql`、MySQL `SHOW CREATE TRIGGER`、MSSQL `OBJECT_DEFINITION` 打开只读 SQL 窗口；「删除触发器…」二次确认后执行方言化 `DROP TRIGGER`（MySQL 按库、MSSQL 按 schema 限定）
+- 触发器：表节点下按触发器分组显示名称、时机（BEFORE / AFTER / INSTEAD OF）与事件（INSERT / UPDATE / DELETE）；右键「查看定义」用 SQLite `sqlite_schema.sql`、MySQL `SHOW CREATE TRIGGER`、MSSQL `OBJECT_DEFINITION` 打开只读 SQL 窗口；「删除触发器…」二次确认后执行方言化 `DROP TRIGGER`（MySQL 按库、MSSQL 按 schema 限定）；表右键「新建触发器…」选择时机 / 事件并填写触发器体，实时预览 SQLite `BEGIN ... END`、MySQL `FOR EACH ROW`、MSSQL `AS BEGIN ... END` 模板
 - 新建视图：连接右键「新建视图…」打开名称 + `SELECT` 定义窗口，实时预览 `CREATE VIEW ... AS ...`；MySQL 库分组右键可在指定库创建；创建后刷新对象树
 - 新建表：列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，实时 SQL 预览，创建后自动刷新并打开表数据
   - 方言化 DDL：SQLite `AUTOINCREMENT`、MySQL `AUTO_INCREMENT`、MSSQL `IDENTITY(1,1)`；MySQL / MSSQL 使用库 / schema 限定名
@@ -161,6 +161,7 @@ crates/
 - `CRAFTDB_SHOW_MYSQL_INDEX=<table>`：启动时打开 MySQL 表的新建索引窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
 - `CRAFTDB_SHOW_MYSQL_TRIGGER=<table>|<trigger>`：启动时打开 MySQL 触发器定义窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
 - `CRAFTDB_SHOW_MYSQL_CHECK=<table>`：启动时打开 MySQL 表的新建 CHECK 约束窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
+- `CRAFTDB_SHOW_MYSQL_TRIGGER_DIALOG=<table>`：启动时打开 MySQL 表的新建触发器窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
 - `CRAFTDB_SHOW_MYSQL_CREATE_VIEW=1`：启动时打开 MySQL 的新建视图窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
 - `CRAFTDB_OPEN_MSSQL=1`：用 `CRAFTDB_MSSQL_*` 环境变量创建并打开 MSSQL 标签
 - `CRAFTDB_OPEN_MSSQL_TABLE=<table>`：启动时打开 MSSQL 表数据页（需配合 `CRAFTDB_OPEN_MSSQL=1`）
@@ -169,12 +170,14 @@ crates/
 - `CRAFTDB_SHOW_MSSQL_INDEX=<table>`：启动时打开 MSSQL 表的新建索引窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
 - `CRAFTDB_SHOW_MSSQL_TRIGGER=<table>|<trigger>`：启动时打开 MSSQL 触发器定义窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
 - `CRAFTDB_SHOW_MSSQL_CHECK=<table>`：启动时打开 MSSQL 表的新建 CHECK 约束窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
+- `CRAFTDB_SHOW_MSSQL_TRIGGER_DIALOG=<table>`：启动时打开 MSSQL 表的新建触发器窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
 - `CRAFTDB_SHOW_MSSQL_CREATE_VIEW=1`：启动时打开 MSSQL 的新建视图窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
 - `CRAFTDB_SHOW_INDEX=<table>`：启动时打开 SQLite 表的新建索引窗口
 - `CRAFTDB_SHOW_ADD_COLUMN=<table>` / `CRAFTDB_SHOW_DROP_COLUMN=<table>` / `CRAFTDB_SHOW_RENAME_COLUMN=<table>` / `CRAFTDB_SHOW_MODIFY_COLUMN=<table>`：启动时打开 SQLite 表的添加 / 删除 / 重命名 / 修改列类型窗口
 - `CRAFTDB_SHOW_FOREIGN_KEY=<table>`：启动时打开 SQLite 表的新建外键窗口
 - `CRAFTDB_SHOW_TABLE_COMMENT=<table>`：启动时打开 SQLite 表的注释窗口
 - `CRAFTDB_SHOW_CHECK=<table>`：启动时打开 SQLite 表的新建 CHECK 约束窗口
+- `CRAFTDB_SHOW_TRIGGER_DIALOG=<table>`：启动时打开 SQLite 表的新建触发器窗口
 - `CRAFTDB_SHOW_CREATE_VIEW=1`：启动时打开 SQLite 的新建视图窗口
 - `CRAFTDB_EXPAND_TABLES=1`：对象树默认展开所有表（用于截图检查列 / 索引 / 外键 / 触发器）
 - `CRAFTDB_OPEN_SQL=<path>`：启动时打开 SQL 文件
@@ -208,7 +211,7 @@ crates/
 - 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，按编辑器第一条语句生成
 - 数据库导出只支持「结构 + 数据」一种模式；已在后台线程写文件，但还没有逐表进度和流式取消；超大库会一次性读入内存
 - MySQL 导出暂不包含用户与权限；MSSQL 导出暂不包含同义词、包含列 / 筛选条件的索引；MSSQL「查看 SQL」仍是由元数据生成的简化 DDL
-- 表结构目前支持新建表、新建视图、删除表 / 视图、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除（MySQL / MSSQL）、表注释（MySQL / MSSQL）、触发器查看 / 删除（三种数据库）；SQLite 修改列类型 / 外键 / CHECK 约束编辑需重建表；已有视图的定义编辑和新建触发器还没有专门 UI
+- 表结构目前支持新建表、新建视图、删除表 / 视图、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除（MySQL / MSSQL）、表注释（MySQL / MSSQL）、触发器新建 / 查看 / 删除（三种数据库）；SQLite 修改列类型 / 外键 / CHECK 约束编辑需重建表；已有视图的定义编辑还没有专门 UI
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义
 - 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
 - 未做代码签名与自动更新
