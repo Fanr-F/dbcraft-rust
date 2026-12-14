@@ -421,7 +421,10 @@ impl CraftDbApp {
         let data_dir = paths::data_dir();
         let _ = std::fs::create_dir_all(&data_dir);
 
-        let settings = AppSettings::load_or_default(paths::settings_path(&data_dir));
+        let mut settings = AppSettings::load_or_default(paths::settings_path(&data_dir));
+        if std::env::var_os("CRAFTDB_SHOW_SYSTEM").is_some() {
+            settings.show_system_objects = true;
+        }
         let history = HistoryStore::load_or_default(paths::history_path(&data_dir));
         let connections = ConnectionStore::load_or_default(paths::connections_path(&data_dir));
 
@@ -1081,7 +1084,9 @@ impl CraftDbApp {
             && !self.metadata.contains_key(&connection_id)
         {
             let metadata = match profile.kind {
-                ConnectionKind::Mysql => Metadata::load_mysql(session.as_ref()),
+                ConnectionKind::Mysql => {
+                    Metadata::load_mysql(session.as_ref(), self.settings.show_system_objects)
+                }
                 ConnectionKind::Mssql => Metadata::load_mssql(session.as_ref()),
                 ConnectionKind::Sqlite => Metadata::default(),
             };
@@ -2154,7 +2159,10 @@ impl CraftDbApp {
                 };
                 match MysqlSession::connect(config) {
                     Ok(session) => {
-                        self.metadata.insert(id, Metadata::load_mysql(&session));
+                        self.metadata.insert(
+                            id,
+                            Metadata::load_mysql(&session, self.settings.show_system_objects),
+                        );
                         self.status = format!("已刷新 {name}");
                     }
                     Err(error) => self.status = format!("刷新失败：{error}"),
@@ -3614,6 +3622,12 @@ impl CraftDbApp {
                     );
                 });
                 ui.add_space(8.0);
+                ui.heading("对象树");
+                ui.checkbox(&mut draft.show_system_objects, "显示系统数据库（MySQL）")
+                    .on_hover_text(
+                        "显示 information_schema、mysql、performance_schema、sys 中的对象。",
+                    );
+                ui.add_space(8.0);
                 ui.heading("数据目录");
                 ui.label(data_dir.display().to_string());
                 if ui.button("打开数据目录").clicked() {
@@ -3623,11 +3637,23 @@ impl CraftDbApp {
                 }
             });
 
+        let refresh_metadata = draft.show_system_objects != self.settings.show_system_objects;
         self.show_settings = open;
         if draft != self.settings {
             self.settings = draft;
             self.save_settings();
             self.apply_theme();
+        }
+        if refresh_metadata {
+            self.refresh_all_metadata();
+        }
+    }
+
+    fn refresh_all_metadata(&mut self) {
+        for profile in self.connections.list().to_vec() {
+            if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql) {
+                self.refresh_metadata(profile.id);
+            }
         }
     }
 

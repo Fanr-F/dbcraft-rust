@@ -5,6 +5,14 @@ use craftdb_sql::{Catalog, ColumnInfo, TableInfo};
 
 const MYSQL_SYSTEM_SCHEMAS: &str = "'information_schema','mysql','performance_schema','sys'";
 
+fn schema_filter(column: &str, include_system: bool) -> String {
+    if include_system {
+        "1 = 1".to_string()
+    } else {
+        format!("{column} NOT IN ({MYSQL_SYSTEM_SCHEMAS})")
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Metadata {
     pub databases: Vec<String>,
@@ -111,14 +119,16 @@ impl Metadata {
         metadata
     }
 
-    /// Loads all non-system MySQL databases, their tables, views and columns.
-    pub fn load_mysql(session: &dyn Session) -> Self {
+    /// Loads MySQL databases, their tables, views and columns. System
+    /// databases are included only when `include_system` is true.
+    pub fn load_mysql(session: &dyn Session, include_system: bool) -> Self {
         let databases = match session.execute(
             &format!(
                 "SELECT SCHEMA_NAME \
                  FROM information_schema.SCHEMATA \
-                 WHERE SCHEMA_NAME NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
-                 ORDER BY SCHEMA_NAME"
+                 WHERE {} \
+                 ORDER BY SCHEMA_NAME",
+                schema_filter("SCHEMA_NAME", include_system)
             ),
             100_000,
         ) {
@@ -154,8 +164,9 @@ impl Metadata {
             &format!(
                 "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
                  FROM information_schema.TABLES \
-                 WHERE TABLE_SCHEMA NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
-                 ORDER BY TABLE_SCHEMA, TABLE_NAME"
+                 WHERE {} \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME",
+                schema_filter("TABLE_SCHEMA", include_system)
             ),
             1_000_000,
         ) {
@@ -197,8 +208,9 @@ impl Metadata {
                 "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, \
                         COLUMN_KEY, COLUMN_DEFAULT, EXTRA \
                  FROM information_schema.COLUMNS \
-                 WHERE TABLE_SCHEMA NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
-                 ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION"
+                 WHERE {} \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+                schema_filter("TABLE_SCHEMA", include_system)
             ),
             1_000_000,
         ) {
@@ -262,8 +274,9 @@ impl Metadata {
             &format!(
                 "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
                  FROM information_schema.STATISTICS \
-                 WHERE TABLE_SCHEMA NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
-                 ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX"
+                 WHERE {} \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+                schema_filter("TABLE_SCHEMA", include_system)
             ),
             1_000_000,
         ) {
@@ -330,9 +343,10 @@ impl Metadata {
                    ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
                   AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
                   AND r.TABLE_NAME = k.TABLE_NAME \
-                 WHERE k.TABLE_SCHEMA NOT IN ({MYSQL_SYSTEM_SCHEMAS}) \
+                 WHERE {} \
                    AND k.REFERENCED_TABLE_NAME IS NOT NULL \
-                 ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION"
+                 ORDER BY k.TABLE_SCHEMA, k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
+                schema_filter("k.TABLE_SCHEMA", include_system)
             ),
             1_000_000,
         ) {
@@ -1059,8 +1073,17 @@ mod tests {
     }
 
     #[test]
+    fn builds_mysql_schema_filters() {
+        assert_eq!(
+            schema_filter("TABLE_SCHEMA", false),
+            "TABLE_SCHEMA NOT IN ('information_schema','mysql','performance_schema','sys')"
+        );
+        assert_eq!(schema_filter("TABLE_SCHEMA", true), "1 = 1");
+    }
+
+    #[test]
     fn loads_mysql_databases_tables_views_and_columns() {
-        let metadata = Metadata::load_mysql(&FakeMysql);
+        let metadata = Metadata::load_mysql(&FakeMysql, false);
         assert_eq!(metadata.databases, vec!["analytics", "craftdb_test"]);
         assert_eq!(metadata.current_database.as_deref(), Some("craftdb_test"));
         assert_eq!(metadata.tables.len(), 2);

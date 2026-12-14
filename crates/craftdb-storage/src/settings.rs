@@ -19,6 +19,8 @@ pub struct AppSettings {
     pub history_limit: usize,
     #[serde(default)]
     pub recent_sql_files: Vec<String>,
+    #[serde(default)]
+    pub show_system_objects: bool,
 }
 
 impl Default for AppSettings {
@@ -28,6 +30,7 @@ impl Default for AppSettings {
             max_result_rows: 10_000,
             history_limit: 500,
             recent_sql_files: Vec::new(),
+            show_system_objects: false,
         }
     }
 }
@@ -62,5 +65,6 @@ mod tests {
         let json = br#"{"theme":"Dark","max_result_rows":100,"history_limit":10}"#;
         let settings: AppSettings = serde_json::from_slice(json).unwrap();
         assert!(settings.recent_sql_files.is_empty());
+        assert!(!settings.show_system_objects);
     }
 }
