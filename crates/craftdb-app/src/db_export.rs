@@ -87,8 +87,8 @@ pub fn write_sqlite_database(session: &dyn Session, out: &mut dyn Write) -> Resu
 /// Table definitions come from `SHOW CREATE TABLE`, so indexes, generated
 /// columns and foreign keys keep their original form. Generated columns are
 /// left out of the data statements because MySQL refuses to insert into them.
-/// Routines and triggers follow the data, and compound bodies are wrapped in
-/// `DELIMITER ;;` so their internal semicolons survive.
+/// Routines, triggers and events follow the data, and compound bodies are
+/// wrapped in `DELIMITER ;;` so their internal semicolons survive.
 pub fn write_mysql_database(
     session: &dyn Session,
     database: Option<&str>,
@@ -116,6 +116,7 @@ pub fn write_mysql_database(
     let mut views: Vec<(String, String)> = Vec::new();
     let mut routines: Vec<(String, String)> = Vec::new();
     let mut triggers: Vec<(String, String)> = Vec::new();
+    let mut events: Vec<(String, String)> = Vec::new();
     for database in &databases {
         let quoted = mysql_quote(database);
         let create = session.execute(&format!("SHOW CREATE DATABASE {quoted}"), 10);
@@ -151,6 +152,9 @@ pub fn write_mysql_database(
         }
         for ddl in mysql_triggers(session, database)? {
             triggers.push((database.clone(), ddl));
+        }
+        for ddl in mysql_events(session, database)? {
+            events.push((database.clone(), ddl));
         }
     }
 
@@ -208,6 +212,11 @@ pub fn write_mysql_database(
     }
 
     for (database, ddl) in &triggers {
+        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+        write_mysql_delimited(out, ddl)?;
+    }
+
+    for (database, ddl) in &events {
         writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
         write_mysql_delimited(out, ddl)?;
     }
@@ -403,6 +412,27 @@ fn mysql_triggers(session: &dyn Session, database: &str) -> Result<Vec<String>, 
         triggers.push(strip_definer(&ddl));
     }
     Ok(triggers)
+}
+
+fn mysql_events(session: &dyn Session, database: &str) -> Result<Vec<String>, String> {
+    let result = session
+        .query_params(
+            "SELECT EVENT_NAME FROM information_schema.EVENTS \
+             WHERE EVENT_SCHEMA = ? ORDER BY EVENT_NAME",
+            &[DbValue::Text(database.to_string())],
+            100_000,
+        )
+        .map_err(|error| error.to_string())?;
+    let mut events = Vec::new();
+    for row in result.rows {
+        let Some(DbValue::Text(name)) = row.first() else {
+            continue;
+        };
+        // SHOW CREATE EVENT returns Event, sql_mode, time_zone, Create Event.
+        let ddl = mysql_show_create_at(session, "EVENT", database, name, 3)?;
+        events.push(strip_definer(&ddl));
+    }
+    Ok(events)
 }
 
 fn write_mysql_delimited(out: &mut dyn Write, sql: &str) -> Result<(), String> {
@@ -789,6 +819,20 @@ mod tests {
                         ),
                     ]],
                 )
+            } else if sql.starts_with("SHOW CREATE EVENT") {
+                result(
+                    &["Event", "sql_mode", "time_zone", "Create Event"],
+                    vec![vec![
+                        DbValue::Text("ev_daily".into()),
+                        DbValue::Text(String::new()),
+                        DbValue::Text("SYSTEM".into()),
+                        DbValue::Text(
+                            "CREATE DEFINER=`root`@`%` EVENT `ev_daily` \
+                             ON SCHEDULE EVERY 1 DAY DO BEGIN SELECT 1; END"
+                                .into(),
+                        ),
+                    ]],
+                )
             } else if sql.starts_with("SELECT `id`, `name` FROM") {
                 result(
                     &["id", "name"],
@@ -835,6 +879,11 @@ mod tests {
                 result(
                     &["TRIGGER_NAME"],
                     vec![vec![DbValue::Text("trg_users".into())]],
+                )
+            } else if sql.starts_with("SELECT EVENT_NAME") {
+                result(
+                    &["EVENT_NAME"],
+                    vec![vec![DbValue::Text("ev_daily".into())]],
                 )
             } else if sql.starts_with("SELECT ROUTINE_NAME, ROUTINE_TYPE") {
                 result(
@@ -1026,6 +1075,7 @@ mod tests {
         assert!(sql.contains("CREATE TRIGGER `trg_users`"));
         assert!(sql.contains("CREATE FUNCTION `fn_users`"));
         assert!(sql.contains("CREATE PROCEDURE `proc_users`"));
+        assert!(sql.contains("CREATE EVENT `ev_daily`"));
         assert!(!sql.contains("DEFINER="));
     }
 
