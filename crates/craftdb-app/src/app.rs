@@ -3403,11 +3403,16 @@ impl CraftDbApp {
         });
         ui.horizontal(|ui| {
             ui.label("搜索");
-            ui.add(
+            let response = ui.add(
                 egui::TextEdit::singleline(&mut self.connection_search)
                     .hint_text("连接名称、地址或分组")
                     .desired_width(f32::INFINITY),
             );
+            if response.has_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Escape))
+            {
+                self.connection_search.clear();
+            }
             if !self.connection_search.is_empty() && ui.small_button("×").clicked() {
                 self.connection_search.clear();
             }
