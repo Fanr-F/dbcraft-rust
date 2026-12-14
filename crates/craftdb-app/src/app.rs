@@ -64,6 +64,7 @@ pub struct CraftDbApp {
     pending_foreign_key_drop: Option<PendingForeignKeyDrop>,
     check_dialog: Option<CheckDraft>,
     pending_check_drop: Option<PendingCheckDrop>,
+    view_dialog: Option<ViewDraft>,
     pending_trigger_drop: Option<PendingTriggerDrop>,
     table_comment_dialog: Option<TableCommentDraft>,
     rename_dialog: Option<RenameDraft>,
@@ -232,6 +233,14 @@ struct CheckDraft {
     error: Option<String>,
 }
 
+struct ViewDraft {
+    connection_id: u64,
+    database: Option<String>,
+    name: String,
+    query: String,
+    error: Option<String>,
+}
+
 struct PendingCheckDrop {
     connection_id: u64,
     table: TableRef,
@@ -304,6 +313,7 @@ enum TreeAction {
     DropForeignKey(u64, TableRef, String),
     AddCheck(u64, TableRef),
     DropCheck(u64, TableRef, String),
+    CreateView(u64, Option<String>),
     ShowTrigger(u64, TableRef, String),
     DropTrigger(u64, TableRef, String),
     EditTableComment(u64, TableRef),
@@ -520,6 +530,7 @@ impl CraftDbApp {
             pending_foreign_key_drop: None,
             check_dialog: None,
             pending_check_drop: None,
+            view_dialog: None,
             pending_trigger_drop: None,
             table_comment_dialog: None,
             rename_dialog: None,
@@ -606,6 +617,13 @@ impl CraftDbApp {
                 let table = app.table_ref(first, &table);
                 app.open_check_dialog(first, table);
             }
+            if std::env::var_os("CRAFTDB_SHOW_CREATE_VIEW").is_some() {
+                let database = app
+                    .metadata
+                    .get(&first)
+                    .and_then(|metadata| metadata.current_database.clone());
+                app.open_view_dialog(first, database);
+            }
         }
         if let Ok(path) = std::env::var("CRAFTDB_OPEN_SQL") {
             app.open_sql_path(PathBuf::from(path));
@@ -658,6 +676,13 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MSSQL_CHECK") {
                 let table = app.table_ref(id, &table);
                 app.open_check_dialog(id, table);
+            }
+            if std::env::var_os("CRAFTDB_SHOW_MSSQL_CREATE_VIEW").is_some() {
+                let database = app
+                    .metadata
+                    .get(&id)
+                    .and_then(|metadata| metadata.current_database.clone());
+                app.open_view_dialog(id, database);
             }
         }
         if std::env::var_os("CRAFTDB_OPEN_MYSQL").is_some()
@@ -719,6 +744,13 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_CHECK") {
                 let table = app.table_ref(id, &table);
                 app.open_check_dialog(id, table);
+            }
+            if std::env::var_os("CRAFTDB_SHOW_MYSQL_CREATE_VIEW").is_some() {
+                let database = app
+                    .metadata
+                    .get(&id)
+                    .and_then(|metadata| metadata.current_database.clone());
+                app.open_view_dialog(id, database);
             }
         }
         if let Ok(cursor) = std::env::var("CRAFTDB_CURSOR")
@@ -2144,6 +2176,46 @@ impl CraftDbApp {
         }
     }
 
+    fn open_view_dialog(&mut self, connection_id: u64, database: Option<String>) {
+        self.view_dialog = Some(ViewDraft {
+            connection_id,
+            database,
+            name: String::new(),
+            query: "SELECT *\nFROM ".into(),
+            error: None,
+        });
+    }
+
+    fn create_view(&mut self, mut draft: ViewDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let sql = match create_view_sql(
+            profile.kind,
+            draft.database.as_deref(),
+            draft.name.trim(),
+            &draft.query,
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.view_dialog = Some(draft);
+                return;
+            }
+        };
+        match self.run_admin_sql(draft.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!("已创建视图 {}", draft.name.trim());
+                self.view_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.view_dialog = Some(draft);
+            }
+        }
+    }
+
     fn open_table_comment_dialog(&mut self, connection_id: u64, table: TableRef) {
         let comment = self
             .metadata
@@ -3304,6 +3376,9 @@ impl CraftDbApp {
                     table,
                     name,
                 });
+            }
+            Some(TreeAction::CreateView(id, database)) => {
+                self.open_view_dialog(id, database);
             }
             Some(TreeAction::ShowTrigger(id, table, trigger)) => {
                 self.show_trigger_sql(id, &table, &trigger);
@@ -5206,6 +5281,75 @@ impl CraftDbApp {
         }
     }
 
+    fn show_view_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.view_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview =
+            create_view_sql(kind, draft.database.as_deref(), draft.name.trim(), &draft.query)
+                .ok();
+
+        egui::Window::new("新建视图")
+            .open(&mut open)
+            .default_width(620.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                if let Some(database) = &draft.database {
+                    ui.weak(format!("范围 {database}"));
+                }
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(360.0)
+                            .hint_text("active_users"),
+                    );
+                });
+                ui.label("定义（SELECT）");
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.query)
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY)
+                        .code_editor(),
+                );
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("创建").clicked() {
+                        create = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if create {
+            self.create_view(draft);
+        } else if open && !cancelled {
+            self.view_dialog = Some(draft);
+        }
+    }
+
     fn show_check_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.check_dialog.take() else {
             return;
@@ -6119,6 +6263,7 @@ impl eframe::App for CraftDbApp {
         self.show_modify_column_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
+        self.show_view_window(ui.ctx());
         self.show_table_comment_window(ui.ctx());
         self.show_rename_window(ui.ctx());
         self.show_group_window(ui.ctx());
@@ -6586,6 +6731,13 @@ fn show_connection_entry(
                                 });
                             if profile.kind == ConnectionKind::Mysql {
                                 group.header_response.context_menu(|ui| {
+                                    if ui.button("新建视图…").clicked() {
+                                        *action = Some(TreeAction::CreateView(
+                                            profile.id,
+                                            Some(database.clone()),
+                                        ));
+                                        ui.close();
+                                    }
                                     if ui.button("导出此库 SQL…").clicked() {
                                         *action = Some(TreeAction::ExportDatabase(
                                             profile.id,
@@ -6649,6 +6801,11 @@ fn show_connection_entry(
         }
         if ui.button("新建表…").clicked() {
             *action = Some(TreeAction::CreateTable(profile.id));
+            ui.close();
+        }
+        if ui.button("新建视图…").clicked() {
+            let database = metadata.and_then(|metadata| metadata.current_database.clone());
+            *action = Some(TreeAction::CreateView(profile.id, database));
             ui.close();
         }
         if ui.button("刷新对象树").clicked() {
@@ -7334,6 +7491,25 @@ fn quote_reference(
     }
 }
 
+fn create_view_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    name: &str,
+    query: &str,
+) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err("视图名不能为空".into());
+    }
+    let query = query.trim().trim_end_matches(';').trim();
+    if query.is_empty() {
+        return Err("视图定义不能为空".into());
+    }
+    Ok(format!(
+        "CREATE VIEW {} AS\n{query};",
+        quote_qualified_table(kind, database, name.trim())
+    ))
+}
+
 fn add_check_sql(
     kind: ConnectionKind,
     database: Option<&str>,
@@ -8016,6 +8192,60 @@ mod app_tests {
             "ALTER TABLE [dbo].[orders] DROP CONSTRAINT [fk_user];"
         );
         assert!(drop_foreign_key_sql(ConnectionKind::Sqlite, None, "orders", "fk_user").is_err());
+    }
+
+    #[test]
+    fn builds_and_runs_create_view_sql() {
+        assert_eq!(
+            create_view_sql(
+                ConnectionKind::Sqlite,
+                None,
+                "active_users",
+                "SELECT * FROM users;"
+            )
+            .unwrap(),
+            "CREATE VIEW \"active_users\" AS\nSELECT * FROM users;"
+        );
+        assert_eq!(
+            create_view_sql(ConnectionKind::Mysql, Some("db"), "active_users", "SELECT 1")
+                .unwrap(),
+            "CREATE VIEW `db`.`active_users` AS\nSELECT 1;"
+        );
+        assert_eq!(
+            create_view_sql(ConnectionKind::Mssql, Some("dbo"), "active_users", "SELECT 1")
+                .unwrap(),
+            "CREATE VIEW [dbo].[active_users] AS\nSELECT 1;"
+        );
+        assert!(create_view_sql(ConnectionKind::Sqlite, None, "", "SELECT 1").is_err());
+        assert!(create_view_sql(ConnectionKind::Sqlite, None, "v", " ; ").is_err());
+
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY);")?;
+                Ok(())
+            })
+            .unwrap();
+        session
+            .execute(
+                &create_view_sql(
+                    ConnectionKind::Sqlite,
+                    None,
+                    "active_users",
+                    "SELECT * FROM users",
+                )
+                .unwrap(),
+                10,
+            )
+            .unwrap();
+        let created = session
+            .execute(
+                "SELECT count(*) FROM sqlite_schema \
+                 WHERE type = 'view' AND name = 'active_users'",
+                10,
+            )
+            .unwrap();
+        assert_eq!(created.rows[0][0].display(), "1");
     }
 
     #[test]
