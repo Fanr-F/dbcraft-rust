@@ -59,6 +59,7 @@ pub struct CraftDbApp {
     add_column_dialog: Option<AddColumnDraft>,
     drop_column_dialog: Option<DropColumnDraft>,
     rename_column_dialog: Option<RenameColumnDraft>,
+    modify_column_dialog: Option<ModifyColumnDraft>,
     rename_dialog: Option<RenameDraft>,
     group_dialog: Option<GroupDraft>,
     server_dialog: Option<ServerDraft>,
@@ -184,6 +185,15 @@ struct RenameColumnDraft {
     error: Option<String>,
 }
 
+struct ModifyColumnDraft {
+    connection_id: u64,
+    table: TableRef,
+    columns: Vec<ColumnMeta>,
+    column: Option<String>,
+    data_type: String,
+    error: Option<String>,
+}
+
 struct InsertDraft {
     tab_id: u64,
     database: Option<String>,
@@ -238,6 +248,7 @@ enum TreeAction {
     AddColumn(u64, TableRef),
     DropColumn(u64, TableRef),
     RenameColumn(u64, TableRef),
+    ModifyColumn(u64, TableRef),
     Rename(u64),
     Group(u64),
     EditServer(u64),
@@ -443,6 +454,7 @@ impl CraftDbApp {
             add_column_dialog: None,
             drop_column_dialog: None,
             rename_column_dialog: None,
+            modify_column_dialog: None,
             rename_dialog: None,
             group_dialog: None,
             server_dialog: None,
@@ -510,6 +522,10 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_RENAME_COLUMN") {
                 let table = app.table_ref(first, &table);
                 app.open_rename_column_dialog(first, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MODIFY_COLUMN") {
+                let table = app.table_ref(first, &table);
+                app.open_modify_column_dialog(first, table);
             }
         }
         if let Ok(path) = std::env::var("CRAFTDB_OPEN_SQL") {
@@ -1763,6 +1779,82 @@ impl CraftDbApp {
         }
     }
 
+    fn open_modify_column_dialog(&mut self, connection_id: u64, table: TableRef) {
+        let columns = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| metadata.find_table(table.database.as_deref(), &table.name))
+            .map(|table| {
+                table
+                    .columns
+                    .iter()
+                    .filter(|column| column.computed.is_none())
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.modify_column_dialog = Some(ModifyColumnDraft {
+            connection_id,
+            table,
+            columns,
+            column: None,
+            data_type: String::new(),
+            error: None,
+        });
+    }
+
+    fn modify_column(&mut self, mut draft: ModifyColumnDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let Some(column_name) = draft.column.clone() else {
+            draft.error = Some("请选择要修改的列".into());
+            self.modify_column_dialog = Some(draft);
+            return;
+        };
+        let Some(column) = draft
+            .columns
+            .iter()
+            .find(|column| column.name == column_name)
+            .cloned()
+        else {
+            draft.error = Some("没有找到列信息".into());
+            self.modify_column_dialog = Some(draft);
+            return;
+        };
+        let sql = match modify_column_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            &column,
+            draft.data_type.trim(),
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.modify_column_dialog = Some(draft);
+                return;
+            }
+        };
+        match self.run_admin_sql(draft.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.close_tabs_for_object(draft.connection_id, &draft.table);
+                self.status = format!(
+                    "已将 {} 的列 {} 类型改为 {}",
+                    draft.table.label(),
+                    column_name,
+                    draft.data_type.trim()
+                );
+                self.modify_column_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.modify_column_dialog = Some(draft);
+            }
+        }
+    }
+
     /// Runs one schema-changing statement on a fresh session for the profile.
     fn run_admin_sql(&mut self, connection_id: u64, sql: &str) -> Result<(), String> {
         let Some(profile) = self.connections.get(connection_id).cloned() else {
@@ -2852,6 +2944,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::RenameColumn(id, table)) => {
                 self.open_rename_column_dialog(id, table);
+            }
+            Some(TreeAction::ModifyColumn(id, table)) => {
+                self.open_modify_column_dialog(id, table);
             }
             Some(TreeAction::Rename(id)) => self.rename_connection(id),
             Some(TreeAction::Group(id)) => self.group_connection(id),
@@ -4398,6 +4493,113 @@ impl CraftDbApp {
         }
     }
 
+    fn show_modify_column_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.modify_column_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut modify = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let selected = draft
+            .column
+            .as_deref()
+            .and_then(|name| draft.columns.iter().find(|column| column.name == name))
+            .cloned();
+        let preview = selected.as_ref().and_then(|column| {
+            modify_column_sql(
+                kind,
+                draft.table.database.as_deref(),
+                &draft.table.name,
+                column,
+                draft.data_type.trim(),
+            )
+            .ok()
+        });
+
+        egui::Window::new("修改列类型")
+            .open(&mut open)
+            .default_width(540.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                if draft.columns.is_empty() {
+                    ui.weak("没有可修改的列信息");
+                } else {
+                    let previous = draft.column.clone();
+                    egui::ComboBox::from_label("列")
+                        .selected_text(draft.column.as_deref().unwrap_or("请选择"))
+                        .show_ui(ui, |ui| {
+                            for column in &draft.columns {
+                                ui.selectable_value(
+                                    &mut draft.column,
+                                    Some(column.name.clone()),
+                                    &column.name,
+                                );
+                            }
+                        });
+                    if draft.column != previous {
+                        let data_type = draft
+                            .column
+                            .as_deref()
+                            .and_then(|name| {
+                                draft.columns.iter().find(|column| column.name == name)
+                            })
+                            .map(|column| column.data_type.clone());
+                        if let Some(data_type) = data_type {
+                            draft.data_type = data_type;
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label("新类型");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.data_type)
+                            .desired_width(300.0)
+                            .hint_text("VARCHAR(100)"),
+                    );
+                });
+                if kind == ConnectionKind::Sqlite {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 70),
+                        "SQLite 不支持直接修改列类型，需要重建表。",
+                    );
+                }
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let enabled = kind != ConnectionKind::Sqlite && selected.is_some();
+                    if ui.add_enabled(enabled, egui::Button::new("修改")).clicked() {
+                        modify = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if modify {
+            self.modify_column(draft);
+        } else if open && !cancelled {
+            self.modify_column_dialog = Some(draft);
+        }
+    }
+
     fn show_create_table_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.create_table_dialog.take() else {
             return;
@@ -5066,6 +5268,7 @@ impl eframe::App for CraftDbApp {
         self.show_add_column_window(ui.ctx());
         self.show_drop_column_window(ui.ctx());
         self.show_rename_column_window(ui.ctx());
+        self.show_modify_column_window(ui.ctx());
         self.show_rename_window(ui.ctx());
         self.show_group_window(ui.ctx());
         self.show_server_window(ui.ctx());
@@ -5783,6 +5986,10 @@ fn show_table_group<'a, I>(
                         *action = Some(TreeAction::RenameColumn(connection_id, table_ref.clone()));
                         ui.close();
                     }
+                    if !is_view && ui.button("修改列类型…").clicked() {
+                        *action = Some(TreeAction::ModifyColumn(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
                     if ui.button("复制名称").clicked() {
                         ui.ctx().copy_text(table.name.clone());
                         ui.close();
@@ -6052,6 +6259,55 @@ fn rename_column_sql(
             )
         }
     })
+}
+
+fn modify_column_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    column: &ColumnMeta,
+    new_type: &str,
+) -> Result<String, String> {
+    if new_type.trim().is_empty() {
+        return Err("列类型不能为空".into());
+    }
+    let qualified = quote_qualified_table(kind, database, table);
+    let name = quote_identifier_for(kind, &column.name);
+    match kind {
+        ConnectionKind::Sqlite => Err("SQLite 不支持修改列类型，请使用重建表".into()),
+        ConnectionKind::Mysql => {
+            let mut sql = format!(
+                "ALTER TABLE {qualified} MODIFY COLUMN {name} {}",
+                new_type.trim()
+            );
+            sql.push_str(if column.not_null {
+                " NOT NULL"
+            } else {
+                " NULL"
+            });
+            if let Some(default) = &column.default_value {
+                sql.push_str(&format!(" DEFAULT {default}"));
+            }
+            if column.auto_increment {
+                sql.push_str(" AUTO_INCREMENT");
+            }
+            sql.push(';');
+            Ok(sql)
+        }
+        ConnectionKind::Mssql => {
+            let mut sql = format!(
+                "ALTER TABLE {qualified} ALTER COLUMN {name} {}",
+                new_type.trim()
+            );
+            sql.push_str(if column.not_null {
+                " NOT NULL"
+            } else {
+                " NULL"
+            });
+            sql.push(';');
+            Ok(sql)
+        }
+    }
 }
 
 fn sql_string_literal(value: &str) -> String {
@@ -6527,6 +6783,49 @@ mod app_tests {
             "EXEC sp_rename N'[dbo].[users].[old]', N'new', N'COLUMN';"
         );
         assert!(rename_column_sql(ConnectionKind::Sqlite, None, "users", "old", "").is_err());
+    }
+
+    #[test]
+    fn builds_modify_column_sql() {
+        let column = ColumnMeta {
+            name: "age".into(),
+            data_type: "INT".into(),
+            primary_key: false,
+            not_null: true,
+            auto_increment: false,
+            default_value: Some("0".into()),
+            computed: None,
+            persisted: false,
+        };
+        assert_eq!(
+            modify_column_sql(ConnectionKind::Mysql, Some("db"), "users", &column, "BIGINT")
+                .unwrap(),
+            "ALTER TABLE `db`.`users` MODIFY COLUMN `age` BIGINT NOT NULL DEFAULT 0;"
+        );
+        assert_eq!(
+            modify_column_sql(ConnectionKind::Mssql, Some("dbo"), "users", &column, "BIGINT")
+                .unwrap(),
+            "ALTER TABLE [dbo].[users] ALTER COLUMN [age] BIGINT NOT NULL;"
+        );
+        assert!(
+            modify_column_sql(ConnectionKind::Sqlite, None, "users", &column, "BIGINT").is_err()
+        );
+
+        let identity = ColumnMeta {
+            name: "id".into(),
+            data_type: "INT".into(),
+            primary_key: true,
+            not_null: true,
+            auto_increment: true,
+            default_value: None,
+            computed: None,
+            persisted: false,
+        };
+        assert_eq!(
+            modify_column_sql(ConnectionKind::Mysql, Some("db"), "users", &identity, "BIGINT")
+                .unwrap(),
+            "ALTER TABLE `db`.`users` MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT;"
+        );
     }
 
     #[test]
