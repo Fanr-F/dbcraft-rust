@@ -95,6 +95,50 @@ impl Session for MysqlSession {
         self.run(sql, Some(params), max_rows)
     }
 
+    fn for_each_row(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        visit: &mut dyn FnMut(&[DbValue]) -> Result<(), DbError>,
+    ) -> Result<usize, DbError> {
+        let mut conn = self.lock()?;
+        let mut query = conn.query_iter(sql).map_err(mysql_error)?;
+        let columns = query.columns().as_ref().to_vec();
+        let mut count = 0;
+        if !columns.is_empty() {
+            for row in query.by_ref() {
+                let row = row.map_err(mysql_error)?;
+                if count >= max_rows {
+                    break;
+                }
+                let values = row
+                    .unwrap()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, value)| value_to_db(value, columns.get(index)))
+                    .collect::<Vec<_>>();
+                visit(&values)?;
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn actual_plan(&self, sql: &str) -> Result<String, DbError> {
+        let result = self.run(&format!("EXPLAIN ANALYZE {sql}"), None, 5_000)?;
+        let text = result
+            .rows
+            .iter()
+            .filter_map(|row| row.first())
+            .map(DbValue::display)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.trim().is_empty() {
+            return Err(DbError::Other("EXPLAIN ANALYZE 没有返回计划".into()));
+        }
+        Ok(text)
+    }
+
     fn execute_params_batch(&self, statements: &[ParamStatement]) -> Result<u64, DbError> {
         let mut conn = self.lock()?;
         conn.query_drop("START TRANSACTION").map_err(mysql_error)?;

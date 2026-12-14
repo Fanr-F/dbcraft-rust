@@ -125,6 +125,35 @@ pub trait Session: Send + Sync {
         self.execute_params(sql, params)
     }
 
+    /// Streams result rows to `visit` without collecting the whole result.
+    ///
+    /// The default implementation materializes the result and walks it, which
+    /// is enough for small drivers. Native drivers override it so database
+    /// export never holds a whole table in memory.
+    fn for_each_row(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        visit: &mut dyn FnMut(&[DbValue]) -> Result<(), DbError>,
+    ) -> Result<usize, DbError> {
+        let result = self.execute(sql, max_rows)?;
+        for row in &result.rows {
+            visit(row)?;
+        }
+        Ok(result.rows.len())
+    }
+
+    /// Executes a statement and returns the engine's actual execution plan.
+    ///
+    /// This really runs the statement, so callers must confirm with the user
+    /// first. Engines without an actual-plan facility return an error.
+    fn actual_plan(&self, sql: &str) -> Result<String, DbError> {
+        let _ = sql;
+        Err(DbError::Other(
+            "this session does not support actual execution plans".into(),
+        ))
+    }
+
     /// Executes several parameterized statements as one unit.
     ///
     /// The default implementation is sequential and not atomic; drivers that

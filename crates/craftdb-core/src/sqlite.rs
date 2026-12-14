@@ -96,6 +96,34 @@ impl Session for SqliteSession {
         })
     }
 
+    fn for_each_row(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        visit: &mut dyn FnMut(&[DbValue]) -> Result<(), DbError>,
+    ) -> Result<usize, DbError> {
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|_| DbError::Other("SQLite connection lock poisoned".into()))?;
+        let mut statement = connection.prepare(sql)?;
+        let column_count = statement.column_count();
+        let mut rows = statement.query([])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            if count >= max_rows {
+                break;
+            }
+            let mut record = Vec::with_capacity(column_count);
+            for index in 0..column_count {
+                record.push(to_db_value(row.get_ref(index)?));
+            }
+            visit(&record)?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
     fn execute_params(&self, sql: &str, params: &[DbValue]) -> Result<QueryResult, DbError> {
         let start = Instant::now();
         let connection = self

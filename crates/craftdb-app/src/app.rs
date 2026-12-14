@@ -48,6 +48,8 @@ pub struct CraftDbApp {
     confirm_clear_history: bool,
     show_object_search: bool,
     object_search: String,
+    object_search_selected: usize,
+    focus_object_search: bool,
     connection_search: String,
     ddl_view: Option<DdlView>,
     history_search: String,
@@ -64,12 +66,15 @@ pub struct CraftDbApp {
     rename_column_dialog: Option<RenameColumnDraft>,
     modify_column_dialog: Option<ModifyColumnDraft>,
     rename_table_dialog: Option<RenameTableDraft>,
+    rebuild_table_dialog: Option<RebuildTableDraft>,
+    pending_rebuild: Option<RebuildTableDraft>,
     pending_truncate: Option<PendingTruncate>,
     foreign_key_dialog: Option<ForeignKeyDraft>,
     pending_foreign_key_drop: Option<PendingForeignKeyDrop>,
     check_dialog: Option<CheckDraft>,
     pending_check_drop: Option<PendingCheckDrop>,
     view_dialog: Option<ViewDraft>,
+    view_edit_dialog: Option<ViewEditDraft>,
     pending_trigger_drop: Option<PendingTriggerDrop>,
     trigger_dialog: Option<TriggerDraft>,
     tab_rename_dialog: Option<TabRenameDraft>,
@@ -107,6 +112,7 @@ pub struct CraftDbApp {
     auto_plan_done: bool,
     auto_export_sql: Option<PathBuf>,
     auto_export_sql_done: bool,
+    pending_actual_plan: Option<usize>,
     cancel_frame: Option<u64>,
 }
 
@@ -131,6 +137,7 @@ struct QueryTab {
     table: Option<TableData>,
     plan: Option<PlanView>,
     plan_error: Option<String>,
+    plan_actual: bool,
 }
 
 struct PendingRun {
@@ -162,6 +169,20 @@ struct PendingDrop {
 struct PendingTruncate {
     connection_id: u64,
     table: TableRef,
+}
+
+/// Editable body of a SQLite `CREATE TABLE` used for the rebuild wizard.
+#[derive(Clone)]
+struct RebuildTableDraft {
+    connection_id: u64,
+    table: TableRef,
+    source_sql: String,
+    /// Column and constraint definitions inside the outer parentheses.
+    body: String,
+    /// Anything after the closing parenthesis, such as `WITHOUT ROWID` or
+    /// `STRICT`.
+    suffix: String,
+    error: Option<String>,
 }
 
 struct PendingIndexDrop {
@@ -260,6 +281,13 @@ struct ViewDraft {
     schema: Option<String>,
     name: String,
     query: String,
+    error: Option<String>,
+}
+
+struct ViewEditDraft {
+    connection_id: u64,
+    table: TableRef,
+    definition: String,
     error: Option<String>,
 }
 
@@ -387,12 +415,14 @@ enum TreeAction {
     AddCheck(u64, TableRef),
     DropCheck(u64, TableRef, String),
     CreateView(u64, Option<String>),
+    EditView(u64, TableRef),
     MoveToGroup(u64, Option<String>),
     ShowTrigger(u64, TableRef, String),
     DropTrigger(u64, TableRef, String),
     CreateTrigger(u64, TableRef),
     ShowRoutine(u64, RoutineRef),
     RenameTable(u64, TableRef),
+    RebuildTable(u64, TableRef),
     TruncateTable(u64, TableRef),
     EditTableComment(u64, TableRef),
     Rename(u64),
@@ -517,10 +547,17 @@ struct ExportDraft {
     connection_id: u64,
     database: Option<String>,
     mode: ExportMode,
+    tables: Vec<String>,
+    views: Vec<String>,
+    routines: Vec<String>,
+    triggers: Vec<String>,
+    selection: crate::db_export::ExportSelection,
+    filterable: bool,
 }
 
 struct ExportJob {
     receiver: std::sync::mpsc::Receiver<Result<(), String>>,
+    reporter: std::sync::Arc<crate::db_export::ExportReporter>,
     path: PathBuf,
 }
 
@@ -625,6 +662,8 @@ impl CraftDbApp {
             confirm_clear_history: false,
             show_object_search: std::env::var_os("CRAFTDB_SHOW_SEARCH").is_some(),
             object_search: std::env::var("CRAFTDB_SEARCH").unwrap_or_default(),
+            object_search_selected: 0,
+            focus_object_search: false,
             connection_search: String::new(),
             ddl_view: None,
             history_search: String::new(),
@@ -642,11 +681,14 @@ impl CraftDbApp {
             rename_column_dialog: None,
             modify_column_dialog: None,
             rename_table_dialog: None,
+            rebuild_table_dialog: None,
+            pending_rebuild: None,
             foreign_key_dialog: None,
             pending_foreign_key_drop: None,
             check_dialog: None,
             pending_check_drop: None,
             view_dialog: None,
+            view_edit_dialog: None,
             pending_trigger_drop: None,
             trigger_dialog: None,
             tab_rename_dialog: None,
@@ -684,6 +726,7 @@ impl CraftDbApp {
             auto_plan_done: false,
             auto_export_sql: std::env::var_os("CRAFTDB_AUTO_EXPORT_SQL").map(PathBuf::from),
             auto_export_sql_done: false,
+            pending_actual_plan: None,
             cancel_frame: std::env::var("CRAFTDB_CANCEL_FRAME")
                 .ok()
                 .and_then(|value| value.parse().ok()),
@@ -720,6 +763,10 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_RENAME_COLUMN") {
                 let table = app.table_ref(first, &table);
                 app.open_rename_column_dialog(first, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_REBUILD") {
+                let table = app.table_ref(first, &table);
+                app.open_rebuild_table_dialog(first, table);
             }
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MODIFY_COLUMN") {
                 let table = app.table_ref(first, &table);
@@ -825,6 +872,10 @@ impl CraftDbApp {
                     .and_then(|metadata| metadata.current_database.clone());
                 app.open_view_dialog(id, database);
             }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MSSQL_EDIT_VIEW") {
+                let table = app.table_ref(id, &table);
+                app.open_view_edit_dialog(id, table);
+            }
         }
         if std::env::var_os("CRAFTDB_OPEN_MYSQL").is_some()
             && let (Ok(host), Ok(user), Ok(password)) = (
@@ -903,6 +954,10 @@ impl CraftDbApp {
                     .get(&id)
                     .and_then(|metadata| metadata.current_database.clone());
                 app.open_view_dialog(id, database);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_EDIT_VIEW") {
+                let table = app.table_ref(id, &table);
+                app.open_view_edit_dialog(id, table);
             }
         }
         if let Ok(cursor) = std::env::var("CRAFTDB_CURSOR")
@@ -1500,6 +1555,7 @@ impl CraftDbApp {
             table: None,
             plan: None,
             plan_error: None,
+            plan_actual: false,
         });
         self.active_tab = Some(self.tabs.len() - 1);
         Some(self.tabs.len() - 1)
@@ -2155,6 +2211,154 @@ impl CraftDbApp {
         }
     }
 
+    fn open_rebuild_table_dialog(&mut self, connection_id: u64, table: TableRef) {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        if profile.kind != ConnectionKind::Sqlite {
+            self.status = "重建表目前只支持 SQLite".into();
+            return;
+        }
+        let result = SqliteSession::open(&profile.target).and_then(|session| {
+            session.query_params(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+                &[DbValue::Text(table.name.clone())],
+                1,
+            )
+        });
+        let source_sql = match result {
+            Ok(result) => result
+                .rows
+                .first()
+                .and_then(|row| match row.first() {
+                    Some(DbValue::Text(sql)) => Some(sql.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            Err(error) => {
+                self.status = format!("读取建表语句失败：{error}");
+                return;
+            }
+        };
+        let Some((body, suffix)) = sqlite_create_table_parts(&source_sql) else {
+            self.status = "该表没有可解析的 CREATE TABLE，暂不支持重建".into();
+            return;
+        };
+        self.rebuild_table_dialog = Some(RebuildTableDraft {
+            connection_id,
+            table,
+            source_sql,
+            body,
+            suffix,
+            error: None,
+        });
+    }
+
+    fn rebuild_table(&mut self, draft: RebuildTableDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        if profile.kind != ConnectionKind::Sqlite {
+            self.status = "重建表目前只支持 SQLite".into();
+            return;
+        }
+        let outcome = (|| -> Result<(SqliteRebuildPlan, u64), String> {
+            let session = SqliteSession::open(&profile.target).map_err(|error| error.to_string())?;
+            let plan = sqlite_rebuild_plan(
+                &session,
+                &draft.table.name,
+                &draft.body,
+                &draft.suffix,
+            )?;
+            let rows = session
+                .query_params(
+                    &format!(
+                        "SELECT COUNT(*) FROM {}",
+                        quote_identifier(&draft.table.name)
+                    ),
+                    &[],
+                    1,
+                )
+                .map_err(|error| error.to_string())?
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .and_then(|value| match value {
+                    DbValue::Integer(rows) => Some(*rows as u64),
+                    _ => None,
+                })
+                .unwrap_or(0);
+
+            session
+                .execute("PRAGMA foreign_keys = OFF", 1)
+                .map_err(|error| format!("关闭外键检查失败：{error}"))?;
+            session
+                .execute("PRAGMA legacy_alter_table = ON", 1)
+                .map_err(|error| format!("设置 legacy_alter_table 失败：{error}"))?;
+            let statements: Vec<ParamStatement> = plan
+                .statements
+                .iter()
+                .map(|sql| ParamStatement::new(sql.clone(), Vec::new()))
+                .collect();
+            let result = session.execute_params_batch(&statements);
+            let _ = session.execute("PRAGMA legacy_alter_table = OFF", 1);
+            let _ = session.execute("PRAGMA foreign_keys = ON", 1);
+            result.map_err(|error| format!("重建失败（已回滚）：{error}"))?;
+            Ok((plan, rows))
+        })();
+
+        match outcome {
+            Ok((plan, rows)) => {
+                self.refresh_metadata(draft.connection_id);
+                let columns = self
+                    .metadata
+                    .get(&draft.connection_id)
+                    .and_then(|metadata| {
+                        metadata
+                            .tables
+                            .iter()
+                            .find(|candidate| {
+                                candidate.name.eq_ignore_ascii_case(&draft.table.name)
+                            })
+                            .cloned()
+                    });
+                let reload = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tab)| {
+                        tab.connection_id == draft.connection_id
+                            && tab.table.as_ref().is_some_and(|table| {
+                                table.table.eq_ignore_ascii_case(&draft.table.name)
+                            })
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                for index in reload {
+                    if let Some(definition) = &columns
+                        && let Some(table) = self.tabs[index].table.as_mut()
+                    {
+                        table.columns = definition.columns.clone();
+                        table.pk_columns = definition
+                            .columns
+                            .iter()
+                            .filter(|column| column.primary_key)
+                            .map(|column| column.name.clone())
+                            .collect();
+                    }
+                    self.run_table_query(index);
+                }
+                self.status = format!(
+                    "已重建表 {}（复制 {rows} 行 / {} 列，临时表 {}）",
+                    draft.table.label(),
+                    plan.copy_columns.len(),
+                    plan.temp_table
+                );
+            }
+            Err(error) => self.status = error,
+        }
+    }
+
     fn open_rename_column_dialog(&mut self, connection_id: u64, table: TableRef) {
         let columns = self
             .metadata
@@ -2554,6 +2758,192 @@ impl CraftDbApp {
             query: "SELECT *\nFROM ".into(),
             error: None,
         });
+    }
+
+    fn open_view_edit_dialog(&mut self, connection_id: u64, table: TableRef) {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        let definition = match self.load_view_definition(&profile, &table) {
+            Ok(definition) => definition,
+            Err(error) => {
+                self.status = format!("读取视图定义失败：{error}");
+                return;
+            }
+        };
+        let Some(definition) = view_select_body(&definition) else {
+            self.status = "无法从视图定义中解析出 SELECT 语句".into();
+            return;
+        };
+        self.view_edit_dialog = Some(ViewEditDraft {
+            connection_id,
+            table,
+            definition,
+            error: None,
+        });
+    }
+
+    fn load_view_definition(
+        &self,
+        profile: &ConnectionProfile,
+        table: &TableRef,
+    ) -> Result<String, String> {
+        let definition = match profile.kind {
+            ConnectionKind::Sqlite => {
+                let session = SqliteSession::open(&profile.target)
+                    .map_err(|error| error.to_string())?;
+                let escaped = table.name.replace('\'', "''");
+                session
+                    .execute(
+                        &format!(
+                            "SELECT sql FROM sqlite_schema \
+                             WHERE type = 'view' AND name = '{escaped}' LIMIT 1"
+                        ),
+                        10,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .map(|value| value.display())
+            }
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&profile.id).cloned()
+                else {
+                    return Err("该 MySQL 连接缺少密码，请重新编辑连接".into());
+                };
+                let sql = format!(
+                    "SHOW CREATE VIEW {}",
+                    quote_qualified_table(
+                        profile.kind,
+                        table.database.as_deref(),
+                        None,
+                        &table.name
+                    )
+                );
+                let result = MysqlSession::connect(config)
+                    .and_then(|session| session.execute(&sql, 10))
+                    .map_err(|error| error.to_string())?;
+                result
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(1))
+                    .map(|value| value.display())
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(mut config)) =
+                    self.server_configs.get(&profile.id).cloned()
+                else {
+                    return Err("该 MSSQL 连接缺少密码，请重新编辑连接".into());
+                };
+                if table.database.is_some() {
+                    config.database = table.database.clone();
+                }
+                let object = quote_qualified_table(
+                    profile.kind,
+                    None,
+                    table.schema.as_deref(),
+                    &table.name,
+                );
+                let result = MssqlSession::connect(config)
+                    .and_then(|session| {
+                        session.execute_params(
+                            "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
+                            &[DbValue::Text(object)],
+                        )
+                    })
+                    .map_err(|error| error.to_string())?;
+                result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .map(|value| value.display())
+            }
+        };
+        definition
+            .filter(|definition| !definition.trim().is_empty())
+            .ok_or_else(|| "没有读取到视图定义".to_string())
+    }
+
+    fn update_view(&mut self, mut draft: ViewEditDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let sql = match update_view_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
+            &draft.table.name,
+            &draft.definition,
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.view_edit_dialog = Some(draft);
+                return;
+            }
+        };
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => {
+                let session = match SqliteSession::open(&profile.target) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        draft.error = Some(error.to_string());
+                        self.view_edit_dialog = Some(draft);
+                        return;
+                    }
+                };
+                session
+                    .with_connection(|connection| {
+                        let transaction = connection.unchecked_transaction()?;
+                        transaction.execute_batch(&sql)?;
+                        transaction.commit()?;
+                        Ok(())
+                    })
+                    .map_err(|error| error.to_string())
+            }
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MySQL 连接缺少密码，请重新编辑连接".into());
+                    self.view_edit_dialog = Some(draft);
+                    return;
+                };
+                MysqlSession::connect(config)
+                    .and_then(|session| session.execute(&sql, 10))
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(mut config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MSSQL 连接缺少密码，请重新编辑连接".into());
+                    self.view_edit_dialog = Some(draft);
+                    return;
+                };
+                if draft.table.database.is_some() {
+                    config.database = draft.table.database.clone();
+                }
+                MssqlSession::connect(config)
+                    .and_then(|session| session.execute(&sql, 10))
+                    .map(|_| ())
+                    .map_err(|error| error.to_string())
+            }
+        };
+        match result {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!("已更新视图 {}", draft.table.label());
+                self.view_edit_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.view_edit_dialog = Some(draft);
+            }
+        }
     }
 
     fn create_view(&mut self, mut draft: ViewDraft) {
@@ -3592,10 +3982,79 @@ impl CraftDbApp {
             self.status = "已有导出任务在进行".into();
             return;
         }
+        let kind = self
+            .connections
+            .get(connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let filterable = kind == ConnectionKind::Sqlite || database.is_some();
+        let mut tables = Vec::new();
+        let mut views = Vec::new();
+        let mut routines = Vec::new();
+        let mut triggers = Vec::new();
+        if filterable && let Some(metadata) = self.metadata.get(&connection_id) {
+            let in_scope = |item_database: Option<&str>| match kind {
+                ConnectionKind::Sqlite => true,
+                _ => match (database.as_deref(), item_database) {
+                    (Some(scope), Some(item)) => scope.eq_ignore_ascii_case(item),
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                },
+            };
+            for table in metadata.tables.iter().filter(|table| in_scope(table.database.as_deref()))
+            {
+                tables.push(table.name.clone());
+                triggers.extend(table.triggers.iter().map(|trigger| trigger.name.clone()));
+            }
+            views.extend(
+                metadata
+                    .views
+                    .iter()
+                    .filter(|view| in_scope(view.database.as_deref()))
+                    .map(|view| view.name.clone()),
+            );
+            routines.extend(
+                metadata
+                    .routines
+                    .iter()
+                    .filter(|routine| in_scope(routine.database.as_deref()))
+                    .map(|routine| routine.name.clone()),
+            );
+        }
+        // SQLite metadata does not cache triggers, so read their names from
+        // the schema for the export dialog.
+        if kind == ConnectionKind::Sqlite
+            && filterable
+            && let Some(target) = self
+                .connections
+                .get(connection_id)
+                .map(|profile| profile.target.clone())
+            && let Ok(session) = SqliteSession::open(&target)
+            && let Ok(result) = session.execute(
+                "SELECT name FROM sqlite_schema \
+                 WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+                10_000,
+            )
+        {
+            triggers.extend(result.rows.iter().filter_map(|row| match row.first() {
+                Some(DbValue::Text(name)) => Some(name.clone()),
+                _ => None,
+            }));
+        }
+        for list in [&mut tables, &mut views, &mut routines, &mut triggers] {
+            list.sort();
+            list.dedup();
+        }
         self.export_dialog = Some(ExportDraft {
             connection_id,
             database,
             mode: ExportMode::SchemaAndData,
+            tables,
+            views,
+            routines,
+            triggers,
+            selection: crate::db_export::ExportSelection::default(),
+            filterable,
         });
     }
 
@@ -3604,6 +4063,7 @@ impl CraftDbApp {
         connection_id: u64,
         database: Option<String>,
         mode: ExportMode,
+        selection: crate::db_export::ExportSelection,
     ) {
         if self.export_job.is_some() {
             self.status = "已有导出任务在进行".into();
@@ -3656,7 +4116,7 @@ impl CraftDbApp {
         else {
             return;
         };
-        self.start_database_export(connection_id, database, path, mode);
+        self.start_database_export(connection_id, database, path, mode, selection);
     }
 
     fn start_database_export(
@@ -3665,6 +4125,7 @@ impl CraftDbApp {
         database: Option<String>,
         path: PathBuf,
         mode: ExportMode,
+        selection: crate::db_export::ExportSelection,
     ) {
         if self.export_job.is_some() {
             self.status = "已有导出任务在进行".into();
@@ -3704,6 +4165,8 @@ impl CraftDbApp {
         let kind = profile.kind;
         let thread_path = path.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
+        let reporter = std::sync::Arc::new(crate::db_export::ExportReporter::new());
+        let thread_reporter = reporter.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
@@ -3713,7 +4176,13 @@ impl CraftDbApp {
                     ConnectionKind::Sqlite => {
                         let session =
                             SqliteSession::open(&target).map_err(|error| error.to_string())?;
-                        crate::db_export::write_sqlite_database(&session, &mut writer, mode)?;
+                        crate::db_export::write_sqlite_database(
+                            &session,
+                            &mut writer,
+                            mode,
+                            &selection,
+                            &thread_reporter,
+                        )?;
                     }
                     ConnectionKind::Mysql => {
                         let Some(ServerConfig::Mysql(config)) = server.clone() else {
@@ -3726,6 +4195,8 @@ impl CraftDbApp {
                             database.as_deref(),
                             &mut writer,
                             mode,
+                            &selection,
+                            &thread_reporter,
                         )?;
                     }
                     ConnectionKind::Mssql => {
@@ -3743,6 +4214,8 @@ impl CraftDbApp {
                             database.as_deref(),
                             &mut writer,
                             mode,
+                            &selection,
+                            &thread_reporter,
                         )?;
                     }
                 }
@@ -3761,7 +4234,11 @@ impl CraftDbApp {
             ctx.request_repaint();
         });
         self.status = format!("正在导出 {}", path.display());
-        self.export_job = Some(ExportJob { receiver, path });
+        self.export_job = Some(ExportJob {
+            receiver,
+            reporter,
+            path,
+        });
     }
 
     fn poll_export(&mut self) {
@@ -3777,9 +4254,24 @@ impl CraftDbApp {
             }
             Ok(Err(error)) => {
                 self.export_job = None;
-                self.status = format!("导出失败：{error}");
+                self.status = if error.contains("已取消") {
+                    format!("已取消导出 {}", path.display())
+                } else {
+                    format!("导出失败：{error}")
+                };
             }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                let progress = job.reporter.progress();
+                if progress.total > 0 || !progress.current.is_empty() {
+                    self.status = format!(
+                        "正在导出 {}（{}/{} 个对象）· {} 行",
+                        progress.current,
+                        progress.done.min(progress.total),
+                        progress.total,
+                        progress.rows
+                    );
+                }
+            }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.export_job = None;
                 self.status = "导出线程已退出".into();
@@ -3959,6 +4451,9 @@ impl CraftDbApp {
             Some(TreeAction::CreateView(id, database)) => {
                 self.open_view_dialog(id, database);
             }
+            Some(TreeAction::EditView(id, table)) => {
+                self.open_view_edit_dialog(id, table);
+            }
             Some(TreeAction::MoveToGroup(id, group)) => {
                 self.move_to_group(id, group);
             }
@@ -3970,6 +4465,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::RenameTable(id, table)) => {
                 self.open_rename_table_dialog(id, table);
+            }
+            Some(TreeAction::RebuildTable(id, table)) => {
+                self.open_rebuild_table_dialog(id, table);
             }
             Some(TreeAction::TruncateTable(id, table)) => {
                 self.pending_truncate = Some(PendingTruncate {
@@ -4116,6 +4614,7 @@ impl CraftDbApp {
         let mut save_edits = false;
         let mut format = false;
         let mut build_plan = false;
+        let mut actual_plan = false;
         let mut open_insert = false;
         let mut open_filter = false;
         let mut delete_rows = false;
@@ -4255,6 +4754,40 @@ impl CraftDbApp {
                             }
                             reload_table = true;
                         }
+                        let (can_undo, can_redo) = tab
+                            .results
+                            .get(selected)
+                            .map(|grid| (grid.undo_depth(), grid.redo_depth()))
+                            .unwrap_or((0, 0));
+                        if ui
+                            .add_enabled(
+                                editing && can_undo > 0,
+                                egui::Button::new(format!("撤销 ({can_undo})")),
+                            )
+                            .on_hover_text("Ctrl+Z")
+                            .clicked()
+                            && let Some(grid) = tab.results.get_mut(selected)
+                        {
+                            grid.undo();
+                        }
+                        if ui
+                            .add_enabled(
+                                editing && can_redo > 0,
+                                egui::Button::new(format!("重做 ({can_redo})")),
+                            )
+                            .on_hover_text("Ctrl+Y / Ctrl+Shift+Z")
+                            .clicked()
+                            && let Some(grid) = tab.results.get_mut(selected)
+                        {
+                            grid.redo();
+                        }
+                        if let Some(notice) = tab
+                            .results
+                            .get(selected)
+                            .and_then(|grid| grid.action_notice())
+                        {
+                            ui.weak(notice);
+                        }
                         if !table.pk_columns.is_empty() {
                             ui.weak(format!("主键：{}", table.pk_columns.join(", ")));
                         }
@@ -4311,6 +4844,18 @@ impl CraftDbApp {
                     .clicked()
                 {
                     build_plan = true;
+                }
+                let can_actual_plan = matches!(
+                    tab.kind,
+                    ConnectionKind::Mysql | ConnectionKind::Mssql
+                );
+                if ui
+                    .add_enabled(!running && can_actual_plan, egui::Button::new("实际计划"))
+                    .on_hover_text("真正执行当前语句后生成计划")
+                    .on_disabled_hover_text("SQLite 没有实际执行计划；MySQL / MSSQL 可用")
+                    .clicked()
+                {
+                    actual_plan = true;
                 }
                 if ui.button("历史").clicked() {
                     open_history = true;
@@ -4371,6 +4916,9 @@ impl CraftDbApp {
         if build_plan && self.tabs[index].job.is_none() {
             self.build_plan(index);
             self.show_plan = true;
+        }
+        if actual_plan && self.tabs[index].job.is_none() {
+            self.pending_actual_plan = Some(index);
         }
         if goto_definition && self.tabs[index].job.is_none() {
             self.goto_definition(index);
@@ -4461,12 +5009,68 @@ impl CraftDbApp {
             Ok(plan) => {
                 tab.plan = Some(plan);
                 tab.plan_error = None;
+                tab.plan_actual = false;
             }
             Err(error) => {
                 tab.plan = None;
                 tab.plan_error = Some(error);
+                tab.plan_actual = false;
             }
         }
+    }
+
+    /// Runs the statement for real and builds a plan from the engine's
+    /// actual-execution output. The caller confirms with the user first.
+    fn build_actual_plan(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get_mut(index) else {
+            return;
+        };
+        if tab.job.is_some() {
+            return;
+        }
+        if !matches!(tab.kind, ConnectionKind::Mysql | ConnectionKind::Mssql) {
+            tab.plan = None;
+            tab.plan_error = Some("实际执行计划目前支持 MySQL / MSSQL".into());
+            tab.plan_actual = false;
+            return;
+        }
+        let sql = tab.editor.text();
+        let statements = split_statements(&sql, tab.dialect);
+        let Some(statement) = statements.first() else {
+            tab.plan = None;
+            tab.plan_error = Some("没有可分析的语句".into());
+            tab.plan_actual = false;
+            return;
+        };
+
+        let plan = tab
+            .session
+            .actual_plan(statement)
+            .and_then(|text| {
+                let view = match tab.kind {
+                    ConnectionKind::Mssql => PlanView::from_mssql_showplan_xml(&text),
+                    _ => PlanView::from_mysql_analyze(&text),
+                };
+                view.map_err(DbError::Other)
+            });
+
+        match plan {
+            Ok(plan) => {
+                tab.plan = Some(plan);
+                tab.plan_error = None;
+                tab.plan_actual = true;
+            }
+            Err(error) => {
+                tab.plan = None;
+                tab.plan_error = Some(format!("实际计划失败：{error}"));
+                tab.plan_actual = true;
+            }
+        }
+        self.status = if tab.plan_error.is_some() {
+            "实际执行计划生成失败".into()
+        } else {
+            "已生成实际执行计划（语句已真正执行）".into()
+        };
     }
 
     fn format_tab(&mut self, index: usize) {
@@ -4670,6 +5274,32 @@ impl CraftDbApp {
                 }
             } else {
                 ui.label("就绪");
+            }
+            if let Some(job) = &self.export_job {
+                ui.separator();
+                let progress = job.reporter.progress();
+                let fraction = if progress.total == 0 {
+                    0.0
+                } else {
+                    progress.done.min(progress.total) as f32 / progress.total as f32
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(120.0)
+                        .show_percentage(),
+                )
+                .on_hover_text(format!(
+                    "{} · {} 行",
+                    if progress.current.is_empty() {
+                        "准备导出"
+                    } else {
+                        progress.current.as_str()
+                    },
+                    progress.rows
+                ));
+                if ui.small_button("取消导出").clicked() {
+                    job.reporter.cancel();
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.weak(format!("CraftDB {VERSION}"));
@@ -5307,6 +5937,30 @@ impl CraftDbApp {
         });
         matches.truncate(300);
 
+        let search_id = egui::Id::unique("object-search-input");
+        if self.focus_object_search {
+            ctx.memory_mut(|memory| memory.request_focus(search_id));
+            self.focus_object_search = false;
+        }
+        let mut selected = self.object_search_selected.min(matches.len().saturating_sub(1));
+        let mut activate = false;
+        if ctx.memory(|memory| memory.has_focus(search_id)) && !matches.is_empty() {
+            let (down, up, enter) = ctx.input_mut(|input| {
+                (
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                )
+            });
+            if down {
+                selected = (selected + 1).min(matches.len() - 1);
+            }
+            if up {
+                selected = selected.saturating_sub(1);
+            }
+            activate = enter;
+        }
+
         egui::Window::new("对象搜索")
             .open(&mut open)
             .default_size([720.0, 480.0])
@@ -5315,20 +5969,31 @@ impl CraftDbApp {
                     ui.label("搜索");
                     ui.add(
                         egui::TextEdit::singleline(&mut query)
+                            .id(search_id)
                             .hint_text("名称、限定名或对象类型")
                             .desired_width(360.0),
                     );
                     ui.weak(format!("{} 个匹配", matches.len()));
+                    if !matches.is_empty() {
+                        ui.weak("↑ ↓ 选择 · Enter 打开 · 双击打开");
+                    }
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if matches.is_empty() {
                         ui.weak("没有匹配的表、视图、例程或触发器");
                     }
-                    for item in &matches {
+                    for (index, item) in matches.iter().enumerate() {
                         ui.horizontal(|ui| {
                             ui.weak(&item.connection_name);
-                            ui.strong(&item.label);
+                            let label = ui.selectable_label(index == selected, &item.label);
+                            if label.clicked() {
+                                selected = index;
+                            }
+                            if label.double_clicked() {
+                                selected = index;
+                                activate = true;
+                            }
                             ui.weak(&item.detail);
                             match &item.target {
                                 SearchTarget::Table(table) => {
@@ -5396,6 +6061,23 @@ impl CraftDbApp {
 
         self.show_object_search = open;
         self.object_search = query;
+        self.object_search_selected = selected;
+        if action.is_none()
+            && activate
+            && let Some(item) = matches.get(selected)
+        {
+            action = Some(match &item.target {
+                SearchTarget::Table(table) | SearchTarget::View(table) => {
+                    SearchAction::Query(item.connection_id, table.clone())
+                }
+                SearchTarget::Routine(routine) => {
+                    SearchAction::Routine(item.connection_id, routine.clone())
+                }
+                SearchTarget::Trigger(table, trigger) => {
+                    SearchAction::Trigger(item.connection_id, table.clone(), trigger.clone())
+                }
+            });
+        }
         match action {
             Some(SearchAction::Query(connection_id, table)) => {
                 let kind = self
@@ -5428,8 +6110,18 @@ impl CraftDbApp {
         }
         let mut open = self.show_plan;
         let active = self.active_tab;
+        let title = active
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| {
+                if tab.plan_actual {
+                    "执行计划（实际）"
+                } else {
+                    "执行计划（估计）"
+                }
+            })
+            .unwrap_or("执行计划");
 
-        egui::Window::new("执行计划")
+        egui::Window::new(title)
             .open(&mut open)
             .default_size([960.0, 620.0])
             .show(ctx, |ui| {
@@ -5440,17 +6132,69 @@ impl CraftDbApp {
                 let Some(tab) = self.tabs.get_mut(index) else {
                     return;
                 };
+                if tab.plan_actual {
+                    ui.weak("该计划来自实际执行，已包含真实行数 / 时间");
+                    ui.separator();
+                }
                 if let Some(error) = &tab.plan_error {
                     ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
                 }
                 if let Some(plan) = tab.plan.as_mut() {
                     plan.show(ui);
                 } else if tab.plan_error.is_none() {
-                    ui.weak("点击工具栏「执行计划」生成计划");
+                    ui.weak("点击工具栏「执行计划」生成估计计划，或「实际计划」真正执行后生成实际计划");
                 }
             });
 
         self.show_plan = open;
+    }
+
+    fn show_actual_plan_modal(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.pending_actual_plan else {
+            return;
+        };
+        let Some(tab) = self.tabs.get(index) else {
+            self.pending_actual_plan = None;
+            return;
+        };
+        let statement = {
+            let sql = tab.editor.text();
+            split_statements(&sql, tab.dialect)
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut decision = None;
+
+        egui::Modal::new(egui::Id::unique("confirm-actual-plan")).show(ctx, |ui| {
+            ui.set_width(460.0);
+            ui.heading("实际执行计划");
+            ui.label(
+                "实际计划会真正执行当前语句。若语句包含 INSERT / UPDATE / DELETE / DDL，\
+                 数据会被修改且不能自动回滚。建议只对 SELECT 使用。",
+            );
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(sql_preview(&statement, 160)).monospace());
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("执行并生成实际计划").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => {
+                self.pending_actual_plan = None;
+                self.build_actual_plan(index);
+                self.show_plan = true;
+            }
+            Some(false) => self.pending_actual_plan = None,
+            None => {}
+        }
     }
 
     fn show_cell_viewer_window(&mut self, ctx: &egui::Context) {
@@ -5959,6 +6703,129 @@ impl CraftDbApp {
         }
     }
 
+    fn show_rebuild_table_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.rebuild_table_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut request = false;
+        let mut cancelled = false;
+        let preview = sqlite_rebuild_preview(&draft.table.name, &draft.body, &draft.suffix);
+
+        egui::Window::new("重建表")
+            .open(&mut open)
+            .default_width(760.0)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                ui.label(
+                    "编辑括号内的列与约束定义：可以修改列类型、外键或 CHECK，删除不需要的约束。\
+                     执行时会创建临时表、复制同名数据列、删除旧表并改名，然后重建索引与触发器。",
+                );
+                egui::CollapsingHeader::new("原始建表语句")
+                    .id_salt("rebuild-source-sql")
+                    .show(ui, |ui| {
+                        let mut source = draft.source_sql.clone();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut source)
+                                .code_editor()
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY)
+                                .interactive(false),
+                        );
+                    });
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.body)
+                        .id(egui::Id::unique("rebuild-table-body"))
+                        .font(egui::TextStyle::Monospace)
+                        .cursor_at_end(false)
+                        .desired_rows(10)
+                        .desired_width(f32::INFINITY),
+                );
+                if !draft.suffix.is_empty() {
+                    ui.weak(format!("表选项：{}", draft.suffix));
+                }
+                ui.separator();
+                ui.strong("重建脚本预览");
+                match &preview {
+                    Ok(sql) => {
+                        let mut text = sql.clone();
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .code_editor()
+                                .desired_rows(7)
+                                .desired_width(f32::INFINITY)
+                                .interactive(false),
+                        );
+                    }
+                    Err(error) => {
+                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                    }
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(preview.is_ok(), egui::Button::new("重建表…"))
+                        .on_disabled_hover_text("先修正列定义")
+                        .clicked()
+                    {
+                        request = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if request {
+            self.pending_rebuild = Some(draft);
+        } else if open && !cancelled {
+            self.rebuild_table_dialog = Some(draft);
+        }
+    }
+
+    fn show_rebuild_table_modal(&mut self, ctx: &egui::Context) {
+        let Some(draft) = self.pending_rebuild.take() else {
+            return;
+        };
+        let mut decision = None;
+        let preview = sqlite_rebuild_preview(&draft.table.name, &draft.body, &draft.suffix)
+            .unwrap_or_default();
+
+        egui::Modal::new(egui::Id::unique("confirm-rebuild-table")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.heading("确认重建表");
+            ui.label(format!(
+                "将重建表「{}」。应用会在一个事务里创建临时表、复制数据、删除旧表并改名，\
+                 索引与触发器按原定义重建。",
+                draft.table.label()
+            ));
+            ui.colored_label(
+                egui::Color32::from_rgb(230, 170, 70),
+                "重建期间请勿让其他连接写入该表；失败会整体回滚。",
+            );
+            ui.add_space(6.0);
+            ui.weak(preview);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("重建").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => self.rebuild_table(draft),
+            Some(false) => {}
+            None => self.pending_rebuild = Some(draft),
+        }
+    }
+
     fn show_rename_column_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.rename_column_dialog.take() else {
             return;
@@ -6116,7 +6983,7 @@ impl CraftDbApp {
                 if kind == ConnectionKind::Sqlite {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 170, 70),
-                        "SQLite 不支持直接修改列类型，需要重建表。",
+                        "SQLite 不支持直接修改列类型，请使用表右键「重建表…」编辑列定义。",
                     );
                 }
                 if let Some(sql) = &preview {
@@ -6247,7 +7114,7 @@ impl CraftDbApp {
                 if kind == ConnectionKind::Sqlite {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 170, 70),
-                        "SQLite 需要重建表才能添加外键。",
+                        "SQLite 需要重建表才能添加外键，请使用表右键「重建表…」。",
                     );
                 }
                 if let Some(sql) = &preview {
@@ -6318,6 +7185,32 @@ impl CraftDbApp {
                 if draft.mode == ExportMode::Data {
                     ui.weak("仅数据脚本假定目标表已经存在。");
                 }
+                if draft.filterable {
+                    ui.separator();
+                    ui.strong("导出对象");
+                    ui.weak("取消勾选即排除该对象；表与视图为空时不会导出。");
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (label, section, universe) in [
+                                ("表", crate::db_export::ExportSection::Table, &draft.tables),
+                                ("视图", crate::db_export::ExportSection::View, &draft.views),
+                                (
+                                    "例程",
+                                    crate::db_export::ExportSection::Routine,
+                                    &draft.routines,
+                                ),
+                                (
+                                    "触发器",
+                                    crate::db_export::ExportSection::Trigger,
+                                    &draft.triggers,
+                                ),
+                            ] {
+                                show_export_selection(ui, label, section, universe, &mut draft.selection);
+                            }
+                        });
+                }
                 ui.separator();
                 ui.horizontal(|ui| {
                     if ui.button("选择文件并导出").clicked() {
@@ -6330,7 +7223,12 @@ impl CraftDbApp {
             });
 
         if export {
-            self.export_database_sql(draft.connection_id, draft.database, draft.mode);
+            self.export_database_sql(
+                draft.connection_id,
+                draft.database,
+                draft.mode,
+                draft.selection,
+            );
         } else if open && !cancelled {
             self.export_dialog = Some(draft);
         }
@@ -6436,6 +7334,77 @@ impl CraftDbApp {
             self.create_trigger(draft);
         } else if open && !cancelled {
             self.trigger_dialog = Some(draft);
+        }
+    }
+
+    fn show_view_edit_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.view_edit_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview = update_view_sql(
+            kind,
+            draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
+            &draft.table.name,
+            &draft.definition,
+        )
+        .ok();
+
+        egui::Window::new("编辑视图定义")
+            .open(&mut open)
+            .default_width(760.0)
+            .default_height(560.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.weak(format!("视图 {}", draft.table.label()));
+                ui.label("定义（SELECT）");
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.definition)
+                        .desired_rows(12)
+                        .desired_width(f32::INFINITY)
+                        .code_editor(),
+                );
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    egui::ScrollArea::vertical()
+                        .max_height(120.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(sql).monospace(),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        });
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("保存").clicked() {
+                        save = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if save {
+            self.update_view(draft);
+        } else if open && !cancelled {
+            self.view_edit_dialog = Some(draft);
         }
     }
 
@@ -6560,7 +7529,7 @@ impl CraftDbApp {
                 if kind == ConnectionKind::Sqlite {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 170, 70),
-                        "SQLite 需要重建表才能添加 CHECK 约束。",
+                        "SQLite 需要重建表才能添加 CHECK 约束，请使用表右键「重建表…」。",
                     );
                 }
                 if let Some(sql) = &preview {
@@ -7238,6 +8207,7 @@ impl eframe::App for CraftDbApp {
         });
         if search_key {
             self.show_object_search = true;
+            self.focus_object_search = true;
         }
 
         let mut open_file = false;
@@ -7361,6 +8331,7 @@ impl eframe::App for CraftDbApp {
                     }
                     if ui.button("对象搜索").clicked() {
                         self.show_object_search = true;
+                        self.focus_object_search = true;
                         ui.close();
                     }
                 });
@@ -7455,6 +8426,7 @@ impl eframe::App for CraftDbApp {
         self.show_object_search_window(ui.ctx());
         self.show_ddl_window(ui.ctx());
         self.show_plan_window(ui.ctx());
+        self.show_actual_plan_modal(ui.ctx());
         self.show_cell_viewer_window(ui.ctx());
         self.show_filter_window(ui.ctx());
         self.show_create_table_window(ui.ctx());
@@ -7463,6 +8435,7 @@ impl eframe::App for CraftDbApp {
         self.show_drop_column_window(ui.ctx());
         self.show_rename_column_window(ui.ctx());
         self.show_rename_table_window(ui.ctx());
+        self.show_rebuild_table_window(ui.ctx());
         self.show_modify_column_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
@@ -7470,6 +8443,7 @@ impl eframe::App for CraftDbApp {
         self.show_trigger_window(ui.ctx());
         self.show_tab_rename_window(ui.ctx());
         self.show_view_window(ui.ctx());
+        self.show_view_edit_window(ui.ctx());
         self.show_table_comment_window(ui.ctx());
         self.show_rename_window(ui.ctx());
         self.show_group_window(ui.ctx());
@@ -7478,6 +8452,7 @@ impl eframe::App for CraftDbApp {
         self.show_delete_modal(ui.ctx());
         self.show_drop_modal(ui.ctx());
         self.show_truncate_modal(ui.ctx());
+        self.show_rebuild_table_modal(ui.ctx());
         self.show_index_drop_modal(ui.ctx());
         self.show_foreign_key_drop_modal(ui.ctx());
         self.show_check_drop_modal(ui.ctx());
@@ -7564,7 +8539,13 @@ impl eframe::App for CraftDbApp {
                     Ok("data") => ExportMode::Data,
                     _ => ExportMode::SchemaAndData,
                 };
-                self.start_database_export(connection_id, None, path, mode);
+                self.start_database_export(
+                    connection_id,
+                    None,
+                    path,
+                    mode,
+                    crate::db_export::ExportSelection::default(),
+                );
             }
         }
 
@@ -8032,6 +9013,38 @@ fn push_object_match(
             target,
         });
     }
+}
+
+/// One collapsible object section in the export dialog.
+fn show_export_selection(
+    ui: &mut egui::Ui,
+    label: &str,
+    section: crate::db_export::ExportSection,
+    universe: &[String],
+    selection: &mut crate::db_export::ExportSelection,
+) {
+    if universe.is_empty() {
+        return;
+    }
+    let selected = selection.selected_count(section, universe);
+    egui::CollapsingHeader::new(format!("{label} ({selected}/{})", universe.len()))
+        .id_salt(("export-selection", label))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.small_button("全选").clicked() {
+                    selection.select_all(section);
+                }
+                if ui.small_button("全不选").clicked() {
+                    selection.select_none(section);
+                }
+            });
+            for name in universe {
+                let mut checked = selection.includes(section, name);
+                if ui.checkbox(&mut checked, name).changed() {
+                    selection.set(section, name, checked, universe);
+                }
+            }
+        });
 }
 
 fn show_connection_entry(
@@ -8600,6 +9613,10 @@ fn show_table_group<'a, I>(
                         *action = Some(TreeAction::ShowDdl(connection_id, table_ref.clone()));
                         ui.close();
                     }
+                    if is_view && ui.button("编辑视图定义…").clicked() {
+                        *action = Some(TreeAction::EditView(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
                     if can_edit && !is_view && ui.button("新建索引…").clicked() {
                         *action = Some(TreeAction::CreateIndex(connection_id, table_ref.clone()));
                         ui.close();
@@ -8644,6 +9661,14 @@ fn show_table_group<'a, I>(
                     }
                     if can_edit && !is_view && ui.button("重命名表…").clicked() {
                         *action = Some(TreeAction::RenameTable(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
+                    if can_edit
+                        && !is_view
+                        && kind == ConnectionKind::Sqlite
+                        && ui.button("重建表…").clicked()
+                    {
+                        *action = Some(TreeAction::RebuildTable(connection_id, table_ref.clone()));
                         ui.close();
                     }
                     if can_edit && !is_view && ui.button("清空表…").clicked() {
@@ -9049,6 +10074,306 @@ fn add_column_sql(
     Ok(sql)
 }
 
+struct SqliteRebuildPlan {
+    statements: Vec<String>,
+    copy_columns: Vec<String>,
+    temp_table: String,
+}
+
+/// Splits a SQLite `CREATE TABLE` into the body inside the outer parentheses
+/// and any table options after it (`WITHOUT ROWID`, `STRICT`).
+fn sqlite_create_table_parts(sql: &str) -> Option<(String, String)> {
+    let trimmed = sql.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("CREATE VIRTUAL TABLE") {
+        return None;
+    }
+    let open = find_unquoted_open_paren(trimmed)?;
+    if upper[..open].contains(" AS SELECT") || upper[..open].contains(" AS WITH") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut close = None;
+    for (offset, character) in trimmed[open..].char_indices() {
+        if let Some(expected) = quote {
+            if character == expected {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => quote = Some(character),
+            '[' => quote = Some(']'),
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close = Some(open + offset);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close?;
+    let body = trimmed[open + 1..close].trim().to_string();
+    let suffix = trimmed[close + 1..]
+        .trim()
+        .trim_end_matches(';')
+        .trim()
+        .to_string();
+    Some((body, suffix))
+}
+
+fn find_unquoted_open_paren(sql: &str) -> Option<usize> {
+    let mut quote = None;
+    for (index, character) in sql.char_indices() {
+        if let Some(expected) = quote {
+            if character == expected {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => quote = Some(character),
+            '[' => quote = Some(']'),
+            '(' => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Splits the column / constraint list on commas that are not inside a
+/// parenthesis, a string literal or a quoted identifier.
+fn sqlite_definition_segments(body: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut quote = None;
+    for character in body.chars() {
+        if let Some(expected) = quote {
+            current.push(character);
+            if character == expected {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            '[' => {
+                quote = Some(']');
+                current.push(character);
+            }
+            '(' => {
+                depth += 1;
+                current.push(character);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(character);
+            }
+            ',' if depth == 0 => {
+                segments.push(std::mem::take(&mut current).trim().to_string());
+            }
+            _ => current.push(character),
+        }
+    }
+    if !current.trim().is_empty() {
+        segments.push(current.trim().to_string());
+    }
+    segments
+}
+
+/// Returns the column name of one definition segment, or `None` for table
+/// constraints, generated columns and anything else that cannot be copied by
+/// a plain `INSERT ... SELECT`.
+fn sqlite_column_name(segment: &str) -> Option<String> {
+    let trimmed = segment.trim_start();
+    let upper = trimmed.to_ascii_uppercase();
+    if ["CONSTRAINT ", "PRIMARY ", "UNIQUE ", "CHECK ", "FOREIGN "]
+        .iter()
+        .any(|keyword| upper.starts_with(keyword))
+    {
+        return None;
+    }
+    if upper.contains("GENERATED") || upper.contains(" AS ") {
+        return None;
+    }
+    let first = trimmed.chars().next()?;
+    if matches!(first, '"' | '\'' | '`' | '[') {
+        let close = if first == '[' { ']' } else { first };
+        let rest = &trimmed[first.len_utf8()..];
+        let end = rest.find(close)?;
+        Some(rest[..end].to_string())
+    } else {
+        trimmed
+            .split_whitespace()
+            .next()
+            .map(|name| name.trim_end_matches('(').to_string())
+    }
+}
+
+fn sqlite_copy_columns(body: &str) -> Vec<String> {
+    sqlite_definition_segments(body)
+        .iter()
+        .filter_map(|segment| sqlite_column_name(segment))
+        .collect()
+}
+
+fn sqlite_rebuild_preview(table: &str, body: &str, suffix: &str) -> Result<String, String> {
+    let columns = sqlite_copy_columns(body);
+    if body.trim().is_empty() {
+        return Err("列定义不能为空".into());
+    }
+    if columns.is_empty() {
+        return Err("新表没有可识别的列".into());
+    }
+    let temp = format!("__craftdb_rebuild_{table}");
+    let mut create = format!("CREATE TABLE {} ({})", quote_identifier(&temp), body.trim());
+    if !suffix.is_empty() {
+        create.push(' ');
+        create.push_str(suffix.trim());
+    }
+    let list = columns
+        .iter()
+        .map(|column| quote_identifier(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Ok([
+        create,
+        format!(
+            "INSERT INTO {} ({list}) SELECT {list} FROM {};",
+            quote_identifier(&temp),
+            quote_identifier(table)
+        ),
+        format!("DROP TABLE {};", quote_identifier(table)),
+        format!(
+            "ALTER TABLE {} RENAME TO {};",
+            quote_identifier(&temp),
+            quote_identifier(table)
+        ),
+        "-- 索引与触发器按原定义重建".to_string(),
+    ]
+    .join("\n"))
+}
+
+/// Builds the statements for SQLite's recommended table-rebuild sequence:
+/// create a new table, copy the shared columns, drop the old table, rename the
+/// new one, then recreate its indexes and triggers.
+fn sqlite_rebuild_plan(
+    session: &dyn Session,
+    table: &str,
+    body: &str,
+    suffix: &str,
+) -> Result<SqliteRebuildPlan, String> {
+    let new_columns = sqlite_copy_columns(body);
+    if new_columns.is_empty() {
+        return Err("新表没有可识别的列".into());
+    }
+    let source = session
+        .query_params(
+            "SELECT name FROM pragma_table_info(?1)",
+            &[DbValue::Text(table.to_string())],
+            10_000,
+        )
+        .map_err(|error| error.to_string())?;
+    let source: Vec<String> = source
+        .rows
+        .iter()
+        .filter_map(|row| match row.first() {
+            Some(DbValue::Text(name)) => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    if source.is_empty() {
+        return Err("无法读取原表列信息".into());
+    }
+    let copy_columns: Vec<String> = new_columns
+        .into_iter()
+        .filter(|column| {
+            source
+                .iter()
+                .any(|source| source.eq_ignore_ascii_case(column))
+        })
+        .collect();
+    if copy_columns.is_empty() {
+        return Err("新旧表没有同名可复制的列，重建会丢失数据".into());
+    }
+
+    let mut temp_table = format!("__craftdb_rebuild_{table}");
+    let mut attempt = 0;
+    while !session
+        .query_params(
+            "SELECT 1 FROM sqlite_schema WHERE name = ?1",
+            &[DbValue::Text(temp_table.clone())],
+            1,
+        )
+        .map_err(|error| error.to_string())?
+        .rows
+        .is_empty()
+    {
+        attempt += 1;
+        temp_table = format!("__craftdb_rebuild_{table}_{attempt}");
+    }
+
+    let mut create = format!(
+        "CREATE TABLE {} ({}) ",
+        quote_identifier(&temp_table),
+        body.trim()
+    );
+    create = create.trim_end().to_string();
+    if !suffix.is_empty() {
+        create.push(' ');
+        create.push_str(suffix.trim());
+    }
+    let mut statements = vec![create];
+    let list = copy_columns
+        .iter()
+        .map(|column| quote_identifier(column))
+        .collect::<Vec<_>>()
+        .join(", ");
+    statements.push(format!(
+        "INSERT INTO {} ({list}) SELECT {list} FROM {}",
+        quote_identifier(&temp_table),
+        quote_identifier(table)
+    ));
+    statements.push(format!("DROP TABLE {}", quote_identifier(table)));
+    statements.push(format!(
+        "ALTER TABLE {} RENAME TO {}",
+        quote_identifier(&temp_table),
+        quote_identifier(table)
+    ));
+
+    let dependents = session
+        .query_params(
+            "SELECT sql FROM sqlite_schema \
+             WHERE type IN ('index','trigger') AND tbl_name = ?1 AND sql IS NOT NULL \
+             ORDER BY type, name",
+            &[DbValue::Text(table.to_string())],
+            10_000,
+        )
+        .map_err(|error| error.to_string())?;
+    for row in dependents.rows {
+        if let Some(DbValue::Text(sql)) = row.first() {
+            let sql = sql.trim().trim_end_matches(';').trim();
+            if !sql.is_empty() {
+                statements.push(sql.to_string());
+            }
+        }
+    }
+
+    Ok(SqliteRebuildPlan {
+        statements,
+        copy_columns,
+        temp_table,
+    })
+}
+
 fn rename_table_sql(
     kind: ConnectionKind,
     database: Option<&str>,
@@ -9150,7 +10475,9 @@ fn modify_column_sql(
     let qualified = quote_qualified_table(kind, database, schema, table);
     let name = quote_identifier_for(kind, &column.name);
     match kind {
-        ConnectionKind::Sqlite => Err("SQLite 不支持修改列类型，请使用重建表".into()),
+        ConnectionKind::Sqlite => {
+            Err("SQLite 不支持修改列类型，请使用表右键「重建表…」".into())
+        }
         ConnectionKind::Mysql => {
             let mut sql = format!(
                 "ALTER TABLE {qualified} MODIFY COLUMN {name} {}",
@@ -9203,7 +10530,7 @@ fn add_foreign_key_sql(
     spec: &ForeignKeySpec<'_>,
 ) -> Result<String, String> {
     if kind == ConnectionKind::Sqlite {
-        return Err("SQLite 需要重建表才能添加外键".into());
+        return Err("SQLite 需要重建表才能添加外键，请使用表右键「重建表…」".into());
     }
     if spec.name.trim().is_empty() {
         return Err("外键名不能为空".into());
@@ -9361,6 +10688,98 @@ fn create_view_sql(
     ))
 }
 
+fn update_view_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    schema: Option<&str>,
+    name: &str,
+    query: &str,
+) -> Result<String, String> {
+    let query = query.trim().trim_end_matches(';').trim();
+    if query.is_empty() {
+        return Err("视图定义不能为空".into());
+    }
+    let qualified = quote_qualified_table(kind, database, schema, name);
+    Ok(match kind {
+        ConnectionKind::Sqlite => format!(
+            "DROP VIEW IF EXISTS {qualified};\nCREATE VIEW {qualified} AS\n{query};"
+        ),
+        ConnectionKind::Mysql => {
+            format!("CREATE OR REPLACE VIEW {qualified} AS\n{query};")
+        }
+        ConnectionKind::Mssql => {
+            let target = quote_qualified_table(kind, None, schema, name);
+            format!("CREATE OR ALTER VIEW {target} AS\n{query};")
+        }
+    })
+}
+
+/// Drops the `CREATE ... VIEW ... AS` prefix so the user can edit the query
+/// body. The first top-level `AS` is used, so aliases and string literals in
+/// the body are left alone.
+fn view_select_body(definition: &str) -> Option<String> {
+    let chars: Vec<char> = definition.chars().collect();
+    let mut index = 0;
+    let mut depth = 0usize;
+    let mut quote = None;
+    while index < chars.len() {
+        let current = chars[index];
+        if let Some(close) = quote {
+            if current == close {
+                if chars.get(index + 1) == Some(&close) {
+                    index += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match current {
+            '\'' | '"' | '`' => {
+                quote = Some(current);
+                index += 1;
+            }
+            '[' => {
+                quote = Some(']');
+                index += 1;
+            }
+            '(' => {
+                depth += 1;
+                index += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            'a' | 'A'
+                if depth == 0
+                    && chars
+                        .get(index + 1)
+                        .is_some_and(|next| matches!(next, 's' | 'S'))
+                    && (index == 0 || !is_identifier_char(chars[index - 1]))
+                    && chars
+                        .get(index + 2)
+                        .is_none_or(|next| !is_identifier_char(*next)) =>
+            {
+                let byte = definition
+                    .char_indices()
+                    .nth(index + 2)
+                    .map(|(byte, _)| byte)
+                    .unwrap_or(definition.len());
+                let body = definition[byte..].trim().trim_end_matches(';').trim();
+                return (!body.is_empty()).then(|| body.to_string());
+            }
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn is_identifier_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_' || character == '$'
+}
+
 fn add_check_sql(
     kind: ConnectionKind,
     database: Option<&str>,
@@ -9370,7 +10789,7 @@ fn add_check_sql(
     expression: &str,
 ) -> Result<String, String> {
     if kind == ConnectionKind::Sqlite {
-        return Err("SQLite 需要重建表才能添加 CHECK 约束".into());
+        return Err("SQLite 需要重建表才能添加 CHECK 约束，请使用表右键「重建表…」".into());
     }
     if name.trim().is_empty() {
         return Err("约束名不能为空".into());
@@ -9396,7 +10815,9 @@ fn drop_check_sql(
     let table = quote_qualified_table(kind, database, schema, table);
     let name = quote_identifier_for(kind, name);
     match kind {
-        ConnectionKind::Sqlite => Err("SQLite 需要重建表才能删除 CHECK 约束".into()),
+        ConnectionKind::Sqlite => {
+            Err("SQLite 需要重建表才能删除 CHECK 约束，请使用表右键「重建表…」".into())
+        }
         ConnectionKind::Mysql => Ok(format!("ALTER TABLE {table} DROP CHECK {name};")),
         ConnectionKind::Mssql => Ok(format!("ALTER TABLE {table} DROP CONSTRAINT {name};")),
     }
@@ -9433,7 +10854,9 @@ fn drop_foreign_key_sql(
     let table = quote_qualified_table(kind, database, schema, table);
     let name = quote_identifier_for(kind, name);
     match kind {
-        ConnectionKind::Sqlite => Err("SQLite 需要重建表才能删除外键".into()),
+        ConnectionKind::Sqlite => {
+            Err("SQLite 需要重建表才能删除外键，请使用表右键「重建表…」".into())
+        }
         ConnectionKind::Mysql => Ok(format!("ALTER TABLE {table} DROP FOREIGN KEY {name};")),
         ConnectionKind::Mssql => Ok(format!("ALTER TABLE {table} DROP CONSTRAINT {name};")),
     }
@@ -10256,6 +11679,85 @@ mod app_tests {
         assert_eq!(rows.rows[0][0], DbValue::Integer(0));
         let info = session.execute("PRAGMA table_info(members)", 10).unwrap();
         assert_eq!(info.rows.len(), 2);
+    }
+
+    #[test]
+    fn extracts_and_updates_view_definitions() {
+        assert_eq!(
+            view_select_body("CREATE VIEW v AS SELECT a AS b FROM t").as_deref(),
+            Some("SELECT a AS b FROM t")
+        );
+        assert_eq!(
+            view_select_body(
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS select 1"
+            )
+            .as_deref(),
+            Some("select 1")
+        );
+        assert_eq!(
+            view_select_body(
+                "CREATE VIEW [dbo].[v] WITH SCHEMABINDING AS SELECT CASE WHEN 1 THEN 'AS' END"
+            )
+            .as_deref(),
+            Some("SELECT CASE WHEN 1 THEN 'AS' END")
+        );
+        assert!(view_select_body("SELECT 1").is_none());
+
+        assert_eq!(
+            update_view_sql(ConnectionKind::Sqlite, None, None, "v", "SELECT 2").unwrap(),
+            "DROP VIEW IF EXISTS \"v\";\nCREATE VIEW \"v\" AS\nSELECT 2;"
+        );
+        assert_eq!(
+            update_view_sql(ConnectionKind::Mysql, Some("db"), None, "v", "SELECT 2").unwrap(),
+            "CREATE OR REPLACE VIEW `db`.`v` AS\nSELECT 2;"
+        );
+        assert_eq!(
+            update_view_sql(
+                ConnectionKind::Mssql,
+                Some("fanr"),
+                Some("dbo"),
+                "v",
+                "SELECT 2"
+            )
+            .unwrap(),
+            "CREATE OR ALTER VIEW [dbo].[v] AS\nSELECT 2;"
+        );
+        assert!(update_view_sql(ConnectionKind::Sqlite, None, None, "v", " ").is_err());
+    }
+
+    #[test]
+    fn updates_sqlite_view_in_a_transaction() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute("CREATE TABLE t (id INTEGER)", 10)
+            .unwrap();
+        session
+            .execute("CREATE VIEW v AS SELECT id FROM t", 10)
+            .unwrap();
+        let sql = update_view_sql(
+            ConnectionKind::Sqlite,
+            None,
+            None,
+            "v",
+            "SELECT id + 1 AS id FROM t",
+        )
+        .unwrap();
+        session
+            .with_connection(|connection| {
+                let transaction = connection.unchecked_transaction()?;
+                transaction.execute_batch(&sql)?;
+                transaction.commit()?;
+                Ok(())
+            })
+            .unwrap();
+        let rows = session
+            .execute(
+                "SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = 'v'",
+                10,
+            )
+            .unwrap();
+        let definition = rows.rows[0][0].display();
+        assert!(definition.contains("id + 1"));
     }
 
     #[test]
@@ -11130,5 +12632,102 @@ mod app_tests {
         assert_eq!(insert_value("NULL", "TEXT", true), DbValue::Null);
         assert_eq!(insert_value("", "TEXT", false), DbValue::Null);
         assert_eq!(insert_value("", "TEXT", true), DbValue::Text(String::new()));
+    }
+
+    #[test]
+    fn parses_sqlite_create_table_body_and_options() {
+        let sql = "CREATE TABLE \"weird(name)\" (\n  \"id\" INTEGER PRIMARY KEY,\n  \
+                   [label] TEXT CHECK (label <> 'a,b'),\n  amount REAL\n) WITHOUT ROWID";
+        let (body, suffix) = sqlite_create_table_parts(sql).unwrap();
+        assert!(body.contains("\"id\" INTEGER"));
+        assert_eq!(suffix, "WITHOUT ROWID");
+        assert_eq!(sqlite_copy_columns(&body), vec!["id", "label", "amount"]);
+    }
+
+    #[test]
+    fn skips_generated_columns_and_table_constraints() {
+        let body = "a INTEGER, b INTEGER GENERATED ALWAYS AS (a * 2) STORED, \
+                    c AS (a + 1), PRIMARY KEY (a), CHECK (a > 0)";
+        assert_eq!(sqlite_copy_columns(body), vec!["a"]);
+    }
+
+    #[test]
+    fn rebuilds_a_sqlite_table_and_preserves_data_indexes_and_triggers() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT NOT NULL, age TEXT)",
+                10,
+            )
+            .unwrap();
+        session
+            .execute("CREATE INDEX idx_users_name ON users(name)", 10)
+            .unwrap();
+        session
+            .execute(
+                "CREATE TRIGGER users_ai AFTER INSERT ON users BEGIN SELECT 1; END",
+                10,
+            )
+            .unwrap();
+        session
+            .execute(
+                "INSERT INTO users (id, name, age) VALUES (1, 'a', '1'), (2, 'b', '2')",
+                10,
+            )
+            .unwrap();
+
+        let plan = sqlite_rebuild_plan(
+            &session,
+            "users",
+            "id INTEGER PRIMARY KEY, name TEXT NOT NULL, age INTEGER",
+            "",
+        )
+        .unwrap();
+        assert_eq!(plan.copy_columns, vec!["id", "name", "age"]);
+        assert!(plan.temp_table.starts_with("__craftdb_rebuild_users"));
+
+        session.execute("PRAGMA foreign_keys = OFF", 1).unwrap();
+        session.execute("PRAGMA legacy_alter_table = ON", 1).unwrap();
+        let statements = plan
+            .statements
+            .iter()
+            .map(|sql| ParamStatement::new(sql.clone(), Vec::new()))
+            .collect::<Vec<_>>();
+        session.execute_params_batch(&statements).unwrap();
+        session.execute("PRAGMA legacy_alter_table = OFF", 1).unwrap();
+        session.execute("PRAGMA foreign_keys = ON", 1).unwrap();
+
+        let rows = session
+            .execute(
+                "SELECT id, name, age, typeof(age) FROM users ORDER BY id",
+                10,
+            )
+            .unwrap();
+        assert_eq!(rows.rows.len(), 2);
+        assert_eq!(rows.rows[1][1], DbValue::Text("b".into()));
+        assert_eq!(rows.rows[0][2], DbValue::Integer(1));
+        assert_eq!(rows.rows[0][3], DbValue::Text("integer".into()));
+
+        let index = session
+            .execute(
+                "SELECT name FROM sqlite_schema WHERE type = 'index' AND name = 'idx_users_name'",
+                10,
+            )
+            .unwrap();
+        assert_eq!(index.rows.len(), 1);
+        let trigger = session
+            .execute(
+                "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name = 'users_ai'",
+                10,
+            )
+            .unwrap();
+        assert_eq!(trigger.rows.len(), 1);
+        let temp = session
+            .execute(
+                "SELECT name FROM sqlite_schema WHERE name LIKE '__craftdb_rebuild%'",
+                10,
+            )
+            .unwrap();
+        assert!(temp.rows.is_empty());
     }
 }

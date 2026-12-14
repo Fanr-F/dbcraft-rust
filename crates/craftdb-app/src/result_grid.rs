@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use craftdb_core::{DbValue, QueryColumn, QueryResult};
 use craftdb_storage::ConnectionKind;
@@ -26,12 +27,45 @@ pub struct GridConfig {
     edit: Option<EditConfig>,
 }
 
+/// Typing in one cell is coalesced into a single undo step while the user
+/// keeps editing without a long pause.
+const TEXT_EDIT_COALESCE: Duration = Duration::from_millis(900);
+
 #[derive(Clone, Debug)]
 struct EditConfig {
     editing: bool,
     pk_indices: Vec<usize>,
     buffers: HashMap<i64, Vec<String>>,
     dirty: HashSet<(i64, usize)>,
+    undo: Vec<EditAction>,
+    redo: Vec<EditAction>,
+    pending_text: Option<PendingText>,
+    notice: Option<String>,
+}
+
+/// One cell value replaced by an edit. `column` is the internal column id
+/// (ordinal column `0`, data columns start at `1`).
+#[derive(Clone, Debug)]
+struct CellChange {
+    row_id: i64,
+    column: usize,
+    before: String,
+    after: String,
+}
+
+#[derive(Clone, Debug)]
+struct EditAction {
+    label: String,
+    changes: Vec<CellChange>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingText {
+    row_id: i64,
+    column: usize,
+    before: String,
+    after: String,
+    updated_at: Instant,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -200,6 +234,10 @@ impl ResultGrid {
                 config.editing = editing;
                 config.dirty.clear();
                 config.buffers.clear();
+                config.undo.clear();
+                config.redo.clear();
+                config.pending_text = None;
+                config.notice = None;
             }
             None if editing => {
                 let pk_indices = self
@@ -212,6 +250,10 @@ impl ResultGrid {
                     pk_indices,
                     buffers: HashMap::new(),
                     dirty: HashSet::new(),
+                    undo: Vec::new(),
+                    redo: Vec::new(),
+                    pending_text: None,
+                    notice: None,
                 });
             }
             None => {}
@@ -225,6 +267,57 @@ impl ResultGrid {
             .as_ref()
             .map(|edit| edit.dirty.len())
             .unwrap_or(0)
+    }
+
+    /// Number of cells that can still be undone. Typing that has not been
+    /// flushed into an action yet counts as one step.
+    pub fn undo_depth(&self) -> usize {
+        self.table
+            .config
+            .edit
+            .as_ref()
+            .filter(|edit| edit.editing)
+            .map(|edit| edit.undo.len() + usize::from(edit.pending_text.is_some()))
+            .unwrap_or(0)
+    }
+
+    pub fn redo_depth(&self) -> usize {
+        self.table
+            .config
+            .edit
+            .as_ref()
+            .filter(|edit| edit.editing)
+            .map(|edit| edit.redo.len())
+            .unwrap_or(0)
+    }
+
+    /// Text describing the last clipboard paste or undo/redo step.
+    pub fn action_notice(&self) -> Option<&str> {
+        self.table
+            .config
+            .edit
+            .as_ref()
+            .and_then(|edit| edit.notice.as_deref())
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(action) = undo_table_edit(&mut self.table) else {
+            return false;
+        };
+        if let Some(edit) = self.table.config.edit.as_mut() {
+            edit.notice = Some(format!("已撤销：{}", action.label));
+        }
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(action) = redo_table_edit(&mut self.table) else {
+            return false;
+        };
+        if let Some(edit) = self.table.config.edit.as_mut() {
+            edit.notice = Some(format!("已重做：{}", action.label));
+        }
+        true
     }
 
     pub fn set_result(&mut self, result: &QueryResult) {
@@ -246,6 +339,10 @@ impl ResultGrid {
             pk_indices: pk_indices(&columns, pk_columns),
             buffers: HashMap::new(),
             dirty: HashSet::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            pending_text: None,
+            notice: None,
         });
         table.set_config(GridConfig {
             columns: columns.clone(),
@@ -488,6 +585,10 @@ impl ResultGrid {
         if let Some(edit) = self.table.config.edit.as_mut() {
             edit.dirty.clear();
             edit.buffers.clear();
+            edit.undo.clear();
+            edit.redo.clear();
+            edit.pending_text = None;
+            edit.notice = None;
         }
     }
 
@@ -499,6 +600,60 @@ impl ResultGrid {
         requests
     }
 
+    /// Ctrl+Z / Ctrl+Y (and Ctrl+Shift+Z) drive the grid-level undo stack.
+    /// The events are consumed before the focused `TextEdit` sees them so the
+    /// whole edit history stays consistent.
+    fn handle_edit_shortcuts(&mut self, ui: &mut egui::Ui) {
+        let editing = self
+            .table
+            .config
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.editing);
+        if !editing {
+            return;
+        }
+        let (undo, redo) = ui.input_mut(|input| {
+            let mut undo = false;
+            let mut redo = false;
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                if !modifiers.command || modifiers.alt {
+                    return true;
+                }
+                match key {
+                    egui::Key::Z if modifiers.shift => {
+                        redo = true;
+                        false
+                    }
+                    egui::Key::Z => {
+                        undo = true;
+                        false
+                    }
+                    egui::Key::Y => {
+                        redo = true;
+                        false
+                    }
+                    _ => true,
+                }
+            });
+            (undo, redo)
+        });
+        if undo {
+            self.undo();
+        } else if redo {
+            self.redo();
+        }
+    }
+
     pub fn show(&mut self, ui: &mut egui::Ui) {
         if !self.has_result {
             ui.weak("执行查询后显示结果");
@@ -508,6 +663,8 @@ impl ResultGrid {
             ui.label(&self.summary);
             return;
         }
+
+        self.handle_edit_shortcuts(ui);
 
         let column_count = self.table.config.columns.len();
         self.table.show_ui(ui, |builder| {
@@ -620,6 +777,27 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
             .edit
             .as_ref()
             .is_some_and(|edit| edit.editing && edit.pk_indices.contains(&self.0));
+        let cell_id = egui::Id::unique(("craftdb-grid-cell", row.id, self.0));
+
+        // A tab/newline separated clipboard payload pastes as a rectangle
+        // starting at the focused cell. Plain single-cell text is left to the
+        // normal `TextEdit` paste path below.
+        if !read_only
+            && ui.memory(|memory| memory.has_focus(cell_id))
+            && let Some(text) = ui.input(|input| {
+                input.events.iter().find_map(|event| match event {
+                    egui::Event::Paste(text) if is_tabular_paste(text) => Some(text.clone()),
+                    _ => None,
+                })
+            })
+        {
+            ui.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Paste(_)));
+            });
+            paste_table_text(table, row.id, self.0, &text);
+        }
 
         if !read_only && let Some(edit) = table.config.edit.as_mut().filter(|edit| edit.editing) {
             let original = row.row_data.get(self.0).cloned().unwrap_or(DbValue::Null);
@@ -629,7 +807,7 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
                 ));
             }
 
-            let response = {
+            let (response, before_text, after_text) = {
                 let buffer = edit.buffers.entry(row.id).or_insert_with(|| {
                     row.row_data
                         .iter()
@@ -639,14 +817,18 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
                 let Some(text) = buffer.get_mut(self.0) else {
                     return ui.label("?");
                 };
-                ui.add(
+                let before_text = text.clone();
+                let response = ui.add(
                     egui::TextEdit::singleline(text)
+                        .id(cell_id)
                         .desired_width(ui.available_width())
                         .frame(egui::Frame::NONE),
-                )
+                );
+                (response, before_text, text.clone())
             };
             if response.changed() {
                 edit.dirty.insert((row.id, self.0));
+                record_text_change(edit, row.id, self.0, before_text, after_text);
             }
             return response;
         }
@@ -680,6 +862,270 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
     fn column_text(&self, row: &Vec<DbValue>) -> String {
         row.get(self.0).unwrap_or(&DbValue::Null).display()
     }
+}
+
+type EditableTable = SelectableTable<Vec<DbValue>, ColumnId, GridConfig>;
+
+/// Splits clipboard text copied from Excel / a spreadsheet into rows and
+/// columns. A single trailing newline (added by most clipboard sources) is
+/// ignored.
+fn parse_tsv(text: &str) -> Vec<Vec<String>> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    trimmed
+        .split('\n')
+        .map(|line| line.split('\t').map(str::to_string).collect())
+        .collect()
+}
+
+fn is_tabular_paste(text: &str) -> bool {
+    let rows = parse_tsv(text);
+    rows.len() > 1 || rows.first().is_some_and(|row| row.len() > 1)
+}
+
+type RowSnapshot = (HashMap<i64, Vec<String>>, HashSet<(i64, usize)>);
+
+fn snapshot_rows(table: &EditableTable, row_ids: &HashSet<i64>) -> RowSnapshot {
+    let rows = table.get_all_rows();
+    let mut texts = HashMap::new();
+    let mut blobs = HashSet::new();
+    for row_id in row_ids {
+        let Some(row) = rows.get(row_id) else {
+            continue;
+        };
+        texts.insert(
+            *row_id,
+            row.row_data.iter().map(DbValue::display).collect(),
+        );
+        for (index, value) in row.row_data.iter().enumerate() {
+            if matches!(value, DbValue::Blob(_)) {
+                blobs.insert((*row_id, index));
+            }
+        }
+    }
+    (texts, blobs)
+}
+
+/// Pastes a tab/newline separated rectangle starting at `start_column`
+/// (an internal column id) on the row with `start_row_id`. Primary-key and
+/// BLOB cells are skipped. Returns the number of changed cells.
+fn paste_table_text(
+    table: &mut EditableTable,
+    start_row_id: i64,
+    start_column: usize,
+    text: &str,
+) -> usize {
+    let rows = parse_tsv(text);
+    let pk_indices = {
+        let Some(edit) = table.config.edit.as_mut() else {
+            return 0;
+        };
+        if !edit.editing {
+            return 0;
+        }
+        flush_pending_text(edit);
+        edit.pk_indices.clone()
+    };
+
+    let displayed: Vec<i64> = table
+        .get_displayed_rows()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    let Some(start) = displayed.iter().position(|id| *id == start_row_id) else {
+        return 0;
+    };
+    let column_count = table.config.columns.len();
+    let row_ids: HashSet<i64> = displayed.iter().copied().collect();
+    let (originals, blobs) = snapshot_rows(table, &row_ids);
+
+    let Some(edit) = table.config.edit.as_mut() else {
+        return 0;
+    };
+    let mut changes = Vec::new();
+    for (row_offset, line) in rows.iter().enumerate() {
+        let Some(row_id) = displayed.get(start + row_offset).copied() else {
+            break;
+        };
+        let Some(original) = originals.get(&row_id) else {
+            continue;
+        };
+        edit.buffers
+            .entry(row_id)
+            .or_insert_with(|| original.clone());
+        for (column_offset, value) in line.iter().enumerate() {
+            let column = start_column + column_offset;
+            if column == 0 || column > column_count || pk_indices.contains(&column) {
+                continue;
+            }
+            if blobs.contains(&(row_id, column)) {
+                continue;
+            }
+            let Some(previous) = edit
+                .buffers
+                .get(&row_id)
+                .and_then(|buffer| buffer.get(column))
+                .cloned()
+            else {
+                continue;
+            };
+            if previous == *value {
+                continue;
+            }
+            if let Some(buffer) = edit.buffers.get_mut(&row_id) {
+                buffer[column] = value.clone();
+            }
+            if original.get(column) == Some(value) {
+                edit.dirty.remove(&(row_id, column));
+            } else {
+                edit.dirty.insert((row_id, column));
+            }
+            changes.push(CellChange {
+                row_id,
+                column,
+                before: previous,
+                after: value.clone(),
+            });
+        }
+    }
+
+    if changes.is_empty() {
+        return 0;
+    }
+    let notice = format!("已粘贴 {} 个单元格", changes.len());
+    edit.undo.push(EditAction {
+        label: "粘贴".into(),
+        changes,
+    });
+    edit.redo.clear();
+    edit.notice = Some(notice);
+    edit.undo.last().map(|action| action.changes.len()).unwrap_or(0)
+}
+
+fn record_text_change(
+    edit: &mut EditConfig,
+    row_id: i64,
+    column: usize,
+    before: String,
+    after: String,
+) {
+    let now = Instant::now();
+    let coalesce = edit.pending_text.as_ref().is_some_and(|pending| {
+        pending.row_id == row_id
+            && pending.column == column
+            && now.duration_since(pending.updated_at) < TEXT_EDIT_COALESCE
+    });
+    if coalesce {
+        if let Some(pending) = edit.pending_text.as_mut() {
+            pending.after = after;
+            pending.updated_at = now;
+        }
+        return;
+    }
+    flush_pending_text(edit);
+    if before != after {
+        edit.redo.clear();
+        edit.pending_text = Some(PendingText {
+            row_id,
+            column,
+            before,
+            after,
+            updated_at: now,
+        });
+    }
+}
+
+fn flush_pending_text(edit: &mut EditConfig) {
+    let Some(pending) = edit.pending_text.take() else {
+        return;
+    };
+    if pending.before == pending.after {
+        return;
+    }
+    edit.undo.push(EditAction {
+        label: "单元格编辑".into(),
+        changes: vec![CellChange {
+            row_id: pending.row_id,
+            column: pending.column,
+            before: pending.before,
+            after: pending.after,
+        }],
+    });
+    edit.redo.clear();
+}
+
+fn apply_cell_changes(table: &mut EditableTable, changes: &[CellChange], before: bool) -> usize {
+    let row_ids: HashSet<i64> = changes.iter().map(|change| change.row_id).collect();
+    let (originals, _) = snapshot_rows(table, &row_ids);
+    let Some(edit) = table.config.edit.as_mut() else {
+        return 0;
+    };
+    let mut applied = 0;
+    for change in changes {
+        let Some(original) = originals.get(&change.row_id) else {
+            continue;
+        };
+        if change.column == 0 || change.column >= original.len() {
+            continue;
+        }
+        let value = if before {
+            change.before.clone()
+        } else {
+            change.after.clone()
+        };
+        let Some(buffer) = edit.buffers.get_mut(&change.row_id) else {
+            continue;
+        };
+        if change.column >= buffer.len() {
+            continue;
+        }
+        buffer[change.column] = value.clone();
+        if original.get(change.column) == Some(&value) {
+            edit.dirty.remove(&(change.row_id, change.column));
+        } else {
+            edit.dirty.insert((change.row_id, change.column));
+        }
+        applied += 1;
+    }
+    applied
+}
+
+fn undo_table_edit(table: &mut EditableTable) -> Option<EditAction> {
+    {
+        let edit = table.config.edit.as_mut()?;
+        if !edit.editing {
+            return None;
+        }
+        flush_pending_text(edit);
+    }
+    let action = {
+        let edit = table.config.edit.as_mut()?;
+        edit.undo.pop()?
+    };
+    apply_cell_changes(table, &action.changes, true);
+    if let Some(edit) = table.config.edit.as_mut() {
+        edit.redo.push(action.clone());
+    }
+    Some(action)
+}
+
+fn redo_table_edit(table: &mut EditableTable) -> Option<EditAction> {
+    {
+        let edit = table.config.edit.as_mut()?;
+        if !edit.editing {
+            return None;
+        }
+        flush_pending_text(edit);
+    }
+    let action = {
+        let edit = table.config.edit.as_mut()?;
+        edit.redo.pop()?
+    };
+    apply_cell_changes(table, &action.changes, false);
+    if let Some(edit) = table.config.edit.as_mut() {
+        edit.undo.push(action.clone());
+    }
+    Some(action)
 }
 
 fn pk_indices(columns: &[QueryColumn], pk_columns: &[String]) -> Vec<usize> {
@@ -1035,6 +1481,130 @@ mod tests {
 
         let after = session.execute("SELECT name FROM users", 100).unwrap();
         assert_eq!(after.rows[0][0], DbValue::Text("theirs".into()));
+    }
+
+    fn editable_grid() -> ResultGrid {
+        let mut grid = ResultGrid::default();
+        grid.set_editable(
+            "users".into(),
+            vec!["id".into()],
+            ConnectionKind::Sqlite,
+            None,
+            None,
+        );
+        grid.set_editing(true);
+        grid.set_result(&QueryResult {
+            columns: vec![
+                QueryColumn {
+                    name: "id".into(),
+                    declared_type: Some("INTEGER".into()),
+                },
+                QueryColumn {
+                    name: "name".into(),
+                    declared_type: Some("TEXT".into()),
+                },
+                QueryColumn {
+                    name: "note".into(),
+                    declared_type: Some("TEXT".into()),
+                },
+            ],
+            rows: vec![
+                vec![
+                    DbValue::Integer(1),
+                    DbValue::Text("name-0".into()),
+                    DbValue::Text("note-0".into()),
+                ],
+                vec![
+                    DbValue::Integer(2),
+                    DbValue::Text("name-1".into()),
+                    DbValue::Text("note-1".into()),
+                ],
+            ],
+            affected_rows: None,
+            elapsed: std::time::Duration::ZERO,
+            truncated: false,
+        });
+        grid
+    }
+
+    #[test]
+    fn parses_excel_style_tsv() {
+        assert_eq!(
+            parse_tsv("a\tb\r\nc\td\r\n"),
+            vec![
+                vec!["a".to_string(), "b".to_string()],
+                vec!["c".to_string(), "d".to_string()]
+            ]
+        );
+        assert!(!is_tabular_paste("hello"));
+        assert!(is_tabular_paste("a\tb"));
+        assert!(is_tabular_paste("a\nb"));
+    }
+
+    #[test]
+    fn pastes_a_tsv_rectangle_and_undoes_it() {
+        let mut grid = editable_grid();
+        let changed = paste_table_text(&mut grid.table, 0, 2, "a\tb\nc\td\n");
+        assert_eq!(changed, 4);
+        {
+            let edit = grid.table.config.edit.as_ref().unwrap();
+            assert_eq!(edit.buffers[&0][2], "a");
+            assert_eq!(edit.buffers[&0][3], "b");
+            assert_eq!(edit.buffers[&1][2], "c");
+            assert_eq!(edit.buffers[&1][3], "d");
+            assert_eq!(edit.dirty.len(), 4);
+        }
+        assert_eq!(grid.undo_depth(), 1);
+
+        assert!(grid.undo());
+        {
+            let edit = grid.table.config.edit.as_ref().unwrap();
+            assert_eq!(edit.buffers[&0][2], "name-0");
+            assert_eq!(edit.buffers[&1][3], "note-1");
+            assert!(edit.dirty.is_empty());
+        }
+        assert_eq!(grid.redo_depth(), 1);
+
+        assert!(grid.redo());
+        {
+            let edit = grid.table.config.edit.as_ref().unwrap();
+            assert_eq!(edit.buffers[&0][2], "a");
+            assert_eq!(edit.buffers[&1][3], "d");
+            assert_eq!(edit.dirty.len(), 4);
+        }
+    }
+
+    #[test]
+    fn paste_skips_primary_key_cells() {
+        let mut grid = editable_grid();
+        let changed = paste_table_text(&mut grid.table, 0, 1, "999\tnew-name");
+        assert_eq!(changed, 1);
+        let edit = grid.table.config.edit.as_ref().unwrap();
+        assert_eq!(edit.buffers[&0][1], "1");
+        assert_eq!(edit.buffers[&0][2], "new-name");
+        assert!(!edit.dirty.contains(&(0, 1)));
+        assert!(edit.dirty.contains(&(0, 2)));
+    }
+
+    #[test]
+    fn coalesces_typing_into_one_undo_step() {
+        let mut grid = editable_grid();
+        {
+            let edit = grid.table.config.edit.as_mut().unwrap();
+            edit.buffers
+                .entry(0)
+                .or_insert_with(|| vec!["0".into(), "1".into(), "name-0".into(), "note-0".into()]);
+            edit.buffers.get_mut(&0).unwrap()[2] = "n".into();
+            edit.dirty.insert((0, 2));
+            record_text_change(edit, 0, 2, "name-0".into(), "n".into());
+            edit.buffers.get_mut(&0).unwrap()[2] = "new".into();
+            record_text_change(edit, 0, 2, "n".into(), "new".into());
+        }
+        assert_eq!(grid.undo_depth(), 1);
+        assert!(grid.undo());
+        let edit = grid.table.config.edit.as_ref().unwrap();
+        assert_eq!(edit.buffers[&0][2], "name-0");
+        assert!(!edit.dirty.contains(&(0, 2)));
     }
 
     #[test]

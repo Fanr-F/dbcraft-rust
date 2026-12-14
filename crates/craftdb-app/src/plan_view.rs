@@ -79,10 +79,49 @@ impl PlanView {
         Ok(Self::from_defs(defs))
     }
 
+    /// Builds a view from MySQL's `EXPLAIN ANALYZE` text output.
+    ///
+    /// MySQL prints an indented tree (`-> node`, four spaces per level) with
+    /// estimated and actual cost / rows / time on each line.
+    pub fn from_mysql_analyze(text: &str) -> Result<Self, String> {
+        let mut defs = Vec::new();
+        let mut stack: Vec<(usize, i64)> = Vec::new();
+        let mut next_id = 1;
+        for line in text.lines() {
+            let trimmed = line.trim_start();
+            let Some(detail) = trimmed.strip_prefix("->") else {
+                continue;
+            };
+            let indent: usize = line[..line.len() - trimmed.len()]
+                .chars()
+                .map(|character| if character == '\t' { 4 } else { 1 })
+                .sum();
+            let depth = indent / 4;
+            while stack.last().is_some_and(|(level, _)| *level >= depth) {
+                stack.pop();
+            }
+            let parent = stack.last().map(|(_, id)| *id).unwrap_or(0);
+            let id = next_id;
+            next_id += 1;
+            defs.push(PlanDef {
+                id,
+                parent,
+                detail: detail.trim().to_string(),
+            });
+            stack.push((depth, id));
+        }
+        if defs.is_empty() {
+            return Err("EXPLAIN ANALYZE 没有返回计划节点".into());
+        }
+        Ok(Self::from_defs(defs))
+    }
+
     /// Builds a view from SQL Server's `SET SHOWPLAN_XML ON` output.
     ///
     /// Only the `RelOp` hierarchy is needed, so a small tag scanner is used
-    /// instead of pulling in an XML parser dependency.
+    /// instead of pulling in an XML parser dependency. Actual plans also carry
+    /// `RunTimeCountersPerThread` children, whose counters are appended to the
+    /// owning node.
     pub fn from_mssql_showplan_xml(xml: &str) -> Result<Self, String> {
         let mut defs = Vec::new();
         let mut stack: Vec<i64> = Vec::new();
@@ -113,6 +152,24 @@ impl PlanView {
                 });
                 if !tag.trim_end().ends_with('/') {
                     stack.push(id);
+                }
+            } else if tag.starts_with("RunTimeCountersPerThread")
+                && let Some(id) = stack.last()
+                && let Some(def) = defs.iter_mut().find(|def| def.id == *id)
+            {
+                let mut actual = Vec::new();
+                if let Some(rows) = xml_attr(tag, "ActualRows") {
+                    actual.push(format!("actual rows: {rows}"));
+                }
+                if let Some(time) = xml_attr(tag, "ActualTotalTime") {
+                    actual.push(format!("actual time: {time} ms"));
+                }
+                if let Some(executions) = xml_attr(tag, "ActualExecutions") {
+                    actual.push(format!("executions: {executions}"));
+                }
+                if !actual.is_empty() {
+                    def.detail.push('\n');
+                    def.detail.push_str(&actual.join(" · "));
                 }
             }
             pos = end + 1;
@@ -508,6 +565,41 @@ mod tests {
         let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
         assert_eq!(view.node_count, 3);
         assert_eq!(view.snarl.wires().count(), 2);
+    }
+
+    #[test]
+    fn builds_nodes_from_mysql_explain_analyze() {
+        let text = "-> Nested loop inner join  (cost=0.70 rows=1) (actual time=0.065..0.072 rows=1 loops=1)\n    -> Filter: (o.user_id = u.id)  (cost=0.35 rows=1) (actual time=0.020..0.025 rows=1 loops=1)\n        -> Table scan on o  (cost=0.35 rows=1) (actual time=0.012..0.020 rows=1 loops=1)\n    -> Single-row index lookup on u using PRIMARY (id=o.user_id)  (cost=0.35 rows=1) (actual time=0.010..0.011 rows=1 loops=1)\n";
+        let view = PlanView::from_mysql_analyze(text).unwrap();
+        assert_eq!(view.node_count, 4);
+        assert_eq!(view.snarl.wires().count(), 3);
+        let details: Vec<String> = view.snarl.nodes().map(|node| node.detail.clone()).collect();
+        assert!(details.iter().any(|detail| detail.starts_with("Nested loop")));
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("actual time=0.010..0.011"))
+        );
+    }
+
+    #[test]
+    fn adds_actual_counters_to_mssql_nodes() {
+        let xml = r#"<?xml version="1.0"?>
+        <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+          <BatchSequence><Batch><Statements><StmtSimple><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                   EstimateRows="2" EstimatedTotalSubtreeCost="0.01">
+              <RunTimeInformation>
+                <RunTimeCountersPerThread Thread="0" ActualRows="2" ActualExecutions="1"
+                                          ActualTotalTime="0.04" />
+              </RunTimeInformation>
+            </RelOp>
+          </QueryPlan></StmtSimple></Statements></Batch></BatchSequence>
+        </ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        let detail = view.snarl.nodes().next().unwrap().detail.clone();
+        assert!(detail.contains("actual rows: 2"));
+        assert!(detail.contains("actual time: 0.04 ms"));
     }
 
     #[test]

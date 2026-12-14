@@ -160,6 +160,76 @@ impl Session for MssqlSession {
         self.run_query(sql, params, max_rows)
     }
 
+    fn for_each_row(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        visit: &mut dyn FnMut(&[DbValue]) -> Result<(), DbError>,
+    ) -> Result<usize, DbError> {
+        let mut client = self.lock()?;
+        let stream = self
+            .runtime
+            .block_on(client.simple_query(sql))
+            .map_err(mssql_error)?;
+        self.runtime.block_on(async {
+            let mut stream = stream;
+            let mut first_result: Option<usize> = None;
+            let mut count = 0;
+            while let Some(item) = stream.next().await {
+                match item.map_err(mssql_error)? {
+                    QueryItem::Metadata(metadata) => {
+                        if first_result.is_none() {
+                            first_result = Some(metadata.result_index());
+                        }
+                    }
+                    QueryItem::Row(row) => {
+                        if Some(row.result_index()) != first_result {
+                            continue;
+                        }
+                        if count >= max_rows {
+                            break;
+                        }
+                        let values = row.into_iter().map(column_data_to_value).collect::<Vec<_>>();
+                        visit(&values)?;
+                        count += 1;
+                    }
+                }
+            }
+            Ok::<usize, DbError>(count)
+        })
+    }
+
+    fn actual_plan(&self, sql: &str) -> Result<String, DbError> {
+        let mut client = self.lock()?;
+        mssql_control(&self.runtime, &mut client, "SET STATISTICS XML ON")?;
+        let result = self.runtime.block_on(async {
+            let mut stream = client.simple_query(sql).await.map_err(mssql_error)?;
+            let mut plan = None;
+            while let Some(item) = stream.next().await {
+                let QueryItem::Row(row) = item.map_err(mssql_error)? else {
+                    continue;
+                };
+                for value in row.into_iter() {
+                    let text = match value {
+                        ColumnData::Xml(Some(value)) => Some(value.to_string()),
+                        ColumnData::String(Some(value)) => Some(value.into_owned()),
+                        _ => None,
+                    };
+                    if let Some(text) = text
+                        && text.contains("ShowPlanXML")
+                    {
+                        plan = Some(text);
+                    }
+                }
+            }
+            Ok::<Option<String>, DbError>(plan)
+        });
+        let off = mssql_control(&self.runtime, &mut client, "SET STATISTICS XML OFF");
+        let plan = result?;
+        off?;
+        plan.ok_or_else(|| DbError::Other("SET STATISTICS XML 没有返回 Showplan".into()))
+    }
+
     fn execute_params_batch(&self, statements: &[ParamStatement]) -> Result<u64, DbError> {
         let mut client = self.lock()?;
         mssql_control(&self.runtime, &mut client, "BEGIN TRANSACTION")?;

@@ -4,7 +4,7 @@
 
 未完成功能与优先级见 [`prd/ROADMAP.md`](../prd/ROADMAP.md)。
 
-当前阶段：**P1**（P0 已全部完成）。密码持久化、列作用域补全、内置片段、对象搜索扩展已完成；下一步是视图编辑、多行粘贴 / 撤销、实际执行计划与导出流式写入。
+当前阶段：**P1**（P0 已全部完成）。P1 主体已完成：密码持久化、列作用域补全、内置片段、对象名称搜索、视图编辑、表数据多行粘贴与撤销 / 重做、实际执行计划、导出流式写入与按对象选择、SQLite 重建表。剩余增量是 CTE / 派生表补全、片段 Tab 展开与自定义、对象定义正文搜索。
 
 ## 当前状态
 
@@ -83,6 +83,12 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 69. 上下文补全：扫描当前语句中的 FROM / JOIN / UPDATE / INTO 引用表，未限定列只从这些表推荐；支持别名、方括号 / 反引号 / 双引号限定名，列候选显示「表 · 类型」
 70. SQL 片段：每种方言扩充为 14 条内置片段，覆盖 SELECT / INSERT / UPDATE / DELETE / JOIN / CTE / CASE / 索引 / 视图 / upsert / 事务，MSSQL 使用 TOP，MySQL / SQLite 提供各自的 upsert 模板
 71. 对象搜索扩展：跨连接搜索表、视图、存储过程、函数和触发器名称；结果显示方言化限定名与类型，表可查询 / 打开表数据 / 查看 SQL，视图、例程和触发器可查看定义；支持按连接名、类型和限定名过滤
+72. 编辑已有视图定义：视图右键「编辑视图定义…」读取当前 DDL 并解析出 SELECT 体；SQLite 在事务中 `DROP + CREATE`，MySQL 使用 `CREATE OR REPLACE VIEW`，MSSQL 使用 `CREATE OR ALTER VIEW` 并切换到视图所在库；保存后刷新对象树
+73. 表数据多行粘贴与撤销 / 重做：编辑模式下聚焦单元格后粘贴 Excel / TSV 文本，从当前单元格向右下填充矩形，自动跳过主键与 BLOB 列并提示粘贴单元格数；编辑栈把连续输入按 900ms 合并为一步，粘贴与单元格编辑各成一步，工具栏按钮与 `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z` 可撤销 / 重做，撤销只改本地缓冲、不写数据库；「放弃修改」和保存成功会清空撤销栈
+74. 实际执行计划：工具栏新增「实际计划」，MySQL 执行 `EXPLAIN ANALYZE` 并把缩进文本解析为节点树，MSSQL 打开 `SET STATISTICS XML ON` 后真正执行语句并从所有结果集中提取 Showplan XML，`RunTimeCountersPerThread` 的真实行数 / 执行时间 / 执行次数附加到对应节点；执行前弹出确认，提示语句会真正执行且不能自动回滚；SQLite 明确提示没有实际计划
+75. 导出流式写入、取消与按对象选择：`Session::for_each_row` 为 SQLite / MySQL / MSSQL 提供驱动级逐行读取，导出器每 500 行生成一批 INSERT 并立即写入临时文件；状态栏显示当前对象、对象进度、累计行数与「取消导出」按钮，取消 / 失败时删除临时文件；导出窗口新增表 / 视图 / 例程 / 触发器分组勾选与全选 / 全不选，SQLite 触发器名称从 `sqlite_schema` 读取；连接级导出所有库时保持全量
+76. SQLite 重建表：表右键「重建表…」解析 `CREATE TABLE` 的括号内定义与 `WITHOUT ROWID` / `STRICT` 等表选项，允许直接修改列类型、外键、CHECK 或删除约束；执行时在单事务内创建唯一临时表、按同名可复制列 `INSERT ... SELECT`、删除旧表、改名，并按原定义重建索引与触发器；期间关闭外键检查并启用 `legacy_alter_table`，失败整体回滚；保留数据行数会写入状态栏，打开的表数据页会刷新列定义并重新查询
+77. 对象搜索键盘导航：通过 Ctrl+Shift+F / 菜单打开时自动聚焦搜索框，↑ / ↓ 移动选中项并在列表中高亮，Enter 查询表 / 视图或打开例程 / 触发器定义，双击结果行执行同一默认动作；鼠标点击结果行也会更新选中项
 
 ## 当前能力（第二批）
 
@@ -138,7 +144,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：124 个测试全部通过
+- `cargo test --workspace`：138 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -173,6 +179,11 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 密码持久化：`secrets` 单测验证 DPAPI 加解密往返；连接配置导出测试确认不包含 `encrypted_password`；`server_config_from_profile` 单测覆盖 MySQL / MSSQL 的主机、端口、实例与默认用户
   - 补全：单测覆盖 FROM / JOIN 表限定列、别名、方括号限定名与无 FROM 时回退全部列；片段单测覆盖三种方言的常用模板与各自 upsert 语法
   - 对象搜索：MySQL 真机按 `usp` 找到 `fanr.usp_aaa` 存储过程并显示「查看定义」，按 `trg` 找到两个触发器（`object-search-routines.png` / `object-search-triggers.png`）
+  - 编辑视图：MySQL `craftdb_test.v_craftdb_probe` 读取 `SHOW CREATE VIEW`，解析出 SELECT 体并预览 `CREATE OR REPLACE VIEW`（`mysql-edit-view.png`）；SQLite 内存库验证事务内 DROP + CREATE 后定义更新
+  - 多行粘贴 / 撤销：网格单测覆盖 Excel CRLF TSV 解析、2×2 矩形粘贴、主键列跳过、粘贴后撤销 / 重做，以及连续输入合并为一步撤销；应用 smoke 启动通过
+  - 实际计划：单测覆盖 MySQL `EXPLAIN ANALYZE` 缩进文本的 4 节点 / 3 连线解析，以及 MSSQL `RunTimeCountersPerThread` 的 actual rows / time 附加；当前没有运行中的 MySQL / MSSQL 实例，引擎端实际执行待下一轮真机复验
+  - 流式导出：单测覆盖 SQLite / MySQL 按对象过滤（排除表后结构与数据都不出现、视图仍按选择导出）以及取消后返回「导出已取消」；SQLite 恢复测试仍覆盖表、索引、触发器、视图与生成列
+  - SQLite 重建表：单测覆盖带引号表名 / 括号的 DDL 解析、`WITHOUT ROWID` 选项、生成列与表约束跳过；内存库真实执行重建，把 TEXT 年龄列改为 INTEGER 后数据仍在、`typeof` 变为 integer、索引与触发器均恢复、临时表被清理
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
@@ -225,6 +236,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - MSSQL 例程查询（当前库无例程，`routines-mssql-query.png`）
   - MSSQL 多库对象树、跨库表数据与 `USE` 同步（`mssql-multidb.png` / `mssql-crossdb-table.png` / `mssql-use-sync.png`）
   - 对象搜索命中存储过程与触发器（`object-search-routines.png` / `object-search-triggers.png`）
+  - MySQL 视图定义编辑窗口（`mysql-edit-view.png`）
+  - SQLite 重建表窗口：原始建表语句、可编辑列定义与重建脚本预览（`sqlite-rebuild.png`）
   - 导出内容选择窗口：仅结构 / 仅数据 / 结构 + 数据（`mysql-export-dialog.png`）
   - MSSQL 对象树、表数据、筛选与服务端排序（`mssql-fanr.png` / `mssql-table.png` / `mssql-filter.png`）
   - MSSQL 建表 DDL 与视图 DDL（`mssql-ddl.png` / `mssql-view-ddl.png`）
@@ -251,7 +264,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 1. **MySQL 收尾**：表设计器、外键 / 约束编辑 UI；多库对象树、表数据、SHOW CREATE、EXPLAIN JSON、索引外键展示、含例程 / 触发器 / 事件的数据库导出已完成；MariaDB 暂缓。
 2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；同义词 / 包含列索引导出。
 3. **连接管理收尾**：拖拽排序（拖拽换组已完成）。
-4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
+4. **SQLite 打磨**：列隐藏 / 固定、列宽自适应、事务面板、无主键表 rowid 编辑。
 5. **表设计器**：已有三种数据库的新建表、新建视图、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除、表注释、触发器新建 / 查看 / 删除；继续补已有视图定义编辑、SQLite 整表重建。
 6. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。
 7. **分发**：CJK 字体子集、代码签名、自动更新 / 安装包。

@@ -1,12 +1,18 @@
+use std::collections::HashSet;
 use std::io::Write;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use craftdb_core::{DbValue, Session};
+use craftdb_core::{DbError, DbValue, Session};
 use craftdb_export::{InsertDialect, to_insert_sql, to_insert_sql_parts};
 
 use crate::metadata::{
     ForeignKeyMeta, IndexMeta, Metadata, TableMeta, mssql_create_table_ddl, mssql_qualified,
     quote_identifier, quote_mssql,
 };
+
+/// Rows buffered before an INSERT batch is written to disk.
+pub const EXPORT_BATCH_ROWS: usize = 500;
 
 /// Which sections of a database a dump should include.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,6 +32,170 @@ impl ExportMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportSection {
+    Table,
+    View,
+    Routine,
+    Trigger,
+}
+
+/// Optional object filter. `None` means "every object in this section".
+#[derive(Clone, Debug, Default)]
+pub struct ExportSelection {
+    tables: Option<HashSet<String>>,
+    views: Option<HashSet<String>>,
+    routines: Option<HashSet<String>>,
+    triggers: Option<HashSet<String>>,
+}
+
+impl ExportSelection {
+    fn slot(&self, section: ExportSection) -> &Option<HashSet<String>> {
+        match section {
+            ExportSection::Table => &self.tables,
+            ExportSection::View => &self.views,
+            ExportSection::Routine => &self.routines,
+            ExportSection::Trigger => &self.triggers,
+        }
+    }
+
+    fn slot_mut(&mut self, section: ExportSection) -> &mut Option<HashSet<String>> {
+        match section {
+            ExportSection::Table => &mut self.tables,
+            ExportSection::View => &mut self.views,
+            ExportSection::Routine => &mut self.routines,
+            ExportSection::Trigger => &mut self.triggers,
+        }
+    }
+
+    pub fn includes(&self, section: ExportSection, name: &str) -> bool {
+        self.slot(section)
+            .as_ref()
+            .is_none_or(|set| set.iter().any(|item| item.eq_ignore_ascii_case(name)))
+    }
+
+    pub fn is_all(&self, section: ExportSection) -> bool {
+        self.slot(section).is_none()
+    }
+
+    pub fn selected_count(&self, section: ExportSection, universe: &[String]) -> usize {
+        if self.is_all(section) {
+            universe.len()
+        } else {
+            universe
+                .iter()
+                .filter(|name| self.includes(section, name))
+                .count()
+        }
+    }
+
+    /// Ticks or unticks one object. Selects from `universe` on the first
+    /// change so partially selected sections start from the full list.
+    pub fn set(&mut self, section: ExportSection, name: &str, selected: bool, universe: &[String]) {
+        let slot = self.slot_mut(section);
+        if selected {
+            if let Some(set) = slot {
+                if let Some(existing) = set
+                    .iter()
+                    .find(|item| item.eq_ignore_ascii_case(name))
+                    .cloned()
+                {
+                    if existing != name {
+                        set.remove(&existing);
+                        set.insert(name.to_string());
+                    }
+                } else {
+                    set.insert(name.to_string());
+                }
+            }
+        } else {
+            let set = slot.get_or_insert_with(|| universe.iter().cloned().collect());
+            set.retain(|item| !item.eq_ignore_ascii_case(name));
+        }
+        if slot
+            .as_ref()
+            .is_some_and(|set| universe.iter().all(|item| set.contains(item)))
+        {
+            *slot = None;
+        }
+    }
+
+    pub fn select_all(&mut self, section: ExportSection) {
+        *self.slot_mut(section) = None;
+    }
+
+    pub fn select_none(&mut self, section: ExportSection) {
+        *self.slot_mut(section) = Some(HashSet::new());
+    }
+}
+
+/// Snapshot of a running export shown in the status bar.
+#[derive(Clone, Debug, Default)]
+pub struct ExportProgress {
+    pub current: String,
+    pub done: usize,
+    pub total: usize,
+    pub rows: u64,
+}
+
+/// Thread-safe cancellation and progress for a database export.
+#[derive(Debug, Default)]
+pub struct ExportReporter {
+    cancelled: AtomicBool,
+    progress: Mutex<ExportProgress>,
+}
+
+impl ExportReporter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    /// Returns an error once the user has cancelled the export.
+    pub fn check(&self) -> Result<(), String> {
+        if self.is_cancelled() {
+            Err("导出已取消".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn progress(&self) -> ExportProgress {
+        self.progress
+            .lock()
+            .map(|progress| progress.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_total(&self, total: usize) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.total = total;
+        }
+    }
+
+    /// Marks one object as started / finished and sets the status text.
+    pub fn object(&self, name: impl Into<String>) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.done += 1;
+            progress.current = name.into();
+            progress.rows = 0;
+        }
+    }
+
+    pub fn add_rows(&self, rows: u64) {
+        if let Ok(mut progress) = self.progress.lock() {
+            progress.rows += rows;
+        }
+    }
+}
+
 /// Writes a restorable SQL dump of a SQLite database.
 ///
 /// Tables are created first, then their rows, then indexes, triggers and
@@ -34,10 +204,12 @@ pub fn write_sqlite_database(
     session: &dyn Session,
     out: &mut dyn Write,
     mode: ExportMode,
+    selection: &ExportSelection,
+    reporter: &ExportReporter,
 ) -> Result<(), String> {
     let objects = session
         .execute(
-            "SELECT type, name, sql FROM sqlite_schema \
+            "SELECT type, name, tbl_name, sql FROM sqlite_schema \
              WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name",
             100_000,
         )
@@ -48,16 +220,31 @@ pub fn write_sqlite_database(
     let mut triggers = Vec::new();
     let mut views = Vec::new();
     for row in objects.rows {
-        let (Some(DbValue::Text(kind)), Some(DbValue::Text(name)), Some(DbValue::Text(sql))) =
-            (row.first(), row.get(1), row.get(2))
+        let (
+            Some(DbValue::Text(kind)),
+            Some(DbValue::Text(name)),
+            Some(DbValue::Text(table)),
+            Some(DbValue::Text(sql)),
+        ) = (row.first(), row.get(1), row.get(2), row.get(3))
         else {
             continue;
         };
         match kind.as_str() {
-            "table" => tables.push((name.clone(), sql.clone())),
-            "index" => indexes.push(sql.clone()),
-            "trigger" => triggers.push(sql.clone()),
-            "view" => views.push(sql.clone()),
+            "table" if selection.includes(ExportSection::Table, name) => {
+                tables.push((name.clone(), sql.clone()));
+            }
+            "index" if selection.includes(ExportSection::Table, table) => {
+                indexes.push(sql.clone());
+            }
+            "trigger"
+                if selection.includes(ExportSection::Table, table)
+                    && selection.includes(ExportSection::Trigger, name) =>
+            {
+                triggers.push((name.clone(), sql.clone()));
+            }
+            "view" if selection.includes(ExportSection::View, name) => {
+                views.push((name.clone(), sql.clone()));
+            }
             _ => {}
         }
     }
@@ -66,13 +253,27 @@ pub fn write_sqlite_database(
     writeln!(out, "PRAGMA foreign_keys=OFF;").map_err(io_error)?;
     writeln!(out, "BEGIN TRANSACTION;").map_err(io_error)?;
 
+    let mut total = 0;
     if mode.includes_schema() {
-        for (_, sql) in &tables {
+        total += tables.len() + views.len() + triggers.len();
+    } else {
+        total += tables.len();
+    }
+    reporter.set_total(total);
+
+    if mode.includes_schema() {
+        for (name, sql) in &tables {
+            reporter.check()?;
+            reporter.object(name.clone());
             write_statement(out, sql)?;
         }
     }
     if mode.includes_data() {
         for (name, _) in &tables {
+            if !mode.includes_schema() {
+                reporter.check()?;
+                reporter.object(name.clone());
+            }
             let columns = visible_columns(session, name)?;
             if columns.is_empty() {
                 continue;
@@ -86,20 +287,45 @@ pub fn write_sqlite_database(
                     .join(", "),
                 quote_identifier(name)
             );
-            let result = session
-                .execute(&select, usize::MAX)
-                .map_err(|error| error.to_string())?;
-            let column_names = result
-                .columns
-                .iter()
-                .map(|column| column.name.clone())
-                .collect::<Vec<_>>();
-            let inserts = to_insert_sql(name, &column_names, &result.rows);
-            out.write_all(inserts.as_bytes()).map_err(io_error)?;
+            let mut batch: Vec<Vec<DbValue>> = Vec::with_capacity(EXPORT_BATCH_ROWS);
+            let mut wrote = false;
+            session.for_each_row(&select, usize::MAX, &mut |row| {
+                batch.push(row.to_vec());
+                if batch.len() >= EXPORT_BATCH_ROWS {
+                    let inserts = to_insert_sql(name, &columns, &batch);
+                    out.write_all(inserts.as_bytes())
+                        .map_err(|error| DbError::Other(io_error(error)))?;
+                    reporter.add_rows(batch.len() as u64);
+                    batch.clear();
+                    wrote = true;
+                    reporter.check().map_err(DbError::Other)?;
+                }
+                Ok(())
+            })
+            .map_err(|error| error.to_string())?;
+            if !batch.is_empty() {
+                let inserts = to_insert_sql(name, &columns, &batch);
+                out.write_all(inserts.as_bytes()).map_err(io_error)?;
+                reporter.add_rows(batch.len() as u64);
+                wrote = true;
+            }
+            if wrote {
+                reporter.check()?;
+            }
         }
     }
     if mode.includes_schema() {
-        for sql in indexes.iter().chain(triggers.iter()).chain(views.iter()) {
+        for sql in &indexes {
+            write_statement(out, sql)?;
+        }
+        for (name, sql) in &triggers {
+            reporter.check()?;
+            reporter.object(name.clone());
+            write_statement(out, sql)?;
+        }
+        for (name, sql) in &views {
+            reporter.check()?;
+            reporter.object(name.clone());
             write_statement(out, sql)?;
         }
     }
@@ -122,6 +348,8 @@ pub fn write_mysql_database(
     database: Option<&str>,
     out: &mut dyn Write,
     mode: ExportMode,
+    selection: &ExportSelection,
+    reporter: &ExportReporter,
 ) -> Result<(), String> {
     let databases = mysql_databases(session)?;
     let databases: Vec<String> = match database.filter(|name| !name.is_empty()) {
@@ -143,9 +371,9 @@ pub fn write_mysql_database(
 
     let mut tables: Vec<(String, String)> = Vec::new();
     let mut views: Vec<(String, String)> = Vec::new();
-    let mut routines: Vec<(String, String)> = Vec::new();
-    let mut triggers: Vec<(String, String)> = Vec::new();
-    let mut events: Vec<(String, String)> = Vec::new();
+    let mut routines: Vec<(String, String, String)> = Vec::new();
+    let mut triggers: Vec<(String, String, String)> = Vec::new();
+    let mut events: Vec<(String, String, String)> = Vec::new();
     for database in &databases {
         let quoted = mysql_quote(database);
         if mode.includes_schema() {
@@ -173,28 +401,40 @@ pub fn write_mysql_database(
             };
             let table_type = row.get(1).map(DbValue::display).unwrap_or_default();
             if table_type.eq_ignore_ascii_case("VIEW") {
-                if mode.includes_schema() {
+                if mode.includes_schema() && selection.includes(ExportSection::View, name) {
                     views.push((database.clone(), name.clone()));
                 }
-            } else {
+            } else if selection.includes(ExportSection::Table, name) {
                 tables.push((database.clone(), name.clone()));
             }
         }
         if mode.includes_schema() {
-            for ddl in mysql_routines(session, database)? {
-                routines.push((database.clone(), ddl));
+            for (name, ddl) in mysql_routines(session, database)? {
+                if selection.includes(ExportSection::Routine, &name) {
+                    routines.push((database.clone(), name, ddl));
+                }
             }
-            for ddl in mysql_triggers(session, database)? {
-                triggers.push((database.clone(), ddl));
+            for (name, ddl) in mysql_triggers(session, database)? {
+                if selection.includes(ExportSection::Trigger, &name) {
+                    triggers.push((database.clone(), name, ddl));
+                }
             }
-            for ddl in mysql_events(session, database)? {
-                events.push((database.clone(), ddl));
+            for (name, ddl) in mysql_events(session, database)? {
+                events.push((database.clone(), name, ddl));
             }
         }
     }
 
+    let mut total = tables.len();
+    if mode.includes_schema() {
+        total += views.len() + routines.len() + triggers.len() + events.len();
+    }
+    reporter.set_total(total);
+
     if mode.includes_schema() {
         for (database, table) in &tables {
+            reporter.check()?;
+            reporter.object(format!("{database}.{table}"));
             writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
             let ddl = mysql_show_create(session, "TABLE", database, table)?;
             write_statement(out, &ddl)?;
@@ -203,6 +443,10 @@ pub fn write_mysql_database(
     }
 
     for (database, table) in tables.iter().filter(|_| mode.includes_data()) {
+        if !mode.includes_schema() {
+            reporter.check()?;
+            reporter.object(format!("{database}.{table}"));
+        }
         let columns = mysql_data_columns(session, database, table)?;
         if columns.is_empty() {
             continue;
@@ -217,44 +461,63 @@ pub fn write_mysql_database(
             mysql_quote(database),
             mysql_quote(table)
         );
-        let result = session
-            .execute(&select, usize::MAX)
-            .map_err(|error| error.to_string())?;
-        if result.rows.is_empty() {
-            continue;
+        let mut batch: Vec<Vec<DbValue>> = Vec::with_capacity(EXPORT_BATCH_ROWS);
+        session.for_each_row(&select, usize::MAX, &mut |row| {
+            batch.push(row.to_vec());
+            if batch.len() >= EXPORT_BATCH_ROWS {
+                let inserts = to_insert_sql_parts(
+                    &[database.as_str(), table.as_str()],
+                    &columns,
+                    &batch,
+                    InsertDialect::Mysql,
+                );
+                out.write_all(inserts.as_bytes())
+                    .map_err(|error| DbError::Other(io_error(error)))?;
+                reporter.add_rows(batch.len() as u64);
+                batch.clear();
+                reporter.check().map_err(DbError::Other)?;
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+        if !batch.is_empty() {
+            let inserts = to_insert_sql_parts(
+                &[database.as_str(), table.as_str()],
+                &columns,
+                &batch,
+                InsertDialect::Mysql,
+            );
+            out.write_all(inserts.as_bytes()).map_err(io_error)?;
+            reporter.add_rows(batch.len() as u64);
         }
-        let names = result
-            .columns
-            .iter()
-            .map(|column| column.name.clone())
-            .collect::<Vec<_>>();
-        let inserts = to_insert_sql_parts(
-            &[database.as_str(), table.as_str()],
-            &names,
-            &result.rows,
-            InsertDialect::Mysql,
-        );
-        out.write_all(inserts.as_bytes()).map_err(io_error)?;
     }
 
     if mode.includes_schema() {
-        for (database, ddl) in &routines {
+        for (database, name, ddl) in &routines {
+            reporter.check()?;
+            reporter.object(format!("{database}.{name}"));
             writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
             write_mysql_delimited(out, ddl)?;
         }
 
         for (database, view) in &views {
+            reporter.check()?;
+            reporter.object(format!("{database}.{view}"));
             writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
             let ddl = mysql_show_create(session, "VIEW", database, view)?;
             write_statement(out, &strip_definer(&ddl))?;
         }
 
-        for (database, ddl) in &triggers {
+        for (database, name, ddl) in &triggers {
+            reporter.check()?;
+            reporter.object(format!("{database}.{name}"));
             writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
             write_mysql_delimited(out, ddl)?;
         }
 
-        for (database, ddl) in &events {
+        for (database, name, ddl) in &events {
+            reporter.check()?;
+            reporter.object(format!("{database}.{name}"));
             writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
             write_mysql_delimited(out, ddl)?;
         }
@@ -274,6 +537,8 @@ pub fn write_mssql_database(
     database: Option<&str>,
     out: &mut dyn Write,
     mode: ExportMode,
+    selection: &ExportSelection,
+    reporter: &ExportReporter,
 ) -> Result<(), String> {
     if let Some(error) = &metadata.error {
         return Err(format!("MSSQL 元数据不完整：{error}"));
@@ -298,33 +563,59 @@ pub fn write_mssql_database(
         .tables
         .iter()
         .filter(|table| table.database.as_deref() == Some(database.as_str()))
+        .filter(|table| selection.includes(ExportSection::Table, &table.name))
         .cloned()
         .collect();
     tables.sort_by(|left, right| {
         (left.schema.as_deref(), &left.name).cmp(&(right.schema.as_deref(), &right.name))
     });
+    let views: Vec<TableMeta> = metadata
+        .views
+        .iter()
+        .filter(|view| view.database.as_deref() == Some(database.as_str()))
+        .filter(|view| selection.includes(ExportSection::View, &view.name))
+        .cloned()
+        .collect();
+
+    let mut total = tables.len();
+    if mode.includes_schema() {
+        total += views.len() + 3;
+    }
+    reporter.set_total(total);
 
     if mode.includes_schema() {
         for table in &tables {
+            reporter.check()?;
+            reporter.object(format!("{}.{}", table.schema.as_deref().unwrap_or("dbo"), table.name));
             write_mssql_statement(out, &mssql_create_table_ddl(table))?;
         }
     }
 
     if mode.includes_data() {
         for table in &tables {
-            write_mssql_table_data(session, table, out)?;
+            if !mode.includes_schema() {
+                reporter.check()?;
+                reporter.object(format!(
+                    "{}.{}",
+                    table.schema.as_deref().unwrap_or("dbo"),
+                    table.name
+                ));
+            }
+            write_mssql_table_data(session, table, out, reporter)?;
         }
     }
 
     if mode.includes_schema() {
         let mut wrote_objects = false;
         for table in &tables {
+            reporter.check()?;
             for index in table.indexes.iter().filter(|index| !index.primary) {
                 write_mssql_statement(out, &mssql_index_ddl(table, index))?;
                 wrote_objects = true;
             }
         }
         for table in &tables {
+            reporter.check()?;
             for foreign_key in &table.foreign_keys {
                 write_mssql_statement(out, &mssql_foreign_key_ddl(table, foreign_key))?;
                 wrote_objects = true;
@@ -334,13 +625,19 @@ pub fn write_mssql_database(
             writeln!(out).map_err(io_error)?;
         }
 
-        write_mssql_definitions(session, "'FN','IF','TF'", out)?;
+        reporter.check()?;
+        reporter.object("例程");
+        write_mssql_definitions(
+            session,
+            "'FN','IF','TF'",
+            out,
+            selection,
+            ExportSection::Routine,
+        )?;
 
-        for view in metadata
-            .views
-            .iter()
-            .filter(|view| view.database.as_deref() == Some(database.as_str()))
-        {
+        for view in &views {
+            reporter.check()?;
+            reporter.object(format!("{}.{}", view.schema.as_deref().unwrap_or("dbo"), view.name));
             let object = mssql_qualified(view.schema.as_deref(), &view.name);
             let result = session
                 .query_params(
@@ -355,8 +652,12 @@ pub fn write_mssql_database(
             write_mssql_statement(out, &ddl)?;
         }
 
-        write_mssql_definitions(session, "'P'", out)?;
-        write_mssql_definitions(session, "'TR'", out)?;
+        reporter.check()?;
+        reporter.object("存储过程");
+        write_mssql_definitions(session, "'P'", out, selection, ExportSection::Routine)?;
+        reporter.check()?;
+        reporter.object("触发器");
+        write_mssql_definitions(session, "'TR'", out, selection, ExportSection::Trigger)?;
     }
     Ok(())
 }
@@ -368,11 +669,13 @@ fn write_mssql_definitions(
     session: &dyn Session,
     types: &str,
     out: &mut dyn Write,
+    selection: &ExportSelection,
+    section: ExportSection,
 ) -> Result<(), String> {
     let result = session
         .execute(
             &format!(
-                "SELECT OBJECT_DEFINITION(o.object_id) AS definition \
+                "SELECT o.name, OBJECT_DEFINITION(o.object_id) AS definition \
                  FROM sys.objects o \
                  WHERE o.is_ms_shipped = 0 AND o.type IN ({types}) \
                    AND OBJECT_DEFINITION(o.object_id) IS NOT NULL \
@@ -382,7 +685,13 @@ fn write_mssql_definitions(
         )
         .map_err(|error| error.to_string())?;
     for row in result.rows {
-        let Some(definition) = row.first().map(DbValue::display) else {
+        let Some(name) = row.first().map(DbValue::display) else {
+            continue;
+        };
+        if !selection.includes(section, &name) {
+            continue;
+        }
+        let Some(definition) = row.get(1).map(DbValue::display) else {
             continue;
         };
         if definition.trim().is_empty() {
@@ -437,7 +746,10 @@ fn mysql_show_create_at(
         .ok_or_else(|| format!("SHOW CREATE {kind} {qualified} 没有返回 DDL"))
 }
 
-fn mysql_routines(session: &dyn Session, database: &str) -> Result<Vec<String>, String> {
+fn mysql_routines(
+    session: &dyn Session,
+    database: &str,
+) -> Result<Vec<(String, String)>, String> {
     let result = session
         .query_params(
             "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES \
@@ -456,12 +768,15 @@ fn mysql_routines(session: &dyn Session, database: &str) -> Result<Vec<String>, 
             continue;
         }
         let ddl = mysql_show_create_at(session, &kind, database, name, 2)?;
-        routines.push(strip_definer(&ddl));
+        routines.push((name.clone(), strip_definer(&ddl)));
     }
     Ok(routines)
 }
 
-fn mysql_triggers(session: &dyn Session, database: &str) -> Result<Vec<String>, String> {
+fn mysql_triggers(
+    session: &dyn Session,
+    database: &str,
+) -> Result<Vec<(String, String)>, String> {
     let result = session
         .query_params(
             "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS \
@@ -476,12 +791,15 @@ fn mysql_triggers(session: &dyn Session, database: &str) -> Result<Vec<String>, 
             continue;
         };
         let ddl = mysql_show_create_at(session, "TRIGGER", database, name, 2)?;
-        triggers.push(strip_definer(&ddl));
+        triggers.push((name.clone(), strip_definer(&ddl)));
     }
     Ok(triggers)
 }
 
-fn mysql_events(session: &dyn Session, database: &str) -> Result<Vec<String>, String> {
+fn mysql_events(
+    session: &dyn Session,
+    database: &str,
+) -> Result<Vec<(String, String)>, String> {
     let result = session
         .query_params(
             "SELECT EVENT_NAME FROM information_schema.EVENTS \
@@ -497,7 +815,7 @@ fn mysql_events(session: &dyn Session, database: &str) -> Result<Vec<String>, St
         };
         // SHOW CREATE EVENT returns Event, sql_mode, time_zone, Create Event.
         let ddl = mysql_show_create_at(session, "EVENT", database, name, 3)?;
-        events.push(strip_definer(&ddl));
+        events.push((name.clone(), strip_definer(&ddl)));
     }
     Ok(events)
 }
@@ -544,6 +862,7 @@ fn write_mssql_table_data(
     session: &dyn Session,
     table: &TableMeta,
     out: &mut dyn Write,
+    reporter: &ExportReporter,
 ) -> Result<(), String> {
     let result = session
         .query_params(
@@ -582,32 +901,43 @@ fn write_mssql_table_data(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let data = session
-        .execute(&select, usize::MAX)
-        .map_err(|error| error.to_string())?;
-    if data.rows.is_empty() {
-        return Ok(());
-    }
-
     let identity = table.columns.iter().any(|column| column.auto_increment);
     if identity {
         writeln!(out, "SET IDENTITY_INSERT {qualified} ON;").map_err(io_error)?;
     }
-    let names = data
-        .columns
-        .iter()
-        .map(|column| column.name.clone())
-        .collect::<Vec<_>>();
     let parts = match table.schema.as_deref() {
         Some(schema) => vec![schema, table.name.as_str()],
         None => vec![table.name.as_str()],
     };
-    let inserts = to_insert_sql_parts(&parts, &names, &data.rows, InsertDialect::Mssql);
-    out.write_all(inserts.as_bytes()).map_err(io_error)?;
+    let mut batch: Vec<Vec<DbValue>> = Vec::with_capacity(EXPORT_BATCH_ROWS);
+    let mut wrote = false;
+    session.for_each_row(&select, usize::MAX, &mut |row| {
+        batch.push(row.to_vec());
+        if batch.len() >= EXPORT_BATCH_ROWS {
+            let inserts =
+                to_insert_sql_parts(&parts, &columns, &batch, InsertDialect::Mssql);
+            out.write_all(inserts.as_bytes())
+                .map_err(|error| DbError::Other(io_error(error)))?;
+            reporter.add_rows(batch.len() as u64);
+            batch.clear();
+            wrote = true;
+            reporter.check().map_err(DbError::Other)?;
+        }
+        Ok(())
+    })
+    .map_err(|error| error.to_string())?;
+    if !batch.is_empty() {
+        let inserts = to_insert_sql_parts(&parts, &columns, &batch, InsertDialect::Mssql);
+        out.write_all(inserts.as_bytes()).map_err(io_error)?;
+        reporter.add_rows(batch.len() as u64);
+        wrote = true;
+    }
     if identity {
         writeln!(out, "SET IDENTITY_INSERT {qualified} OFF;").map_err(io_error)?;
     }
-    writeln!(out, "GO").map_err(io_error)?;
+    if wrote {
+        writeln!(out, "GO").map_err(io_error)?;
+    }
     Ok(())
 }
 
@@ -989,26 +1319,33 @@ mod tests {
                 )
             } else if sql.contains("o.type IN ('FN','IF','TF')") {
                 result(
-                    &["definition"],
-                    vec![vec![DbValue::Text(
-                        "CREATE FUNCTION [dbo].[fn_users]() RETURNS int AS BEGIN RETURN 1 END"
-                            .into(),
-                    )]],
+                    &["name", "definition"],
+                    vec![vec![
+                        DbValue::Text("fn_users".into()),
+                        DbValue::Text(
+                            "CREATE FUNCTION [dbo].[fn_users]() RETURNS int AS BEGIN RETURN 1 END"
+                                .into(),
+                        ),
+                    ]],
                 )
             } else if sql.contains("o.type IN ('P')") {
                 result(
-                    &["definition"],
-                    vec![vec![DbValue::Text(
-                        "CREATE PROCEDURE [dbo].[proc_users] AS SELECT 1".into(),
-                    )]],
+                    &["name", "definition"],
+                    vec![vec![
+                        DbValue::Text("proc_users".into()),
+                        DbValue::Text("CREATE PROCEDURE [dbo].[proc_users] AS SELECT 1".into()),
+                    ]],
                 )
             } else if sql.contains("o.type IN ('TR')") {
                 result(
-                    &["definition"],
-                    vec![vec![DbValue::Text(
-                        "CREATE TRIGGER [dbo].[trg_users] ON [dbo].[users] AFTER INSERT AS SELECT 1"
-                            .into(),
-                    )]],
+                    &["name", "definition"],
+                    vec![vec![
+                        DbValue::Text("trg_users".into()),
+                        DbValue::Text(
+                            "CREATE TRIGGER [dbo].[trg_users] ON [dbo].[users] AFTER INSERT AS SELECT 1"
+                                .into(),
+                        ),
+                    ]],
                 )
             } else {
                 QueryResult::empty()
@@ -1141,6 +1478,8 @@ mod tests {
             Some("craftdb_test"),
             &mut bytes,
             ExportMode::SchemaAndData,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
         )
         .unwrap();
         let sql = String::from_utf8(bytes).unwrap();
@@ -1168,15 +1507,29 @@ mod tests {
     #[test]
     fn export_modes_include_only_requested_sections() {
         let mut schema = Vec::new();
-        write_mysql_database(&FakeMysql, Some("craftdb_test"), &mut schema, ExportMode::Schema)
-            .unwrap();
+        write_mysql_database(
+            &FakeMysql,
+            Some("craftdb_test"),
+            &mut schema,
+            ExportMode::Schema,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
+        )
+        .unwrap();
         let schema = String::from_utf8(schema).unwrap();
         assert!(schema.contains("CREATE TABLE `users`"));
         assert!(!schema.contains("INSERT INTO `craftdb_test`.`users`"));
 
         let mut data = Vec::new();
-        write_mysql_database(&FakeMysql, Some("craftdb_test"), &mut data, ExportMode::Data)
-            .unwrap();
+        write_mysql_database(
+            &FakeMysql,
+            Some("craftdb_test"),
+            &mut data,
+            ExportMode::Data,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
+        )
+        .unwrap();
         let data = String::from_utf8(data).unwrap();
         assert!(data.contains("INSERT INTO `craftdb_test`.`users`"));
         assert!(!data.contains("CREATE TABLE `users`"));
@@ -1190,6 +1543,8 @@ mod tests {
             Some("fanr"),
             &mut schema,
             ExportMode::Schema,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
         )
         .unwrap();
         let schema = String::from_utf8(schema).unwrap();
@@ -1197,7 +1552,16 @@ mod tests {
         assert!(!schema.contains("INSERT INTO [dbo].[users]"));
 
         let mut data = Vec::new();
-        write_mssql_database(&FakeMssql, &mssql_metadata(), Some("fanr"), &mut data, ExportMode::Data).unwrap();
+        write_mssql_database(
+            &FakeMssql,
+            &mssql_metadata(),
+            Some("fanr"),
+            &mut data,
+            ExportMode::Data,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
+        )
+        .unwrap();
         let data = String::from_utf8(data).unwrap();
         assert!(data.contains("INSERT INTO [dbo].[users]"));
         assert!(!data.contains("CREATE TABLE [dbo].[users]"));
@@ -1214,6 +1578,8 @@ mod tests {
             Some("fanr"),
             &mut bytes,
             ExportMode::SchemaAndData,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
         )
         .unwrap();
         let sql = String::from_utf8(bytes).unwrap();
@@ -1253,10 +1619,101 @@ mod tests {
             None,
             &mut bytes,
             ExportMode::SchemaAndData,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
         )
         .unwrap_err();
         assert!(error.contains("读取 MSSQL 列失败"));
         assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn sqlite_export_filters_selected_objects() {
+        let source = source_database();
+        let mut selection = ExportSelection::default();
+        selection.set(
+            ExportSection::Table,
+            "audit",
+            false,
+            &["audit".into(), "gen".into(), "users".into()],
+        );
+        selection.set(
+            ExportSection::Table,
+            "gen",
+            false,
+            &["audit".into(), "gen".into(), "users".into()],
+        );
+        selection.set(
+            ExportSection::View,
+            "active_users",
+            false,
+            &["active_users".into()],
+        );
+        selection.set(
+            ExportSection::Trigger,
+            "users_ai",
+            false,
+            &["users_ai".into()],
+        );
+        let mut bytes = Vec::new();
+        write_sqlite_database(
+            &source,
+            &mut bytes,
+            ExportMode::SchemaAndData,
+            &selection,
+            &ExportReporter::new(),
+        )
+        .unwrap();
+        let sql = String::from_utf8(bytes).unwrap();
+        assert!(sql.contains("CREATE TABLE users"));
+        assert!(sql.contains("INSERT INTO \"users\""));
+        assert!(!sql.contains("CREATE TABLE audit"));
+        assert!(!sql.contains("CREATE TABLE gen"));
+        assert!(!sql.contains("INSERT INTO \"audit\""));
+        assert!(!sql.contains("CREATE VIEW active_users"));
+        assert!(!sql.contains("CREATE TRIGGER users_ai"));
+        assert!(sql.contains("CREATE INDEX idx_users_name"));
+    }
+
+    #[test]
+    fn export_stops_when_cancelled() {
+        let source = source_database();
+        let reporter = ExportReporter::new();
+        reporter.cancel();
+        let error = write_sqlite_database(
+            &source,
+            &mut Vec::new(),
+            ExportMode::Schema,
+            &ExportSelection::default(),
+            &reporter,
+        )
+        .unwrap_err();
+        assert!(error.contains("已取消"), "{error}");
+    }
+
+    #[test]
+    fn mysql_export_filters_selected_tables() {
+        let mut selection = ExportSelection::default();
+        selection.set(
+            ExportSection::Table,
+            "users",
+            false,
+            &["users".into()],
+        );
+        let mut bytes = Vec::new();
+        write_mysql_database(
+            &FakeMysql,
+            Some("craftdb_test"),
+            &mut bytes,
+            ExportMode::SchemaAndData,
+            &selection,
+            &ExportReporter::new(),
+        )
+        .unwrap();
+        let sql = String::from_utf8(bytes).unwrap();
+        assert!(!sql.contains("CREATE TABLE `users`"));
+        assert!(!sql.contains("INSERT INTO `craftdb_test`.`users`"));
+        assert!(sql.contains("VIEW `active_users`"), "{sql}");
     }
 
     #[test]
@@ -1290,7 +1747,14 @@ mod tests {
     fn dumps_schema_data_indexes_triggers_and_views() {
         let source = source_database();
         let mut bytes = Vec::new();
-        write_sqlite_database(&source, &mut bytes, ExportMode::SchemaAndData).unwrap();
+        write_sqlite_database(
+            &source,
+            &mut bytes,
+            ExportMode::SchemaAndData,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
+        )
+        .unwrap();
         let sql = String::from_utf8(bytes).unwrap();
 
         assert!(sql.contains("CREATE TABLE users"));
@@ -1326,14 +1790,28 @@ mod tests {
         assert_eq!(view.rows[0][0], DbValue::Integer(2));
 
         let mut schema = Vec::new();
-        write_sqlite_database(&source, &mut schema, ExportMode::Schema).unwrap();
+        write_sqlite_database(
+            &source,
+            &mut schema,
+            ExportMode::Schema,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
+        )
+        .unwrap();
         let schema = String::from_utf8(schema).unwrap();
         assert!(schema.contains("CREATE TABLE users"));
         assert!(schema.contains("CREATE VIEW active_users"));
         assert!(!schema.contains("INSERT INTO \"users\""));
 
         let mut data = Vec::new();
-        write_sqlite_database(&source, &mut data, ExportMode::Data).unwrap();
+        write_sqlite_database(
+            &source,
+            &mut data,
+            ExportMode::Data,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
+        )
+        .unwrap();
         let data = String::from_utf8(data).unwrap();
         assert!(data.contains("INSERT INTO \"users\""));
         assert!(!data.contains("CREATE TABLE users"));
