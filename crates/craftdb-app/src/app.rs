@@ -4369,6 +4369,12 @@ impl CraftDbApp {
                                 if response.double_clicked() {
                                     new_tab_sql = Some(entry.sql.clone());
                                 }
+                                response.clone().context_menu(|ui| {
+                                    if ui.button("复制 SQL").clicked() {
+                                        ui.ctx().copy_text(entry.sql.clone());
+                                        ui.close();
+                                    }
+                                });
                                 response.on_hover_text(&entry.sql);
                                 if ui.small_button("插入").clicked() {
                                     insert_sql = Some(entry.sql.clone());
