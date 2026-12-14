@@ -1030,6 +1030,7 @@ mod tests {
                 on_delete: "CASCADE".into(),
                 on_update: "NO_ACTION".into(),
             }],
+            triggers: Vec::new(),
         };
         Metadata {
             databases: vec!["dbo".into()],
@@ -1042,6 +1043,7 @@ mod tests {
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
+                triggers: Vec::new(),
             }],
             error: None,
         }

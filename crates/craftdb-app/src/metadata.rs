@@ -30,6 +30,7 @@ pub struct TableMeta {
     pub columns: Vec<ColumnMeta>,
     pub indexes: Vec<IndexMeta>,
     pub foreign_keys: Vec<ForeignKeyMeta>,
+    pub triggers: Vec<TriggerMeta>,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +51,16 @@ pub struct ForeignKeyMeta {
     pub referenced_columns: Vec<String>,
     pub on_delete: String,
     pub on_update: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct TriggerMeta {
+    pub name: String,
+    /// `BEFORE`, `AFTER` or `INSTEAD OF`; empty when the catalog omits it.
+    pub timing: String,
+    /// Firing events, several joined with `/` when a trigger listens to more
+    /// than one (`INSERT/UPDATE`).
+    pub events: String,
 }
 
 #[derive(Clone, Debug)]
@@ -115,11 +126,48 @@ impl Metadata {
                 } else {
                     load_sqlite_foreign_keys(session, name)
                 },
+                triggers: Vec::new(),
             };
             if kind == "view" {
                 metadata.views.push(table);
             } else {
                 metadata.tables.push(table);
+            }
+        }
+
+        match session.execute(
+            "SELECT tbl_name, name, sql FROM sqlite_schema \
+             WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%' \
+             ORDER BY tbl_name, name",
+            100_000,
+        ) {
+            Ok(result) => {
+                let mut triggers: HashMap<String, Vec<TriggerMeta>> = HashMap::new();
+                for row in result.rows {
+                    let (Some(DbValue::Text(table)), Some(DbValue::Text(name))) =
+                        (row.first(), row.get(1))
+                    else {
+                        continue;
+                    };
+                    let sql = row.get(2).map(DbValue::display).unwrap_or_default();
+                    let (timing, events) = sqlite_trigger_header(&sql);
+                    triggers
+                        .entry(table.clone())
+                        .or_default()
+                        .push(TriggerMeta {
+                            name: name.clone(),
+                            timing,
+                            events,
+                        });
+                }
+                for table in &mut metadata.tables {
+                    if let Some(list) = triggers.remove(&table.name) {
+                        table.triggers = list;
+                    }
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 SQLite 触发器失败：{error}"));
             }
         }
         metadata
@@ -200,6 +248,7 @@ impl Metadata {
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
+                triggers: Vec::new(),
             };
             if table_type.eq_ignore_ascii_case("VIEW")
                 || table_type.eq_ignore_ascii_case("SYSTEM VIEW")
@@ -416,6 +465,68 @@ impl Metadata {
                 metadata.error = Some(format!("读取 MySQL 外键失败：{error}"));
             }
         }
+
+        match session.execute(
+            &format!(
+                "SELECT TRIGGER_SCHEMA, EVENT_OBJECT_TABLE, TRIGGER_NAME, ACTION_TIMING, \
+                        EVENT_MANIPULATION \
+                 FROM information_schema.TRIGGERS \
+                 WHERE {} \
+                 ORDER BY TRIGGER_SCHEMA, EVENT_OBJECT_TABLE, TRIGGER_NAME, EVENT_MANIPULATION",
+                schema_filter("TRIGGER_SCHEMA", include_system)
+            ),
+            1_000_000,
+        ) {
+            Ok(result) => {
+                let mut triggers: HashMap<(String, String), Vec<TriggerMeta>> = HashMap::new();
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(database)),
+                        Some(DbValue::Text(table)),
+                        Some(DbValue::Text(name)),
+                    ) = (row.first(), row.get(1), row.get(2))
+                    else {
+                        continue;
+                    };
+                    let timing = row.get(3).map(DbValue::display).unwrap_or_default();
+                    let event = row.get(4).map(DbValue::display).unwrap_or_default();
+                    let list = triggers
+                        .entry((database.clone(), table.clone()))
+                        .or_default();
+                    if let Some(last) = list.last_mut().filter(|item| item.name == *name) {
+                        if !event.is_empty()
+                            && !last.events.split('/').any(|item| item == event.as_str())
+                        {
+                            if !last.events.is_empty() {
+                                last.events.push('/');
+                            }
+                            last.events.push_str(&event);
+                        }
+                        if last.timing.is_empty() {
+                            last.timing = timing;
+                        }
+                    } else {
+                        list.push(TriggerMeta {
+                            name: name.clone(),
+                            timing,
+                            events: event,
+                        });
+                    }
+                }
+                for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+                    let key = (
+                        table.database.clone().unwrap_or_default(),
+                        table.name.clone(),
+                    );
+                    if let Some(list) = triggers.remove(&key) {
+                        table.triggers = list;
+                    }
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MySQL 触发器失败：{error}"));
+            }
+        }
         metadata
     }
 
@@ -468,6 +579,7 @@ impl Metadata {
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
+                triggers: Vec::new(),
             };
             if table_type.eq_ignore_ascii_case("VIEW") {
                 metadata.views.push(table);
@@ -755,6 +867,69 @@ impl Metadata {
                 }
             }
         }
+
+        match session.execute(
+            "SELECT s.name, t.name, tr.name, tr.is_instead_of_trigger, te.type_desc \
+             FROM sys.triggers tr \
+             JOIN sys.tables t ON t.object_id = tr.parent_id \
+             JOIN sys.schemas s ON s.schema_id = t.schema_id \
+             LEFT JOIN sys.trigger_events te ON te.object_id = tr.object_id \
+             ORDER BY s.name, t.name, tr.name, te.type_desc",
+            1_000_000,
+        ) {
+            Ok(result) => {
+                let mut triggers: HashMap<(String, String), Vec<TriggerMeta>> = HashMap::new();
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(schema)),
+                        Some(DbValue::Text(table)),
+                        Some(DbValue::Text(name)),
+                    ) = (row.first(), row.get(1), row.get(2))
+                    else {
+                        continue;
+                    };
+                    let instead_of = matches!(
+                        row.get(3),
+                        Some(DbValue::Integer(value)) if *value != 0
+                    );
+                    let timing = if instead_of { "INSTEAD OF" } else { "AFTER" };
+                    let event = row
+                        .get(4)
+                        .map(DbValue::display)
+                        .filter(|event| !event.is_empty())
+                        .unwrap_or_default();
+                    let list = triggers
+                        .entry((schema.clone(), table.clone()))
+                        .or_default();
+                    if let Some(last) = list.last_mut().filter(|item| item.name == *name) {
+                        if !event.is_empty() {
+                            if !last.events.is_empty() {
+                                last.events.push('/');
+                            }
+                            last.events.push_str(&event);
+                        }
+                    } else {
+                        list.push(TriggerMeta {
+                            name: name.clone(),
+                            timing: timing.to_string(),
+                            events: event,
+                        });
+                    }
+                }
+                for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+                    let key = (
+                        table.database.clone().unwrap_or_default(),
+                        table.name.clone(),
+                    );
+                    if let Some(list) = triggers.remove(&key) {
+                        table.triggers = list;
+                    }
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL 触发器失败：{error}"));
+            }
+        }
         metadata
     }
 
@@ -816,6 +991,34 @@ fn numeric_value(value: Option<&DbValue>) -> Option<i64> {
         Some(DbValue::Text(value)) => value.parse().ok(),
         _ => None,
     }
+}
+
+/// Reads the `BEFORE`/`AFTER`/`INSTEAD OF` timing and firing event out of a
+/// SQLite trigger definition. SQLite does not record either in a catalog
+/// column, so the header is the only source.
+fn sqlite_trigger_header(sql: &str) -> (String, String) {
+    let header = sql
+        .split_whitespace()
+        .take_while(|word| !word.eq_ignore_ascii_case("ON"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
+    let words: Vec<&str> = header.split_whitespace().collect();
+    let timing = if words.windows(2).any(|pair| pair == ["INSTEAD", "OF"]) {
+        "INSTEAD OF"
+    } else if words.contains(&"BEFORE") {
+        "BEFORE"
+    } else if words.contains(&"AFTER") {
+        "AFTER"
+    } else {
+        ""
+    };
+    let events = ["DELETE", "INSERT", "UPDATE"]
+        .into_iter()
+        .filter(|event| words.contains(event))
+        .collect::<Vec<_>>()
+        .join("/");
+    (timing.to_string(), events)
 }
 
 fn load_columns(session: &SqliteSession, table: &str) -> Vec<ColumnMeta> {
@@ -1126,6 +1329,14 @@ mod tests {
                     DbValue::Text("CASCADE".into()),
                     DbValue::Text("RESTRICT".into()),
                 ]]
+            } else if sql.starts_with("SELECT TRIGGER_SCHEMA") {
+                vec![vec![
+                    DbValue::Text("craftdb_test".into()),
+                    DbValue::Text("orders".into()),
+                    DbValue::Text("trg_orders_ai".into()),
+                    DbValue::Text("AFTER".into()),
+                    DbValue::Text("INSERT".into()),
+                ]]
             } else {
                 Vec::new()
             };
@@ -1181,6 +1392,10 @@ mod tests {
         assert_eq!(orders.foreign_keys[0].columns, vec!["user_id"]);
         assert_eq!(orders.foreign_keys[0].referenced_table, "users");
         assert_eq!(orders.foreign_keys[0].on_delete, "CASCADE");
+        assert_eq!(orders.triggers.len(), 1);
+        assert_eq!(orders.triggers[0].name, "trg_orders_ai");
+        assert_eq!(orders.triggers[0].timing, "AFTER");
+        assert_eq!(orders.triggers[0].events, "INSERT");
         assert!(metadata.find_table(Some("analytics"), "users").is_none());
         assert_eq!(
             metadata.catalog().tables[0].schema.as_deref(),
@@ -1280,6 +1495,23 @@ mod tests {
                     DbValue::Integer(1),
                     DbValue::Integer(0),
                 ]]
+            } else if sql.starts_with("SELECT s.name, t.name, tr.name") {
+                vec![
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("users".into()),
+                        DbValue::Text("trg_users_au".into()),
+                        DbValue::Integer(0),
+                        DbValue::Text("INSERT".into()),
+                    ],
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("users".into()),
+                        DbValue::Text("trg_users_au".into()),
+                        DbValue::Integer(0),
+                        DbValue::Text("UPDATE".into()),
+                    ],
+                ]
             } else {
                 Vec::new()
             };
@@ -1316,6 +1548,10 @@ mod tests {
         assert_eq!(users.indexes[0].columns, vec!["id"]);
         assert_eq!(users.columns[1].data_type, "nvarchar(100)");
         assert_eq!(users.columns[1].default_value.as_deref(), Some("('')"));
+        assert_eq!(users.triggers.len(), 1);
+        assert_eq!(users.triggers[0].name, "trg_users_au");
+        assert_eq!(users.triggers[0].timing, "AFTER");
+        assert_eq!(users.triggers[0].events, "INSERT/UPDATE");
         assert_eq!(metadata.views[0].name, "active_users");
         assert_eq!(metadata.catalog().tables.len(), 2);
     }
@@ -1328,7 +1564,9 @@ mod tests {
                 connection.execute_batch(
                     "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\
                      CREATE INDEX idx_users_name ON users(name);\
-                     CREATE VIEW active_users AS SELECT * FROM users;",
+                     CREATE VIEW active_users AS SELECT * FROM users;\
+                     CREATE TRIGGER trg_users_ai AFTER INSERT ON users \
+                         BEGIN SELECT 1; END;",
                 )?;
                 Ok(())
             })
@@ -1341,6 +1579,10 @@ mod tests {
         assert_eq!(metadata.tables[0].indexes.len(), 1);
         assert_eq!(metadata.tables[0].indexes[0].name, "idx_users_name");
         assert!(metadata.tables[0].indexes[0].droppable);
+        assert_eq!(metadata.tables[0].triggers.len(), 1);
+        assert_eq!(metadata.tables[0].triggers[0].name, "trg_users_ai");
+        assert_eq!(metadata.tables[0].triggers[0].timing, "AFTER");
+        assert_eq!(metadata.tables[0].triggers[0].events, "INSERT");
         assert_eq!(metadata.views.len(), 1);
         assert_eq!(metadata.catalog().tables.len(), 2);
     }

@@ -62,6 +62,7 @@ pub struct CraftDbApp {
     modify_column_dialog: Option<ModifyColumnDraft>,
     foreign_key_dialog: Option<ForeignKeyDraft>,
     pending_foreign_key_drop: Option<PendingForeignKeyDrop>,
+    pending_trigger_drop: Option<PendingTriggerDrop>,
     table_comment_dialog: Option<TableCommentDraft>,
     rename_dialog: Option<RenameDraft>,
     group_dialog: Option<GroupDraft>,
@@ -215,6 +216,12 @@ struct PendingForeignKeyDrop {
     name: String,
 }
 
+struct PendingTriggerDrop {
+    connection_id: u64,
+    table: TableRef,
+    name: String,
+}
+
 struct TableCommentDraft {
     connection_id: u64,
     table: TableRef,
@@ -279,6 +286,8 @@ enum TreeAction {
     ModifyColumn(u64, TableRef),
     AddForeignKey(u64, TableRef),
     DropForeignKey(u64, TableRef, String),
+    ShowTrigger(u64, TableRef, String),
+    DropTrigger(u64, TableRef, String),
     EditTableComment(u64, TableRef),
     Rename(u64),
     Group(u64),
@@ -491,6 +500,7 @@ impl CraftDbApp {
             modify_column_dialog: None,
             foreign_key_dialog: None,
             pending_foreign_key_drop: None,
+            pending_trigger_drop: None,
             table_comment_dialog: None,
             rename_dialog: None,
             group_dialog: None,
@@ -615,6 +625,12 @@ impl CraftDbApp {
                 let table = app.table_ref(id, &table);
                 app.open_index_dialog(id, table);
             }
+            if let Ok(value) = std::env::var("CRAFTDB_SHOW_MSSQL_TRIGGER")
+                && let Some((table, trigger)) = value.split_once('|')
+            {
+                let table = app.table_ref(id, table);
+                app.show_trigger_sql(id, &table, trigger);
+            }
         }
         if std::env::var_os("CRAFTDB_OPEN_MYSQL").is_some()
             && let (Ok(host), Ok(user), Ok(password)) = (
@@ -665,6 +681,12 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_INDEX") {
                 let table = app.table_ref(id, &table);
                 app.open_index_dialog(id, table);
+            }
+            if let Ok(value) = std::env::var("CRAFTDB_SHOW_MYSQL_TRIGGER")
+                && let Some((table, trigger)) = value.split_once('|')
+            {
+                let table = app.table_ref(id, table);
+                app.show_trigger_sql(id, &table, trigger);
             }
         }
         if let Ok(cursor) = std::env::var("CRAFTDB_CURSOR")
@@ -1990,6 +2012,30 @@ impl CraftDbApp {
         }
     }
 
+    fn execute_trigger_drop(&mut self, pending: PendingTriggerDrop) {
+        let Some(profile) = self.connections.get(pending.connection_id).cloned() else {
+            return;
+        };
+        let sql = drop_trigger_sql(
+            profile.kind,
+            pending.table.database.as_deref(),
+            &pending.name,
+        );
+        match self.run_admin_sql(pending.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(pending.connection_id);
+                self.status = format!(
+                    "已删除触发器 {}（{}）",
+                    pending.name,
+                    pending.table.label()
+                );
+            }
+            Err(error) => {
+                self.status = format!("删除触发器失败：{error}");
+            }
+        }
+    }
+
     fn open_table_comment_dialog(&mut self, connection_id: u64, table: TableRef) {
         let comment = self
             .metadata
@@ -3141,6 +3187,16 @@ impl CraftDbApp {
                     name,
                 });
             }
+            Some(TreeAction::ShowTrigger(id, table, trigger)) => {
+                self.show_trigger_sql(id, &table, &trigger);
+            }
+            Some(TreeAction::DropTrigger(id, table, trigger)) => {
+                self.pending_trigger_drop = Some(PendingTriggerDrop {
+                    connection_id: id,
+                    table,
+                    name: trigger,
+                });
+            }
             Some(TreeAction::EditTableComment(id, table)) => {
                 self.open_table_comment_dialog(id, table);
             }
@@ -4040,6 +4096,94 @@ impl CraftDbApp {
                 });
             }
             Err(error) => self.status = format!("读取 DDL 失败：{error}"),
+        }
+    }
+
+    fn show_trigger_sql(&mut self, connection_id: u64, table: &TableRef, trigger: &str) {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => {
+                let Ok(session) = SqliteSession::open(&profile.target) else {
+                    self.status = "无法打开数据库读取触发器".into();
+                    return;
+                };
+                let escaped = trigger.replace('\'', "''");
+                session.execute(
+                    &format!(
+                        "SELECT sql FROM sqlite_schema \
+                         WHERE type = 'trigger' AND name = '{escaped}' LIMIT 1"
+                    ),
+                    10,
+                )
+            }
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&connection_id).cloned()
+                else {
+                    self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                let sql = format!(
+                    "SHOW CREATE TRIGGER {}",
+                    quote_qualified_table(
+                        profile.kind,
+                        table.database.as_deref(),
+                        trigger
+                    )
+                );
+                match MysqlSession::connect(config) {
+                    Ok(session) => session.execute(&sql, 10),
+                    Err(error) => Err(error),
+                }
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&connection_id).cloned()
+                else {
+                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                let object = format!(
+                    "{}.{}",
+                    quote_identifier_for(
+                        profile.kind,
+                        table.database.as_deref().unwrap_or("dbo")
+                    ),
+                    quote_identifier_for(profile.kind, trigger)
+                );
+                match MssqlSession::connect(config) {
+                    Ok(session) => session.execute_params(
+                        "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
+                        &[DbValue::Text(object)],
+                    ),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        match result {
+            Ok(result) => {
+                let index = if profile.kind == ConnectionKind::Mysql { 2 } else { 0 };
+                let sql = result
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(index))
+                    .map(|value| value.display())
+                    .filter(|sql| !sql.trim().is_empty())
+                    .unwrap_or_else(|| "(没有可用的触发器定义)".to_string());
+                let source = match profile.kind {
+                    ConnectionKind::Sqlite => "定义来自 sqlite_schema",
+                    ConnectionKind::Mysql => "定义来自 SHOW CREATE TRIGGER",
+                    ConnectionKind::Mssql => "定义来自 OBJECT_DEFINITION",
+                };
+                self.ddl_view = Some(DdlView {
+                    title: format!("触发器 {} · {}", table.label(), trigger),
+                    source: source.into(),
+                    sql,
+                });
+            }
+            Err(error) => self.status = format!("读取触发器失败：{error}"),
         }
     }
 
@@ -4975,6 +5119,37 @@ impl CraftDbApp {
         }
     }
 
+    fn show_trigger_drop_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_trigger_drop.take() else {
+            return;
+        };
+        let mut decision = None;
+
+        egui::Modal::new(egui::Id::unique("confirm-drop-trigger")).show(ctx, |ui| {
+            ui.heading("删除触发器");
+            ui.label(format!(
+                "将从 {} 删除触发器「{}」，此操作不可撤销。",
+                pending.table.label(),
+                pending.name
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("删除").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => self.execute_trigger_drop(pending),
+            Some(false) => {}
+            None => self.pending_trigger_drop = Some(pending),
+        }
+    }
+
     fn show_table_comment_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.table_comment_dialog.take() else {
             return;
@@ -5723,6 +5898,7 @@ impl eframe::App for CraftDbApp {
         self.show_drop_modal(ui.ctx());
         self.show_index_drop_modal(ui.ctx());
         self.show_foreign_key_drop_modal(ui.ctx());
+        self.show_trigger_drop_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
         if self.auto_run && !self.auto_run_done && self.frame_count >= 8 {
@@ -6336,6 +6512,7 @@ fn show_table_group<'a, I>(
                 };
                 let response = egui::CollapsingHeader::new(&table.name)
                     .id_salt((connection_id, database, label, &table.name))
+                    .default_open(std::env::var_os("CRAFTDB_EXPAND_TABLES").is_some())
                     .show(ui, |ui| {
                         for column in &table.columns {
                             ui.horizontal(|ui| {
@@ -6412,6 +6589,42 @@ fn show_table_group<'a, I>(
                                         "ON DELETE {} · ON UPDATE {}",
                                         foreign_key.on_delete, foreign_key.on_update
                                     ));
+                                }
+                            });
+                        }
+                        if !table.triggers.is_empty() {
+                            egui::CollapsingHeader::new(format!(
+                                "触发器 ({})",
+                                table.triggers.len()
+                            ))
+                            .id_salt((connection_id, database, label, &table.name, "triggers"))
+                            .default_open(std::env::var_os("CRAFTDB_EXPAND_TABLES").is_some())
+                            .show(ui, |ui| {
+                                for trigger in &table.triggers {
+                                    let summary =
+                                        format!("{} {}", trigger.timing, trigger.events);
+                                    let row = ui.horizontal(|ui| {
+                                        ui.label(&trigger.name);
+                                        ui.weak(summary.trim());
+                                    });
+                                    row.response.context_menu(|ui| {
+                                        if ui.button("查看定义").clicked() {
+                                            *action = Some(TreeAction::ShowTrigger(
+                                                connection_id,
+                                                table_ref.clone(),
+                                                trigger.name.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui.button("删除触发器…").clicked() {
+                                            *action = Some(TreeAction::DropTrigger(
+                                                connection_id,
+                                                table_ref.clone(),
+                                                trigger.name.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    });
                                 }
                             });
                         }
@@ -6855,6 +7068,19 @@ fn quote_reference(
             quote_identifier_for(kind, table)
         )),
         _ => Err("引用表应写成 table 或 schema.table".into()),
+    }
+}
+
+fn drop_trigger_sql(kind: ConnectionKind, database: Option<&str>, trigger: &str) -> String {
+    match kind {
+        ConnectionKind::Sqlite => {
+            format!("DROP TRIGGER {};", quote_identifier_for(kind, trigger))
+        }
+        // MySQL triggers belong to a database, MSSQL triggers to a schema.
+        ConnectionKind::Mysql | ConnectionKind::Mssql => format!(
+            "DROP TRIGGER {};",
+            quote_qualified_table(kind, database, trigger)
+        ),
     }
 }
 
@@ -7491,6 +7717,47 @@ mod app_tests {
     }
 
     #[test]
+    fn builds_and_runs_drop_trigger_sql() {
+        assert_eq!(
+            drop_trigger_sql(ConnectionKind::Sqlite, None, "trg_users_ai"),
+            "DROP TRIGGER \"trg_users_ai\";"
+        );
+        assert_eq!(
+            drop_trigger_sql(ConnectionKind::Mysql, Some("db"), "trg_users_ai"),
+            "DROP TRIGGER `db`.`trg_users_ai`;"
+        );
+        assert_eq!(
+            drop_trigger_sql(ConnectionKind::Mssql, Some("dbo"), "trg_users_ai"),
+            "DROP TRIGGER [dbo].[trg_users_ai];"
+        );
+
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY);\
+                     CREATE TRIGGER trg_users_ai AFTER INSERT ON users \
+                         BEGIN SELECT 1; END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        session
+            .execute(
+                &drop_trigger_sql(ConnectionKind::Sqlite, None, "trg_users_ai"),
+                10,
+            )
+            .unwrap();
+        let remaining = session
+            .execute(
+                "SELECT count(*) FROM sqlite_schema WHERE type = 'trigger'",
+                10,
+            )
+            .unwrap();
+        assert_eq!(remaining.rows[0][0].display(), "0");
+    }
+
+    #[test]
     fn builds_modify_column_sql() {
         let column = ColumnMeta {
             name: "age".into(),
@@ -7685,6 +7952,7 @@ mod app_tests {
             ],
             indexes: Vec::new(),
             foreign_keys: Vec::new(),
+            triggers: Vec::new(),
         };
         let ddl = mssql_create_table_ddl(&table);
         assert!(ddl.contains("CREATE TABLE [dbo].[users]"));
