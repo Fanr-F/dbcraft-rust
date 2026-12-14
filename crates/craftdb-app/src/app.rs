@@ -56,6 +56,8 @@ pub struct CraftDbApp {
     create_table_dialog: Option<CreateTableDraft>,
     index_dialog: Option<IndexDraft>,
     pending_index_drop: Option<PendingIndexDrop>,
+    add_column_dialog: Option<AddColumnDraft>,
+    drop_column_dialog: Option<DropColumnDraft>,
     rename_dialog: Option<RenameDraft>,
     group_dialog: Option<GroupDraft>,
     server_dialog: Option<ServerDraft>,
@@ -154,6 +156,24 @@ struct IndexDraft {
     error: Option<String>,
 }
 
+struct AddColumnDraft {
+    connection_id: u64,
+    table: TableRef,
+    name: String,
+    data_type: String,
+    not_null: bool,
+    default_value: String,
+    error: Option<String>,
+}
+
+struct DropColumnDraft {
+    connection_id: u64,
+    table: TableRef,
+    columns: Vec<String>,
+    column: Option<String>,
+    error: Option<String>,
+}
+
 struct InsertDraft {
     tab_id: u64,
     database: Option<String>,
@@ -205,6 +225,8 @@ enum TreeAction {
     CreateTable(u64),
     CreateIndex(u64, TableRef),
     DropIndex(u64, TableRef, String),
+    AddColumn(u64, TableRef),
+    DropColumn(u64, TableRef),
     Rename(u64),
     Group(u64),
     EditServer(u64),
@@ -407,6 +429,8 @@ impl CraftDbApp {
             create_table_dialog: None,
             index_dialog: None,
             pending_index_drop: None,
+            add_column_dialog: None,
+            drop_column_dialog: None,
             rename_dialog: None,
             group_dialog: None,
             server_dialog: None,
@@ -462,6 +486,14 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_INDEX") {
                 let table = app.table_ref(first, &table);
                 app.open_index_dialog(first, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_ADD_COLUMN") {
+                let table = app.table_ref(first, &table);
+                app.open_add_column_dialog(first, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_DROP_COLUMN") {
+                let table = app.table_ref(first, &table);
+                app.open_drop_column_dialog(first, table);
             }
         }
         if let Ok(path) = std::env::var("CRAFTDB_OPEN_SQL") {
@@ -1541,6 +1573,143 @@ impl CraftDbApp {
         }
     }
 
+    fn open_add_column_dialog(&mut self, connection_id: u64, table: TableRef) {
+        let data_type = self
+            .connections
+            .get(connection_id)
+            .map(|profile| match profile.kind {
+                ConnectionKind::Sqlite => "TEXT",
+                ConnectionKind::Mysql => "VARCHAR(100)",
+                ConnectionKind::Mssql => "NVARCHAR(100)",
+            })
+            .unwrap_or("TEXT");
+        self.add_column_dialog = Some(AddColumnDraft {
+            connection_id,
+            table,
+            name: String::new(),
+            data_type: data_type.into(),
+            not_null: false,
+            default_value: String::new(),
+            error: None,
+        });
+    }
+
+    fn add_column(&mut self, mut draft: AddColumnDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let sql = match add_column_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            draft.name.trim(),
+            draft.data_type.trim(),
+            draft.not_null,
+            draft.default_value.trim(),
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.add_column_dialog = Some(draft);
+                return;
+            }
+        };
+        match self.run_admin_sql(draft.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!(
+                    "已向 {} 添加列 {}",
+                    draft.table.label(),
+                    draft.name.trim()
+                );
+                self.add_column_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.add_column_dialog = Some(draft);
+            }
+        }
+    }
+
+    fn open_drop_column_dialog(&mut self, connection_id: u64, table: TableRef) {
+        let columns = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| metadata.find_table(table.database.as_deref(), &table.name))
+            .map(|table| {
+                table
+                    .columns
+                    .iter()
+                    .map(|column| column.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.drop_column_dialog = Some(DropColumnDraft {
+            connection_id,
+            table,
+            columns,
+            column: None,
+            error: None,
+        });
+    }
+
+    fn drop_column(&mut self, mut draft: DropColumnDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let Some(column) = draft.column.clone() else {
+            draft.error = Some("请选择要删除的列".into());
+            self.drop_column_dialog = Some(draft);
+            return;
+        };
+        let sql = drop_column_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            &column,
+        );
+        match self.run_admin_sql(draft.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.close_tabs_for_object(draft.connection_id, &draft.table);
+                self.status = format!("已从 {} 删除列 {}", draft.table.label(), column);
+                self.drop_column_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.drop_column_dialog = Some(draft);
+            }
+        }
+    }
+
+    /// Runs one schema-changing statement on a fresh session for the profile.
+    fn run_admin_sql(&mut self, connection_id: u64, sql: &str) -> Result<(), String> {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return Err("连接不存在".into());
+        };
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => SqliteSession::open(&profile.target)
+                .and_then(|session| session.execute(sql, 10)),
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&connection_id).cloned()
+                else {
+                    return Err("该 MySQL 连接缺少密码，请重新编辑连接".into());
+                };
+                MysqlSession::connect(config).and_then(|session| session.execute(sql, 10))
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&connection_id).cloned()
+                else {
+                    return Err("该 MSSQL 连接缺少密码，请重新编辑连接".into());
+                };
+                MssqlSession::connect(config).and_then(|session| session.execute(sql, 10))
+            }
+        };
+        result.map(|_| ()).map_err(|error| error.to_string())
+    }
+
     fn save_insert(&mut self, draft: InsertDraft) {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == draft.tab_id) else {
             return;
@@ -2593,6 +2762,12 @@ impl CraftDbApp {
                     table,
                     index,
                 });
+            }
+            Some(TreeAction::AddColumn(id, table)) => {
+                self.open_add_column_dialog(id, table);
+            }
+            Some(TreeAction::DropColumn(id, table)) => {
+                self.open_drop_column_dialog(id, table);
             }
             Some(TreeAction::Rename(id)) => self.rename_connection(id),
             Some(TreeAction::Group(id)) => self.group_connection(id),
@@ -3919,6 +4094,144 @@ impl CraftDbApp {
         }
     }
 
+    fn show_add_column_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.add_column_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut add = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview = add_column_sql(
+            kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            draft.name.trim(),
+            draft.data_type.trim(),
+            draft.not_null,
+            draft.default_value.trim(),
+        )
+        .ok();
+
+        egui::Window::new("添加列")
+            .open(&mut open)
+            .default_width(520.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                ui.horizontal(|ui| {
+                    ui.label("列名");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(320.0)
+                            .hint_text("column_name"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("类型");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.data_type)
+                            .desired_width(320.0)
+                            .hint_text("TEXT"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("默认值");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.default_value)
+                            .desired_width(320.0)
+                            .hint_text("留空表示无默认值，例如 0 或 'x'"),
+                    );
+                });
+                ui.checkbox(&mut draft.not_null, "NOT NULL");
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("添加").clicked() {
+                        add = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if add {
+            self.add_column(draft);
+        } else if open && !cancelled {
+            self.add_column_dialog = Some(draft);
+        }
+    }
+
+    fn show_drop_column_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.drop_column_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut drop = false;
+        let mut cancelled = false;
+
+        egui::Window::new("删除列")
+            .open(&mut open)
+            .default_width(460.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                if draft.columns.is_empty() {
+                    ui.weak("没有可删除的列信息");
+                } else {
+                    egui::ComboBox::from_label("列")
+                        .selected_text(draft.column.as_deref().unwrap_or("请选择"))
+                        .show_ui(ui, |ui| {
+                            for column in &draft.columns {
+                                ui.selectable_value(
+                                    &mut draft.column,
+                                    Some(column.clone()),
+                                    column,
+                                );
+                            }
+                        });
+                }
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 170, 70),
+                    "删除列会丢失该列数据，且不可撤销。",
+                );
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("删除").clicked() {
+                        drop = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if drop {
+            self.drop_column(draft);
+        } else if open && !cancelled {
+            self.drop_column_dialog = Some(draft);
+        }
+    }
+
     fn show_create_table_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.create_table_dialog.take() else {
             return;
@@ -4584,6 +4897,8 @@ impl eframe::App for CraftDbApp {
         self.show_filter_window(ui.ctx());
         self.show_create_table_window(ui.ctx());
         self.show_index_window(ui.ctx());
+        self.show_add_column_window(ui.ctx());
+        self.show_drop_column_window(ui.ctx());
         self.show_rename_window(ui.ctx());
         self.show_group_window(ui.ctx());
         self.show_server_window(ui.ctx());
@@ -5289,6 +5604,14 @@ fn show_table_group<'a, I>(
                         *action = Some(TreeAction::CreateIndex(connection_id, table_ref.clone()));
                         ui.close();
                     }
+                    if !is_view && ui.button("添加列…").clicked() {
+                        *action = Some(TreeAction::AddColumn(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
+                    if !is_view && ui.button("删除列…").clicked() {
+                        *action = Some(TreeAction::DropColumn(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
                     if ui.button("复制名称").clicked() {
                         ui.ctx().copy_text(table.name.clone());
                         ui.close();
@@ -5489,6 +5812,56 @@ fn drop_index_sql(
             quote_qualified_table(kind, database, table)
         ),
     }
+}
+
+fn add_column_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    name: &str,
+    data_type: &str,
+    not_null: bool,
+    default_value: &str,
+) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err("列名不能为空".into());
+    }
+    if data_type.trim().is_empty() {
+        return Err("列类型不能为空".into());
+    }
+    let action = if kind == ConnectionKind::Mssql {
+        "ADD"
+    } else {
+        "ADD COLUMN"
+    };
+    let mut sql = format!(
+        "ALTER TABLE {} {action} {} {}",
+        quote_qualified_table(kind, database, table),
+        quote_identifier_for(kind, name.trim()),
+        data_type.trim()
+    );
+    if not_null {
+        sql.push_str(" NOT NULL");
+    }
+    if !default_value.trim().is_empty() {
+        sql.push_str(" DEFAULT ");
+        sql.push_str(default_value.trim());
+    }
+    sql.push(';');
+    Ok(sql)
+}
+
+fn drop_column_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    column: &str,
+) -> String {
+    format!(
+        "ALTER TABLE {} DROP COLUMN {};",
+        quote_qualified_table(kind, database, table),
+        quote_identifier_for(kind, column)
+    )
 }
 
 fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
@@ -5853,6 +6226,116 @@ mod app_tests {
         let listed = session.execute("PRAGMA index_list(users)", 10).unwrap();
         assert!(!listed.rows.iter().any(|row| {
             row.get(1) == Some(&DbValue::Text("idx_users_name".into()))
+        }));
+    }
+
+    #[test]
+    fn builds_add_and_drop_column_sql() {
+        assert_eq!(
+            add_column_sql(
+                ConnectionKind::Sqlite,
+                None,
+                "users",
+                "age",
+                "INTEGER",
+                true,
+                "0"
+            )
+            .unwrap(),
+            "ALTER TABLE \"users\" ADD COLUMN \"age\" INTEGER NOT NULL DEFAULT 0;"
+        );
+        assert_eq!(
+            add_column_sql(
+                ConnectionKind::Mysql,
+                Some("db"),
+                "users",
+                "age",
+                "INT",
+                false,
+                ""
+            )
+            .unwrap(),
+            "ALTER TABLE `db`.`users` ADD COLUMN `age` INT;"
+        );
+        assert_eq!(
+            add_column_sql(
+                ConnectionKind::Mssql,
+                Some("dbo"),
+                "users",
+                "age",
+                "INT",
+                false,
+                ""
+            )
+            .unwrap(),
+            "ALTER TABLE [dbo].[users] ADD [age] INT;"
+        );
+        assert!(add_column_sql(
+            ConnectionKind::Sqlite,
+            None,
+            "users",
+            "",
+            "INT",
+            false,
+            ""
+        )
+        .is_err());
+        assert!(add_column_sql(
+            ConnectionKind::Sqlite,
+            None,
+            "users",
+            "age",
+            "",
+            false,
+            ""
+        )
+        .is_err());
+
+        assert_eq!(
+            drop_column_sql(ConnectionKind::Sqlite, None, "users", "age"),
+            "ALTER TABLE \"users\" DROP COLUMN \"age\";"
+        );
+        assert_eq!(
+            drop_column_sql(ConnectionKind::Mysql, Some("db"), "users", "age"),
+            "ALTER TABLE `db`.`users` DROP COLUMN `age`;"
+        );
+        assert_eq!(
+            drop_column_sql(ConnectionKind::Mssql, Some("dbo"), "users", "age"),
+            "ALTER TABLE [dbo].[users] DROP COLUMN [age];"
+        );
+    }
+
+    #[test]
+    fn adds_and_drops_sqlite_columns() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\
+                     INSERT INTO users (name) VALUES ('a');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let add = add_column_sql(
+            ConnectionKind::Sqlite,
+            None,
+            "users",
+            "age",
+            "INTEGER",
+            false,
+            "7",
+        )
+        .unwrap();
+        session.execute(&add, 10).unwrap();
+        let rows = session.execute("SELECT age FROM users", 10).unwrap();
+        assert_eq!(rows.rows[0][0], DbValue::Integer(7));
+
+        let drop = drop_column_sql(ConnectionKind::Sqlite, None, "users", "age");
+        session.execute(&drop, 10).unwrap();
+        let info = session.execute("PRAGMA table_info(users)", 10).unwrap();
+        assert!(!info.rows.iter().any(|row| {
+            row.get(1) == Some(&DbValue::Text("age".into()))
         }));
     }
 
