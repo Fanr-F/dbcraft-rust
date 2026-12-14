@@ -52,7 +52,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 43. `b45fa17` 修改列类型：表右键「修改列类型…」选择列后自动填入当前类型；MySQL `MODIFY COLUMN` 保留 NOT NULL / 默认值 / AUTO_INCREMENT，MSSQL `ALTER COLUMN`，SQLite 提示需重建表
 44. `54bb2a0` 系统数据库开关：设置新增「显示系统数据库（MySQL）」；开启后 `information_schema` / `mysql` / `performance_schema` / `sys` 也进入对象树，切换时自动刷新所有服务器连接元数据
 45. `aed4399` 外键管理：表右键「新建外键…」填写名称 / 本地列 / 引用表 / 引用列 / ON DELETE / ON UPDATE 并预览 SQL；外键行右键「删除外键…」；SQLite 通过 `PRAGMA foreign_key_list` 显示外键，编辑提示需重建表
-46. 表注释：MySQL `ALTER TABLE ... COMMENT`；MSSQL 读取 / 写入 `MS_Description` 扩展属性，存在则更新、否则新增、留空删除；SQLite 提示不支持
+46. `7c8d95b` 表注释：MySQL `ALTER TABLE ... COMMENT`；MSSQL 读取 / 写入 `MS_Description` 扩展属性，存在则更新、否则新增、留空删除；SQLite 提示不支持
 40. `baa5a3f` MySQL 事件（EVENT）导出：读取 `information_schema.EVENTS`，`SHOW CREATE EVENT` 取第 4 列定义，去掉 `DEFINER` 并用 `DELIMITER ;;` 包裹
 
 ## 当前能力（第二批）
