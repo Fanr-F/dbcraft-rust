@@ -87,6 +87,8 @@ pub fn write_sqlite_database(session: &dyn Session, out: &mut dyn Write) -> Resu
 /// Table definitions come from `SHOW CREATE TABLE`, so indexes, generated
 /// columns and foreign keys keep their original form. Generated columns are
 /// left out of the data statements because MySQL refuses to insert into them.
+/// Routines and triggers follow the data, and compound bodies are wrapped in
+/// `DELIMITER ;;` so their internal semicolons survive.
 pub fn write_mysql_database(
     session: &dyn Session,
     database: Option<&str>,
@@ -112,6 +114,8 @@ pub fn write_mysql_database(
 
     let mut tables: Vec<(String, String)> = Vec::new();
     let mut views: Vec<(String, String)> = Vec::new();
+    let mut routines: Vec<(String, String)> = Vec::new();
+    let mut triggers: Vec<(String, String)> = Vec::new();
     for database in &databases {
         let quoted = mysql_quote(database);
         let create = session.execute(&format!("SHOW CREATE DATABASE {quoted}"), 10);
@@ -141,6 +145,12 @@ pub fn write_mysql_database(
             } else {
                 tables.push((database.clone(), name.clone()));
             }
+        }
+        for ddl in mysql_routines(session, database)? {
+            routines.push((database.clone(), ddl));
+        }
+        for ddl in mysql_triggers(session, database)? {
+            triggers.push((database.clone(), ddl));
         }
     }
 
@@ -186,10 +196,20 @@ pub fn write_mysql_database(
         out.write_all(inserts.as_bytes()).map_err(io_error)?;
     }
 
+    for (database, ddl) in &routines {
+        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+        write_mysql_delimited(out, ddl)?;
+    }
+
     for (database, view) in &views {
         writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
         let ddl = mysql_show_create(session, "VIEW", database, view)?;
         write_statement(out, &strip_definer(&ddl))?;
+    }
+
+    for (database, ddl) in &triggers {
+        writeln!(out, "USE {};", mysql_quote(database)).map_err(io_error)?;
+        write_mysql_delimited(out, ddl)?;
     }
 
     writeln!(out).map_err(io_error)?;
@@ -243,6 +263,8 @@ pub fn write_mssql_database(
         writeln!(out).map_err(io_error)?;
     }
 
+    write_mssql_definitions(session, "'FN','IF','TF'", out)?;
+
     for view in &metadata.views {
         let object = mssql_qualified(view.database.as_deref(), &view.name);
         let result = session
@@ -256,6 +278,41 @@ pub fn write_mssql_database(
             continue;
         };
         write_mssql_statement(out, &ddl)?;
+    }
+
+    write_mssql_definitions(session, "'P'", out)?;
+    write_mssql_definitions(session, "'TR'", out)?;
+    Ok(())
+}
+
+/// Writes functions, procedures or triggers whose body is stored in
+/// `sys.sql_modules`. `OBJECT_DEFINITION` includes the complete CREATE
+/// statement, so each one is emitted as its own batch.
+fn write_mssql_definitions(
+    session: &dyn Session,
+    types: &str,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let result = session
+        .execute(
+            &format!(
+                "SELECT OBJECT_DEFINITION(o.object_id) AS definition \
+                 FROM sys.objects o \
+                 WHERE o.is_ms_shipped = 0 AND o.type IN ({types}) \
+                   AND OBJECT_DEFINITION(o.object_id) IS NOT NULL \
+                 ORDER BY o.schema_id, o.name"
+            ),
+            100_000,
+        )
+        .map_err(|error| error.to_string())?;
+    for row in result.rows {
+        let Some(definition) = row.first().map(DbValue::display) else {
+            continue;
+        };
+        if definition.trim().is_empty() {
+            continue;
+        }
+        write_mssql_statement(out, &definition)?;
     }
     Ok(())
 }
@@ -284,12 +341,78 @@ fn mysql_show_create(
     database: &str,
     object: &str,
 ) -> Result<String, String> {
+    mysql_show_create_at(session, kind, database, object, 1)
+}
+
+/// `SHOW CREATE` puts the statement in different columns per object kind:
+/// table/view use column 1, while trigger, procedure and function use column 2.
+fn mysql_show_create_at(
+    session: &dyn Session,
+    kind: &str,
+    database: &str,
+    object: &str,
+    ddl_index: usize,
+) -> Result<String, String> {
     let qualified = format!("{}.{}", mysql_quote(database), mysql_quote(object));
     let result = session
         .execute(&format!("SHOW CREATE {kind} {qualified}"), 10)
         .map_err(|error| error.to_string())?;
-    first_text(&result, 1)
+    first_text(&result, ddl_index)
         .ok_or_else(|| format!("SHOW CREATE {kind} {qualified} 没有返回 DDL"))
+}
+
+fn mysql_routines(session: &dyn Session, database: &str) -> Result<Vec<String>, String> {
+    let result = session
+        .query_params(
+            "SELECT ROUTINE_NAME, ROUTINE_TYPE FROM information_schema.ROUTINES \
+             WHERE ROUTINE_SCHEMA = ? ORDER BY ROUTINE_TYPE, ROUTINE_NAME",
+            &[DbValue::Text(database.to_string())],
+            100_000,
+        )
+        .map_err(|error| error.to_string())?;
+    let mut routines = Vec::new();
+    for row in result.rows {
+        let (Some(DbValue::Text(name)), Some(kind)) = (row.first(), row.get(1)) else {
+            continue;
+        };
+        let kind = kind.display().to_ascii_uppercase();
+        if kind != "FUNCTION" && kind != "PROCEDURE" {
+            continue;
+        }
+        let ddl = mysql_show_create_at(session, &kind, database, name, 2)?;
+        routines.push(strip_definer(&ddl));
+    }
+    Ok(routines)
+}
+
+fn mysql_triggers(session: &dyn Session, database: &str) -> Result<Vec<String>, String> {
+    let result = session
+        .query_params(
+            "SELECT TRIGGER_NAME FROM information_schema.TRIGGERS \
+             WHERE TRIGGER_SCHEMA = ? ORDER BY TRIGGER_NAME",
+            &[DbValue::Text(database.to_string())],
+            100_000,
+        )
+        .map_err(|error| error.to_string())?;
+    let mut triggers = Vec::new();
+    for row in result.rows {
+        let Some(DbValue::Text(name)) = row.first() else {
+            continue;
+        };
+        let ddl = mysql_show_create_at(session, "TRIGGER", database, name, 2)?;
+        triggers.push(strip_definer(&ddl));
+    }
+    Ok(triggers)
+}
+
+fn write_mysql_delimited(out: &mut dyn Write, sql: &str) -> Result<(), String> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    if sql.is_empty() {
+        return Ok(());
+    }
+    writeln!(out, "DELIMITER ;;").map_err(io_error)?;
+    writeln!(out, "{sql};;").map_err(io_error)?;
+    writeln!(out, "DELIMITER ;").map_err(io_error)
 }
 
 fn mysql_data_columns(
@@ -627,6 +750,45 @@ mod tests {
                         ),
                     ]],
                 )
+            } else if sql.starts_with("SHOW CREATE TRIGGER") {
+                result(
+                    &["Trigger", "sql_mode", "SQL Original Statement"],
+                    vec![vec![
+                        DbValue::Text("trg_users".into()),
+                        DbValue::Text(String::new()),
+                        DbValue::Text(
+                            "CREATE DEFINER=`root`@`%` TRIGGER `trg_users` AFTER INSERT ON \
+                             `users` FOR EACH ROW BEGIN INSERT INTO audit(id) VALUES (NEW.id); END"
+                                .into(),
+                        ),
+                    ]],
+                )
+            } else if sql.starts_with("SHOW CREATE FUNCTION") {
+                result(
+                    &["Function", "sql_mode", "Create Function"],
+                    vec![vec![
+                        DbValue::Text("fn_users".into()),
+                        DbValue::Text(String::new()),
+                        DbValue::Text(
+                            "CREATE DEFINER=`root`@`%` FUNCTION `fn_users`() RETURNS int \
+                             DETERMINISTIC RETURN 1"
+                                .into(),
+                        ),
+                    ]],
+                )
+            } else if sql.starts_with("SHOW CREATE PROCEDURE") {
+                result(
+                    &["Procedure", "sql_mode", "Create Procedure"],
+                    vec![vec![
+                        DbValue::Text("proc_users".into()),
+                        DbValue::Text(String::new()),
+                        DbValue::Text(
+                            "CREATE DEFINER=`root`@`%` PROCEDURE `proc_users`() \
+                             BEGIN SELECT 1; END"
+                                .into(),
+                        ),
+                    ]],
+                )
             } else if sql.starts_with("SELECT `id`, `name` FROM") {
                 result(
                     &["id", "name"],
@@ -669,6 +831,25 @@ mod tests {
                         vec![DbValue::Text("name".into())],
                     ],
                 )
+            } else if sql.starts_with("SELECT TRIGGER_NAME") {
+                result(
+                    &["TRIGGER_NAME"],
+                    vec![vec![DbValue::Text("trg_users".into())]],
+                )
+            } else if sql.starts_with("SELECT ROUTINE_NAME, ROUTINE_TYPE") {
+                result(
+                    &["ROUTINE_NAME", "ROUTINE_TYPE"],
+                    vec![
+                        vec![
+                            DbValue::Text("fn_users".into()),
+                            DbValue::Text("FUNCTION".into()),
+                        ],
+                        vec![
+                            DbValue::Text("proc_users".into()),
+                            DbValue::Text("PROCEDURE".into()),
+                        ],
+                    ],
+                )
             } else {
                 QueryResult::empty()
             };
@@ -689,6 +870,29 @@ mod tests {
                         vec![DbValue::Integer(1), DbValue::Text("a".into())],
                         vec![DbValue::Integer(2), DbValue::Text("b".into())],
                     ],
+                )
+            } else if sql.contains("o.type IN ('FN','IF','TF')") {
+                result(
+                    &["definition"],
+                    vec![vec![DbValue::Text(
+                        "CREATE FUNCTION [dbo].[fn_users]() RETURNS int AS BEGIN RETURN 1 END"
+                            .into(),
+                    )]],
+                )
+            } else if sql.contains("o.type IN ('P')") {
+                result(
+                    &["definition"],
+                    vec![vec![DbValue::Text(
+                        "CREATE PROCEDURE [dbo].[proc_users] AS SELECT 1".into(),
+                    )]],
+                )
+            } else if sql.contains("o.type IN ('TR')") {
+                result(
+                    &["definition"],
+                    vec![vec![DbValue::Text(
+                        "CREATE TRIGGER [dbo].[trg_users] ON [dbo].[users] AFTER INSERT AS SELECT 1"
+                            .into(),
+                    )]],
                 )
             } else {
                 QueryResult::empty()
@@ -816,6 +1020,11 @@ mod tests {
         assert!(!sql.contains("DEFINER=`root`"));
         assert!(sql.contains("SET FOREIGN_KEY_CHECKS=1;"));
         assert!(!sql.contains("`other`"));
+        assert!(sql.contains("DELIMITER ;;"));
+        assert!(sql.contains("CREATE TRIGGER `trg_users`"));
+        assert!(sql.contains("CREATE FUNCTION `fn_users`"));
+        assert!(sql.contains("CREATE PROCEDURE `proc_users`"));
+        assert!(!sql.contains("DEFINER="));
     }
 
     #[test]
@@ -839,6 +1048,9 @@ mod tests {
             "{sql}"
         );
         assert!(sql.contains("CREATE VIEW [dbo].[active_users]"));
+        assert!(sql.contains("CREATE FUNCTION [dbo].[fn_users]"));
+        assert!(sql.contains("CREATE PROCEDURE [dbo].[proc_users]"));
+        assert!(sql.contains("CREATE TRIGGER [dbo].[trg_users]"));
         assert!(sql.contains("GO"));
     }
 
