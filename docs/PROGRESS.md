@@ -49,6 +49,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 39. `3e74e00` 索引管理：表右键「新建索引…」实时预览方言化 SQL；索引行右键「删除索引…」二次确认；SQLite 读取 `PRAGMA index_list` 显式索引，主键 / 约束索引标记为不可删除
 41. `1e97b20` 列管理：表右键「添加列…」/「删除列…」，方言化 `ALTER TABLE ... ADD / ADD COLUMN` 与 `DROP COLUMN`，默认值原文拼接，执行后刷新对象树
 42. `7093c58` 列重命名：表右键「重命名列…」选择列并预览 SQL；SQLite / MySQL 使用 `RENAME COLUMN`，MSSQL 使用 `sp_rename`，执行后刷新对象树并关闭旧数据标签
+43. `b45fa17` 修改列类型：表右键「修改列类型…」选择列后自动填入当前类型；MySQL `MODIFY COLUMN` 保留 NOT NULL / 默认值 / AUTO_INCREMENT，MSSQL `ALTER COLUMN`，SQLite 提示需重建表
 40. `baa5a3f` MySQL 事件（EVENT）导出：读取 `information_schema.EVENTS`，`SHOW CREATE EVENT` 取第 4 列定义，去掉 `DEFINER` 并用 `DELIMITER ;;` 包裹
 
 ## 当前能力（第二批）
@@ -74,7 +75,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - 新建表：连接右键「新建表…」，列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，校验并预览 DDL，创建后刷新对象树并打开表数据
 - 新建表支持 SQLite / MySQL / MSSQL：自增语法依次为 `AUTOINCREMENT` / `AUTO_INCREMENT` / `IDENTITY(1,1)`，MySQL / MSSQL 使用带库 / schema 的限定名执行
 - 索引管理：表右键「新建索引…」填写名称、逗号分隔列、唯一性并实时预览 SQL；索引行右键「删除索引…」二次确认；SQLite 用 `PRAGMA index_list` / `index_info` 读取显式索引，主键与约束索引标记为不可删除
-- 列管理：表右键「添加列…」填写列名、类型、NOT NULL、默认值并预览 `ALTER TABLE ... ADD / ADD COLUMN`；「删除列…」从元数据列下拉选择并确认；「重命名列…」选择列、填写新名称并预览 `RENAME COLUMN` / `sp_rename`；执行后刷新对象树并关闭该表数据标签
+- 列管理：表右键「添加列…」填写列名、类型、NOT NULL、默认值并预览 `ALTER TABLE ... ADD / ADD COLUMN`；「删除列…」从元数据列下拉选择并确认；「重命名列…」选择列、填写新名称并预览 `RENAME COLUMN` / `sp_rename`；「修改列类型…」选择列和新类型，MySQL 保留 NOT NULL / 默认值 / AUTO_INCREMENT；执行后刷新对象树并关闭该表数据标签
 - 连接管理：对象树按名称 / 地址 / 类型 / 分组搜索，并按 `last_used` 最近使用排序；连接可设置分组（服务端连接窗口或右键「分组…」），对象树按分组折叠，未分组连接排在最后；重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项，分组随配置一起导出 / 导入
 - 表 / 视图删除：三种数据库右键确认后执行方言化、带库 / schema 的 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
 - MSSQL：连接窗口（主机 / 端口 / 用户 / 密码 / 数据库）、每标签独立连接、多语句、`GO` 分句、参数化查询
@@ -98,7 +99,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：98 个测试全部通过
+- `cargo test --workspace`：99 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -114,6 +115,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 索引 SQL：`CREATE UNIQUE INDEX ... ON \`craftdb_test\`.\`craftdb_idx_probe\`` 与 `DROP INDEX ... ON ...` 真机执行成功，`information_schema.STATISTICS` 计数 1 → 0
   - 列 SQL：`ALTER TABLE ... ADD COLUMN` / `DROP COLUMN` 在 `craftdb_test.new_table` 执行成功，`information_schema.COLUMNS` 计数 1 → 0
   - 重命名列：`ALTER TABLE ... RENAME COLUMN` 在临时表执行成功，`information_schema.COLUMNS` 中出现新列名
+  - 修改列类型：`MODIFY COLUMN v BIGINT NOT NULL DEFAULT 0` 执行成功，`COLUMN_TYPE` 为 `bigint`
   - 事件导出：创建 `craftdb_ev_probe` 后导出，生成 `DELIMITER ;;` 包裹的 `CREATE EVENT`，无 `DEFINER`，事件体完整
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
@@ -132,11 +134,12 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 索引 SQL：`CREATE UNIQUE INDEX [idx_name] ON [dbo].[craftdb_idx_probe]` 与 `DROP INDEX IF EXISTS ... ON ...` 在 SQL Server 2016 执行成功，`sys.indexes` 计数 1 → 0
   - 列 SQL：`ALTER TABLE [dbo].[craftdb_col_probe] ADD [probe_col]` / `DROP COLUMN` 执行成功，`INFORMATION_SCHEMA.COLUMNS` 计数 1 → 0
   - 重命名列：`EXEC sp_rename N'[dbo].[craftdb_rename_probe].[old_name]', N'new_name', N'COLUMN'` 执行成功，新列名存在
+  - 修改列类型：`ALTER TABLE ... ALTER COLUMN [v] BIGINT NOT NULL` 执行成功，`DATA_TYPE` 为 `bigint`
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 连接分组：`本地 (1)` / `生产 (2)` 折叠分组，未分组连接排在最后（`groups.png`）
   - 新建索引窗口：表名、名称、列、唯一性与 SQL 预览（`index-dialog.png`）
-  - 添加列窗口、删除列窗口、重命名列窗口（`add-column.png` / `drop-column.png` / `rename-column.png`）
+  - 添加列窗口、删除列窗口、重命名列窗口、修改列类型窗口（`add-column.png` / `drop-column.png` / `rename-column.png` / `modify-column.png`）
   - 单元格查看器：文本 / BLOB Hex
   - 表数据分页、编辑模式、新增行对话框、服务端多列排序、主键只读
   - SQL 文件打开、最近文件、Ctrl+Enter 只执行光标所在语句
@@ -175,7 +178,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；同义词 / 包含列索引导出。
 3. **连接管理收尾**：拖拽调整分组 / 顺序、系统对象开关。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
-5. **表设计器**：已有三种数据库的新建表、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名列；继续补修改列类型、约束 / 视图 / 触发器 UI、SQLite 整表重建。
+5. **表设计器**：已有三种数据库的新建表、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型；继续补约束 / 视图 / 触发器 UI、SQLite 整表重建。
 6. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。
 7. **分发**：CJK 字体子集、代码签名、自动更新 / 安装包。
 
