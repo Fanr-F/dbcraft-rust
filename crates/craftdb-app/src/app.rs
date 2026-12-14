@@ -66,6 +66,7 @@ pub struct CraftDbApp {
     pending_check_drop: Option<PendingCheckDrop>,
     view_dialog: Option<ViewDraft>,
     pending_trigger_drop: Option<PendingTriggerDrop>,
+    trigger_dialog: Option<TriggerDraft>,
     table_comment_dialog: Option<TableCommentDraft>,
     rename_dialog: Option<RenameDraft>,
     group_dialog: Option<GroupDraft>,
@@ -241,6 +242,16 @@ struct ViewDraft {
     error: Option<String>,
 }
 
+struct TriggerDraft {
+    connection_id: u64,
+    table: TableRef,
+    name: String,
+    timing: String,
+    event: String,
+    body: String,
+    error: Option<String>,
+}
+
 struct PendingCheckDrop {
     connection_id: u64,
     table: TableRef,
@@ -316,6 +327,7 @@ enum TreeAction {
     CreateView(u64, Option<String>),
     ShowTrigger(u64, TableRef, String),
     DropTrigger(u64, TableRef, String),
+    CreateTrigger(u64, TableRef),
     EditTableComment(u64, TableRef),
     Rename(u64),
     Group(u64),
@@ -532,6 +544,7 @@ impl CraftDbApp {
             pending_check_drop: None,
             view_dialog: None,
             pending_trigger_drop: None,
+            trigger_dialog: None,
             table_comment_dialog: None,
             rename_dialog: None,
             group_dialog: None,
@@ -617,6 +630,10 @@ impl CraftDbApp {
                 let table = app.table_ref(first, &table);
                 app.open_check_dialog(first, table);
             }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_TRIGGER_DIALOG") {
+                let table = app.table_ref(first, &table);
+                app.open_trigger_dialog(first, table);
+            }
             if std::env::var_os("CRAFTDB_SHOW_CREATE_VIEW").is_some() {
                 let database = app
                     .metadata
@@ -676,6 +693,10 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MSSQL_CHECK") {
                 let table = app.table_ref(id, &table);
                 app.open_check_dialog(id, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MSSQL_TRIGGER_DIALOG") {
+                let table = app.table_ref(id, &table);
+                app.open_trigger_dialog(id, table);
             }
             if std::env::var_os("CRAFTDB_SHOW_MSSQL_CREATE_VIEW").is_some() {
                 let database = app
@@ -744,6 +765,10 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_CHECK") {
                 let table = app.table_ref(id, &table);
                 app.open_check_dialog(id, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_MYSQL_TRIGGER_DIALOG") {
+                let table = app.table_ref(id, &table);
+                app.open_trigger_dialog(id, table);
             }
             if std::env::var_os("CRAFTDB_SHOW_MYSQL_CREATE_VIEW").is_some() {
                 let database = app
@@ -2100,6 +2125,55 @@ impl CraftDbApp {
         }
     }
 
+    fn open_trigger_dialog(&mut self, connection_id: u64, table: TableRef) {
+        self.trigger_dialog = Some(TriggerDraft {
+            connection_id,
+            table,
+            name: String::new(),
+            timing: "AFTER".into(),
+            event: "INSERT".into(),
+            body: String::new(),
+            error: None,
+        });
+    }
+
+    fn create_trigger(&mut self, mut draft: TriggerDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let sql = match create_trigger_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            draft.name.trim(),
+            &draft.timing,
+            &draft.event,
+            &draft.body,
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.trigger_dialog = Some(draft);
+                return;
+            }
+        };
+        match self.run_admin_sql(draft.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!(
+                    "已在 {} 创建触发器 {}",
+                    draft.table.label(),
+                    draft.name.trim()
+                );
+                self.trigger_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.trigger_dialog = Some(draft);
+            }
+        }
+    }
+
     fn open_check_dialog(&mut self, connection_id: u64, table: TableRef) {
         self.check_dialog = Some(CheckDraft {
             connection_id,
@@ -3382,6 +3456,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::ShowTrigger(id, table, trigger)) => {
                 self.show_trigger_sql(id, &table, &trigger);
+            }
+            Some(TreeAction::CreateTrigger(id, table)) => {
+                self.open_trigger_dialog(id, table);
             }
             Some(TreeAction::DropTrigger(id, table, trigger)) => {
                 self.pending_trigger_drop = Some(PendingTriggerDrop {
@@ -5281,6 +5358,108 @@ impl CraftDbApp {
         }
     }
 
+    fn show_trigger_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.trigger_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview = create_trigger_sql(
+            kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            draft.name.trim(),
+            &draft.timing,
+            &draft.event,
+            &draft.body,
+        )
+        .ok();
+        if !trigger_timings(kind).contains(&draft.timing.as_str()) {
+            draft.timing = trigger_timings(kind)[0].to_string();
+        }
+
+        egui::Window::new("新建触发器")
+            .open(&mut open)
+            .default_width(620.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(300.0)
+                            .hint_text("trg_orders_insert"),
+                    );
+                    ui.label("时机");
+                    egui::ComboBox::from_id_salt(("trigger-timing", draft.connection_id))
+                        .selected_text(&draft.timing)
+                        .show_ui(ui, |ui| {
+                            for timing in trigger_timings(kind) {
+                                ui.selectable_value(
+                                    &mut draft.timing,
+                                    timing.to_string(),
+                                    *timing,
+                                );
+                            }
+                        });
+                    ui.label("事件");
+                    egui::ComboBox::from_id_salt(("trigger-event", draft.connection_id))
+                        .selected_text(&draft.event)
+                        .show_ui(ui, |ui| {
+                            for event in ["INSERT", "UPDATE", "DELETE"] {
+                                ui.selectable_value(
+                                    &mut draft.event,
+                                    event.to_string(),
+                                    event,
+                                );
+                            }
+                        });
+                });
+                ui.label("触发器体");
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.body)
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY)
+                        .code_editor()
+                        .hint_text("UPDATE orders SET updated_at = CURRENT_TIMESTAMP WHERE id = NEW.id;"),
+                );
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("创建").clicked() {
+                        create = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if create {
+            self.create_trigger(draft);
+        } else if open && !cancelled {
+            self.trigger_dialog = Some(draft);
+        }
+    }
+
     fn show_view_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.view_dialog.take() else {
             return;
@@ -6263,6 +6442,7 @@ impl eframe::App for CraftDbApp {
         self.show_modify_column_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
+        self.show_trigger_window(ui.ctx());
         self.show_view_window(ui.ctx());
         self.show_table_comment_window(ui.ctx());
         self.show_rename_window(ui.ctx());
@@ -7086,6 +7266,10 @@ fn show_table_group<'a, I>(
                         *action = Some(TreeAction::AddCheck(connection_id, table_ref.clone()));
                         ui.close();
                     }
+                    if !is_view && ui.button("新建触发器…").clicked() {
+                        *action = Some(TreeAction::CreateTrigger(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
                     if !is_view
                         && kind != ConnectionKind::Sqlite
                         && ui.button("编辑表注释…").clicked()
@@ -7488,6 +7672,62 @@ fn quote_reference(
             quote_identifier_for(kind, table)
         )),
         _ => Err("引用表应写成 table 或 schema.table".into()),
+    }
+}
+
+fn trigger_timings(kind: ConnectionKind) -> &'static [&'static str] {
+    match kind {
+        ConnectionKind::Sqlite => &["BEFORE", "AFTER", "INSTEAD OF"],
+        ConnectionKind::Mysql => &["BEFORE", "AFTER"],
+        ConnectionKind::Mssql => &["AFTER", "INSTEAD OF"],
+    }
+}
+
+fn create_trigger_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    name: &str,
+    timing: &str,
+    event: &str,
+    body: &str,
+) -> Result<String, String> {
+    if name.trim().is_empty() {
+        return Err("触发器名不能为空".into());
+    }
+    let timing = timing.trim().to_ascii_uppercase();
+    if !trigger_timings(kind).contains(&timing.as_str()) {
+        return Err(format!("{} 不支持 {timing} 触发器", kind.label()));
+    }
+    let event = event.trim().to_ascii_uppercase();
+    if !matches!(event.as_str(), "INSERT" | "UPDATE" | "DELETE") {
+        return Err(format!("不支持的事件：{event}"));
+    }
+    let body = body.trim();
+    if body.is_empty() {
+        return Err("触发器体不能为空".into());
+    }
+    let target = quote_qualified_table(kind, database, table);
+    match kind {
+        ConnectionKind::Sqlite => {
+            let body = if body.ends_with(';') {
+                body.to_string()
+            } else {
+                format!("{body};")
+            };
+            Ok(format!(
+                "CREATE TRIGGER {} {timing} {event} ON {target}\nBEGIN\n{body}\nEND;",
+                quote_identifier_for(kind, name.trim())
+            ))
+        }
+        ConnectionKind::Mysql => Ok(format!(
+            "CREATE TRIGGER {} {timing} {event} ON {target} FOR EACH ROW\n{body}",
+            quote_qualified_table(kind, database, name.trim())
+        )),
+        ConnectionKind::Mssql => Ok(format!(
+            "CREATE TRIGGER {} ON {target} {timing} {event} AS\nBEGIN\n{body}\nEND;",
+            quote_qualified_table(kind, database, name.trim())
+        )),
     }
 }
 
@@ -8192,6 +8432,116 @@ mod app_tests {
             "ALTER TABLE [dbo].[orders] DROP CONSTRAINT [fk_user];"
         );
         assert!(drop_foreign_key_sql(ConnectionKind::Sqlite, None, "orders", "fk_user").is_err());
+    }
+
+    #[test]
+    fn builds_and_runs_create_trigger_sql() {
+        assert_eq!(
+            create_trigger_sql(
+                ConnectionKind::Sqlite,
+                None,
+                "users",
+                "trg_users",
+                "AFTER",
+                "INSERT",
+                "SELECT 1"
+            )
+            .unwrap(),
+            "CREATE TRIGGER \"trg_users\" AFTER INSERT ON \"users\"\nBEGIN\nSELECT 1;\nEND;"
+        );
+        assert_eq!(
+            create_trigger_sql(
+                ConnectionKind::Mysql,
+                Some("db"),
+                "users",
+                "trg_users",
+                "BEFORE",
+                "UPDATE",
+                "SET @x = 1;"
+            )
+            .unwrap(),
+            "CREATE TRIGGER `db`.`trg_users` BEFORE UPDATE ON `db`.`users` FOR EACH ROW\nSET @x = 1;"
+        );
+        assert_eq!(
+            create_trigger_sql(
+                ConnectionKind::Mssql,
+                Some("dbo"),
+                "users",
+                "trg_users",
+                "AFTER",
+                "DELETE",
+                "SELECT 1"
+            )
+            .unwrap(),
+            "CREATE TRIGGER [dbo].[trg_users] ON [dbo].[users] AFTER DELETE AS\nBEGIN\nSELECT 1\nEND;"
+        );
+        assert!(
+            create_trigger_sql(
+                ConnectionKind::Mysql,
+                Some("db"),
+                "users",
+                "trg_users",
+                "INSTEAD OF",
+                "INSERT",
+                "SET @x = 1"
+            )
+            .is_err()
+        );
+        assert!(
+            create_trigger_sql(
+                ConnectionKind::Sqlite,
+                None,
+                "users",
+                "",
+                "AFTER",
+                "INSERT",
+                "SELECT 1"
+            )
+            .is_err()
+        );
+        assert!(
+            create_trigger_sql(
+                ConnectionKind::Sqlite,
+                None,
+                "users",
+                "trg_users",
+                "AFTER",
+                "INSERT",
+                " "
+            )
+            .is_err()
+        );
+
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch("CREATE TABLE users (id INTEGER PRIMARY KEY);")?;
+                Ok(())
+            })
+            .unwrap();
+        session
+            .execute(
+                &create_trigger_sql(
+                    ConnectionKind::Sqlite,
+                    None,
+                    "users",
+                    "trg_users",
+                    "AFTER",
+                    "INSERT",
+                    "SELECT 1",
+                )
+                .unwrap(),
+                10,
+            )
+            .unwrap();
+        let created = session
+            .execute(
+                "SELECT count(*) FROM sqlite_schema \
+                 WHERE type = 'trigger' AND name = 'trg_users'",
+                10,
+            )
+            .unwrap();
+        assert_eq!(created.rows[0][0].display(), "1");
     }
 
     #[test]
