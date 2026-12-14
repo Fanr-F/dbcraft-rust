@@ -50,6 +50,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 41. `1e97b20` 列管理：表右键「添加列…」/「删除列…」，方言化 `ALTER TABLE ... ADD / ADD COLUMN` 与 `DROP COLUMN`，默认值原文拼接，执行后刷新对象树
 42. `7093c58` 列重命名：表右键「重命名列…」选择列并预览 SQL；SQLite / MySQL 使用 `RENAME COLUMN`，MSSQL 使用 `sp_rename`，执行后刷新对象树并关闭旧数据标签
 43. `b45fa17` 修改列类型：表右键「修改列类型…」选择列后自动填入当前类型；MySQL `MODIFY COLUMN` 保留 NOT NULL / 默认值 / AUTO_INCREMENT，MSSQL `ALTER COLUMN`，SQLite 提示需重建表
+44. `54bb2a0` 系统数据库开关：设置新增「显示系统数据库（MySQL）」；开启后 `information_schema` / `mysql` / `performance_schema` / `sys` 也进入对象树，切换时自动刷新所有服务器连接元数据
 40. `baa5a3f` MySQL 事件（EVENT）导出：读取 `information_schema.EVENTS`，`SHOW CREATE EVENT` 取第 4 列定义，去掉 `DEFINER` 并用 `DELIMITER ;;` 包裹
 
 ## 当前能力（第二批）
@@ -77,6 +78,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - 索引管理：表右键「新建索引…」填写名称、逗号分隔列、唯一性并实时预览 SQL；索引行右键「删除索引…」二次确认；SQLite 用 `PRAGMA index_list` / `index_info` 读取显式索引，主键与约束索引标记为不可删除
 - 列管理：表右键「添加列…」填写列名、类型、NOT NULL、默认值并预览 `ALTER TABLE ... ADD / ADD COLUMN`；「删除列…」从元数据列下拉选择并确认；「重命名列…」选择列、填写新名称并预览 `RENAME COLUMN` / `sp_rename`；「修改列类型…」选择列和新类型，MySQL 保留 NOT NULL / 默认值 / AUTO_INCREMENT；执行后刷新对象树并关闭该表数据标签
 - 连接管理：对象树按名称 / 地址 / 类型 / 分组搜索，并按 `last_used` 最近使用排序；连接可设置分组（服务端连接窗口或右键「分组…」），对象树按分组折叠，未分组连接排在最后；重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项，分组随配置一起导出 / 导入
+- 系统数据库：设置中「显示系统数据库（MySQL）」开启后，`information_schema` / `mysql` / `performance_schema` / `sys` 也显示在对象树；切换时刷新所有 MySQL 元数据
 - 表 / 视图删除：三种数据库右键确认后执行方言化、带库 / schema 的 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
 - MSSQL：连接窗口（主机 / 端口 / 用户 / 密码 / 数据库）、每标签独立连接、多语句、`GO` 分句、参数化查询
 - MSSQL 类型映射：整数、浮点、布尔、字符串、二进制、decimal、日期时间、GUID、XML；日期时间格式化为可读文本
@@ -99,7 +101,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：99 个测试全部通过
+- `cargo test --workspace`：100 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -108,6 +110,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 对象树读取当前默认库 `craftdb_test`，显示 `craftdb_probe` 及列；编辑器可取得表 / 列补全目录
   - 表数据：反引号 UPDATE 首次 affected=1，原值过期 affected=0；两行批量事务第二行冲突时整体回滚；`INSERT INTO ... () VALUES ()` 正确生成自增行
   - 多库对象树列出 `craftdb_test` / `fanr` / `iptv` 等非系统库；打开 `craftdb_test.craftdb_probe` 时 SQL 和结果均为带库限定查询
+  - 开启「显示系统数据库」后对象树出现 `information_schema` / `mysql` / `performance_schema` / `sys`（`system-objects.png`）
   - 索引 / 外键元数据查询在真机成功执行，对象树加载 `craftdb_probe` 的 PRIMARY 索引
   - `EXPLAIN FORMAT=JSON` 对 `WHERE id = 4` 生成 2 个节点：query_block（cost 1.00）与 table craftdb_probe（access const、key PRIMARY）
   - 数据库导出：`craftdb_test` 生成 3 个表、1 行 `craftdb_probe` 数据与视图脚本；改库名后在临时库恢复，表数 / 视图数 / 行数一致，随后删除临时库
@@ -138,6 +141,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 连接分组：`本地 (1)` / `生产 (2)` 折叠分组，未分组连接排在最后（`groups.png`）
+  - 系统数据库开关：对象树显示 `information_schema` / `mysql` 等库（`system-objects.png`）
   - 新建索引窗口：表名、名称、列、唯一性与 SQL 预览（`index-dialog.png`）
   - 添加列窗口、删除列窗口、重命名列窗口、修改列类型窗口（`add-column.png` / `drop-column.png` / `rename-column.png` / `modify-column.png`）
   - 单元格查看器：文本 / BLOB Hex
@@ -176,7 +180,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 1. **MySQL 收尾**：表设计器、外键 / 约束编辑 UI；多库对象树、表数据、SHOW CREATE、EXPLAIN JSON、索引外键展示、含例程 / 触发器 / 事件的数据库导出已完成；MariaDB 暂缓。
 2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；同义词 / 包含列索引导出。
-3. **连接管理收尾**：拖拽调整分组 / 顺序、系统对象开关。
+3. **连接管理收尾**：拖拽调整分组 / 顺序。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
 5. **表设计器**：已有三种数据库的新建表、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型；继续补约束 / 视图 / 触发器 UI、SQLite 整表重建。
 6. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。

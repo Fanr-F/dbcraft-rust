@@ -53,7 +53,7 @@
   - 乐观锁按「主键 + 被修改列原值」匹配，避免覆盖其他会话的更新；SQLite 用 `IS ?`，MySQL 用 `<=> ?`，MSSQL 用 `col = ? OR (col IS NULL AND ? IS NULL)`
   - 自增主键在新增时自动省略；MySQL 有默认值的列留空即使用数据库默认值
 - 查询历史：搜索、插入编辑器、清空
-- 设置：深色 / 浅色 / 跟随系统、结果行数上限、历史条数
+- 设置：深色 / 浅色 / 跟随系统、结果行数上限、历史条数、是否显示 MySQL 系统数据库
 - 主题与中文字体：运行时加载 Windows 中文 TTF
 
 ## 选型（锁定 egui 0.37）
@@ -173,6 +173,7 @@ crates/
 - `CRAFTDB_AUTO_CREATE_TABLE=1`：第 20 帧用当前新建表草稿执行创建
 - `CRAFTDB_AUTO_CELL=1`：第 20 帧打开第一个结果的首个单元格查看器
 - `CRAFTDB_SHOW_SETTINGS=1` / `CRAFTDB_SHOW_HISTORY=1`：启动时打开对应窗口
+- `CRAFTDB_SHOW_SYSTEM=1`：启动时临时开启「显示系统数据库」
 - `CRAFTDB_CANCEL_FRAME=<n>`：第 n 帧取消当前查询
 - `CRAFTDB_AUTO_EXPORT_SQL=<path>`：第 12 帧把当前连接导出到指定 SQL 文件（用于导出冒烟测试）
 
