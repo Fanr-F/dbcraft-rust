@@ -4257,6 +4257,7 @@ impl CraftDbApp {
             .cloned()
             .collect();
         let mut insert_sql = None;
+        let mut new_tab_sql = None;
         let mut clear = false;
 
         egui::Window::new("查询历史")
@@ -4290,6 +4291,9 @@ impl CraftDbApp {
                                     .take(100)
                                     .collect();
                                 let response = ui.add(egui::Label::new(preview).truncate());
+                                if response.double_clicked() {
+                                    new_tab_sql = Some(entry.sql.clone());
+                                }
                                 response.on_hover_text(&entry.sql);
                                 if ui.small_button("插入").clicked() {
                                     insert_sql = Some(entry.sql.clone());
@@ -4305,7 +4309,18 @@ impl CraftDbApp {
             self.history = HistoryStore::default();
             self.save_history();
         }
-        if let Some(sql) = insert_sql
+        if let Some(sql) = new_tab_sql {
+            let connection_id = self
+                .active_tab
+                .and_then(|index| self.tabs.get(index))
+                .map(|tab| tab.connection_id)
+                .or_else(|| self.connections.list().first().map(|profile| profile.id));
+            if let Some(connection_id) = connection_id {
+                self.create_tab_with_sql(connection_id, sql, false);
+            } else {
+                self.status = "请先打开一个数据库".into();
+            }
+        } else if let Some(sql) = insert_sql
             && let Some(index) = self.active_tab
             && let Some(tab) = self.tabs.get(index)
         {
@@ -7421,6 +7436,14 @@ fn show_table_group<'a, I>(
                     }
                     if ui.button("复制名称").clicked() {
                         ui.ctx().copy_text(table.name.clone());
+                        ui.close();
+                    }
+                    if ui.button("复制限定名").clicked() {
+                        ui.ctx().copy_text(quote_qualified_table(
+                            kind,
+                            table.database.as_deref(),
+                            &table.name,
+                        ));
                         ui.close();
                     }
                     ui.separator();
