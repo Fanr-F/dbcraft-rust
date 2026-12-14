@@ -60,6 +60,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 50. 新建触发器：表右键「新建触发器…」填写名称、时机（按方言过滤：SQLite BEFORE / AFTER / INSTEAD OF，MySQL BEFORE / AFTER，MSSQL AFTER / INSTEAD OF）、事件和触发器体，实时预览并执行；SQLite 自动包裹 `BEGIN ... END`，MySQL 使用 `FOR EACH ROW`，MSSQL 使用 `AS BEGIN ... END`，创建后刷新对象树
 51. 数据库导出模式：连接 / 库分组右键先打开「导出数据库 SQL」选择仅结构、仅数据或结构 + 数据；三种导出器按模式跳过数据或结构段，仅数据保留 `USE`；同时 MSSQL 生成的建表 DDL 补上 `CONSTRAINT ... CHECK (...)`
 52. 拖拽换组：连接标题使用 egui 拖拽载荷，拖到分组标题或组内连接上即写入目标分组并保存连接配置；分组标题和连接标题都接受释放
+53. 小改进：查询历史双击条目在新标签打开 SQL；表菜单新增「复制限定名」，按方言复制带库 / schema 的标识符
 
 ## 当前能力（第二批）
 
