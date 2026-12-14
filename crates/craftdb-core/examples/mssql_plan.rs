@@ -8,12 +8,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let user = std::env::var("CRAFTDB_MSSQL_USER")?;
     let password = std::env::var("CRAFTDB_MSSQL_PASSWORD")?;
     let database = std::env::var("CRAFTDB_MSSQL_DATABASE").ok();
+    let instance = std::env::var("CRAFTDB_MSSQL_INSTANCE")
+        .ok()
+        .filter(|value| !value.is_empty());
     let session = MssqlSession::connect(MssqlConfig {
         host,
         port,
         user,
         password,
         database,
+        instance,
     })?;
 
     session.execute("SET SHOWPLAN_XML ON", 1)?;

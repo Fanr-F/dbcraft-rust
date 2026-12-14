@@ -138,10 +138,13 @@ fn word_before_offset(text: &str, offset: usize) -> String {
     word.chars().rev().collect()
 }
 
-fn word_at(text: &str, position: Pos) -> Option<String> {
+pub(crate) fn word_at(text: &str, position: Pos) -> Option<String> {
     let line = text.split('\n').nth(position.line)?;
     let chars: Vec<char> = line.chars().collect();
-    if chars.is_empty() || position.col >= chars.len() {
+    if chars.is_empty() || position.col > chars.len() {
+        return None;
+    }
+    if position.col < chars.len() && !is_word_char(chars[position.col]) {
         return None;
     }
     let mut start = position.col;
@@ -219,5 +222,13 @@ mod tests {
         let items = completions("SELECT u. FROM users u", Pos::new(0, 9));
         assert!(items.iter().any(|item| item.label == "id"));
         assert!(items.iter().any(|item| item.label == "name"));
+    }
+
+    #[test]
+    fn finds_words_with_the_cursor_after_the_word() {
+        assert_eq!(word_at("SELECT users", Pos::new(0, 12)).as_deref(), Some("users"));
+        assert_eq!(word_at("SELECT users", Pos::new(0, 9)).as_deref(), Some("users"));
+        assert_eq!(word_at("SELECT users", Pos::new(0, 6)), None);
+        assert_eq!(word_at("", Pos::new(0, 0)), None);
     }
 }

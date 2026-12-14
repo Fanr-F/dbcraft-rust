@@ -13,18 +13,44 @@ fn schema_filter(column: &str, include_system: bool) -> String {
     }
 }
 
+fn scalar_text(session: &dyn Session, sql: &str) -> Option<String> {
+    session.execute(sql, 1).ok().and_then(|result| {
+        result.rows.first().and_then(|row| match row.first() {
+            Some(DbValue::Text(value)) if !value.is_empty() => Some(value.clone()),
+            _ => None,
+        })
+    })
+}
+
+fn append_error(target: &mut Option<String>, error: String) {
+    match target {
+        Some(existing) => {
+            existing.push('；');
+            existing.push_str(&error);
+        }
+        None => *target = Some(error),
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Metadata {
+    /// MySQL databases, or MSSQL databases.
     pub databases: Vec<String>,
     pub current_database: Option<String>,
+    /// MSSQL current schema, used for unqualified DDL.
+    pub current_schema: Option<String>,
     pub tables: Vec<TableMeta>,
     pub views: Vec<TableMeta>,
+    pub routines: Vec<RoutineMeta>,
     pub error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct TableMeta {
+    /// MySQL database, or MSSQL database.
     pub database: Option<String>,
+    /// MSSQL schema; `None` for SQLite and MySQL.
+    pub schema: Option<String>,
     pub name: String,
     pub comment: Option<String>,
     pub columns: Vec<ColumnMeta>,
@@ -69,6 +95,38 @@ pub struct TriggerMeta {
     /// Firing events, several joined with `/` when a trigger listens to more
     /// than one (`INSERT/UPDATE`).
     pub events: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutineKind {
+    Procedure,
+    Function,
+}
+
+impl RoutineKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Procedure => "存储过程",
+            Self::Function => "函数",
+        }
+    }
+
+    pub fn sql_keyword(self) -> &'static str {
+        match self {
+            Self::Procedure => "PROCEDURE",
+            Self::Function => "FUNCTION",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RoutineMeta {
+    /// MySQL database, or MSSQL database.
+    pub database: Option<String>,
+    /// MSSQL schema; `None` for MySQL.
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: RoutineKind,
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +179,7 @@ impl Metadata {
             };
             let table = TableMeta {
                 database: None,
+                schema: None,
                 name: name.clone(),
                 comment: None,
                 columns: load_columns(session, name),
@@ -252,6 +311,7 @@ impl Metadata {
             };
             let table = TableMeta {
                 database: Some(database.clone()),
+                schema: None,
                 name: name.clone(),
                 comment: row.get(3).map(DbValue::display).filter(|comment| !comment.is_empty()),
                 columns: Vec::new(),
@@ -584,11 +644,124 @@ impl Metadata {
                 metadata.error = Some(format!("读取 MySQL 触发器失败：{error}"));
             }
         }
+
+        match session.execute(
+            &format!(
+                "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE \
+                 FROM information_schema.ROUTINES \
+                 WHERE {} \
+                 ORDER BY ROUTINE_SCHEMA, ROUTINE_TYPE, ROUTINE_NAME",
+                schema_filter("ROUTINE_SCHEMA", include_system)
+            ),
+            1_000_000,
+        ) {
+            Ok(result) => {
+                for row in result.rows {
+                    let (
+                        Some(DbValue::Text(database)),
+                        Some(DbValue::Text(name)),
+                        Some(DbValue::Text(routine_type)),
+                    ) = (row.first(), row.get(1), row.get(2))
+                    else {
+                        continue;
+                    };
+                    let kind = if routine_type.eq_ignore_ascii_case("PROCEDURE") {
+                        RoutineKind::Procedure
+                    } else if routine_type.eq_ignore_ascii_case("FUNCTION") {
+                        RoutineKind::Function
+                    } else {
+                        continue;
+                    };
+                    metadata.routines.push(RoutineMeta {
+                        database: Some(database.clone()),
+                        schema: None,
+                        name: name.clone(),
+                        kind,
+                    });
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MySQL 例程失败：{error}"));
+            }
+        }
+
         metadata
     }
 
     /// Loads the current MSSQL database's tables, views, columns and primary keys.
-    pub fn load_mssql(session: &dyn Session) -> Self {
+    /// Loads all accessible MSSQL databases. The dedicated metadata session is
+    /// switched with `USE` before each database so the catalog queries stay
+    /// unqualified.
+    pub fn load_mssql(session: &dyn Session, include_system: bool) -> Self {
+        let mut metadata = Self {
+            current_database: scalar_text(session, "SELECT DB_NAME()"),
+            current_schema: scalar_text(session, "SELECT SCHEMA_NAME()"),
+            ..Self::default()
+        };
+        let filter = if include_system {
+            "1 = 1"
+        } else {
+            "database_id > 4"
+        };
+        let databases = match session.execute(
+            &format!(
+                "SELECT name FROM sys.databases \
+                 WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND {filter} \
+                 ORDER BY database_id"
+            ),
+            10_000,
+        ) {
+            Ok(result) => result
+                .rows
+                .into_iter()
+                .filter_map(|row| match row.first() {
+                    Some(DbValue::Text(name)) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL 数据库列表失败：{error}"));
+                return metadata;
+            }
+        };
+
+        for database in &databases {
+            let use_sql = format!("USE {}", quote_mssql(database));
+            if let Err(error) = session.execute(&use_sql, 1) {
+                append_error(
+                    &mut metadata.error,
+                    format!("切换到数据库 {database} 失败：{error}"),
+                );
+                continue;
+            }
+            let mut current = Self::load_mssql_current(session);
+            if metadata.current_database.as_deref() == Some(database.as_str()) {
+                metadata.current_schema = current.current_database.clone();
+            }
+            for table in current.tables.iter_mut().chain(current.views.iter_mut()) {
+                table.schema = table.database.take();
+                table.database = Some(database.clone());
+            }
+            for routine in &mut current.routines {
+                routine.schema = routine.database.take();
+                routine.database = Some(database.clone());
+            }
+            metadata.tables.append(&mut current.tables);
+            metadata.views.append(&mut current.views);
+            metadata.routines.append(&mut current.routines);
+            if let Some(error) = current.error {
+                append_error(&mut metadata.error, error);
+            }
+        }
+
+        metadata.databases = databases;
+        if let Some(database) = metadata.current_database.clone() {
+            let _ = session.execute(&format!("USE {}", quote_mssql(&database)), 1);
+        }
+        metadata
+    }
+
+    fn load_mssql_current(session: &dyn Session) -> Self {
         let mut metadata = Self {
             current_database: session
                 .execute("SELECT SCHEMA_NAME()", 1)
@@ -631,6 +804,7 @@ impl Metadata {
             };
             let table = TableMeta {
                 database: Some(schema.clone()),
+                schema: None,
                 name: name.clone(),
                 comment: None,
                 columns: Vec::new(),
@@ -1030,12 +1204,67 @@ impl Metadata {
                 metadata.error = Some(format!("读取 MSSQL 触发器失败：{error}"));
             }
         }
+
+        match session.execute(
+            "SELECT s.name, o.name, o.type \
+             FROM sys.objects o \
+             JOIN sys.schemas s ON s.schema_id = o.schema_id \
+             WHERE o.type IN ('P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT') \
+             ORDER BY s.name, o.type, o.name",
+            1_000_000,
+        ) {
+            Ok(result) => {
+                for row in result.rows {
+                    let (Some(DbValue::Text(schema)), Some(DbValue::Text(name))) =
+                        (row.first(), row.get(1))
+                    else {
+                        continue;
+                    };
+                    let type_code = row.get(2).map(DbValue::display).unwrap_or_default();
+                    let kind = match type_code.trim() {
+                        "P" | "PC" => RoutineKind::Procedure,
+                        "FN" | "IF" | "TF" | "FS" | "FT" => RoutineKind::Function,
+                        _ => continue,
+                    };
+                    metadata.routines.push(RoutineMeta {
+                        database: Some(schema.clone()),
+                        schema: None,
+                        name: name.clone(),
+                        kind,
+                    });
+                }
+            }
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL 例程失败：{error}"));
+            }
+        }
+
         metadata
     }
 
-    pub fn find_table(&self, database: Option<&str>, name: &str) -> Option<&TableMeta> {
+    pub fn find_table(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Option<&TableMeta> {
         self.tables.iter().chain(self.views.iter()).find(|table| {
-            table.name.eq_ignore_ascii_case(name) && table.database.as_deref() == database
+            table.name.eq_ignore_ascii_case(name)
+                && table.database.as_deref() == database
+                && table.schema.as_deref() == schema
+        })
+    }
+
+    pub fn find_routine(
+        &self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        name: &str,
+    ) -> Option<&RoutineMeta> {
+        self.routines.iter().find(|routine| {
+            routine.name.eq_ignore_ascii_case(name)
+                && routine.database.as_deref() == database
+                && routine.schema.as_deref() == schema
         })
     }
 
@@ -1043,7 +1272,7 @@ impl Metadata {
         let mut tables = Vec::with_capacity(self.tables.len() + self.views.len());
         for table in self.tables.iter().chain(self.views.iter()) {
             tables.push(TableInfo {
-                schema: table.database.clone(),
+                schema: table.schema.clone().or_else(|| table.database.clone()),
                 name: table.name.clone(),
                 columns: table
                     .columns
@@ -1303,7 +1532,7 @@ pub fn mssql_create_table_ddl(table: &TableMeta) -> String {
     }
     format!(
         "CREATE TABLE {} (\n{}\n);",
-        mssql_qualified(table.database.as_deref(), &table.name),
+        mssql_qualified(table.schema.as_deref(), &table.name),
         lines.join(",\n")
     )
 }
@@ -1456,6 +1685,19 @@ mod tests {
                     DbValue::Text("AFTER".into()),
                     DbValue::Text("INSERT".into()),
                 ]]
+            } else if sql.starts_with("SELECT ROUTINE_SCHEMA") {
+                vec![
+                    vec![
+                        DbValue::Text("analytics".into()),
+                        DbValue::Text("sp_refresh".into()),
+                        DbValue::Text("PROCEDURE".into()),
+                    ],
+                    vec![
+                        DbValue::Text("craftdb_test".into()),
+                        DbValue::Text("fn_double".into()),
+                        DbValue::Text("FUNCTION".into()),
+                    ],
+                ]
             } else {
                 Vec::new()
             };
@@ -1487,7 +1729,7 @@ mod tests {
         assert_eq!(metadata.current_database.as_deref(), Some("craftdb_test"));
         assert_eq!(metadata.tables.len(), 2);
         assert_eq!(metadata.views.len(), 1);
-        let users = metadata.find_table(Some("craftdb_test"), "users").unwrap();
+        let users = metadata.find_table(Some("craftdb_test"), None, "users").unwrap();
         assert_eq!(users.database.as_deref(), Some("craftdb_test"));
         assert_eq!(users.columns.len(), 2);
         assert!(users.columns[0].primary_key);
@@ -1505,7 +1747,7 @@ mod tests {
             metadata.views[0].columns[0].default_value.as_deref(),
             Some("0")
         );
-        let orders = metadata.find_table(Some("craftdb_test"), "orders").unwrap();
+        let orders = metadata.find_table(Some("craftdb_test"), None, "orders").unwrap();
         assert_eq!(orders.foreign_keys.len(), 1);
         assert_eq!(orders.foreign_keys[0].name, "fk_user");
         assert_eq!(orders.foreign_keys[0].columns, vec!["user_id"]);
@@ -1518,7 +1760,15 @@ mod tests {
         assert_eq!(orders.triggers[0].name, "trg_orders_ai");
         assert_eq!(orders.triggers[0].timing, "AFTER");
         assert_eq!(orders.triggers[0].events, "INSERT");
-        assert!(metadata.find_table(Some("analytics"), "users").is_none());
+        assert_eq!(metadata.routines.len(), 2);
+        assert_eq!(metadata.routines[0].name, "sp_refresh");
+        assert_eq!(metadata.routines[0].kind, RoutineKind::Procedure);
+        assert_eq!(metadata.routines[0].database.as_deref(), Some("analytics"));
+        assert_eq!(metadata.routines[1].name, "fn_double");
+        assert_eq!(metadata.routines[1].kind, RoutineKind::Function);
+        assert!(metadata.find_routine(Some("craftdb_test"), None, "fn_double").is_some());
+        assert!(metadata.find_routine(Some("analytics"), None, "fn_double").is_none());
+        assert!(metadata.find_table(Some("analytics"), None, "users").is_none());
         assert_eq!(
             metadata.catalog().tables[0].schema.as_deref(),
             Some("craftdb_test")
@@ -1529,7 +1779,14 @@ mod tests {
 
     impl Session for FakeMssql {
         fn execute(&self, sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
-            let rows = if sql.starts_with("SELECT SCHEMA_NAME()") {
+            let rows = if sql.starts_with("SELECT DB_NAME()") {
+                vec![vec![DbValue::Text("fanr".into())]]
+            } else if sql.starts_with("SELECT name FROM sys.databases") {
+                vec![
+                    vec![DbValue::Text("fanr".into())],
+                    vec![DbValue::Text("sales".into())],
+                ]
+            } else if sql.starts_with("SELECT SCHEMA_NAME()") {
                 vec![vec![DbValue::Text("dbo".into())]]
             } else if sql.starts_with("SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE") {
                 vec![
@@ -1641,6 +1898,19 @@ mod tests {
                         DbValue::Text("UPDATE".into()),
                     ],
                 ]
+            } else if sql.starts_with("SELECT s.name, o.name, o.type") {
+                vec![
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("sp_refresh".into()),
+                        DbValue::Text("P".into()),
+                    ],
+                    vec![
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("fn_double".into()),
+                        DbValue::Text("FN".into()),
+                    ],
+                ]
             } else {
                 Vec::new()
             };
@@ -1658,12 +1928,22 @@ mod tests {
 
     #[test]
     fn loads_mssql_tables_columns_and_primary_keys() {
-        let metadata = Metadata::load_mssql(&FakeMssql);
-        assert_eq!(metadata.current_database.as_deref(), Some("dbo"));
-        assert_eq!(metadata.databases, vec!["dbo"]);
-        assert_eq!(metadata.tables.len(), 1);
-        assert_eq!(metadata.views.len(), 1);
-        let users = metadata.find_table(Some("dbo"), "users").unwrap();
+        let metadata = Metadata::load_mssql(&FakeMssql, false);
+        assert_eq!(metadata.current_database.as_deref(), Some("fanr"));
+        assert_eq!(metadata.current_schema.as_deref(), Some("dbo"));
+        assert_eq!(metadata.databases, vec!["fanr", "sales"]);
+        assert_eq!(metadata.tables.len(), 2);
+        assert_eq!(metadata.views.len(), 2);
+        let users = metadata
+            .find_table(Some("fanr"), Some("dbo"), "users")
+            .unwrap();
+        assert_eq!(users.database.as_deref(), Some("fanr"));
+        assert_eq!(users.schema.as_deref(), Some("dbo"));
+        assert!(
+            metadata
+                .find_table(Some("sales"), Some("dbo"), "users")
+                .is_some()
+        );
         assert_eq!(users.columns.len(), 3);
         assert!(users.columns[0].primary_key);
         assert!(users.columns[0].auto_increment);
@@ -1684,8 +1964,20 @@ mod tests {
         assert_eq!(users.triggers[0].name, "trg_users_au");
         assert_eq!(users.triggers[0].timing, "AFTER");
         assert_eq!(users.triggers[0].events, "INSERT/UPDATE");
+        assert_eq!(metadata.routines.len(), 4);
+        assert_eq!(metadata.routines[0].name, "sp_refresh");
+        assert_eq!(metadata.routines[0].kind, RoutineKind::Procedure);
+        assert_eq!(metadata.routines[0].database.as_deref(), Some("fanr"));
+        assert_eq!(metadata.routines[0].schema.as_deref(), Some("dbo"));
+        assert_eq!(metadata.routines[1].name, "fn_double");
+        assert_eq!(metadata.routines[1].kind, RoutineKind::Function);
+        assert_eq!(metadata.routines[1].database.as_deref(), Some("fanr"));
+        assert_eq!(metadata.routines[1].schema.as_deref(), Some("dbo"));
+        assert_eq!(metadata.routines[2].database.as_deref(), Some("sales"));
+        assert!(metadata.find_routine(Some("sales"), Some("dbo"), "fn_double").is_some());
+        assert!(metadata.find_routine(Some("fanr"), Some("dbo"), "fn_double").is_some());
         assert_eq!(metadata.views[0].name, "active_users");
-        assert_eq!(metadata.catalog().tables.len(), 2);
+        assert_eq!(metadata.catalog().tables.len(), 4);
     }
 
     #[test]
@@ -1735,7 +2027,7 @@ mod tests {
             })
             .unwrap();
         let metadata = Metadata::from_session(&session);
-        let orders = metadata.find_table(None, "orders").unwrap();
+        let orders = metadata.find_table(None, None, "orders").unwrap();
         assert_eq!(orders.foreign_keys.len(), 1);
         assert_eq!(orders.foreign_keys[0].columns, vec!["user_id"]);
         assert_eq!(orders.foreign_keys[0].referenced_table, "users");

@@ -41,6 +41,7 @@ struct ColumnId(usize);
 pub struct EditRequest {
     pub kind: ConnectionKind,
     pub database: Option<String>,
+    pub schema: Option<String>,
     pub table: String,
     pub column: String,
     pub value: DbValue,
@@ -57,7 +58,12 @@ impl EditRequest {
             .collect();
         format!(
             "UPDATE {} SET {} = ? WHERE {} AND {}",
-            quote_qualified_table(self.kind, self.database.as_deref(), &self.table),
+            quote_qualified_table(
+                self.kind,
+                self.database.as_deref(),
+                self.schema.as_deref(),
+                &self.table
+            ),
             quote_identifier_for(self.kind, &self.column),
             clauses.join(" AND "),
             null_safe_equals(self.kind, &self.column, "?")
@@ -83,11 +89,36 @@ fn quote_identifier_for(kind: ConnectionKind, identifier: &str) -> String {
     }
 }
 
-fn quote_qualified_table(kind: ConnectionKind, database: Option<&str>, table: &str) -> String {
+fn quote_qualified_table(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+) -> String {
     let table = quote_identifier_for(kind, table);
-    match database.filter(|database| !database.is_empty()) {
-        Some(database) => format!("{}.{table}", quote_identifier_for(kind, database)),
-        None => table,
+    match kind {
+        ConnectionKind::Mssql => {
+            let database = database.filter(|part| !part.is_empty());
+            let schema = schema.filter(|part| !part.is_empty());
+            match (database, schema) {
+                (Some(database), Some(schema)) => format!(
+                    "{}.{}.{table}",
+                    quote_identifier_for(kind, database),
+                    quote_identifier_for(kind, schema)
+                ),
+                (Some(database), None) => {
+                    format!("{}.{table}", quote_identifier_for(kind, database))
+                }
+                (None, Some(schema)) => {
+                    format!("{}.{table}", quote_identifier_for(kind, schema))
+                }
+                (None, None) => table,
+            }
+        }
+        _ => match database.filter(|database| !database.is_empty()) {
+            Some(database) => format!("{}.{table}", quote_identifier_for(kind, database)),
+            None => table,
+        },
     }
 }
 
@@ -110,6 +141,7 @@ pub struct ResultGrid {
     edit_target: Option<(String, Vec<String>)>,
     edit_kind: ConnectionKind,
     edit_database: Option<String>,
+    edit_schema: Option<String>,
     editing: bool,
 }
 
@@ -123,6 +155,7 @@ impl Default for ResultGrid {
             edit_target: None,
             edit_kind: ConnectionKind::Sqlite,
             edit_database: None,
+            edit_schema: None,
             editing: false,
         }
     }
@@ -136,10 +169,12 @@ impl ResultGrid {
         pk_columns: Vec<String>,
         kind: ConnectionKind,
         database: Option<String>,
+        schema: Option<String>,
     ) {
         self.edit_target = Some((table, pk_columns));
         self.edit_kind = kind;
         self.edit_database = database;
+        self.edit_schema = schema;
         self.editing = false;
     }
 
@@ -436,6 +471,7 @@ impl ResultGrid {
             requests.push(EditRequest {
                 kind: self.edit_kind,
                 database: self.edit_database.clone(),
+                schema: self.edit_schema.clone(),
                 table: table_name.clone(),
                 column: column.name.clone(),
                 value: parse_edit_value(&text, original),
@@ -732,6 +768,7 @@ mod tests {
             vec!["id".into()],
             ConnectionKind::Sqlite,
             None,
+            None,
         );
         grid.set_editing(true);
         grid.set_result(&QueryResult {
@@ -786,6 +823,7 @@ mod tests {
             vec!["id".into()],
             ConnectionKind::Mysql,
             Some("db`1".into()),
+            None,
         );
         grid.set_editing(true);
         grid.set_result(&QueryResult {
@@ -834,6 +872,7 @@ mod tests {
             vec!["id".into()],
             ConnectionKind::Mssql,
             Some("dbo".into()),
+            None,
         );
         grid.set_editing(true);
         grid.set_result(&QueryResult {
@@ -883,6 +922,7 @@ mod tests {
             vec!["id".into()],
             ConnectionKind::Sqlite,
             None,
+            None,
         );
         grid.set_result(&QueryResult {
             columns: vec![
@@ -930,6 +970,7 @@ mod tests {
             vec!["id".into()],
             ConnectionKind::Sqlite,
             None,
+            None,
         );
         grid.set_editing(true);
         grid.set_result(&result);
@@ -972,6 +1013,7 @@ mod tests {
             "users".into(),
             vec!["id".into()],
             ConnectionKind::Sqlite,
+            None,
             None,
         );
         grid.set_editing(true);

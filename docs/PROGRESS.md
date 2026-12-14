@@ -2,9 +2,13 @@
 
 更新日期：2026-12-14
 
+未完成功能与优先级见 [`prd/ROADMAP.md`](../prd/ROADMAP.md)。
+
+当前阶段：**P1**（P0 已全部完成）。密码持久化、列作用域补全、内置片段、对象搜索扩展已完成；下一步是视图编辑、多行粘贴 / 撤销、实际执行计划与导出流式写入。
+
 ## 当前状态
 
-SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键、含例程 / 触发器的数据库导出已接入；MSSQL 当前库对象树、表数据浏览 / 编辑、DDL 查看、Showplan 计划图、含例程 / 触发器的数据库导出已接入；连接支持搜索、最近使用排序、分组与拖拽换组；三种数据库支持新建 / 删除索引、触发器新建 / 查看 / 删除、新建视图，MySQL / MSSQL 支持 CHECK 约束与表注释，数据库导出支持仅结构 / 仅数据 / 结构 + 数据；MariaDB 暂缓。便携单文件 exe 约 15.8 MiB。
+SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键、例程查看、含例程 / 触发器的数据库导出已接入；MSSQL 多库对象树（支持命名实例）、表数据浏览 / 编辑、DDL 查看、Showplan 计划图、例程查看、`USE` 同步、含例程 / 触发器的数据库导出已接入；服务器密码可用 Windows DPAPI 加密保存；三种数据库支持重命名表 / 清空表 / F12 转到定义；连接支持搜索、最近使用排序、分组与拖拽换组；三种数据库支持新建 / 删除索引、触发器新建 / 查看 / 删除、新建视图，MySQL / MSSQL 支持 CHECK 约束与表注释，数据库导出支持仅结构 / 仅数据 / 结构 + 数据；MariaDB 暂缓。便携单文件 exe 约 15.8 MiB。
 
 ## 已完成（按提交顺序）
 
@@ -68,6 +72,17 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 58. 查询历史条目右键新增「复制 SQL」
 59. 清空查询历史改为二次确认，确认后写入历史文件并提示状态
 60. 对象树连接搜索框按 Esc 清空
+61. 例程对象树：`Metadata` 增加 `routines`，MySQL 读取 `information_schema.ROUTINES`，MSSQL 读取 `sys.objects`（P / PC / FN / IF / TF / FS / FT）；MySQL / MSSQL 对象树按库 / schema 显示「存储过程」与「函数」，双击或右键「查看定义」使用 `SHOW CREATE PROCEDURE / FUNCTION`、`OBJECT_DEFINITION` 打开只读 SQL 窗口，并支持复制名称 / 限定名
+62. 转到定义：编辑器光标放在表、视图、存储过程、函数、列名上按 F12，按当前库 / schema 优先匹配并打开对应 DDL / 例程定义；找不到时在状态栏提示
+63. 重命名表：表右键「重命名表…」实时预览 SQLite `ALTER TABLE ... RENAME TO`、MySQL `RENAME TABLE`、MSSQL `sp_rename`，执行后刷新对象树并关闭旧表数据标签
+64. 清空表：表右键「清空表…」二次确认后执行 MySQL / MSSQL `TRUNCATE TABLE`、SQLite `DELETE FROM`，并自动重新加载已打开的表数据页
+65. MSSQL 命名实例：`MssqlConfig` 增加 `instance`，启用 tiberius `sql-browser-tokio` 通过 SQL Browser 解析实例端口；连接窗口新增「实例」字段，`ConnectionProfile` / 连接配置导入导出保留实例名
+66. MSSQL 多库对象树：读取 `sys.databases` 中在线且 `HAS_DBACCESS` 的数据库（默认排除 `database_id <= 4` 的系统库），逐个 `USE` 加载表、视图、列、索引、外键、CHECK、触发器与例程；对象树按「数据库 → schema → 表 / 视图 / 例程」分组，表数据、预览、DDL、例程与触发器使用数据库 / schema 限定名；跨库表数据页已真机验证
+67. MSSQL `USE` 同步：查询线程识别成功的 `USE <db>` 语句，更新连接当前库、配置与对象树，并在状态栏提示
+68. 密码持久化：连接窗口新增「保存密码」，使用 Windows DPAPI 按当前用户加密后写入 `connections.json`；启动时解密并装载到 `server_configs`，导出连接配置不包含密码；取消勾选会清除已保存密码
+69. 上下文补全：扫描当前语句中的 FROM / JOIN / UPDATE / INTO 引用表，未限定列只从这些表推荐；支持别名、方括号 / 反引号 / 双引号限定名，列候选显示「表 · 类型」
+70. SQL 片段：每种方言扩充为 14 条内置片段，覆盖 SELECT / INSERT / UPDATE / DELETE / JOIN / CTE / CASE / 索引 / 视图 / upsert / 事务，MSSQL 使用 TOP，MySQL / SQLite 提供各自的 upsert 模板
+71. 对象搜索扩展：跨连接搜索表、视图、存储过程、函数和触发器名称；结果显示方言化限定名与类型，表可查询 / 打开表数据 / 查看 SQL，视图、例程和触发器可查看定义；支持按连接名、类型和限定名过滤
 
 ## 当前能力（第二批）
 
@@ -100,14 +115,14 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - 新建触发器：表右键「新建触发器…」选择时机 / 事件并填写触发器体，实时预览；SQLite 包裹 `BEGIN ... END`，MySQL 使用 `FOR EACH ROW`，MSSQL 使用 `AS BEGIN ... END`；时机选项按方言过滤
 - 触发器：对象树表节点下显示名称、时机（BEFORE / AFTER / INSTEAD OF）与事件；SQLite 从 `sqlite_schema.sql` 头部解析，MySQL 读 `information_schema.TRIGGERS`，MSSQL 读 `sys.triggers` + `sys.trigger_events`（多事件合并为 `INSERT/UPDATE`）；查看定义分别使用 `sqlite_schema.sql`、`SHOW CREATE TRIGGER` 第 3 列、`OBJECT_DEFINITION`；删除使用 `DROP TRIGGER`，MySQL 按库、MSSQL 按 schema 限定
 - 连接管理：对象树按名称 / 地址 / 类型 / 分组搜索，并按 `last_used` 最近使用排序；连接可设置分组（服务端连接窗口或右键「分组…」），连接标题可拖到分组标题或组内连接上换组，对象树按分组折叠，未分组连接排在最后；重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项，分组随配置一起导出 / 导入
-- 系统数据库：设置中「显示系统数据库（MySQL）」开启后，`information_schema` / `mysql` / `performance_schema` / `sys` 也显示在对象树；切换时刷新所有 MySQL 元数据
+- 系统数据库：设置中「显示系统数据库（MySQL / MSSQL）」开启后，MySQL 的 `information_schema` / `mysql` / `performance_schema` / `sys` 与 MSSQL 的系统库也显示在对象树；切换时刷新所有服务器元数据
 - 表 / 视图删除：三种数据库右键确认后执行方言化、带库 / schema 的 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
-- MSSQL：连接窗口（主机 / 端口 / 用户 / 密码 / 数据库）、每标签独立连接、多语句、`GO` 分句、参数化查询
+- MSSQL：连接窗口（主机 / 实例 / 端口 / 用户 / 密码 / 数据库）、命名实例通过 SQL Browser 解析端口、每标签独立连接、多语句、`GO` 分句、参数化查询
 - MSSQL 类型映射：整数、浮点、布尔、字符串、二进制、decimal、日期时间、GUID、XML；日期时间格式化为可读文本
 - MSSQL 取消：控制连接执行 `KILL <spid>`，实测 `WAITFOR DELAY` 在 422 ms 内取消
 - MSSQL 密码只在进程内保存，重启后通过「连接设置…」重新输入
-- MSSQL 对象树读取当前库 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` 和主键约束，按 schema 分组
-- MSSQL 表数据页复用分页 / 排序 / 筛选 / 编辑 UI，SQL 使用 `[schema].[table]`、`ORDER BY (SELECT NULL)` 和 `OFFSET / FETCH`
+- MSSQL 对象树读取所有在线且可访问的数据库，按「数据库 → schema」分组 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` 和主键约束，并通过 `USE` 逐个加载元数据
+- MSSQL 表数据页复用分页 / 排序 / 筛选 / 编辑 UI，跨库 SQL 使用 `[database].[schema].[table]`、`ORDER BY (SELECT NULL)` 和 `OFFSET / FETCH`
 - MSSQL 编辑 SQL 为 `UPDATE [schema].[table] SET [col] = ? WHERE [pk] = ? AND ([col] = ? OR ([col] IS NULL AND ? IS NULL))`，原值参数重复一次以匹配 NULL
 - MSSQL 批量事务改用 `simple_query` 执行 `BEGIN / COMMIT / ROLLBACK TRANSACTION`，避免 `sp_executesql` 返回 BEGIN/COMMIT 计数错误
 - MSSQL 查看 SQL：表由元数据生成 `CREATE TABLE`（IDENTITY / NULL / 默认值 / 主键），视图读 `OBJECT_DEFINITION`；生成 DDL 不含索引 / 外键 / 触发器
@@ -123,7 +138,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：110 个测试全部通过
+- `cargo test --workspace`：124 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -149,6 +164,15 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - CHECK 约束：`craftdb_probe` 添加 `chk_craftdb_probe CHECK (name <> '')` 后对象树显示「CHECK 约束 (1)」及表达式（`mysql-checks-tree.png`）；新建窗口可预览名称与表达式（`mysql-check-dialog.png`）
   - 新建视图：创建 `v_craftdb_probe` 后对象树出现视图节点，「查看 SQL」通过 `SHOW CREATE VIEW` 显示定义（`mysql-view-ddl.png`）；新建视图窗口含名称、定义与预览（`mysql-create-view-dialog.png`）
   - 新建触发器：按对话框生成的 `CREATE TRIGGER ... BEFORE UPDATE ... FOR EACH ROW` 创建 `trg_craftdb_new`，对象树「触发器 (2)」显示 BEFORE UPDATE / AFTER INSERT（`mysql-trigger-new-tree.png`）；新建触发器窗口含时机 / 事件下拉与触发器体（`mysql-trigger-dialog.png`）
+  - 例程：`fanr` 库对象树显示「存储过程 (1) · usp_aaa」，`SHOW CREATE PROCEDURE \`fanr\`.\`usp_aaa\`` 返回 6 列且第 3 列为定义（`routines-mysql.png` / `routine-def-mysql.png`）
+  - MSSQL `sys.objects` 例程查询在 `fanr` 库执行成功（当前库没有例程，定义查看待有例程的库验收）
+  - 重命名表 / 清空表：SQLite 内存库执行 `ALTER TABLE ... RENAME TO` 与 `DELETE FROM`，数据保留与清空结果均正确
+  - MSSQL 多库：连接 `fanr` 后对象树同时显示 `fanr` 与 `craftdb_test`；跨库打开 `craftdb_test.dbo.craftdb_auto` 生成 `SELECT * FROM [craftdb_test].[dbo].[craftdb_auto]` 并返回结果（`mssql-multidb.png` / `mssql-crossdb-table.png`）
+  - MSSQL `USE` 同步：执行 `USE craftdb_test; SELECT DB_NAME()` 后状态栏显示「当前库已切换为 craftdb_test」，对象树刷新（`mssql-use-sync.png`）
+  - MSSQL 命名实例：连接表单、配置结构与 SQL Browser 解析已接入；当前环境没有命名实例服务器，待真机验收
+  - 密码持久化：`secrets` 单测验证 DPAPI 加解密往返；连接配置导出测试确认不包含 `encrypted_password`；`server_config_from_profile` 单测覆盖 MySQL / MSSQL 的主机、端口、实例与默认用户
+  - 补全：单测覆盖 FROM / JOIN 表限定列、别名、方括号限定名与无 FROM 时回退全部列；片段单测覆盖三种方言的常用模板与各自 upsert 语法
+  - 对象搜索：MySQL 真机按 `usp` 找到 `fanr.usp_aaa` 存储过程并显示「查看定义」，按 `trg` 找到两个触发器（`object-search-routines.png` / `object-search-triggers.png`）
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
@@ -197,6 +221,10 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - MySQL / MSSQL CHECK 约束元数据与新建窗口（`mysql-checks-tree.png` / `mysql-check-dialog.png` / `mssql-checks-tree.png`）
   - 新建视图窗口与 MySQL / MSSQL 视图 DDL（`mysql-create-view-dialog.png` / `mysql-view-ddl.png` / `mssql-view-ddl2.png`）
   - 新建触发器窗口与 MySQL / MSSQL 触发器结果（`mysql-trigger-dialog.png` / `mysql-trigger-new-tree.png` / `mssql-trigger-new-tree.png`）
+  - MySQL 例程对象树与 `SHOW CREATE PROCEDURE` 结果（`routines-mysql.png` / `routine-def-mysql.png`）
+  - MSSQL 例程查询（当前库无例程，`routines-mssql-query.png`）
+  - MSSQL 多库对象树、跨库表数据与 `USE` 同步（`mssql-multidb.png` / `mssql-crossdb-table.png` / `mssql-use-sync.png`）
+  - 对象搜索命中存储过程与触发器（`object-search-routines.png` / `object-search-triggers.png`）
   - 导出内容选择窗口：仅结构 / 仅数据 / 结构 + 数据（`mysql-export-dialog.png`）
   - MSSQL 对象树、表数据、筛选与服务端排序（`mssql-fanr.png` / `mssql-table.png` / `mssql-filter.png`）
   - MSSQL 建表 DDL 与视图 DDL（`mssql-ddl.png` / `mssql-view-ddl.png`）
@@ -210,7 +238,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 未验证 / 需要环境
 
-- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射 / 当前库对象树 / 索引外键与 CHECK 约束元数据 / 触发器查看 / 表数据编辑 / DDL 查看 / Showplan / 含例程与触发器的数据库导出；命名实例、多库尚未接入
+- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射 / 多库对象树 / `USE` 同步 / 跨库表数据 / 索引外键与 CHECK 约束元数据 / 触发器查看 / 表数据编辑 / DDL 查看 / Showplan / 含例程与触发器的数据库导出；命名实例缺少可用服务器，待最终验收
 - MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 索引外键与 CHECK 约束元数据 / 触发器查看 / 表数据编辑 / SHOW CREATE / `EXPLAIN FORMAT=JSON` / 含例程与触发器的数据库导出；Showplan 尚未接入
 - MySQL 导出暂不含用户与权限；MSSQL 导出暂不含同义词、包含列与筛选索引
 - MariaDB 暂缓（用户要求先不做）；Percona 还没有单独测试实例

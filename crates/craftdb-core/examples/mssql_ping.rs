@@ -9,6 +9,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         user: std::env::var("CRAFTDB_MSSQL_USER")?,
         password: std::env::var("CRAFTDB_MSSQL_PASSWORD")?,
         database: std::env::var("CRAFTDB_MSSQL_DATABASE").ok(),
+        instance: std::env::var("CRAFTDB_MSSQL_INSTANCE")
+            .ok()
+            .filter(|value| !value.is_empty()),
     };
     let session = MssqlSession::connect(config)?;
     let result = session.execute(

@@ -2,7 +2,7 @@
 
 用 Rust 重写的轻量级 Windows 桌面数据库客户端，目标是替代 `D:\Code\dbcraft`（Electron/TypeScript）。
 
-当前状态：**SQLite、MySQL 与 MSSQL 查询已接入**，三种数据库的表数据浏览与编辑、对象树、新建表、数据库导出和计划图已可用。MariaDB 暂缓，MSSQL 多库 / 命名实例，以及完整的旧功能矩阵仍在迁移中。
+当前状态：**SQLite、MySQL 与 MSSQL 查询已接入**，三种数据库的表数据浏览与编辑、对象树、新建表、重命名 / 清空表、数据库导出和计划图已可用；MySQL / MSSQL 支持例程查看与 F12 转到定义；MSSQL 支持命名实例、多库对象树与 `USE` 同步。MariaDB 暂缓，完整的旧功能矩阵仍在迁移中。
 
 ## 已实现
 
@@ -13,15 +13,17 @@
   - 对象树读取所有非系统库的 `information_schema`，按库分组显示表 / 视图 / 列 / 主键 / 自增 / 索引 / 外键 / CHECK 约束 / 触发器，并用于编辑器补全
   - 表数据页支持分页、服务端排序、列级筛选、内联编辑、新增行和删除选中；SQL 使用反引号并按库限定表名，乐观锁使用 `<=>`
   - `EXPLAIN FORMAT=JSON` 转换为节点图，显示 query block、表访问方式、索引、扫描行数和代价
-- MSSQL 连接：主机 / 端口 / 用户 / 密码 / 数据库；每标签独立连接，支持多语句、`GO` 分句、参数化查询与 `KILL` 取消
+- MSSQL 连接：主机 / 实例（例如 `SQLEXPRESS`）/ 端口 / 用户 / 密码 / 数据库；命名实例通过 SQL Browser 解析端口；每标签独立连接，支持多语句、`GO` 分句、参数化查询与 `KILL` 取消
   - 对象树读取当前库的 `INFORMATION_SCHEMA` 和 `sys`，按 schema 分组显示表 / 视图 / 列 / 主键 / 索引 / 外键 / CHECK 约束 / 触发器
   - 表数据页支持分页、服务端排序、列级筛选（`OFFSET / FETCH`）、内联编辑、新增行和删除选中；标识符使用方括号，乐观锁比较 NULL
   - 「查看 SQL」从 `INFORMATION_SCHEMA` 生成建表 DDL，视图使用 `OBJECT_DEFINITION`
   - `SET SHOWPLAN_XML ON` 的计划 XML 转换为节点图，显示物理 / 逻辑操作、估算行数和代价
-  - 服务器密码只保存在当前进程内；重启后通过「连接设置…」重新输入
-- 连接管理：对象树内按名称 / 地址 / 类型 / 分组搜索，并按最近使用时间排序；连接可设置分组，对象树按分组折叠显示，连接标题可直接拖到分组标题（或组内连接）上换组；重命名、复制连接、测试连接、导出 / 导入连接配置 JSON（不含 ID 和密码）
-- 对象树：SQLite 显示库、表、视图、列、主键、显式索引、外键、触发器；MySQL 显示所有非系统库，并按库分组表、视图、列、主键、自增、索引、外键、CHECK 约束、触发器；MSSQL 按 schema 分组当前库的表、视图、列、主键、索引、外键、CHECK 约束、触发器
+  - 密码可选择保存：使用 Windows DPAPI 按当前用户加密写入 `connections.json`，启动时自动解密；不勾选则只保存在当前进程内
+- 连接管理：对象树内按名称 / 地址 / 类型 / 分组搜索，并按最近使用时间排序；连接可设置分组，对象树按分组折叠显示，连接标题可直接拖到分组标题（或组内连接）上换组；重命名、复制连接、测试连接、导出 / 导入连接配置 JSON（不含 ID 和密码）；密码可用 Windows DPAPI 加密保存在本机
+- 对象树：SQLite 显示库、表、视图、列、主键、显式索引、外键、触发器；MySQL 显示所有非系统库，并按库分组表、视图、列、主键、自增、索引、外键、CHECK 约束、触发器；MSSQL 显示所有可访问数据库，按「数据库 → schema」分组表、视图、列、主键、索引、外键、CHECK 约束、触发器，并显示存储过程与函数
+- 例程：MySQL / MSSQL 对象树按库 / schema 显示「存储过程」与「函数」；双击或右键「查看定义」打开只读 SQL 窗口（MySQL `SHOW CREATE PROCEDURE / FUNCTION`，MSSQL `OBJECT_DEFINITION`），可复制名称或方言化限定名
 - 对象操作：新建查询 / 预览前 100 行 / 刷新 / 移除；三种数据库均支持表数据、查看 SQL、新建表、新建视图和删除表 / 视图；表菜单可复制名称或方言化限定名
+- 表操作：表右键「重命名表…」实时预览并执行方言化重命名（SQLite `ALTER TABLE ... RENAME TO`、MySQL `RENAME TABLE`、MSSQL `sp_rename`）；「清空表…」二次确认后执行 `TRUNCATE TABLE`（SQLite 使用 `DELETE FROM`），并自动刷新已打开的表数据页
 - 索引管理：表右键「新建索引…」填写名称、逗号分隔的列和唯一性，实时预览方言化 SQL；索引节点右键「删除索引…」；SQLite 只把 `CREATE INDEX` 创建的索引标记为可删除，MSSQL 主键 / 唯一约束索引不可直接删除
 - 列管理：表右键「添加列…」填写列名、类型、NOT NULL 和默认值，实时预览 `ALTER TABLE ... ADD COLUMN`；「删除列…」选择列并确认后执行 `DROP COLUMN`；「重命名列…」选择列、填写新名称并预览方言化 SQL（MSSQL 使用 `sp_rename`）；「修改列类型…」选择列和新类型，MySQL 保留 NOT NULL / 默认值 / AUTO_INCREMENT，MSSQL 使用 `ALTER COLUMN`，SQLite 提示需要重建表；执行后刷新对象树并关闭该表的旧数据标签
 - 外键管理：表右键「新建外键…」填写名称、本地列、引用表 / 列和 ON DELETE / UPDATE 动作并预览 SQL；外键行右键「删除外键…」二次确认；MySQL 使用 `DROP FOREIGN KEY`，MSSQL 使用 `DROP CONSTRAINT`，SQLite 显示外键但提示需要重建表才能编辑
@@ -37,11 +39,13 @@
   - MySQL：`SHOW CREATE TABLE / VIEW` 保留原始结构；默认只导出连接的默认库，未设置默认库时导出全部非系统库；库分组右键可导出指定库；跳过生成列，视图 / 函数 / 存储过程 / 触发器 / 事件去掉 `DEFINER`；函数、存储过程、触发器与事件用 `DELIMITER ;;` 包裹
   - MSSQL：导出当前库，保留 IDENTITY 值（`SET IDENTITY_INSERT`）、计算列、索引、外键和 CHECK 约束；视图、函数、存储过程与触发器使用 `OBJECT_DEFINITION`
   - 导出期间状态栏显示进行中，完成后提示路径；失败会删除临时文件
-- 对象搜索：按名称搜索表与视图，可直接查询或打开表数据（Ctrl+Shift+F）
+- 对象搜索：跨连接按名称搜索表、视图、存储过程、函数和触发器；表可直接查询 / 打开表数据 / 查看 SQL，视图、例程和触发器可查看定义（Ctrl+Shift+F）
 - 多查询标签：每个标签独立物理连接，查询与取消互不阻塞；双击标签可重命名（留空恢复默认），Ctrl+W 关闭当前标签
-- SQL 编辑器：egui-pop-editors、SQL 高亮、行号、中文注释、关键字 / 函数 / 表 / 列补全、hover
+- SQL 编辑器：egui-pop-editors、SQL 高亮、行号、中文注释、关键字 / 函数 / 表 / 列补全、hover；未限定列按当前语句 FROM / JOIN 的表推荐，支持别名与方括号 / 反引号 / 双引号限定名；内置 SELECT / INSERT / UPDATE / DELETE / JOIN / CTE / CASE 等常用片段
+- 转到定义：光标放在表、视图、存储过程、函数或列名上按 F12，打开对应 DDL / 例程定义
 - SQL 文件：打开 / 保存 / 另存为、最近文件、未保存星号标记（Ctrl+O / Ctrl+S / Ctrl+Shift+S）；把 `.sql` / `.txt` 文件拖进窗口即可打开
 - 执行：多语句按 `;` 拆分，遇错停止，F5 执行 / 取消，危险语句确认
+  - 执行成功的 `USE <db>` 会同步连接当前库、刷新对象树，并在状态栏提示
   - Ctrl+Enter 执行选区；没有选区时执行光标所在语句
 - 格式化：sqlformat，按钮或 Shift+Alt+F
 - 执行计划：SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL `SET SHOWPLAN_XML ON`，节点图 + 缩放平移，Ctrl+Shift+E
@@ -49,7 +53,7 @@
   - 多语句结果按语句顺序纵向堆叠，每块独立导出
   - 双击单元格打开完整内容查看器：文本 / JSON 支持换行与复制，BLOB 显示 Hex + ASCII
 - 导出：CSV（带 BOM）、JSON、INSERT SQL（按当前数据库方言引用标识符和 BLOB）、XLSX（rust_xlsxwriter）
-- 表数据页（SQLite / MySQL / MSSQL）：分页（50/200/500）、WHERE 条件、列级筛选、服务端多列排序、内联编辑、新增行、删除选中行
+- 表数据页（SQLite / MySQL / MSSQL）：分页（50/200/500）、WHERE 条件、列级筛选、服务端多列排序、内联编辑、新增行、删除选中行；MSSQL 跨库表使用 `[database].[schema].[table]` 三段式名称
   - 列级筛选支持包含 / 等于 / 不等于 / 比较 / NULL，多条件 AND，值走参数绑定；LIKE 使用 `ESCAPE '!'` 转义 `%` / `_` / `!`
   - 列头点击排序；Shift+点击追加多列，列头显示方向与序号；可一键清除排序
   - 标识符按方言引用：SQLite `"x"`、MySQL `` `x` ``、MSSQL `[x]`
@@ -58,7 +62,7 @@
   - 乐观锁按「主键 + 被修改列原值」匹配，避免覆盖其他会话的更新；SQLite 用 `IS ?`，MySQL 用 `<=> ?`，MSSQL 用 `col = ? OR (col IS NULL AND ? IS NULL)`
   - 自增主键在新增时自动省略；MySQL 有默认值的列留空即使用数据库默认值
 - 查询历史：搜索、插入编辑器、双击在新标签打开、右键复制 SQL、清空
-- 设置：深色 / 浅色 / 跟随系统、结果行数上限、历史条数、是否显示 MySQL 系统数据库
+- 设置：深色 / 浅色 / 跟随系统、结果行数上限、历史条数、是否显示系统数据库（MySQL / MSSQL）
 - 主题与中文字体：运行时加载 Windows 中文 TTF
 
 ## 选型（锁定 egui 0.37）
@@ -132,6 +136,7 @@ crates/
 | `Shift+Alt+F` | 格式化 SQL |
 | `Ctrl+Shift+E` | 查看 SQLite / MySQL / MSSQL 执行计划 |
 | `Ctrl+Shift+F` | 对象搜索 |
+| `F12` | 转到表 / 视图 / 例程 / 列定义 |
 | `Ctrl+Space` | 编辑器手动补全 |
 | `Ctrl+C` / `Ctrl+A` | 网格复制 / 全选行 |
 
@@ -139,7 +144,7 @@ crates/
 
 默认是 exe 同目录的 `data/`；目录不可写时回退到 `%LOCALAPPDATA%\CraftDB`：
 
-- `connections.json`：连接配置
+- `connections.json`：连接配置（保存的密码为当前 Windows 用户的 DPAPI 密文）
 - `settings.json`：界面与查询设置
 - `history.json`：查询历史
 - `demo.db`：首次启动生成的演示数据库
@@ -164,6 +169,7 @@ crates/
 - `CRAFTDB_SHOW_MYSQL_TRIGGER_DIALOG=<table>`：启动时打开 MySQL 表的新建触发器窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
 - `CRAFTDB_SHOW_MYSQL_CREATE_VIEW=1`：启动时打开 MySQL 的新建视图窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
 - `CRAFTDB_OPEN_MSSQL=1`：用 `CRAFTDB_MSSQL_*` 环境变量创建并打开 MSSQL 标签
+- `CRAFTDB_MSSQL_INSTANCE=<name>`：配合 `CRAFTDB_OPEN_MSSQL=1` 使用 SQL Server 命名实例
 - `CRAFTDB_OPEN_MSSQL_TABLE=<table>`：启动时打开 MSSQL 表数据页（需配合 `CRAFTDB_OPEN_MSSQL=1`）
 - `CRAFTDB_SHOW_MSSQL_DDL=<table>`：启动时打开 MSSQL 表 / 视图 DDL 窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
 - `CRAFTDB_SHOW_MSSQL_DIALOG=1`：启动时打开 MSSQL 连接窗口
@@ -180,6 +186,7 @@ crates/
 - `CRAFTDB_SHOW_TRIGGER_DIALOG=<table>`：启动时打开 SQLite 表的新建触发器窗口
 - `CRAFTDB_SHOW_CREATE_VIEW=1`：启动时打开 SQLite 的新建视图窗口
 - `CRAFTDB_EXPAND_TABLES=1`：对象树默认展开所有表（用于截图检查列 / 索引 / 外键 / 触发器）
+- `CRAFTDB_EXPAND_ROUTINES=1`：对象树默认展开存储过程 / 函数（用于截图检查例程）
 - `CRAFTDB_OPEN_SQL=<path>`：启动时打开 SQL 文件
 - `CRAFTDB_CURSOR=<line>:<col>`：启动时设置编辑器光标（0 基）
 - `CRAFTDB_AUTO_RUN_CURRENT=1`：第 8 帧执行选区 / 光标所在语句
@@ -192,6 +199,8 @@ crates/
 - `CRAFTDB_AUTO_CREATE_TABLE=1`：第 20 帧用当前新建表草稿执行创建
 - `CRAFTDB_AUTO_CELL=1`：第 20 帧打开第一个结果的首个单元格查看器
 - `CRAFTDB_SHOW_SETTINGS=1` / `CRAFTDB_SHOW_HISTORY=1`：启动时打开对应窗口
+- `CRAFTDB_SHOW_SEARCH=1`：启动时打开对象搜索窗口
+- `CRAFTDB_SEARCH=<text>`：设置对象搜索的初始关键词
 - `CRAFTDB_SHOW_SYSTEM=1`：启动时临时开启「显示系统数据库」
 - `CRAFTDB_CANCEL_FRAME=<n>`：第 n 帧取消当前查询
 - `CRAFTDB_AUTO_EXPORT_SQL=<path>`：第 12 帧把当前连接导出到指定 SQL 文件（用于导出冒烟测试）
@@ -204,16 +213,20 @@ crates/
 
 ## 已知限制 / 下一步
 
-- MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已有对象树、表数据编辑、DDL 查看和 Showplan，命名实例 / 多库待补
-- 服务器密码未持久化；重启后需要重新输入
+完整、按优先级整理的未完成清单见 [`prd/ROADMAP.md`](prd/ROADMAP.md)。
+
+- MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已支持命名实例、多库对象树、`USE` 同步、表数据编辑、DDL 查看和 Showplan；命名实例仍需在有实例的服务器上做最终验收
+- 保存的密码由 Windows DPAPI 按当前用户加密；换 Windows 用户或换机器后无法解密，需要重新输入
 - MySQL 已在 8.4.7 真机验证查询、取消、类型映射、多库对象树、表数据编辑、批量回滚和 `EXPLAIN FORMAT=JSON`
-- 补全是基础版：关键字、函数、类型、表、列；还没有旧项目的上下文分析、片段 Tab 跳转、转到定义
-- SQL 文件还没有草稿自动保存 / 崩溃恢复、拖入打开和最近文件的跨设备同步
+- 补全已按 FROM / JOIN 引用表限定列，并支持别名与限定名；仍缺 CTE / 派生表列、跨库对象、MSSQL `sys.` 与 DBCC、通配符按表展开、片段 Tab 跳转 / 自定义片段 / 使用频率排序；转到定义已支持表 / 视图 / 例程 / 列名（F12）
+- SQL 文件还没有草稿自动保存 / 崩溃恢复；拖入打开已支持；最近文件的跨设备同步不做
 - 表数据尚未支持多行粘贴/撤销、列隐藏/固定，以及无主键表的 rowid 编辑
 - 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，按编辑器第一条语句生成
 - 数据库导出支持「仅结构 / 仅数据 / 结构 + 数据」三种模式；已在后台线程写文件，但还没有逐表进度和流式取消；超大库会一次性读入内存
 - MySQL 导出暂不包含用户与权限；MSSQL 导出暂不包含同义词、包含列 / 筛选条件的索引；MSSQL「查看 SQL」仍是由元数据生成的简化 DDL
-- 表结构目前支持新建表、新建视图、删除表 / 视图、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除（MySQL / MSSQL）、表注释（MySQL / MSSQL）、触发器新建 / 查看 / 删除（三种数据库）；SQLite 修改列类型 / 外键 / CHECK 约束编辑需重建表；已有视图的定义编辑还没有专门 UI
-- 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义
+- 表结构目前支持新建表、新建视图、删除表 / 视图、重命名表、清空表、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除（MySQL / MSSQL）、表注释（MySQL / MSSQL）、触发器新建 / 查看 / 删除（三种数据库）；SQLite 修改列类型 / 外键 / CHECK 约束编辑需重建表；已有视图的定义编辑还没有专门 UI
+- 对象搜索只匹配对象名称（表 / 视图 / 例程 / 触发器），尚未搜索定义正文；例程目前只支持查看定义，新建 / 删除 / 重命名与生成调用 SQL 待补
+- MSSQL 结构修改（加列、索引、外键、CHECK、触发器、重命名 / 清空表）只在当前库可用；跨库浏览、查询、表数据与 DDL 查看不受限
+- MSSQL 刷新对象树会逐个加载所有可访问数据库，库很多或网络较慢时刷新会变慢
 - 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
 - 未做代码签名与自动更新

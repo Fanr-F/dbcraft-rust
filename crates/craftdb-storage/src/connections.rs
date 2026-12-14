@@ -28,6 +28,12 @@ pub struct ConnectionProfile {
     pub kind: ConnectionKind,
     /// A file path for SQLite, `host:port` for servers.
     pub target: String,
+    /// SQL Server named instance, e.g. `SQLEXPRESS`.
+    #[serde(default)]
+    pub instance: Option<String>,
+    /// DPAPI-protected password, stored only on this machine/user.
+    #[serde(default)]
+    pub encrypted_password: Option<String>,
     #[serde(default)]
     pub production: bool,
     #[serde(default)]
@@ -58,6 +64,8 @@ pub struct ConnectionExport {
     pub name: String,
     pub kind: ConnectionKind,
     pub target: String,
+    #[serde(default)]
+    pub instance: Option<String>,
     #[serde(default)]
     pub production: bool,
     #[serde(default)]
@@ -96,6 +104,8 @@ impl ConnectionStore {
             name: name.into(),
             kind,
             target: target.into(),
+            instance: None,
+            encrypted_password: None,
             production: false,
             user: None,
             database: None,
@@ -150,6 +160,7 @@ impl ConnectionStore {
                 name: profile.name.clone(),
                 kind: profile.kind,
                 target: profile.target.clone(),
+                instance: profile.instance.clone(),
                 production: profile.production,
                 user: profile.user.clone(),
                 database: profile.database.clone(),
@@ -174,6 +185,7 @@ impl ConnectionStore {
             let id = self.add(item.name, item.kind, item.target);
             if let Some(profile) = self.get_mut(id) {
                 profile.production = item.production;
+                profile.instance = item.instance;
                 profile.user = item.user;
                 profile.database = item.database;
                 profile.tls = item.tls;
@@ -233,8 +245,12 @@ mod tests {
         source.get_mut(id).unwrap().production = true;
         source.get_mut(id).unwrap().tls = true;
         source.get_mut(id).unwrap().group = Some("本地".into());
+        source.get_mut(id).unwrap().instance = Some("SQLEXPRESS".into());
+        source.get_mut(id).unwrap().encrypted_password = Some("deadbeef".into());
         let json = source.export_json().unwrap();
         assert!(!json.contains("\"id\""));
+        assert!(!json.contains("encrypted_password"));
+        assert!(!json.contains("deadbeef"));
 
         let mut target = ConnectionStore::default();
         let summary = target.import_json(&json).unwrap();
@@ -243,6 +259,8 @@ mod tests {
         assert!(target.list()[0].production);
         assert!(target.list()[0].tls);
         assert_eq!(target.list()[0].group.as_deref(), Some("本地"));
+        assert_eq!(target.list()[0].instance.as_deref(), Some("SQLEXPRESS"));
+        assert!(target.list()[0].encrypted_password.is_none());
 
         let summary = target.import_json(&json).unwrap();
         assert_eq!(summary.skipped, 1);

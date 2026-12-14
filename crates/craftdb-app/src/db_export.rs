@@ -271,20 +271,37 @@ pub fn write_mysql_database(
 pub fn write_mssql_database(
     session: &dyn Session,
     metadata: &Metadata,
+    database: Option<&str>,
     out: &mut dyn Write,
     mode: ExportMode,
 ) -> Result<(), String> {
     if let Some(error) = &metadata.error {
         return Err(format!("MSSQL 元数据不完整：{error}"));
     }
+    let database = database
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .or_else(|| metadata.current_database.clone())
+        .ok_or_else(|| "无法确定 MSSQL 数据库".to_string())?;
+    session
+        .execute(&format!("USE {}", quote_mssql(&database)), 1)
+        .map_err(|error| format!("切换到数据库 {database} 失败：{error}"))?;
+
     writeln!(out, "-- CraftDB MSSQL database export").map_err(io_error)?;
+    writeln!(out, "USE {};", quote_mssql(&database)).map_err(io_error)?;
+    writeln!(out, "GO").map_err(io_error)?;
     writeln!(out, "SET NOCOUNT ON;").map_err(io_error)?;
     writeln!(out, "GO").map_err(io_error)?;
     writeln!(out).map_err(io_error)?;
 
-    let mut tables = metadata.tables.clone();
+    let mut tables: Vec<TableMeta> = metadata
+        .tables
+        .iter()
+        .filter(|table| table.database.as_deref() == Some(database.as_str()))
+        .cloned()
+        .collect();
     tables.sort_by(|left, right| {
-        (left.database.as_deref(), &left.name).cmp(&(right.database.as_deref(), &right.name))
+        (left.schema.as_deref(), &left.name).cmp(&(right.schema.as_deref(), &right.name))
     });
 
     if mode.includes_schema() {
@@ -319,8 +336,12 @@ pub fn write_mssql_database(
 
         write_mssql_definitions(session, "'FN','IF','TF'", out)?;
 
-        for view in &metadata.views {
-            let object = mssql_qualified(view.database.as_deref(), &view.name);
+        for view in metadata
+            .views
+            .iter()
+            .filter(|view| view.database.as_deref() == Some(database.as_str()))
+        {
+            let object = mssql_qualified(view.schema.as_deref(), &view.name);
             let result = session
                 .query_params(
                     "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
@@ -534,7 +555,7 @@ fn write_mssql_table_data(
                                   c.COLUMN_NAME, 'IsComputed') = 0 \
              ORDER BY c.ORDINAL_POSITION",
             &[
-                DbValue::Text(table.database.clone().unwrap_or_default()),
+                DbValue::Text(table.schema.clone().unwrap_or_default()),
                 DbValue::Text(table.name.clone()),
             ],
             100_000,
@@ -552,7 +573,7 @@ fn write_mssql_table_data(
         return Ok(());
     }
 
-    let qualified = mssql_qualified(table.database.as_deref(), &table.name);
+    let qualified = mssql_qualified(table.schema.as_deref(), &table.name);
     let select = format!(
         "SELECT {} FROM {qualified}",
         columns
@@ -577,7 +598,7 @@ fn write_mssql_table_data(
         .iter()
         .map(|column| column.name.clone())
         .collect::<Vec<_>>();
-    let parts = match table.database.as_deref() {
+    let parts = match table.schema.as_deref() {
         Some(schema) => vec![schema, table.name.as_str()],
         None => vec![table.name.as_str()],
     };
@@ -595,7 +616,7 @@ fn mssql_index_ddl(table: &TableMeta, index: &IndexMeta) -> String {
         "CREATE {}INDEX {} ON {} ({});",
         if index.unique { "UNIQUE " } else { "" },
         quote_mssql(&index.name),
-        mssql_qualified(table.database.as_deref(), &table.name),
+        mssql_qualified(table.schema.as_deref(), &table.name),
         index
             .columns
             .iter()
@@ -612,7 +633,7 @@ fn mssql_foreign_key_ddl(table: &TableMeta, foreign_key: &ForeignKeyMeta) -> Str
     };
     let mut sql = format!(
         "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
-        mssql_qualified(table.database.as_deref(), &table.name),
+        mssql_qualified(table.schema.as_deref(), &table.name),
         quote_mssql(&foreign_key.name),
         foreign_key
             .columns
@@ -1027,7 +1048,8 @@ mod tests {
 
     fn mssql_metadata() -> Metadata {
         let users = TableMeta {
-            database: Some("dbo".into()),
+            database: Some("fanr".into()),
+            schema: Some("dbo".into()),
             name: "users".into(),
             comment: None,
             columns: vec![
@@ -1083,11 +1105,13 @@ mod tests {
             triggers: Vec::new(),
         };
         Metadata {
-            databases: vec!["dbo".into()],
-            current_database: Some("dbo".into()),
+            databases: vec!["fanr".into()],
+            current_database: Some("fanr".into()),
+            current_schema: Some("dbo".into()),
             tables: vec![users],
             views: vec![TableMeta {
-                database: Some("dbo".into()),
+                database: Some("fanr".into()),
+                schema: Some("dbo".into()),
                 name: "active_users".into(),
                 comment: None,
                 columns: Vec::new(),
@@ -1096,6 +1120,7 @@ mod tests {
                 check_constraints: Vec::new(),
             triggers: Vec::new(),
             }],
+            routines: Vec::new(),
             error: None,
         }
     }
@@ -1162,6 +1187,7 @@ mod tests {
         write_mssql_database(
             &FakeMssql,
             &mssql_metadata(),
+            Some("fanr"),
             &mut schema,
             ExportMode::Schema,
         )
@@ -1171,7 +1197,7 @@ mod tests {
         assert!(!schema.contains("INSERT INTO [dbo].[users]"));
 
         let mut data = Vec::new();
-        write_mssql_database(&FakeMssql, &mssql_metadata(), &mut data, ExportMode::Data).unwrap();
+        write_mssql_database(&FakeMssql, &mssql_metadata(), Some("fanr"), &mut data, ExportMode::Data).unwrap();
         let data = String::from_utf8(data).unwrap();
         assert!(data.contains("INSERT INTO [dbo].[users]"));
         assert!(!data.contains("CREATE TABLE [dbo].[users]"));
@@ -1185,6 +1211,7 @@ mod tests {
         write_mssql_database(
             &FakeMssql,
             &mssql_metadata(),
+            Some("fanr"),
             &mut bytes,
             ExportMode::SchemaAndData,
         )
@@ -1223,6 +1250,7 @@ mod tests {
         let error = write_mssql_database(
             &FakeMssql,
             &metadata,
+            None,
             &mut bytes,
             ExportMode::SchemaAndData,
         )

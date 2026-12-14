@@ -513,6 +513,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "sqlformat",
+ "windows-sys 0.61.2",
  "winres",
 ]
 
@@ -3331,6 +3332,8 @@ dependencies = [
  "pretty-hex",
  "thiserror 2.0.21",
  "tiberius-ng-macros",
+ "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
  "zeroize",

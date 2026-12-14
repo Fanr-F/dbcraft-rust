@@ -7,6 +7,7 @@ mod plan_view;
 mod query;
 mod result_grid;
 mod screenshot;
+mod secrets;
 mod sql_assist;
 
 use eframe::egui;

@@ -21,7 +21,8 @@ use egui_pop_editors::{CodeEditor, EditorState};
 use crate::db_export::ExportMode;
 use crate::fonts;
 use crate::metadata::{
-    ColumnMeta, Metadata, TableMeta, mssql_create_table_ddl, quote_identifier,
+    ColumnMeta, Metadata, RoutineKind, RoutineMeta, TableMeta, mssql_create_table_ddl,
+    quote_identifier,
 };
 use crate::paths;
 use crate::plan_view::PlanView;
@@ -62,6 +63,8 @@ pub struct CraftDbApp {
     drop_column_dialog: Option<DropColumnDraft>,
     rename_column_dialog: Option<RenameColumnDraft>,
     modify_column_dialog: Option<ModifyColumnDraft>,
+    rename_table_dialog: Option<RenameTableDraft>,
+    pending_truncate: Option<PendingTruncate>,
     foreign_key_dialog: Option<ForeignKeyDraft>,
     pending_foreign_key_drop: Option<PendingForeignKeyDrop>,
     check_dialog: Option<CheckDraft>,
@@ -145,6 +148,7 @@ struct DdlView {
 struct PendingDelete {
     tab_id: u64,
     database: Option<String>,
+    schema: Option<String>,
     table: String,
     keys: Vec<Vec<(String, DbValue)>>,
 }
@@ -153,6 +157,11 @@ struct PendingDrop {
     connection_id: u64,
     table: TableRef,
     is_view: bool,
+}
+
+struct PendingTruncate {
+    connection_id: u64,
+    table: TableRef,
 }
 
 struct PendingIndexDrop {
@@ -206,6 +215,13 @@ struct ModifyColumnDraft {
     error: Option<String>,
 }
 
+struct RenameTableDraft {
+    connection_id: u64,
+    table: TableRef,
+    new_name: String,
+    error: Option<String>,
+}
+
 struct ForeignKeyDraft {
     connection_id: u64,
     table: TableRef,
@@ -241,6 +257,7 @@ struct CheckDraft {
 struct ViewDraft {
     connection_id: u64,
     database: Option<String>,
+    schema: Option<String>,
     name: String,
     query: String,
     error: Option<String>,
@@ -277,6 +294,7 @@ struct TableCommentDraft {
 struct InsertDraft {
     tab_id: u64,
     database: Option<String>,
+    schema: Option<String>,
     table: String,
     fields: Vec<InsertField>,
 }
@@ -299,16 +317,51 @@ struct CellViewer {
 #[derive(Clone, Debug)]
 struct TableRef {
     database: Option<String>,
+    schema: Option<String>,
     name: String,
 }
 
 impl TableRef {
     fn label(&self) -> String {
-        match &self.database {
-            Some(database) => format!("{database}.{}", self.name),
-            None => self.name.clone(),
+        let mut parts = Vec::new();
+        if let Some(database) = &self.database {
+            parts.push(database.as_str());
         }
+        if let Some(schema) = &self.schema {
+            parts.push(schema.as_str());
+        }
+        parts.push(&self.name);
+        parts.join(".")
     }
+}
+
+#[derive(Clone, Debug)]
+struct RoutineRef {
+    /// Database for MySQL, or database for MSSQL.
+    database: Option<String>,
+    /// MSSQL schema; `None` for MySQL.
+    schema: Option<String>,
+    name: String,
+    kind: RoutineKind,
+}
+
+impl RoutineRef {
+    fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(database) = &self.database {
+            parts.push(database.as_str());
+        }
+        if let Some(schema) = &self.schema {
+            parts.push(schema.as_str());
+        }
+        parts.push(&self.name);
+        parts.join(".")
+    }
+}
+
+enum DefinitionTarget {
+    Table(TableRef),
+    Routine(RoutineRef),
 }
 
 enum TreeAction {
@@ -338,6 +391,9 @@ enum TreeAction {
     ShowTrigger(u64, TableRef, String),
     DropTrigger(u64, TableRef, String),
     CreateTrigger(u64, TableRef),
+    ShowRoutine(u64, RoutineRef),
+    RenameTable(u64, TableRef),
+    TruncateTable(u64, TableRef),
     EditTableComment(u64, TableRef),
     Rename(u64),
     Group(u64),
@@ -352,6 +408,7 @@ enum TreeAction {
 struct TableData {
     kind: ConnectionKind,
     database: Option<String>,
+    schema: Option<String>,
     table: String,
     page: usize,
     page_size: usize,
@@ -440,6 +497,7 @@ struct CreateTableDraft {
     connection_id: u64,
     kind: ConnectionKind,
     database: Option<String>,
+    schema: Option<String>,
     name: String,
     columns: Vec<NewColumn>,
     error: Option<String>,
@@ -479,10 +537,12 @@ struct ServerDraft {
     group: String,
     host: String,
     port: String,
+    instance: String,
     user: String,
     password: String,
     database: String,
     tls: bool,
+    save_password: bool,
     error: Option<String>,
 }
 
@@ -512,6 +572,31 @@ struct ExportRequest {
     default_name: String,
 }
 
+#[derive(Clone)]
+enum SearchTarget {
+    Table(TableRef),
+    View(TableRef),
+    Routine(RoutineRef),
+    Trigger(TableRef, String),
+}
+
+struct ObjectMatch {
+    connection_id: u64,
+    connection_kind: ConnectionKind,
+    connection_name: String,
+    label: String,
+    detail: String,
+    target: SearchTarget,
+}
+
+enum SearchAction {
+    Query(u64, TableRef),
+    TableData(u64, TableRef),
+    Ddl(u64, TableRef),
+    Routine(u64, RoutineRef),
+    Trigger(u64, TableRef, String),
+}
+
 impl CraftDbApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let data_dir = paths::data_dir();
@@ -539,13 +624,14 @@ impl CraftDbApp {
             show_history: std::env::var_os("CRAFTDB_SHOW_HISTORY").is_some(),
             confirm_clear_history: false,
             show_object_search: std::env::var_os("CRAFTDB_SHOW_SEARCH").is_some(),
-            object_search: String::new(),
+            object_search: std::env::var("CRAFTDB_SEARCH").unwrap_or_default(),
             connection_search: String::new(),
             ddl_view: None,
             history_search: String::new(),
             pending_run: None,
             pending_delete: None,
             pending_drop: None,
+            pending_truncate: None,
             insert_dialog: None,
             filter_dialog: None,
             create_table_dialog: None,
@@ -555,6 +641,7 @@ impl CraftDbApp {
             drop_column_dialog: None,
             rename_column_dialog: None,
             modify_column_dialog: None,
+            rename_table_dialog: None,
             foreign_key_dialog: None,
             pending_foreign_key_drop: None,
             check_dialog: None,
@@ -605,6 +692,7 @@ impl CraftDbApp {
         fonts::install_cjk_font(&cc.egui_ctx);
         app.apply_theme();
         app.ensure_demo_connection();
+        app.load_saved_passwords();
         app.load_all_metadata();
 
         if let Some(first) = app.connections.list().first().map(|profile| profile.id) {
@@ -679,10 +767,16 @@ impl CraftDbApp {
                 .and_then(|value| value.parse().ok())
                 .unwrap_or(1433);
             let database = std::env::var("CRAFTDB_MSSQL_DATABASE").ok();
+            let instance = std::env::var("CRAFTDB_MSSQL_INSTANCE")
+                .ok()
+                .filter(|value| !value.is_empty());
             let name = unique_connection_name(app.connections.list(), "MSSQL 测试");
             let id = app
                 .connections
                 .add(name, ConnectionKind::Mssql, format!("{host}:{port}"));
+            if let Some(profile) = app.connections.get_mut(id) {
+                profile.instance = instance.clone();
+            }
             app.server_configs.insert(
                 id,
                 ServerConfig::Mssql(MssqlConfig {
@@ -691,6 +785,7 @@ impl CraftDbApp {
                     user,
                     password,
                     database,
+                    instance,
                 }),
             );
             app.create_tab(id);
@@ -890,6 +985,26 @@ impl CraftDbApp {
             .save(paths::connections_path(&self.data_dir));
     }
 
+    fn load_saved_passwords(&mut self) {
+        for profile in self.connections.list().to_vec() {
+            if profile.kind == ConnectionKind::Sqlite
+                || self.server_configs.contains_key(&profile.id)
+            {
+                continue;
+            }
+            let Some(token) = profile.encrypted_password.as_deref() else {
+                continue;
+            };
+            let Ok(password) = crate::secrets::unprotect(token) else {
+                continue;
+            };
+            let Some(config) = server_config_from_profile(&profile, password) else {
+                continue;
+            };
+            self.server_configs.insert(profile.id, config);
+        }
+    }
+
     fn open_sqlite_dialog(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter("SQLite 数据库", &["db", "sqlite", "sqlite3"])
@@ -909,7 +1024,7 @@ impl CraftDbApp {
     }
 
     fn open_server_dialog(&mut self, kind: ConnectionKind) {
-        let (name, host, port, user, password, database) = match kind {
+        let (name, host, port, user, password, database, instance) = match kind {
             ConnectionKind::Mysql => (
                 "MySQL",
                 std::env::var("CRAFTDB_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
@@ -917,6 +1032,7 @@ impl CraftDbApp {
                 std::env::var("CRAFTDB_MYSQL_USER").unwrap_or_else(|_| "root".into()),
                 std::env::var("CRAFTDB_MYSQL_PASSWORD").unwrap_or_default(),
                 std::env::var("CRAFTDB_MYSQL_DATABASE").unwrap_or_default(),
+                String::new(),
             ),
             ConnectionKind::Mssql => (
                 "MSSQL",
@@ -925,6 +1041,7 @@ impl CraftDbApp {
                 std::env::var("CRAFTDB_MSSQL_USER").unwrap_or_else(|_| "sa".into()),
                 std::env::var("CRAFTDB_MSSQL_PASSWORD").unwrap_or_default(),
                 std::env::var("CRAFTDB_MSSQL_DATABASE").unwrap_or_else(|_| "master".into()),
+                std::env::var("CRAFTDB_MSSQL_INSTANCE").unwrap_or_default(),
             ),
             ConnectionKind::Sqlite => return,
         };
@@ -939,10 +1056,12 @@ impl CraftDbApp {
             group: String::new(),
             host,
             port,
+            instance,
             user,
             password,
             database,
             tls,
+            save_password: true,
             error: None,
         });
     }
@@ -970,6 +1089,12 @@ impl CraftDbApp {
                 ServerConfig::Mysql(config) => config.password.clone(),
                 ServerConfig::Mssql(config) => config.password.clone(),
             })
+            .or_else(|| {
+                profile
+                    .encrypted_password
+                    .as_deref()
+                    .and_then(|token| crate::secrets::unprotect(token).ok())
+            })
             .unwrap_or_default();
         self.server_dialog = Some(ServerDraft {
             connection_id: Some(id),
@@ -978,10 +1103,12 @@ impl CraftDbApp {
             group: profile.group.clone().unwrap_or_default(),
             host,
             port,
+            instance: profile.instance.clone().unwrap_or_default(),
             user: profile.user.clone().unwrap_or_else(|| default_user.into()),
             password,
             database: profile.database.clone().unwrap_or_default(),
             tls: profile.tls,
+            save_password: profile.encrypted_password.is_some(),
             error: None,
         });
     }
@@ -990,6 +1117,14 @@ impl CraftDbApp {
         let name = draft.name.trim().to_string();
         let host = draft.host.trim().to_string();
         let user = draft.user.trim().to_string();
+        let instance = {
+            let value = draft.instance.trim();
+            if draft.kind == ConnectionKind::Mssql && !value.is_empty() {
+                Some(value.to_string())
+            } else {
+                None
+            }
+        };
         let port: u16 = match draft.port.trim().parse() {
             Ok(port) if port > 0 => port,
             _ => {
@@ -1034,6 +1169,7 @@ impl CraftDbApp {
                 user: user.clone(),
                 password: draft.password.clone(),
                 database: database.clone(),
+                instance: instance.clone(),
             }),
             ConnectionKind::Sqlite => return,
         };
@@ -1049,6 +1185,7 @@ impl CraftDbApp {
                     if let Some(profile) = self.connections.get_mut(id) {
                         profile.name = name.clone();
                         profile.target = format!("{host}:{port}");
+                        profile.instance = instance.clone();
                         profile.user = Some(user.clone());
                         profile.database = database.clone();
                         profile.tls = draft.kind == ConnectionKind::Mysql && draft.tls;
@@ -1067,6 +1204,7 @@ impl CraftDbApp {
                         self.connections
                             .add(name.clone(), draft.kind, format!("{host}:{port}"));
                     if let Some(profile) = self.connections.get_mut(id) {
+                        profile.instance = instance.clone();
                         profile.user = Some(user.clone());
                         profile.database = database.clone();
                         profile.tls = draft.kind == ConnectionKind::Mysql && draft.tls;
@@ -1074,6 +1212,14 @@ impl CraftDbApp {
                     }
                     id
                 };
+                let encrypted_password = if draft.save_password {
+                    crate::secrets::protect(&draft.password).ok()
+                } else {
+                    None
+                };
+                if let Some(profile) = self.connections.get_mut(id) {
+                    profile.encrypted_password = encrypted_password;
+                }
                 self.server_configs.insert(id, config);
                 self.metadata.remove(&id);
                 self.save_connections();
@@ -1288,7 +1434,9 @@ impl CraftDbApp {
                 ConnectionKind::Mysql => {
                     Metadata::load_mysql(session.as_ref(), self.settings.show_system_objects)
                 }
-                ConnectionKind::Mssql => Metadata::load_mssql(session.as_ref()),
+                ConnectionKind::Mssql => {
+                    Metadata::load_mssql(session.as_ref(), self.settings.show_system_objects)
+                }
                 ConnectionKind::Sqlite => Metadata::default(),
             };
             self.metadata.insert(connection_id, metadata);
@@ -1302,10 +1450,15 @@ impl CraftDbApp {
             .get(&connection_id)
             .map(Metadata::catalog)
             .unwrap_or_default();
-        let default_table = catalog.tables.first().map(|table| TableRef {
-            database: table.schema.clone(),
-            name: table.name.clone(),
-        });
+        let default_table = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| metadata.tables.first())
+            .map(|table| TableRef {
+                database: table.database.clone(),
+                schema: table.schema.clone(),
+                name: table.name.clone(),
+            });
         let sql = std::env::var("CRAFTDB_SQL").unwrap_or_else(|_| match default_table {
             Some(table) => format!(
                 "-- {} · Ctrl+Space 补全，F5 执行\n{}",
@@ -1364,10 +1517,12 @@ impl CraftDbApp {
             })
             .map(|table| TableRef {
                 database: table.database.clone(),
+                schema: table.schema.clone(),
                 name: table.name.clone(),
             })
             .unwrap_or_else(|| TableRef {
                 database: None,
+                schema: None,
                 name: name.to_string(),
             })
     }
@@ -1390,7 +1545,7 @@ impl CraftDbApp {
         let columns = self
             .metadata
             .get(&connection_id)
-            .and_then(|metadata| metadata.find_table(table.database.as_deref(), &table.name))
+            .and_then(|metadata| metadata.find_table(table.database.as_deref(), table.schema.as_deref(), &table.name))
             .map(|metadata| metadata.columns.clone())
             .unwrap_or_default();
         let pk_columns = columns
@@ -1408,6 +1563,7 @@ impl CraftDbApp {
             tab.table = Some(TableData {
                 kind,
                 database: table.database,
+                schema: table.schema,
                 table: table.name,
                 page: 0,
                 page_size,
@@ -1434,6 +1590,7 @@ impl CraftDbApp {
         };
         let table_ref = TableRef {
             database: table.database.clone(),
+            schema: table.schema.clone(),
             name: table.table.clone(),
         };
         let (sql, params) = table_sql(
@@ -1564,6 +1721,7 @@ impl CraftDbApp {
         self.insert_dialog = Some(InsertDraft {
             tab_id: tab.id,
             database: table.database.clone(),
+            schema: table.schema.clone(),
             table: table.table.clone(),
             fields,
         });
@@ -1612,10 +1770,15 @@ impl CraftDbApp {
             .metadata
             .get(&connection_id)
             .and_then(|metadata| metadata.current_database.clone());
+        let schema = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| metadata.current_schema.clone());
         self.create_table_dialog = Some(CreateTableDraft {
             connection_id,
             kind: profile.kind,
             database,
+            schema,
             name: "new_table".into(),
             columns: vec![
                 NewColumn {
@@ -1685,6 +1848,7 @@ impl CraftDbApp {
                     draft.connection_id,
                     TableRef {
                         database: draft.database.clone(),
+                        schema: draft.schema.clone(),
                         name,
                     },
                 );
@@ -1715,6 +1879,7 @@ impl CraftDbApp {
         let sql = match create_index_sql(
             profile.kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             draft.name.trim(),
             &columns,
@@ -1771,6 +1936,7 @@ impl CraftDbApp {
         let sql = drop_index_sql(
             profile.kind,
             pending.table.database.as_deref(),
+            pending.table.schema.as_deref(),
             &pending.table.name,
             &pending.index,
         );
@@ -1839,6 +2005,7 @@ impl CraftDbApp {
         let sql = match add_column_sql(
             profile.kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             draft.name.trim(),
             draft.data_type.trim(),
@@ -1873,7 +2040,7 @@ impl CraftDbApp {
         let columns = self
             .metadata
             .get(&connection_id)
-            .and_then(|metadata| metadata.find_table(table.database.as_deref(), &table.name))
+            .and_then(|metadata| metadata.find_table(table.database.as_deref(), table.schema.as_deref(), &table.name))
             .map(|table| {
                 table
                     .columns
@@ -1903,6 +2070,7 @@ impl CraftDbApp {
         let sql = drop_column_sql(
             profile.kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             &column,
         );
@@ -1920,11 +2088,78 @@ impl CraftDbApp {
         }
     }
 
+    fn open_rename_table_dialog(&mut self, connection_id: u64, table: TableRef) {
+        self.rename_table_dialog = Some(RenameTableDraft {
+            connection_id,
+            new_name: table.name.clone(),
+            table,
+            error: None,
+        });
+    }
+
+    fn rename_table(&mut self, mut draft: RenameTableDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let sql = match rename_table_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
+            &draft.table.name,
+            draft.new_name.trim(),
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.rename_table_dialog = Some(draft);
+                return;
+            }
+        };
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => SqliteSession::open(&profile.target)
+                .and_then(|session| session.execute(&sql, 10)),
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MySQL 连接缺少密码，请重新编辑连接".into());
+                    self.rename_table_dialog = Some(draft);
+                    return;
+                };
+                MysqlSession::connect(config).and_then(|session| session.execute(&sql, 10))
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MSSQL 连接缺少密码，请重新编辑连接".into());
+                    self.rename_table_dialog = Some(draft);
+                    return;
+                };
+                MssqlSession::connect(config).and_then(|session| session.execute(&sql, 10))
+            }
+        };
+        match result {
+            Ok(_) => {
+                let old = draft.table.clone();
+                let new_name = draft.new_name.trim().to_string();
+                self.refresh_metadata(draft.connection_id);
+                self.close_tabs_for_object(draft.connection_id, &old);
+                self.status = format!("已将表 {} 重命名为 {}", old.label(), new_name);
+                self.rename_table_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error.to_string());
+                self.rename_table_dialog = Some(draft);
+            }
+        }
+    }
+
     fn open_rename_column_dialog(&mut self, connection_id: u64, table: TableRef) {
         let columns = self
             .metadata
             .get(&connection_id)
-            .and_then(|metadata| metadata.find_table(table.database.as_deref(), &table.name))
+            .and_then(|metadata| metadata.find_table(table.database.as_deref(), table.schema.as_deref(), &table.name))
             .map(|table| {
                 table
                     .columns
@@ -1955,6 +2190,7 @@ impl CraftDbApp {
         let sql = match rename_column_sql(
             profile.kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             &column,
             draft.new_name.trim(),
@@ -1989,7 +2225,7 @@ impl CraftDbApp {
         let columns = self
             .metadata
             .get(&connection_id)
-            .and_then(|metadata| metadata.find_table(table.database.as_deref(), &table.name))
+            .and_then(|metadata| metadata.find_table(table.database.as_deref(), table.schema.as_deref(), &table.name))
             .map(|table| {
                 table
                     .columns
@@ -2031,6 +2267,7 @@ impl CraftDbApp {
         let sql = match modify_column_sql(
             profile.kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             &column,
             draft.data_type.trim(),
@@ -2084,6 +2321,7 @@ impl CraftDbApp {
         let sql = match add_foreign_key_sql(
             profile.kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             &ForeignKeySpec {
                 name: draft.name.trim(),
@@ -2125,6 +2363,7 @@ impl CraftDbApp {
         let sql = match drop_foreign_key_sql(
             profile.kind,
             pending.table.database.as_deref(),
+            pending.table.schema.as_deref(),
             &pending.table.name,
             &pending.name,
         ) {
@@ -2156,6 +2395,7 @@ impl CraftDbApp {
         let sql = drop_trigger_sql(
             profile.kind,
             pending.table.database.as_deref(),
+            pending.table.schema.as_deref(),
             &pending.name,
         );
         match self.run_admin_sql(pending.connection_id, &sql) {
@@ -2192,6 +2432,7 @@ impl CraftDbApp {
         let sql = match create_trigger_sql(
             profile.kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             draft.name.trim(),
             &draft.timing,
@@ -2239,6 +2480,7 @@ impl CraftDbApp {
         let sql = match add_check_sql(
             profile.kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             draft.name.trim(),
             draft.expression.trim(),
@@ -2274,6 +2516,7 @@ impl CraftDbApp {
         let sql = match drop_check_sql(
             profile.kind,
             pending.table.database.as_deref(),
+            pending.table.schema.as_deref(),
             &pending.table.name,
             &pending.name,
         ) {
@@ -2299,9 +2542,14 @@ impl CraftDbApp {
     }
 
     fn open_view_dialog(&mut self, connection_id: u64, database: Option<String>) {
+        let schema = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| metadata.current_schema.clone());
         self.view_dialog = Some(ViewDraft {
             connection_id,
             database,
+            schema,
             name: String::new(),
             query: "SELECT *\nFROM ".into(),
             error: None,
@@ -2315,6 +2563,7 @@ impl CraftDbApp {
         let sql = match create_view_sql(
             profile.kind,
             draft.database.as_deref(),
+            draft.schema.as_deref(),
             draft.name.trim(),
             &draft.query,
         ) {
@@ -2342,7 +2591,7 @@ impl CraftDbApp {
         let comment = self
             .metadata
             .get(&connection_id)
-            .and_then(|metadata| metadata.find_table(table.database.as_deref(), &table.name))
+            .and_then(|metadata| metadata.find_table(table.database.as_deref(), table.schema.as_deref(), &table.name))
             .and_then(|table| table.comment.clone())
             .unwrap_or_default();
         self.table_comment_dialog = Some(TableCommentDraft {
@@ -2360,6 +2609,7 @@ impl CraftDbApp {
         let sql = match table_comment_sql(
             profile.kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             &draft.comment,
         ) {
@@ -2417,7 +2667,12 @@ impl CraftDbApp {
         };
         let session = self.tabs[index].session.clone();
         let kind = self.tabs[index].kind;
-        let table = quote_qualified_table(kind, draft.database.as_deref(), &draft.table);
+        let table = quote_qualified_table(
+            kind,
+            draft.database.as_deref(),
+            draft.schema.as_deref(),
+            &draft.table,
+        );
 
         let fields = draft
             .fields
@@ -2480,6 +2735,7 @@ impl CraftDbApp {
         self.pending_delete = Some(PendingDelete {
             tab_id: tab.id,
             database: table.database.clone(),
+            schema: table.schema.clone(),
             table: table.table.clone(),
             keys,
         });
@@ -2501,7 +2757,12 @@ impl CraftDbApp {
                     .join(" AND ");
                 let sql = format!(
                     "DELETE FROM {} WHERE {clauses}",
-                    quote_qualified_table(kind, pending.database.as_deref(), &pending.table)
+                    quote_qualified_table(
+                        kind,
+                        pending.database.as_deref(),
+                        pending.schema.as_deref(),
+                        &pending.table
+                    )
                 );
                 let params = keys
                     .iter()
@@ -2535,11 +2796,7 @@ impl CraftDbApp {
         let kind = if pending.is_view { "VIEW" } else { "TABLE" };
         let sql = format!(
             "DROP {kind} IF EXISTS {}",
-            quote_qualified_table(
-                profile.kind,
-                pending.table.database.as_deref(),
-                &pending.table.name
-            )
+            quote_table_ref(profile.kind, &pending.table)
         );
         let result = match profile.kind {
             ConnectionKind::Sqlite => {
@@ -2576,6 +2833,66 @@ impl CraftDbApp {
             }
             Err(error) => {
                 self.status = format!("删除失败：{error}");
+            }
+        }
+    }
+
+    fn execute_truncate(&mut self, pending: PendingTruncate) {
+        let Some(profile) = self.connections.get(pending.connection_id).cloned() else {
+            return;
+        };
+        let sql = truncate_table_sql(
+            profile.kind,
+            pending.table.database.as_deref(),
+            pending.table.schema.as_deref(),
+            &pending.table.name,
+        );
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => {
+                SqliteSession::open(&profile.target).and_then(|session| session.execute(&sql, 10))
+            }
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&pending.connection_id).cloned()
+                else {
+                    self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                MysqlSession::connect(config).and_then(|session| session.execute(&sql, 10))
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&pending.connection_id).cloned()
+                else {
+                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                MssqlSession::connect(config).and_then(|session| session.execute(&sql, 10))
+            }
+        };
+        match result {
+            Ok(_) => {
+                let reload = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tab)| {
+                        tab.connection_id == pending.connection_id
+                            && tab.table.as_ref().is_some_and(|table| {
+                                table.table.eq_ignore_ascii_case(&pending.table.name)
+                                    && table.database.as_deref()
+                                        == pending.table.database.as_deref()
+                            })
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                for index in reload {
+                    self.run_table_query(index);
+                }
+                self.status = format!("已清空表 {}", pending.table.label());
+            }
+            Err(error) => {
+                self.status = format!("清空表失败：{error}");
             }
         }
     }
@@ -2699,7 +3016,10 @@ impl CraftDbApp {
                 };
                 match MssqlSession::connect(config) {
                     Ok(session) => {
-                        self.metadata.insert(id, Metadata::load_mssql(&session));
+                        self.metadata.insert(
+                            id,
+                            Metadata::load_mssql(&session, self.settings.show_system_objects),
+                        );
                         self.status = format!("已刷新 {name}");
                     }
                     Err(error) => self.status = format!("刷新失败：{error}"),
@@ -2808,6 +3128,8 @@ impl CraftDbApp {
             .add(name.clone(), profile.kind, profile.target.clone());
         if let Some(copy) = self.connections.get_mut(new_id) {
             copy.production = profile.production;
+            copy.instance = profile.instance.clone();
+            copy.encrypted_password = profile.encrypted_password.clone();
             copy.user = profile.user.clone();
             copy.database = profile.database.clone();
             copy.tls = profile.tls;
@@ -2936,6 +3258,32 @@ impl CraftDbApp {
     }
 
     /// Executes the selected text, or the statement that contains the caret.
+    fn goto_definition(&mut self, index: usize) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        let connection_id = tab.connection_id;
+        let selection = tab.editor.selection();
+        let text = tab.editor.text();
+        let Some(word) = crate::sql_assist::word_at(&text, selection.head) else {
+            self.status = "光标不在对象名上".into();
+            return;
+        };
+
+        let target = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| find_definition(metadata, &word));
+
+        match target {
+            Some(DefinitionTarget::Table(table)) => self.show_ddl(connection_id, &table),
+            Some(DefinitionTarget::Routine(routine)) => {
+                self.show_routine_sql(connection_id, &routine)
+            }
+            None => self.status = format!("没有找到「{word}」的定义"),
+        }
+    }
+
     fn start_run_at_cursor(&mut self, index: usize) {
         if index >= self.tabs.len() {
             return;
@@ -3030,6 +3378,7 @@ impl CraftDbApp {
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {
         let mut history_events: Vec<(String, u64, bool)> = Vec::new();
+        let mut use_events: Vec<(u64, String)> = Vec::new();
         let mut any_running = false;
 
         for index in 0..self.tabs.len() {
@@ -3037,6 +3386,10 @@ impl CraftDbApp {
                 continue;
             };
             let mut keep = true;
+            let connection_id = self.tabs[index].connection_id;
+            let tab_kind = self.tabs[index].kind;
+            let mut use_candidate: Option<(usize, String)> = None;
+            let mut applied_use: Option<String> = None;
             {
                 let tab = &mut self.tabs[index];
                 while let Ok(event) = job.receiver.try_recv() {
@@ -3046,6 +3399,11 @@ impl CraftDbApp {
                             total,
                             sql,
                         } => {
+                            if tab_kind != ConnectionKind::Sqlite
+                                && let Some(database) = parse_use_database(&sql)
+                            {
+                                use_candidate = Some((statement, database));
+                            }
                             tab.current_sql = sql;
                             tab.statement_total = total;
                             tab.summary = format!("执行第 {}/{} 条…", statement + 1, total);
@@ -3054,6 +3412,12 @@ impl CraftDbApp {
                             index: statement,
                             result,
                         } => {
+                            if use_candidate
+                                .as_ref()
+                                .is_some_and(|(index, _)| *index == statement)
+                            {
+                                applied_use = use_candidate.take().map(|(_, database)| database);
+                            }
                             let duration = result.elapsed.as_millis() as u64;
                             let mut grid = ResultGrid::default();
                             if let Some(table) = &tab.table
@@ -3064,6 +3428,7 @@ impl CraftDbApp {
                                     table.pk_columns.clone(),
                                     table.kind,
                                     table.database.clone(),
+                                    table.schema.clone(),
                                 );
                                 grid.set_editing(table.editing);
                             }
@@ -3086,6 +3451,12 @@ impl CraftDbApp {
                             message,
                             cancelled,
                         } => {
+                            if use_candidate
+                                .as_ref()
+                                .is_some_and(|(index, _)| *index == statement)
+                            {
+                                use_candidate = None;
+                            }
                             tab.error = Some(message.clone());
                             tab.summary = if cancelled {
                                 "已取消".into()
@@ -3107,6 +3478,9 @@ impl CraftDbApp {
                                 tab.summary = "已取消".into();
                             } else if tab.error.is_none() {
                                 tab.summary = format!("完成 / {elapsed_ms:.1} ms");
+                                if let Some(database) = applied_use.take() {
+                                    use_events.push((connection_id, database));
+                                }
                             }
                             keep = false;
                         }
@@ -3131,9 +3505,40 @@ impl CraftDbApp {
             self.save_history();
         }
 
+        for (connection_id, database) in use_events {
+            self.apply_current_database(connection_id, database);
+        }
+
         if any_running {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+    }
+
+    fn apply_current_database(&mut self, connection_id: u64, database: String) {
+        let Some((kind, name)) = self
+            .connections
+            .get(connection_id)
+            .map(|profile| (profile.kind, profile.name.clone()))
+        else {
+            return;
+        };
+        if kind == ConnectionKind::Sqlite {
+            return;
+        }
+        if let Some(profile) = self.connections.get_mut(connection_id) {
+            profile.database = Some(database.clone());
+        }
+        match self.server_configs.get_mut(&connection_id) {
+            Some(ServerConfig::Mysql(config)) => config.database = Some(database.clone()),
+            Some(ServerConfig::Mssql(config)) => config.database = Some(database.clone()),
+            _ => {}
+        }
+        if let Some(metadata) = self.metadata.get_mut(&connection_id) {
+            metadata.current_database = Some(database.clone());
+        }
+        self.save_connections();
+        self.refresh_metadata(connection_id);
+        self.status = format!("{name} 当前库已切换为 {database}");
     }
 
     fn export(&mut self, request: ExportRequest) {
@@ -3331,10 +3736,11 @@ impl CraftDbApp {
                             MssqlSession::connect(config).map_err(|error| error.to_string())?;
                         // Reload instead of using the tree cache so the dump
                         // reflects the database as it is now.
-                        let metadata = Metadata::load_mssql(&session);
+                        let metadata = Metadata::load_mssql(&session, false);
                         crate::db_export::write_mssql_database(
                             &session,
                             &metadata,
+                            database.as_deref(),
                             &mut writer,
                             mode,
                         )?;
@@ -3559,6 +3965,18 @@ impl CraftDbApp {
             Some(TreeAction::ShowTrigger(id, table, trigger)) => {
                 self.show_trigger_sql(id, &table, &trigger);
             }
+            Some(TreeAction::ShowRoutine(id, routine)) => {
+                self.show_routine_sql(id, &routine);
+            }
+            Some(TreeAction::RenameTable(id, table)) => {
+                self.open_rename_table_dialog(id, table);
+            }
+            Some(TreeAction::TruncateTable(id, table)) => {
+                self.pending_truncate = Some(PendingTruncate {
+                    connection_id: id,
+                    table,
+                });
+            }
             Some(TreeAction::CreateTrigger(id, table)) => {
                 self.open_trigger_dialog(id, table);
             }
@@ -3702,6 +4120,7 @@ impl CraftDbApp {
         let mut open_filter = false;
         let mut delete_rows = false;
         let mut run_current = false;
+        let mut goto_definition = false;
         {
             let tab = &mut self.tabs[index];
             let running = tab.job.is_some();
@@ -3910,7 +4329,7 @@ impl CraftDbApp {
             });
             ui.separator();
 
-            let (f5, format_key, plan_key, ctrl_enter) = ui.ctx().input(|input| {
+            let (f5, format_key, plan_key, ctrl_enter, f12) = ui.ctx().input(|input| {
                 (
                     input.key_pressed(egui::Key::F5),
                     input.modifiers.shift && input.modifiers.alt && input.key_pressed(egui::Key::F),
@@ -3918,6 +4337,7 @@ impl CraftDbApp {
                         && input.modifiers.shift
                         && input.key_pressed(egui::Key::E),
                     input.modifiers.ctrl && input.key_pressed(egui::Key::Enter),
+                    input.key_pressed(egui::Key::F12),
                 )
             });
             if f5 {
@@ -3931,6 +4351,9 @@ impl CraftDbApp {
             }
             if plan_key {
                 build_plan = true;
+            }
+            if f12 {
+                goto_definition = true;
             }
 
             let height = ui.available_height().max(220.0);
@@ -3948,6 +4371,9 @@ impl CraftDbApp {
         if build_plan && self.tabs[index].job.is_none() {
             self.build_plan(index);
             self.show_plan = true;
+        }
+        if goto_definition && self.tabs[index].job.is_none() {
+            self.goto_definition(index);
         }
         if open_insert {
             self.open_insert_dialog(index);
@@ -4291,7 +4717,10 @@ impl CraftDbApp {
                 });
                 ui.add_space(8.0);
                 ui.heading("对象树");
-                ui.checkbox(&mut draft.show_system_objects, "显示系统数据库（MySQL）")
+                ui.checkbox(
+                    &mut draft.show_system_objects,
+                    "显示系统数据库（MySQL / MSSQL）",
+                )
                     .on_hover_text(
                         "显示 information_schema、mysql、performance_schema、sys 中的对象。",
                     );
@@ -4458,6 +4887,7 @@ impl CraftDbApp {
             let is_view = metadata.views.iter().any(|view| {
                 view.name.eq_ignore_ascii_case(name)
                     && view.database.as_deref() == table.database.as_deref()
+                    && view.schema.as_deref() == table.schema.as_deref()
             });
             if is_view {
                 let Some(ServerConfig::Mssql(config)) =
@@ -4466,8 +4896,7 @@ impl CraftDbApp {
                     self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
                     return;
                 };
-                let object =
-                    quote_qualified_table(profile.kind, table.database.as_deref(), &table.name);
+                let object = quote_table_ref(profile.kind, table);
                 let ddl = match MssqlSession::connect(config) {
                     Ok(session) => session.execute_params(
                         "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
@@ -4492,7 +4921,7 @@ impl CraftDbApp {
                     Err(error) => self.status = format!("读取 DDL 失败：{error}"),
                 }
             } else if let Some(table_meta) =
-                metadata.find_table(table.database.as_deref(), &table.name)
+                metadata.find_table(table.database.as_deref(), table.schema.as_deref(), &table.name)
             {
                 self.ddl_view = Some(DdlView {
                     title: table.label(),
@@ -4528,12 +4957,18 @@ impl CraftDbApp {
                     metadata.views.iter().any(|view| {
                         view.name.eq_ignore_ascii_case(name)
                             && view.database.as_deref() == table.database.as_deref()
+                            && view.schema.as_deref() == table.schema.as_deref()
                     })
                 });
                 let kind = if is_view { "VIEW" } else { "TABLE" };
                 let sql = format!(
                     "SHOW CREATE {kind} {}",
-                    quote_qualified_table(profile.kind, table.database.as_deref(), &table.name)
+                    quote_qualified_table(
+                        profile.kind,
+                        table.database.as_deref(),
+                        None,
+                        &table.name
+                    )
                 );
                 match MysqlSession::connect(config) {
                     Ok(session) => session.execute(&sql, 10),
@@ -4604,6 +5039,7 @@ impl CraftDbApp {
                     quote_qualified_table(
                         profile.kind,
                         table.database.as_deref(),
+                        None,
                         trigger
                     )
                 );
@@ -4619,13 +5055,11 @@ impl CraftDbApp {
                     self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
                     return;
                 };
-                let object = format!(
-                    "{}.{}",
-                    quote_identifier_for(
-                        profile.kind,
-                        table.database.as_deref().unwrap_or("dbo")
-                    ),
-                    quote_identifier_for(profile.kind, trigger)
+                let object = quote_qualified_table(
+                    profile.kind,
+                    table.database.as_deref(),
+                    table.schema.as_deref(),
+                    trigger,
                 );
                 match MssqlSession::connect(config) {
                     Ok(session) => session.execute_params(
@@ -4658,6 +5092,91 @@ impl CraftDbApp {
                 });
             }
             Err(error) => self.status = format!("读取触发器失败：{error}"),
+        }
+    }
+
+    fn show_routine_sql(&mut self, connection_id: u64, routine: &RoutineRef) {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => {
+                self.status = "SQLite 不支持存储过程或函数".into();
+                return;
+            }
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&connection_id).cloned()
+                else {
+                    self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                let sql = format!(
+                    "SHOW CREATE {} {}",
+                    routine.kind.sql_keyword(),
+                    quote_qualified_table(
+                        profile.kind,
+                        routine.database.as_deref(),
+                        None,
+                        &routine.name
+                    )
+                );
+                match MysqlSession::connect(config) {
+                    Ok(session) => session.execute(&sql, 10),
+                    Err(error) => Err(error),
+                }
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) =
+                    self.server_configs.get(&connection_id).cloned()
+                else {
+                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
+                    return;
+                };
+                let object = quote_qualified_table(
+                    profile.kind,
+                    routine.database.as_deref(),
+                    routine.schema.as_deref(),
+                    &routine.name,
+                );
+                match MssqlSession::connect(config) {
+                    Ok(session) => session.execute_params(
+                        "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
+                        &[DbValue::Text(object)],
+                    ),
+                    Err(error) => Err(error),
+                }
+            }
+        };
+        match result {
+            Ok(result) => {
+                let index = if profile.kind == ConnectionKind::Mysql { 2 } else { 0 };
+                let sql = result
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(index))
+                    .map(|value| value.display())
+                    .filter(|sql| !sql.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        format!("(没有可用的{}定义)", routine.kind.label())
+                    });
+                let source = match profile.kind {
+                    ConnectionKind::Mysql => match routine.kind {
+                        RoutineKind::Procedure => "定义来自 SHOW CREATE PROCEDURE",
+                        RoutineKind::Function => "定义来自 SHOW CREATE FUNCTION",
+                    },
+                    ConnectionKind::Mssql => "定义来自 OBJECT_DEFINITION",
+                    ConnectionKind::Sqlite => "SQLite 不支持例程",
+                };
+                self.ddl_view = Some(DdlView {
+                    title: format!("{} {}", routine.kind.label(), routine.label()),
+                    source: source.into(),
+                    sql,
+                });
+            }
+            Err(error) => {
+                self.status = format!("读取{}失败：{error}", routine.kind.label());
+            }
         }
     }
 
@@ -4696,7 +5215,7 @@ impl CraftDbApp {
         }
         let mut open = self.show_object_search;
         let mut query = self.object_search.clone();
-        let mut action: Option<(u64, TableRef, bool)> = None;
+        let mut action: Option<SearchAction> = None;
         let needle = query.to_lowercase();
 
         let mut matches = Vec::new();
@@ -4705,69 +5224,170 @@ impl CraftDbApp {
                 continue;
             };
             for table in &metadata.tables {
-                let label = TableRef {
+                let table_ref = TableRef {
                     database: table.database.clone(),
+                    schema: table.schema.clone(),
                     name: table.name.clone(),
                 };
-                if needle.is_empty() || label.label().to_lowercase().contains(&needle) {
-                    matches.push((
-                        profile.id,
-                        profile.kind,
-                        profile.name.clone(),
-                        label,
-                        table.columns.len(),
-                        false,
-                    ));
-                }
+                let label = table_ref.label();
+                let detail = format!("表 · {} 列", table.columns.len());
+                push_object_match(
+                    &mut matches,
+                    profile,
+                    &needle,
+                    label,
+                    detail,
+                    SearchTarget::Table(table_ref),
+                );
             }
             for view in &metadata.views {
-                let label = TableRef {
+                let table_ref = TableRef {
                     database: view.database.clone(),
+                    schema: view.schema.clone(),
                     name: view.name.clone(),
                 };
-                if needle.is_empty() || label.label().to_lowercase().contains(&needle) {
-                    matches.push((
-                        profile.id,
-                        profile.kind,
-                        profile.name.clone(),
+                let label = table_ref.label();
+                let detail = format!("视图 · {} 列", view.columns.len());
+                push_object_match(
+                    &mut matches,
+                    profile,
+                    &needle,
+                    label,
+                    detail,
+                    SearchTarget::View(table_ref),
+                );
+            }
+            for routine in &metadata.routines {
+                let routine_ref = RoutineRef {
+                    database: routine.database.clone(),
+                    schema: routine.schema.clone(),
+                    name: routine.name.clone(),
+                    kind: routine.kind,
+                };
+                let label = routine_ref.label();
+                let detail = routine.kind.label().to_string();
+                push_object_match(
+                    &mut matches,
+                    profile,
+                    &needle,
+                    label,
+                    detail,
+                    SearchTarget::Routine(routine_ref),
+                );
+            }
+            for table in metadata.tables.iter().chain(metadata.views.iter()) {
+                let table_ref = TableRef {
+                    database: table.database.clone(),
+                    schema: table.schema.clone(),
+                    name: table.name.clone(),
+                };
+                for trigger in &table.triggers {
+                    let label = format!("{}.{}", table_ref.label(), trigger.name);
+                    let detail = format!(
+                        "触发器 · {} {}",
+                        trigger.timing,
+                        trigger.events
+                    );
+                    push_object_match(
+                        &mut matches,
+                        profile,
+                        &needle,
                         label,
-                        view.columns.len(),
-                        true,
-                    ));
+                        detail,
+                        SearchTarget::Trigger(table_ref.clone(), trigger.name.clone()),
+                    );
                 }
             }
         }
+        matches.sort_by(|left, right| {
+            left.connection_name
+                .to_lowercase()
+                .cmp(&right.connection_name.to_lowercase())
+                .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+        });
         matches.truncate(300);
 
         egui::Window::new("对象搜索")
             .open(&mut open)
-            .default_size([620.0, 460.0])
+            .default_size([720.0, 480.0])
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label("名称");
-                    ui.text_edit_singleline(&mut query);
+                    ui.label("搜索");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut query)
+                            .hint_text("名称、限定名或对象类型")
+                            .desired_width(360.0),
+                    );
                     ui.weak(format!("{} 个匹配", matches.len()));
                 });
                 ui.separator();
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     if matches.is_empty() {
-                        ui.weak("没有匹配的表或视图");
+                        ui.weak("没有匹配的表、视图、例程或触发器");
                     }
-                    for (connection_id, kind, connection_name, table, columns, is_view) in &matches
-                    {
+                    for item in &matches {
                         ui.horizontal(|ui| {
-                            ui.weak(connection_name);
-                            ui.strong(table.label());
-                            ui.weak(if *is_view { "视图" } else { "表" });
-                            ui.weak(format!("{columns} 列"));
-                            if ui.small_button("查询").clicked() {
-                                action = Some((*connection_id, table.clone(), false));
-                            }
-                            if supports_table_page(*kind)
-                                && !is_view
-                                && ui.small_button("表数据").clicked()
-                            {
-                                action = Some((*connection_id, table.clone(), true));
+                            ui.weak(&item.connection_name);
+                            ui.strong(&item.label);
+                            ui.weak(&item.detail);
+                            match &item.target {
+                                SearchTarget::Table(table) => {
+                                    if ui.small_button("查询").clicked() {
+                                        action = Some(SearchAction::Query(
+                                            item.connection_id,
+                                            table.clone(),
+                                        ));
+                                    }
+                                    if supports_table_page(item.connection_kind)
+                                        && ui.small_button("表数据").clicked()
+                                    {
+                                        action = Some(SearchAction::TableData(
+                                            item.connection_id,
+                                            table.clone(),
+                                        ));
+                                    }
+                                    if supports_ddl(item.connection_kind)
+                                        && ui.small_button("查看 SQL").clicked()
+                                    {
+                                        action = Some(SearchAction::Ddl(
+                                            item.connection_id,
+                                            table.clone(),
+                                        ));
+                                    }
+                                }
+                                SearchTarget::View(view) => {
+                                    if ui.small_button("查询").clicked() {
+                                        action = Some(SearchAction::Query(
+                                            item.connection_id,
+                                            view.clone(),
+                                        ));
+                                    }
+                                    if supports_ddl(item.connection_kind)
+                                        && ui.small_button("查看定义").clicked()
+                                    {
+                                        action = Some(SearchAction::Ddl(
+                                            item.connection_id,
+                                            view.clone(),
+                                        ));
+                                    }
+                                }
+                                SearchTarget::Routine(routine) => {
+                                    if ui.small_button("查看定义").clicked() {
+                                        action = Some(SearchAction::Routine(
+                                            item.connection_id,
+                                            routine.clone(),
+                                        ));
+                                    }
+                                }
+                                SearchTarget::Trigger(table, trigger) => {
+                                    if ui.small_button("查看定义").clicked() {
+                                        action = Some(SearchAction::Trigger(
+                                            item.connection_id,
+                                            table.clone(),
+                                            trigger.clone(),
+                                        ));
+                                    }
+                                }
                             }
                         });
                     }
@@ -4776,10 +5396,8 @@ impl CraftDbApp {
 
         self.show_object_search = open;
         self.object_search = query;
-        if let Some((connection_id, table, data)) = action {
-            if data {
-                self.open_table(connection_id, table);
-            } else {
+        match action {
+            Some(SearchAction::Query(connection_id, table)) => {
                 let kind = self
                     .connections
                     .get(connection_id)
@@ -4788,6 +5406,19 @@ impl CraftDbApp {
                 let sql = select_preview_sql(kind, &table);
                 self.create_tab_with_sql(connection_id, sql, true);
             }
+            Some(SearchAction::TableData(connection_id, table)) => {
+                self.open_table(connection_id, table);
+            }
+            Some(SearchAction::Ddl(connection_id, table)) => {
+                self.show_ddl(connection_id, &table);
+            }
+            Some(SearchAction::Routine(connection_id, routine)) => {
+                self.show_routine_sql(connection_id, &routine);
+            }
+            Some(SearchAction::Trigger(connection_id, table, trigger)) => {
+                self.show_trigger_sql(connection_id, &table, &trigger);
+            }
+            None => {}
         }
     }
 
@@ -4888,6 +5519,16 @@ impl CraftDbApp {
                 server_field(ui, "分组", &mut draft.group, false);
                 server_field(ui, "主机", &mut draft.host, false);
                 server_field(ui, "端口", &mut draft.port, false);
+                if draft.kind == ConnectionKind::Mssql {
+                    ui.horizontal(|ui| {
+                        ui.label("实例");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.instance)
+                                .desired_width(260.0)
+                                .hint_text("可选，例如 SQLEXPRESS"),
+                        );
+                    });
+                }
                 server_field(ui, "用户", &mut draft.user, false);
                 server_field(ui, "密码", &mut draft.password, true);
                 server_field(ui, "数据库", &mut draft.database, false);
@@ -4895,7 +5536,15 @@ impl CraftDbApp {
                     ui.checkbox(&mut draft.tls, "使用 TLS")
                         .on_hover_text("要求加密连接；自签名服务器证书会被接受。");
                 }
-                ui.weak("密码只保存在当前进程内；重启后需要重新输入。");
+                ui.checkbox(&mut draft.save_password, "保存密码")
+                    .on_hover_text(
+                        "使用 Windows DPAPI 按当前用户加密保存在本机；导出连接配置不会包含密码。",
+                    );
+                if draft.save_password {
+                    ui.weak("密码会加密保存在本机，重启后无需重新输入。");
+                } else {
+                    ui.weak("密码只保存在当前进程内；重启后需要重新输入。");
+                }
                 if let Some(error) = &draft.error {
                     ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
                 }
@@ -5014,6 +5663,7 @@ impl CraftDbApp {
         let preview = create_index_sql(
             kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             draft.name.trim(),
             &columns,
@@ -5120,6 +5770,7 @@ impl CraftDbApp {
         let preview = add_column_sql(
             kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             draft.name.trim(),
             draft.data_type.trim(),
@@ -5243,6 +5894,71 @@ impl CraftDbApp {
         }
     }
 
+    fn show_rename_table_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.rename_table_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut rename = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview = rename_table_sql(
+            kind,
+            draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
+            &draft.table.name,
+            draft.new_name.trim(),
+        )
+        .ok();
+
+        egui::Window::new("重命名表")
+            .open(&mut open)
+            .default_width(520.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                ui.horizontal(|ui| {
+                    ui.label("新名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.new_name)
+                            .desired_width(300.0)
+                            .hint_text("new_table_name"),
+                    );
+                });
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("重命名").clicked() {
+                        rename = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if rename {
+            self.rename_table(draft);
+        } else if open && !cancelled {
+            self.rename_table_dialog = Some(draft);
+        }
+    }
+
     fn show_rename_column_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.rename_column_dialog.take() else {
             return;
@@ -5259,6 +5975,7 @@ impl CraftDbApp {
             rename_column_sql(
                 kind,
                 draft.table.database.as_deref(),
+                draft.table.schema.as_deref(),
                 &draft.table.name,
                 column,
                 draft.new_name.trim(),
@@ -5346,6 +6063,7 @@ impl CraftDbApp {
             modify_column_sql(
                 kind,
                 draft.table.database.as_deref(),
+                draft.table.schema.as_deref(),
                 &draft.table.name,
                 column,
                 draft.data_type.trim(),
@@ -5449,6 +6167,7 @@ impl CraftDbApp {
         let preview = add_foreign_key_sql(
             kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             &ForeignKeySpec {
                 name: draft.name.trim(),
@@ -5632,6 +6351,7 @@ impl CraftDbApp {
         let preview = create_trigger_sql(
             kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             draft.name.trim(),
             &draft.timing,
@@ -5731,9 +6451,14 @@ impl CraftDbApp {
             .get(draft.connection_id)
             .map(|profile| profile.kind)
             .unwrap_or(ConnectionKind::Sqlite);
-        let preview =
-            create_view_sql(kind, draft.database.as_deref(), draft.name.trim(), &draft.query)
-                .ok();
+        let preview = create_view_sql(
+            kind,
+            draft.database.as_deref(),
+            draft.schema.as_deref(),
+            draft.name.trim(),
+            &draft.query,
+        )
+        .ok();
 
         egui::Window::new("新建视图")
             .open(&mut open)
@@ -5803,6 +6528,7 @@ impl CraftDbApp {
         let preview = add_check_sql(
             kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             draft.name.trim(),
             draft.expression.trim(),
@@ -5976,6 +6702,7 @@ impl CraftDbApp {
         let preview = table_comment_sql(
             kind,
             draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
             &draft.table.name,
             &draft.comment,
         )
@@ -6419,6 +7146,36 @@ impl CraftDbApp {
         }
     }
 
+    fn show_truncate_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_truncate.take() else {
+            return;
+        };
+        let mut decision = None;
+
+        egui::Modal::new(egui::Id::unique("confirm-truncate-table")).show(ctx, |ui| {
+            ui.heading("清空表");
+            ui.label(format!(
+                "将删除表「{}」的全部数据，保留表结构，此操作不可撤销。",
+                pending.table.label()
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("清空").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => self.execute_truncate(pending),
+            Some(false) => {}
+            None => self.pending_truncate = Some(pending),
+        }
+    }
+
     fn show_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(pending) = self.pending_run.take() else {
             return;
@@ -6705,6 +7462,7 @@ impl eframe::App for CraftDbApp {
         self.show_add_column_window(ui.ctx());
         self.show_drop_column_window(ui.ctx());
         self.show_rename_column_window(ui.ctx());
+        self.show_rename_table_window(ui.ctx());
         self.show_modify_column_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
@@ -6719,6 +7477,7 @@ impl eframe::App for CraftDbApp {
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());
         self.show_drop_modal(ui.ctx());
+        self.show_truncate_modal(ui.ctx());
         self.show_index_drop_modal(ui.ctx());
         self.show_foreign_key_drop_modal(ui.ctx());
         self.show_check_drop_modal(ui.ctx());
@@ -6958,16 +7717,50 @@ fn quote_identifier_for(kind: ConnectionKind, identifier: &str) -> String {
     }
 }
 
-fn quote_qualified_table(kind: ConnectionKind, database: Option<&str>, table: &str) -> String {
+fn quote_qualified_table(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+) -> String {
     let table = quote_identifier_for(kind, table);
-    match database.filter(|database| !database.is_empty()) {
-        Some(database) => format!("{}.{table}", quote_identifier_for(kind, database)),
-        None => table,
+    match kind {
+        ConnectionKind::Mssql => {
+            let database = database.filter(|part| !part.is_empty());
+            let schema = schema.filter(|part| !part.is_empty());
+            match (database, schema) {
+                (Some(database), Some(schema)) => format!(
+                    "{}.{}.{table}",
+                    quote_identifier_for(kind, database),
+                    quote_identifier_for(kind, schema)
+                ),
+                (Some(database), None) => {
+                    format!("{}.{table}", quote_identifier_for(kind, database))
+                }
+                (None, Some(schema)) => {
+                    format!("{}.{table}", quote_identifier_for(kind, schema))
+                }
+                (None, None) => table,
+            }
+        }
+        _ => match database.filter(|database| !database.is_empty()) {
+            Some(database) => format!("{}.{table}", quote_identifier_for(kind, database)),
+            None => table,
+        },
     }
 }
 
+fn quote_table_ref(kind: ConnectionKind, table: &TableRef) -> String {
+    quote_qualified_table(
+        kind,
+        table.database.as_deref(),
+        table.schema.as_deref(),
+        &table.name,
+    )
+}
+
 fn select_preview_sql(kind: ConnectionKind, table: &TableRef) -> String {
-    let identifier = quote_qualified_table(kind, table.database.as_deref(), &table.name);
+    let identifier = quote_table_ref(kind, table);
     match kind {
         ConnectionKind::Mssql => format!("SELECT TOP 100 *\nFROM {identifier};\n"),
         _ => format!("SELECT *\nFROM {identifier}\nLIMIT 100;\n"),
@@ -6995,6 +7788,98 @@ fn split_server_target(target: &str, default_port: u16) -> (String, String) {
     match target.rsplit_once(':') {
         Some((host, port)) if port.parse::<u16>().is_ok() => (host.to_string(), port.to_string()),
         _ => (target.to_string(), default_port.to_string()),
+    }
+}
+
+fn connection_target_label(profile: &ConnectionProfile) -> String {
+    match profile.instance.as_deref().filter(|value| !value.is_empty()) {
+        Some(instance) => {
+            let default_port = if profile.kind == ConnectionKind::Mysql {
+                3306
+            } else {
+                1433
+            };
+            let (host, _) = split_server_target(&profile.target, default_port);
+            format!("{host}\\{instance}")
+        }
+        None => profile.target.clone(),
+    }
+}
+
+fn server_config_from_profile(
+    profile: &ConnectionProfile,
+    password: String,
+) -> Option<ServerConfig> {
+    if profile.kind == ConnectionKind::Sqlite {
+        return None;
+    }
+    let default_port = if profile.kind == ConnectionKind::Mysql {
+        3306
+    } else {
+        1433
+    };
+    let (host, port_text) = split_server_target(&profile.target, default_port);
+    let port = port_text.parse::<u16>().ok()?;
+    let user = profile.user.clone().unwrap_or_else(|| {
+        if profile.kind == ConnectionKind::Mysql {
+            "root".into()
+        } else {
+            "sa".into()
+        }
+    });
+    Some(match profile.kind {
+        ConnectionKind::Mysql => ServerConfig::Mysql(MysqlConfig {
+            host,
+            port,
+            user,
+            password,
+            database: profile.database.clone(),
+            tls: profile.tls,
+        }),
+        ConnectionKind::Mssql => ServerConfig::Mssql(MssqlConfig {
+            host,
+            port,
+            user,
+            password,
+            database: profile.database.clone(),
+            instance: profile.instance.clone(),
+        }),
+        ConnectionKind::Sqlite => return None,
+    })
+}
+
+/// Extracts the database name from a standalone `USE` statement.
+fn parse_use_database(sql: &str) -> Option<String> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let keyword = trimmed.get(..3)?;
+    if !keyword.eq_ignore_ascii_case("use") {
+        return None;
+    }
+    let rest = trimmed.get(3..)?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim().trim_end_matches(';').trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let name = if rest.len() >= 2
+        && ((rest.starts_with('[') && rest.ends_with(']'))
+            || (rest.starts_with('`') && rest.ends_with('`'))
+            || (rest.starts_with('"') && rest.ends_with('"')))
+    {
+        &rest[1..rest.len() - 1]
+    } else {
+        rest
+    };
+    let name = name
+        .replace("]]", "]")
+        .replace("``", "`")
+        .replace("\"\"", "\"");
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
     }
 }
 
@@ -7124,6 +8009,31 @@ fn group_connections(
     groups
 }
 
+fn push_object_match(
+    matches: &mut Vec<ObjectMatch>,
+    profile: &ConnectionProfile,
+    needle: &str,
+    label: String,
+    detail: String,
+    target: SearchTarget,
+) {
+    if needle.is_empty()
+        || label.to_lowercase().contains(needle)
+        || detail.to_lowercase().contains(needle)
+        || profile.name.to_lowercase().contains(needle)
+        || profile.kind.label().to_lowercase().contains(needle)
+    {
+        matches.push(ObjectMatch {
+            connection_id: profile.id,
+            connection_kind: profile.kind,
+            connection_name: profile.name.clone(),
+            label,
+            detail,
+            target,
+        });
+    }
+}
+
 fn show_connection_entry(
     ui: &mut egui::Ui,
     profile: &ConnectionProfile,
@@ -7136,7 +8046,9 @@ fn show_connection_entry(
         .default_open(true)
         .show(ui, |ui| {
             ui.add(egui::Label::new(
-                egui::RichText::new(&profile.target).weak().small(),
+                egui::RichText::new(connection_target_label(profile))
+                    .weak()
+                    .small(),
             ));
             if profile.production {
                 ui.colored_label(
@@ -7155,62 +8067,180 @@ fn show_connection_entry(
                         && !metadata.databases.is_empty()
                     {
                         for database in &metadata.databases {
-                            let tables = metadata.tables.iter().filter(|table| {
-                                table.database.as_deref() == Some(database.as_str())
-                            });
-                            let views = metadata.views.iter().filter(|view| {
-                                view.database.as_deref() == Some(database.as_str())
-                            });
+                            let database = database.as_str();
+                            let in_database =
+                                |database_name: Option<&str>| database_name == Some(database);
+                            let tables = metadata
+                                .tables
+                                .iter()
+                                .filter(|table| in_database(table.database.as_deref()));
+                            let views = metadata
+                                .views
+                                .iter()
+                                .filter(|view| in_database(view.database.as_deref()));
                             let group = egui::CollapsingHeader::new(database)
                                 .id_salt(("database-group", profile.id, database))
                                 .default_open(
                                     metadata.current_database.as_deref()
-                                        == Some(database.as_str()),
+                                        == Some(database),
                                 )
                                 .show(ui, |ui| {
-                                    show_table_group(
-                                        ui,
-                                        &TableGroup {
-                                            connection_id: profile.id,
-                                            kind: profile.kind,
-                                            database: Some(database),
-                                            label: "表",
-                                            is_view: false,
-                                        },
-                                        tables,
-                                        action,
-                                    );
-                                    show_table_group(
-                                        ui,
-                                        &TableGroup {
-                                            connection_id: profile.id,
-                                            kind: profile.kind,
-                                            database: Some(database),
-                                            label: "视图",
-                                            is_view: true,
-                                        },
-                                        views,
-                                        action,
-                                    );
-                                });
-                            if profile.kind == ConnectionKind::Mysql {
-                                group.header_response.context_menu(|ui| {
-                                    if ui.button("新建视图…").clicked() {
-                                        *action = Some(TreeAction::CreateView(
+                                    if profile.kind == ConnectionKind::Mssql {
+                                        let mut schemas = std::collections::BTreeSet::new();
+                                        for table in metadata
+                                            .tables
+                                            .iter()
+                                            .chain(metadata.views.iter())
+                                            .filter(|table| {
+                                                in_database(table.database.as_deref())
+                                            })
+                                        {
+                                            if let Some(schema) = &table.schema {
+                                                schemas.insert(schema.clone());
+                                            }
+                                        }
+                                        for routine in metadata.routines.iter().filter(|routine| {
+                                            in_database(routine.database.as_deref())
+                                        }) {
+                                            if let Some(schema) = &routine.schema {
+                                                schemas.insert(schema.clone());
+                                            }
+                                        }
+                                        let can_edit =
+                                            metadata.current_database.as_deref()
+                                                == Some(database);
+                                        for schema in schemas {
+                                            egui::CollapsingHeader::new(&schema)
+                                                .id_salt((
+                                                    "schema-group",
+                                                    profile.id,
+                                                    database,
+                                                    &schema,
+                                                ))
+                                                .default_open(can_edit)
+                                                .show(ui, |ui| {
+                                                    show_table_group(
+                                                        ui,
+                                                        &TableGroup {
+                                                            connection_id: profile.id,
+                                                            kind: profile.kind,
+                                                            database: Some(database),
+                                                            schema: Some(&schema),
+                                                            can_edit,
+                                                            label: "表",
+                                                            is_view: false,
+                                                        },
+                                                        metadata
+                                                            .tables
+                                                            .iter()
+                                                            .filter(|table| {
+                                                                in_database(
+                                                                    table.database.as_deref(),
+                                                                ) && table.schema.as_deref()
+                                                                    == Some(schema.as_str())
+                                                            }),
+                                                        action,
+                                                    );
+                                                    show_table_group(
+                                                        ui,
+                                                        &TableGroup {
+                                                            connection_id: profile.id,
+                                                            kind: profile.kind,
+                                                            database: Some(database),
+                                                            schema: Some(&schema),
+                                                            can_edit,
+                                                            label: "视图",
+                                                            is_view: true,
+                                                        },
+                                                        metadata
+                                                            .views
+                                                            .iter()
+                                                            .filter(|view| {
+                                                                in_database(
+                                                                    view.database.as_deref(),
+                                                                ) && view.schema.as_deref()
+                                                                    == Some(schema.as_str())
+                                                            }),
+                                                        action,
+                                                    );
+                                                    show_routine_groups(
+                                                        ui,
+                                                        profile.id,
+                                                        profile.kind,
+                                                        Some(database),
+                                                        Some(&schema),
+                                                        metadata.routines.iter(),
+                                                        action,
+                                                    );
+                                                });
+                                        }
+                                        if metadata.tables.iter().all(|table| {
+                                            !in_database(table.database.as_deref())
+                                        }) && metadata.views.iter().all(|view| {
+                                            !in_database(view.database.as_deref())
+                                        }) && metadata.routines.iter().all(|routine| {
+                                            !in_database(routine.database.as_deref())
+                                        }) {
+                                            ui.weak("没有表或视图");
+                                        }
+                                    } else {
+                                        show_table_group(
+                                            ui,
+                                            &TableGroup {
+                                                connection_id: profile.id,
+                                                kind: profile.kind,
+                                                database: Some(database),
+                                                schema: None,
+                                                can_edit: true,
+                                                label: "表",
+                                                is_view: false,
+                                            },
+                                            tables,
+                                            action,
+                                        );
+                                        show_table_group(
+                                            ui,
+                                            &TableGroup {
+                                                connection_id: profile.id,
+                                                kind: profile.kind,
+                                                database: Some(database),
+                                                schema: None,
+                                                can_edit: true,
+                                                label: "视图",
+                                                is_view: true,
+                                            },
+                                            views,
+                                            action,
+                                        );
+                                        show_routine_groups(
+                                            ui,
                                             profile.id,
-                                            Some(database.clone()),
-                                        ));
-                                        ui.close();
-                                    }
-                                    if ui.button("导出此库 SQL…").clicked() {
-                                        *action = Some(TreeAction::ExportDatabase(
-                                            profile.id,
-                                            Some(database.clone()),
-                                        ));
-                                        ui.close();
+                                            profile.kind,
+                                            Some(database),
+                                            None,
+                                            metadata.routines.iter(),
+                                            action,
+                                        );
                                     }
                                 });
-                            }
+                            group.header_response.context_menu(|ui| {
+                                if profile.kind == ConnectionKind::Mysql
+                                    && ui.button("新建视图…").clicked()
+                                {
+                                    *action = Some(TreeAction::CreateView(
+                                        profile.id,
+                                        Some(database.to_string()),
+                                    ));
+                                    ui.close();
+                                }
+                                if ui.button("导出此库 SQL…").clicked() {
+                                    *action = Some(TreeAction::ExportDatabase(
+                                        profile.id,
+                                        Some(database.to_string()),
+                                    ));
+                                    ui.close();
+                                }
+                            });
                         }
                     } else {
                         show_table_group(
@@ -7219,6 +8249,8 @@ fn show_connection_entry(
                                 connection_id: profile.id,
                                 kind: profile.kind,
                                 database: None,
+                                schema: None,
+                                can_edit: true,
                                 label: "表",
                                 is_view: false,
                             },
@@ -7231,6 +8263,8 @@ fn show_connection_entry(
                                 connection_id: profile.id,
                                 kind: profile.kind,
                                 database: None,
+                                schema: None,
+                                can_edit: true,
                                 label: "视图",
                                 is_view: true,
                             },
@@ -7300,7 +8334,7 @@ fn show_connection_entry(
             ui.close();
         }
         if ui.button("复制地址").clicked() {
-            ui.ctx().copy_text(profile.target.clone());
+            ui.ctx().copy_text(connection_target_label(profile));
             ui.close();
         }
         if ui.button("测试连接").clicked() {
@@ -7340,6 +8374,9 @@ struct TableGroup<'a> {
     connection_id: u64,
     kind: ConnectionKind,
     database: Option<&'a str>,
+    schema: Option<&'a str>,
+    /// MSSQL structural actions are limited to the current database.
+    can_edit: bool,
     label: &'a str,
     is_view: bool,
 }
@@ -7360,20 +8397,23 @@ fn show_table_group<'a, I>(
         connection_id,
         kind,
         database,
+        schema,
+        can_edit,
         label,
         is_view,
     } = *group;
     egui::CollapsingHeader::new(format!("{label} ({})", tables.len()))
-        .id_salt((connection_id, database, label))
+        .id_salt((connection_id, database, schema, label))
         .default_open(true)
         .show(ui, |ui| {
             for table in tables {
                 let table_ref = TableRef {
                     database: table.database.clone(),
+                    schema: table.schema.clone(),
                     name: table.name.clone(),
                 };
                 let response = egui::CollapsingHeader::new(&table.name)
-                    .id_salt((connection_id, database, label, &table.name))
+                    .id_salt((connection_id, database, schema, label, &table.name))
                     .default_open(std::env::var_os("CRAFTDB_EXPAND_TABLES").is_some())
                     .show(ui, |ui| {
                         for column in &table.columns {
@@ -7390,7 +8430,14 @@ fn show_table_group<'a, I>(
                         }
                         if !table.indexes.is_empty() {
                             egui::CollapsingHeader::new(format!("索引 ({})", table.indexes.len()))
-                                .id_salt((connection_id, database, label, &table.name, "indexes"))
+                                .id_salt((
+                                    connection_id,
+                                    database,
+                                    schema,
+                                    label,
+                                    &table.name,
+                                    "indexes",
+                                ))
                                 .show(ui, |ui| {
                                     for index in &table.indexes {
                                         let row = ui.horizontal(|ui| {
@@ -7403,7 +8450,7 @@ fn show_table_group<'a, I>(
                                                 ui.weak("PK");
                                             }
                                         });
-                                        if index.droppable {
+                                        if can_edit && index.droppable {
                                             row.response.context_menu(|ui| {
                                                 if ui.button("删除索引…").clicked() {
                                                     *action = Some(TreeAction::DropIndex(
@@ -7423,7 +8470,14 @@ fn show_table_group<'a, I>(
                                 "外键 ({})",
                                 table.foreign_keys.len()
                             ))
-                            .id_salt((connection_id, database, label, &table.name, "foreign-keys"))
+                            .id_salt((
+                                connection_id,
+                                database,
+                                schema,
+                                label,
+                                &table.name,
+                                "foreign-keys",
+                            ))
                             .show(ui, |ui| {
                                 for foreign_key in &table.foreign_keys {
                                     let row = ui.horizontal(|ui| {
@@ -7435,7 +8489,7 @@ fn show_table_group<'a, I>(
                                             foreign_key.referenced_columns.join(", ")
                                         ));
                                     });
-                                    if kind != ConnectionKind::Sqlite {
+                                    if can_edit && kind != ConnectionKind::Sqlite {
                                         row.response.context_menu(|ui| {
                                             if ui.button("删除外键…").clicked() {
                                                 *action = Some(TreeAction::DropForeignKey(
@@ -7459,7 +8513,14 @@ fn show_table_group<'a, I>(
                                 "CHECK 约束 ({})",
                                 table.check_constraints.len()
                             ))
-                            .id_salt((connection_id, database, label, &table.name, "checks"))
+                            .id_salt((
+                                connection_id,
+                                database,
+                                schema,
+                                label,
+                                &table.name,
+                                "checks",
+                            ))
                             .default_open(std::env::var_os("CRAFTDB_EXPAND_TABLES").is_some())
                             .show(ui, |ui| {
                                 for check in &table.check_constraints {
@@ -7467,7 +8528,7 @@ fn show_table_group<'a, I>(
                                         ui.label(&check.name);
                                         ui.weak(&check.expression);
                                     });
-                                    if kind != ConnectionKind::Sqlite {
+                                    if can_edit && kind != ConnectionKind::Sqlite {
                                         row.response.context_menu(|ui| {
                                             if ui.button("删除 CHECK 约束…").clicked() {
                                                 *action = Some(TreeAction::DropCheck(
@@ -7487,7 +8548,14 @@ fn show_table_group<'a, I>(
                                 "触发器 ({})",
                                 table.triggers.len()
                             ))
-                            .id_salt((connection_id, database, label, &table.name, "triggers"))
+                            .id_salt((
+                                connection_id,
+                                database,
+                                schema,
+                                label,
+                                &table.name,
+                                "triggers",
+                            ))
                             .default_open(std::env::var_os("CRAFTDB_EXPAND_TABLES").is_some())
                             .show(ui, |ui| {
                                 for trigger in &table.triggers {
@@ -7506,7 +8574,7 @@ fn show_table_group<'a, I>(
                                             ));
                                             ui.close();
                                         }
-                                        if ui.button("删除触发器…").clicked() {
+                                        if can_edit && ui.button("删除触发器…").clicked() {
                                             *action = Some(TreeAction::DropTrigger(
                                                 connection_id,
                                                 table_ref.clone(),
@@ -7532,39 +8600,39 @@ fn show_table_group<'a, I>(
                         *action = Some(TreeAction::ShowDdl(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if !is_view && ui.button("新建索引…").clicked() {
+                    if can_edit && !is_view && ui.button("新建索引…").clicked() {
                         *action = Some(TreeAction::CreateIndex(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if !is_view && ui.button("添加列…").clicked() {
+                    if can_edit && !is_view && ui.button("添加列…").clicked() {
                         *action = Some(TreeAction::AddColumn(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if !is_view && ui.button("删除列…").clicked() {
+                    if can_edit && !is_view && ui.button("删除列…").clicked() {
                         *action = Some(TreeAction::DropColumn(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if !is_view && ui.button("重命名列…").clicked() {
+                    if can_edit && !is_view && ui.button("重命名列…").clicked() {
                         *action = Some(TreeAction::RenameColumn(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if !is_view && ui.button("修改列类型…").clicked() {
+                    if can_edit && !is_view && ui.button("修改列类型…").clicked() {
                         *action = Some(TreeAction::ModifyColumn(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if !is_view && ui.button("新建外键…").clicked() {
+                    if can_edit && !is_view && ui.button("新建外键…").clicked() {
                         *action = Some(TreeAction::AddForeignKey(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if !is_view && ui.button("新建 CHECK 约束…").clicked() {
+                    if can_edit && !is_view && ui.button("新建 CHECK 约束…").clicked() {
                         *action = Some(TreeAction::AddCheck(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if !is_view && ui.button("新建触发器…").clicked() {
+                    if can_edit && !is_view && ui.button("新建触发器…").clicked() {
                         *action = Some(TreeAction::CreateTrigger(connection_id, table_ref.clone()));
                         ui.close();
                     }
-                    if !is_view
+                    if can_edit && !is_view
                         && kind != ConnectionKind::Sqlite
                         && ui.button("编辑表注释…").clicked()
                     {
@@ -7572,6 +8640,14 @@ fn show_table_group<'a, I>(
                             connection_id,
                             table_ref.clone(),
                         ));
+                        ui.close();
+                    }
+                    if can_edit && !is_view && ui.button("重命名表…").clicked() {
+                        *action = Some(TreeAction::RenameTable(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
+                    if can_edit && !is_view && ui.button("清空表…").clicked() {
+                        *action = Some(TreeAction::TruncateTable(connection_id, table_ref.clone()));
                         ui.close();
                     }
                     if ui.button("复制名称").clicked() {
@@ -7582,6 +8658,7 @@ fn show_table_group<'a, I>(
                         ui.ctx().copy_text(quote_qualified_table(
                             kind,
                             table.database.as_deref(),
+                            table.schema.as_deref(),
                             &table.name,
                         ));
                         ui.close();
@@ -7612,6 +8689,153 @@ fn show_table_group<'a, I>(
                 }
             }
         });
+}
+
+fn show_routine_groups<'a, I>(
+    ui: &mut egui::Ui,
+    connection_id: u64,
+    kind: ConnectionKind,
+    database: Option<&str>,
+    schema: Option<&str>,
+    routines: I,
+    action: &mut Option<TreeAction>,
+) where
+    I: IntoIterator<Item = &'a RoutineMeta>,
+{
+    let routines: Vec<&RoutineMeta> = routines
+        .into_iter()
+        .filter(|routine| {
+            routine.database.as_deref() == database && routine.schema.as_deref() == schema
+        })
+        .collect();
+    for routine_kind in [RoutineKind::Procedure, RoutineKind::Function] {
+        let entries: Vec<&RoutineMeta> = routines
+            .iter()
+            .copied()
+            .filter(|routine| routine.kind == routine_kind)
+            .collect();
+        if entries.is_empty() {
+            continue;
+        }
+        egui::CollapsingHeader::new(format!("{} ({})", routine_kind.label(), entries.len()))
+            .id_salt((connection_id, database, schema, "routines", routine_kind.label()))
+            .default_open(std::env::var_os("CRAFTDB_EXPAND_ROUTINES").is_some())
+            .show(ui, |ui| {
+                for routine in entries {
+                    let response = ui.label(&routine.name);
+                    response.clone().context_menu(|ui| {
+                        if ui.button("查看定义").clicked() {
+                            *action = Some(TreeAction::ShowRoutine(
+                                connection_id,
+                                RoutineRef {
+                                    database: routine.database.clone(),
+                                    schema: routine.schema.clone(),
+                                    name: routine.name.clone(),
+                                    kind: routine.kind,
+                                },
+                            ));
+                            ui.close();
+                        }
+                        if ui.button("复制名称").clicked() {
+                            ui.ctx().copy_text(routine.name.clone());
+                            ui.close();
+                        }
+                        if ui.button("复制限定名").clicked() {
+                            ui.ctx().copy_text(quote_qualified_table(
+                                kind,
+                                routine.database.as_deref(),
+                                routine.schema.as_deref(),
+                                &routine.name,
+                            ));
+                            ui.close();
+                        }
+                    });
+                    if response.double_clicked() {
+                        *action = Some(TreeAction::ShowRoutine(
+                            connection_id,
+                            RoutineRef {
+                                database: routine.database.clone(),
+                                schema: routine.schema.clone(),
+                                name: routine.name.clone(),
+                                kind: routine.kind,
+                            },
+                        ));
+                    }
+                }
+            });
+    }
+}
+
+fn find_definition(metadata: &Metadata, word: &str) -> Option<DefinitionTarget> {
+    let current = metadata.current_database.as_deref();
+    let table = metadata
+        .tables
+        .iter()
+        .chain(metadata.views.iter())
+        .find(|table| {
+            table.name.eq_ignore_ascii_case(word) && table.database.as_deref() == current
+        })
+        .or_else(|| {
+            metadata
+                .tables
+                .iter()
+                .chain(metadata.views.iter())
+                .find(|table| table.name.eq_ignore_ascii_case(word))
+        })
+        .or_else(|| {
+            metadata
+                .tables
+                .iter()
+                .find(|table| {
+                    table.database.as_deref() == current
+                        && table
+                            .columns
+                            .iter()
+                            .any(|column| column.name.eq_ignore_ascii_case(word))
+                })
+                .or_else(|| {
+                    metadata.tables.iter().find(|table| {
+                        table
+                            .columns
+                            .iter()
+                            .any(|column| column.name.eq_ignore_ascii_case(word))
+                    })
+                })
+        });
+    if let Some(table) = table {
+        return Some(DefinitionTarget::Table(TableRef {
+            database: table.database.clone(),
+            schema: table.schema.clone(),
+            name: table.name.clone(),
+        }));
+    }
+
+    metadata
+        .find_routine(
+            metadata.current_database.as_deref(),
+            metadata.current_schema.as_deref(),
+            word,
+        )
+        .or_else(|| {
+            metadata.routines.iter().find(|routine| {
+                routine.name.eq_ignore_ascii_case(word)
+                    && routine.database.as_deref() == current
+            })
+        })
+        .or_else(|| {
+            metadata
+                .routines
+                .iter()
+                .find(|routine| routine.name.eq_ignore_ascii_case(word))
+        })
+        .map(|routine| {
+            DefinitionTarget::Routine(RoutineRef {
+                database: routine.database.clone(),
+                schema: routine.schema.clone(),
+                name: routine.name.clone(),
+                kind: routine.kind,
+            })
+        })
 }
 
 fn insert_value(text: &str, data_type: &str, not_null: bool) -> DbValue {
@@ -7681,7 +8905,7 @@ fn table_sql(
 
     let mut sql = format!(
         "SELECT *\nFROM {}\n",
-        quote_qualified_table(kind, table.database.as_deref(), &table.name)
+        quote_table_ref(kind, table)
     );
     if !conditions.is_empty() {
         sql.push_str("WHERE ");
@@ -7738,6 +8962,7 @@ fn parse_index_columns(input: &str) -> Vec<String> {
 fn create_index_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     name: &str,
     columns: &[String],
@@ -7753,7 +8978,7 @@ fn create_index_sql(
         "CREATE {}INDEX {} ON {} ({});",
         if unique { "UNIQUE " } else { "" },
         quote_identifier_for(kind, name.trim()),
-        quote_qualified_table(kind, database, table),
+        quote_qualified_table(kind, database, schema, table),
         columns
             .iter()
             .map(|column| quote_identifier_for(kind, column))
@@ -7765,6 +8990,7 @@ fn create_index_sql(
 fn drop_index_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     name: &str,
 ) -> String {
@@ -7774,19 +9000,21 @@ fn drop_index_sql(
         ConnectionKind::Mysql => {
             format!(
                 "DROP INDEX {index} ON {};",
-                quote_qualified_table(kind, database, table)
+                quote_qualified_table(kind, database, schema, table)
             )
         }
         ConnectionKind::Mssql => format!(
             "DROP INDEX IF EXISTS {index} ON {};",
-            quote_qualified_table(kind, database, table)
+            quote_qualified_table(kind, database, schema, table)
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn add_column_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     name: &str,
     data_type: &str,
@@ -7806,7 +9034,7 @@ fn add_column_sql(
     };
     let mut sql = format!(
         "ALTER TABLE {} {action} {} {}",
-        quote_qualified_table(kind, database, table),
+        quote_qualified_table(kind, database, schema, table),
         quote_identifier_for(kind, name.trim()),
         data_type.trim()
     );
@@ -7821,9 +9049,64 @@ fn add_column_sql(
     Ok(sql)
 }
 
+fn rename_table_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+    new_name: &str,
+) -> Result<String, String> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err("新表名不能为空".into());
+    }
+    if new_name.eq_ignore_ascii_case(table) {
+        return Err("新表名与原名称相同".into());
+    }
+    Ok(match kind {
+        ConnectionKind::Sqlite => format!(
+            "ALTER TABLE {} RENAME TO {};",
+            quote_qualified_table(kind, database, schema, table),
+            quote_identifier_for(kind, new_name)
+        ),
+        ConnectionKind::Mysql => format!(
+            "RENAME TABLE {} TO {};",
+            quote_qualified_table(kind, database, schema, table),
+            quote_qualified_table(kind, database, schema, new_name)
+        ),
+        ConnectionKind::Mssql => {
+            let object = quote_qualified_table(kind, None, schema, table);
+            format!(
+                "EXEC sp_rename N{}, N{}, N'OBJECT';",
+                sql_string_literal(&object),
+                sql_string_literal(new_name)
+            )
+        }
+    })
+}
+
+fn truncate_table_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+) -> String {
+    match kind {
+        ConnectionKind::Sqlite => format!(
+            "DELETE FROM {};",
+            quote_qualified_table(kind, database, schema, table)
+        ),
+        ConnectionKind::Mysql | ConnectionKind::Mssql => format!(
+            "TRUNCATE TABLE {};",
+            quote_qualified_table(kind, database, schema, table)
+        ),
+    }
+}
+
 fn rename_column_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     column: &str,
     new_name: &str,
@@ -7834,14 +9117,14 @@ fn rename_column_sql(
     Ok(match kind {
         ConnectionKind::Sqlite | ConnectionKind::Mysql => format!(
             "ALTER TABLE {} RENAME COLUMN {} TO {};",
-            quote_qualified_table(kind, database, table),
+            quote_qualified_table(kind, database, schema, table),
             quote_identifier_for(kind, column),
             quote_identifier_for(kind, new_name.trim())
         ),
         ConnectionKind::Mssql => {
             let object = format!(
                 "{}.{}",
-                quote_qualified_table(kind, database, table),
+                quote_qualified_table(kind, None, schema, table),
                 quote_identifier_for(kind, column)
             );
             format!(
@@ -7856,6 +9139,7 @@ fn rename_column_sql(
 fn modify_column_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     column: &ColumnMeta,
     new_type: &str,
@@ -7863,7 +9147,7 @@ fn modify_column_sql(
     if new_type.trim().is_empty() {
         return Err("列类型不能为空".into());
     }
-    let qualified = quote_qualified_table(kind, database, table);
+    let qualified = quote_qualified_table(kind, database, schema, table);
     let name = quote_identifier_for(kind, &column.name);
     match kind {
         ConnectionKind::Sqlite => Err("SQLite 不支持修改列类型，请使用重建表".into()),
@@ -7914,6 +9198,7 @@ struct ForeignKeySpec<'a> {
 fn add_foreign_key_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     spec: &ForeignKeySpec<'_>,
 ) -> Result<String, String> {
@@ -7929,10 +9214,10 @@ fn add_foreign_key_sql(
     if spec.referenced_table.trim().is_empty() {
         return Err("引用表不能为空".into());
     }
-    let referenced = quote_reference(kind, database, spec.referenced_table.trim())?;
+    let referenced = quote_reference(kind, database, schema, spec.referenced_table.trim())?;
     let mut sql = format!(
         "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {referenced} ({})",
-        quote_qualified_table(kind, database, table),
+        quote_qualified_table(kind, database, schema, table),
         quote_identifier_for(kind, spec.name.trim()),
         spec.columns
             .iter()
@@ -7959,6 +9244,7 @@ fn add_foreign_key_sql(
 fn quote_reference(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     reference: &str,
 ) -> Result<String, String> {
     let parts: Vec<&str> = reference
@@ -7967,10 +9253,13 @@ fn quote_reference(
         .filter(|part| !part.is_empty())
         .collect();
     match parts.as_slice() {
-        [table] => Ok(quote_qualified_table(kind, database, table)),
-        [schema, table] => Ok(format!(
+        [table] => Ok(quote_qualified_table(kind, database, schema, table)),
+        [reference_schema, table] if kind == ConnectionKind::Mssql => Ok(
+            quote_qualified_table(kind, database, Some(reference_schema), table),
+        ),
+        [reference_schema, table] => Ok(format!(
             "{}.{}",
-            quote_identifier_for(kind, schema),
+            quote_identifier_for(kind, reference_schema),
             quote_identifier_for(kind, table)
         )),
         _ => Err("引用表应写成 table 或 schema.table".into()),
@@ -7985,9 +9274,11 @@ fn trigger_timings(kind: ConnectionKind) -> &'static [&'static str] {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn create_trigger_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     name: &str,
     timing: &str,
@@ -8009,7 +9300,11 @@ fn create_trigger_sql(
     if body.is_empty() {
         return Err("触发器体不能为空".into());
     }
-    let target = quote_qualified_table(kind, database, table);
+    let target = if kind == ConnectionKind::Mssql {
+        quote_qualified_table(kind, None, schema, table)
+    } else {
+        quote_qualified_table(kind, database, schema, table)
+    };
     match kind {
         ConnectionKind::Sqlite => {
             let body = if body.ends_with(';') {
@@ -8024,11 +9319,11 @@ fn create_trigger_sql(
         }
         ConnectionKind::Mysql => Ok(format!(
             "CREATE TRIGGER {} {timing} {event} ON {target} FOR EACH ROW\n{body}",
-            quote_qualified_table(kind, database, name.trim())
+            quote_qualified_table(kind, database, None, name.trim())
         )),
         ConnectionKind::Mssql => Ok(format!(
             "CREATE TRIGGER {} ON {target} {timing} {event} AS\nBEGIN\n{body}\nEND;",
-            quote_qualified_table(kind, database, name.trim())
+            quote_qualified_table(kind, None, schema, name.trim())
         )),
     }
 }
@@ -8036,6 +9331,7 @@ fn create_trigger_sql(
 fn create_view_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     name: &str,
     query: &str,
 ) -> Result<String, String> {
@@ -8048,13 +9344,27 @@ fn create_view_sql(
     }
     Ok(format!(
         "CREATE VIEW {} AS\n{query};",
-        quote_qualified_table(kind, database, name.trim())
+        quote_qualified_table(
+            kind,
+            if kind == ConnectionKind::Mssql {
+                None
+            } else {
+                database
+            },
+            if kind == ConnectionKind::Mssql {
+                schema
+            } else {
+                None
+            },
+            name.trim()
+        )
     ))
 }
 
 fn add_check_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     name: &str,
     expression: &str,
@@ -8070,7 +9380,7 @@ fn add_check_sql(
     }
     Ok(format!(
         "ALTER TABLE {} ADD CONSTRAINT {} CHECK ({});",
-        quote_qualified_table(kind, database, table),
+        quote_qualified_table(kind, database, schema, table),
         quote_identifier_for(kind, name.trim()),
         expression.trim()
     ))
@@ -8079,10 +9389,11 @@ fn add_check_sql(
 fn drop_check_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     name: &str,
 ) -> Result<String, String> {
-    let table = quote_qualified_table(kind, database, table);
+    let table = quote_qualified_table(kind, database, schema, table);
     let name = quote_identifier_for(kind, name);
     match kind {
         ConnectionKind::Sqlite => Err("SQLite 需要重建表才能删除 CHECK 约束".into()),
@@ -8091,15 +9402,23 @@ fn drop_check_sql(
     }
 }
 
-fn drop_trigger_sql(kind: ConnectionKind, database: Option<&str>, trigger: &str) -> String {
+fn drop_trigger_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    schema: Option<&str>,
+    trigger: &str,
+) -> String {
     match kind {
         ConnectionKind::Sqlite => {
             format!("DROP TRIGGER {};", quote_identifier_for(kind, trigger))
         }
-        // MySQL triggers belong to a database, MSSQL triggers to a schema.
-        ConnectionKind::Mysql | ConnectionKind::Mssql => format!(
+        ConnectionKind::Mysql => format!(
             "DROP TRIGGER {};",
-            quote_qualified_table(kind, database, trigger)
+            quote_qualified_table(kind, database, None, trigger)
+        ),
+        ConnectionKind::Mssql => format!(
+            "DROP TRIGGER {};",
+            quote_qualified_table(kind, None, schema, trigger)
         ),
     }
 }
@@ -8107,10 +9426,11 @@ fn drop_trigger_sql(kind: ConnectionKind, database: Option<&str>, trigger: &str)
 fn drop_foreign_key_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     name: &str,
 ) -> Result<String, String> {
-    let table = quote_qualified_table(kind, database, table);
+    let table = quote_qualified_table(kind, database, schema, table);
     let name = quote_identifier_for(kind, name);
     match kind {
         ConnectionKind::Sqlite => Err("SQLite 需要重建表才能删除外键".into()),
@@ -8122,6 +9442,7 @@ fn drop_foreign_key_sql(
 fn table_comment_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     comment: &str,
 ) -> Result<String, String> {
@@ -8129,11 +9450,11 @@ fn table_comment_sql(
         ConnectionKind::Sqlite => Err("SQLite 不支持表注释".into()),
         ConnectionKind::Mysql => Ok(format!(
             "ALTER TABLE {} COMMENT = {};",
-            quote_qualified_table(kind, database, table),
+            quote_qualified_table(kind, database, schema, table),
             sql_string_literal(comment)
         )),
         ConnectionKind::Mssql => {
-            let schema = database.filter(|schema| !schema.is_empty()).unwrap_or("dbo");
+            let schema = schema.filter(|schema| !schema.is_empty()).unwrap_or("dbo");
             let object = format!(
                 "{}.{}",
                 quote_identifier_for(kind, schema),
@@ -8178,12 +9499,13 @@ fn sql_string_literal(value: &str) -> String {
 fn drop_column_sql(
     kind: ConnectionKind,
     database: Option<&str>,
+    schema: Option<&str>,
     table: &str,
     column: &str,
 ) -> String {
     format!(
         "ALTER TABLE {} DROP COLUMN {};",
-        quote_qualified_table(kind, database, table),
+        quote_qualified_table(kind, database, schema, table),
         quote_identifier_for(kind, column)
     )
 }
@@ -8267,7 +9589,7 @@ fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
 
     Ok(format!(
         "CREATE TABLE {} (\n{}\n);",
-        quote_qualified_table(kind, draft.database.as_deref(), table),
+        quote_qualified_table(kind, draft.database.as_deref(), draft.schema.as_deref(), table),
         definitions.join(",\n")
     ))
 }
@@ -8417,6 +9739,8 @@ mod app_tests {
             name: name.into(),
             kind: ConnectionKind::Sqlite,
             target: format!("{name}.db"),
+            instance: None,
+            encrypted_password: None,
             production: false,
             user: None,
             database: None,
@@ -8458,10 +9782,61 @@ mod app_tests {
     }
 
     #[test]
+    fn filters_object_search_matches_by_name_detail_and_connection() {
+        let profile = profile(1, "本地", None);
+        let mut matches = Vec::new();
+        push_object_match(
+            &mut matches,
+            &profile,
+            "orders",
+            "dbo.orders".into(),
+            "表 · 3 列".into(),
+            SearchTarget::Table(TableRef {
+                database: Some("fanr".into()),
+                schema: Some("dbo".into()),
+                name: "orders".into(),
+            }),
+        );
+        assert_eq!(matches.len(), 1);
+
+        push_object_match(
+            &mut matches,
+            &profile,
+            "触发器",
+            "dbo.users.trg_users".into(),
+            "触发器 · AFTER INSERT".into(),
+            SearchTarget::Trigger(
+                TableRef {
+                    database: Some("fanr".into()),
+                    schema: Some("dbo".into()),
+                    name: "users".into(),
+                },
+                "trg_users".into(),
+            ),
+        );
+        assert_eq!(matches.len(), 2);
+
+        push_object_match(
+            &mut matches,
+            &profile,
+            "zzz",
+            "dbo.users".into(),
+            "表 · 1 列".into(),
+            SearchTarget::Table(TableRef {
+                database: Some("fanr".into()),
+                schema: Some("dbo".into()),
+                name: "users".into(),
+            }),
+        );
+        assert_eq!(matches.len(), 2);
+    }
+
+    #[test]
     fn builds_index_sql_for_each_dialect() {
         let columns = vec!["name".to_string(), "created_at".to_string()];
         let sqlite = create_index_sql(
             ConnectionKind::Sqlite,
+            None,
             None,
             "users",
             "idx_users_name",
@@ -8476,6 +9851,7 @@ mod app_tests {
         let mysql = create_index_sql(
             ConnectionKind::Mysql,
             Some("craftdb_test"),
+            None,
             "users",
             "idx_users_name",
             &columns,
@@ -8489,6 +9865,7 @@ mod app_tests {
         let mssql = create_index_sql(
             ConnectionKind::Mssql,
             Some("dbo"),
+            None,
             "users",
             "idx_users_name",
             &columns,
@@ -8499,22 +9876,27 @@ mod app_tests {
             mssql,
             "CREATE UNIQUE INDEX [idx_users_name] ON [dbo].[users] ([name], [created_at]);"
         );
-        assert!(create_index_sql(ConnectionKind::Sqlite, None, "users", "", &columns, false).is_err());
-        assert!(create_index_sql(ConnectionKind::Sqlite, None, "users", "idx", &[], false).is_err());
+        assert!(create_index_sql(ConnectionKind::Sqlite, None,
+            None, "users", "", &columns, false).is_err());
+        assert!(create_index_sql(ConnectionKind::Sqlite, None,
+            None, "users", "idx", &[], false).is_err());
     }
 
     #[test]
     fn builds_drop_index_sql_for_each_dialect() {
         assert_eq!(
-            drop_index_sql(ConnectionKind::Sqlite, None, "users", "idx"),
+            drop_index_sql(ConnectionKind::Sqlite, None,
+                None, "users", "idx"),
             "DROP INDEX IF EXISTS \"idx\";"
         );
         assert_eq!(
-            drop_index_sql(ConnectionKind::Mysql, Some("db"), "users", "idx"),
+            drop_index_sql(ConnectionKind::Mysql, Some("db"),
+                None, "users", "idx"),
             "DROP INDEX `idx` ON `db`.`users`;"
         );
         assert_eq!(
-            drop_index_sql(ConnectionKind::Mssql, Some("dbo"), "users", "idx"),
+            drop_index_sql(ConnectionKind::Mssql, Some("dbo"),
+                None, "users", "idx"),
             "DROP INDEX IF EXISTS [idx] ON [dbo].[users];"
         );
     }
@@ -8533,6 +9915,7 @@ mod app_tests {
         let create = create_index_sql(
             ConnectionKind::Sqlite,
             None,
+            None,
             "users",
             "idx_users_name",
             &["name".into()],
@@ -8545,7 +9928,8 @@ mod app_tests {
             row.get(1) == Some(&DbValue::Text("idx_users_name".into()))
         }));
 
-        let drop = drop_index_sql(ConnectionKind::Sqlite, None, "users", "idx_users_name");
+        let drop = drop_index_sql(ConnectionKind::Sqlite, None,
+            None, "users", "idx_users_name");
         session.execute(&drop, 10).unwrap();
         let listed = session.execute("PRAGMA index_list(users)", 10).unwrap();
         assert!(!listed.rows.iter().any(|row| {
@@ -8558,6 +9942,7 @@ mod app_tests {
         assert_eq!(
             add_column_sql(
                 ConnectionKind::Sqlite,
+                None,
                 None,
                 "users",
                 "age",
@@ -8572,6 +9957,7 @@ mod app_tests {
             add_column_sql(
                 ConnectionKind::Mysql,
                 Some("db"),
+                None,
                 "users",
                 "age",
                 "INT",
@@ -8585,6 +9971,7 @@ mod app_tests {
             add_column_sql(
                 ConnectionKind::Mssql,
                 Some("dbo"),
+                None,
                 "users",
                 "age",
                 "INT",
@@ -8597,6 +9984,7 @@ mod app_tests {
         assert!(add_column_sql(
             ConnectionKind::Sqlite,
             None,
+            None,
             "users",
             "",
             "INT",
@@ -8607,6 +9995,7 @@ mod app_tests {
         assert!(add_column_sql(
             ConnectionKind::Sqlite,
             None,
+            None,
             "users",
             "age",
             "",
@@ -8616,15 +10005,18 @@ mod app_tests {
         .is_err());
 
         assert_eq!(
-            drop_column_sql(ConnectionKind::Sqlite, None, "users", "age"),
+            drop_column_sql(ConnectionKind::Sqlite, None,
+                None, "users", "age"),
             "ALTER TABLE \"users\" DROP COLUMN \"age\";"
         );
         assert_eq!(
-            drop_column_sql(ConnectionKind::Mysql, Some("db"), "users", "age"),
+            drop_column_sql(ConnectionKind::Mysql, Some("db"),
+                None, "users", "age"),
             "ALTER TABLE `db`.`users` DROP COLUMN `age`;"
         );
         assert_eq!(
-            drop_column_sql(ConnectionKind::Mssql, Some("dbo"), "users", "age"),
+            drop_column_sql(ConnectionKind::Mssql, Some("dbo"),
+                None, "users", "age"),
             "ALTER TABLE [dbo].[users] DROP COLUMN [age];"
         );
     }
@@ -8632,37 +10024,261 @@ mod app_tests {
     #[test]
     fn builds_rename_column_sql() {
         assert_eq!(
-            rename_column_sql(ConnectionKind::Sqlite, None, "users", "old", "new").unwrap(),
+            rename_column_sql(ConnectionKind::Sqlite, None,
+                None, "users", "old", "new").unwrap(),
             "ALTER TABLE \"users\" RENAME COLUMN \"old\" TO \"new\";"
         );
         assert_eq!(
-            rename_column_sql(ConnectionKind::Mysql, Some("db"), "users", "old", "new").unwrap(),
+            rename_column_sql(ConnectionKind::Mysql, Some("db"),
+                None, "users", "old", "new").unwrap(),
             "ALTER TABLE `db`.`users` RENAME COLUMN `old` TO `new`;"
         );
         assert_eq!(
-            rename_column_sql(ConnectionKind::Mssql, Some("dbo"), "users", "old", "new").unwrap(),
+            rename_column_sql(ConnectionKind::Mssql, None,
+                Some("dbo"), "users", "old", "new").unwrap(),
             "EXEC sp_rename N'[dbo].[users].[old]', N'new', N'COLUMN';"
         );
-        assert!(rename_column_sql(ConnectionKind::Sqlite, None, "users", "old", "").is_err());
+        assert!(rename_column_sql(ConnectionKind::Sqlite, None,
+            None, "users", "old", "").is_err());
+    }
+
+    #[test]
+    fn builds_rename_table_sql() {
+        assert_eq!(
+            rename_table_sql(ConnectionKind::Sqlite, None, None, "users", "members").unwrap(),
+            "ALTER TABLE \"users\" RENAME TO \"members\";"
+        );
+        assert_eq!(
+            rename_table_sql(ConnectionKind::Mysql, Some("db"), None, "users", "members").unwrap(),
+            "RENAME TABLE `db`.`users` TO `db`.`members`;"
+        );
+        assert_eq!(
+            rename_table_sql(ConnectionKind::Mssql, None, Some("dbo"), "users", "members")
+                .unwrap(),
+            "EXEC sp_rename N'[dbo].[users]', N'members', N'OBJECT';"
+        );
+        assert!(rename_table_sql(ConnectionKind::Sqlite, None, None, "users", "").is_err());
+        assert!(rename_table_sql(ConnectionKind::Sqlite, None, None, "users", "USERS").is_err());
+    }
+
+    #[test]
+    fn builds_truncate_table_sql() {
+        assert_eq!(
+            truncate_table_sql(ConnectionKind::Sqlite, None, None, "users"),
+            "DELETE FROM \"users\";"
+        );
+        assert_eq!(
+            truncate_table_sql(ConnectionKind::Mysql, Some("db"), None, "users"),
+            "TRUNCATE TABLE `db`.`users`;"
+        );
+        assert_eq!(
+            truncate_table_sql(ConnectionKind::Mssql, None, Some("dbo"), "users"),
+            "TRUNCATE TABLE [dbo].[users];"
+        );
+    }
+
+    #[test]
+    fn quotes_mssql_three_part_names() {
+        assert_eq!(
+            quote_qualified_table(
+                ConnectionKind::Mssql,
+                Some("fanr"),
+                Some("dbo"),
+                "users"
+            ),
+            "[fanr].[dbo].[users]"
+        );
+        assert_eq!(
+            quote_qualified_table(ConnectionKind::Mssql, Some("fanr"), None, "users"),
+            "[fanr].[users]"
+        );
+        let table = TableRef {
+            database: Some("fanr".into()),
+            schema: Some("dbo".into()),
+            name: "users".into(),
+        };
+        assert_eq!(table.label(), "fanr.dbo.users");
+    }
+
+    #[test]
+    fn builds_server_configs_from_saved_profiles() {
+        let mut mysql = profile(1, "mysql", None);
+        mysql.kind = ConnectionKind::Mysql;
+        mysql.target = "db.example:3307".into();
+        mysql.user = Some("app_user".into());
+        mysql.database = Some("shop".into());
+        mysql.tls = true;
+        match server_config_from_profile(&mysql, "pw".into()).unwrap() {
+            ServerConfig::Mysql(config) => {
+                assert_eq!(config.host, "db.example");
+                assert_eq!(config.port, 3307);
+                assert_eq!(config.user, "app_user");
+                assert_eq!(config.password, "pw");
+                assert_eq!(config.database.as_deref(), Some("shop"));
+                assert!(config.tls);
+            }
+            ServerConfig::Mssql(_) => panic!("expected MySQL config"),
+        }
+
+        let mut mssql = profile(2, "mssql", None);
+        mssql.kind = ConnectionKind::Mssql;
+        mssql.target = "db.example:1433".into();
+        mssql.database = Some("fanr".into());
+        mssql.instance = Some("SQLEXPRESS".into());
+        match server_config_from_profile(&mssql, "pw".into()).unwrap() {
+            ServerConfig::Mssql(config) => {
+                assert_eq!(config.host, "db.example");
+                assert_eq!(config.port, 1433);
+                assert_eq!(config.user, "sa");
+                assert_eq!(config.database.as_deref(), Some("fanr"));
+                assert_eq!(config.instance.as_deref(), Some("SQLEXPRESS"));
+            }
+            ServerConfig::Mysql(_) => panic!("expected MSSQL config"),
+        }
+
+        let sqlite = profile(3, "sqlite", None);
+        assert!(server_config_from_profile(&sqlite, "pw".into()).is_none());
+    }
+
+    #[test]
+    fn parses_use_statements() {
+        assert_eq!(parse_use_database("USE [fanr];"), Some("fanr".into()));
+        assert_eq!(parse_use_database("  use `db`"), Some("db".into()));
+        assert_eq!(parse_use_database("USE \"my db\""), Some("my db".into()));
+        assert_eq!(parse_use_database("USE fanr"), Some("fanr".into()));
+        assert_eq!(parse_use_database("SELECT 1"), None);
+        assert_eq!(parse_use_database("user"), None);
+        assert_eq!(parse_use_database("USE "), None);
+    }
+
+    #[test]
+    fn labels_named_instances_without_the_ignored_port() {
+        let mut mssql = profile(1, "mssql", None);
+        mssql.kind = ConnectionKind::Mssql;
+        mssql.target = "db.example:1433".into();
+        mssql.instance = Some("SQLEXPRESS".into());
+        assert_eq!(connection_target_label(&mssql), "db.example\\SQLEXPRESS");
+        mssql.instance = None;
+        assert_eq!(connection_target_label(&mssql), "db.example:1433");
+        let sqlite = profile(2, "sqlite", None);
+        assert_eq!(connection_target_label(&sqlite), "sqlite.db");
+    }
+
+    fn table_meta(database: &str, schema: Option<&str>, name: &str, columns: &[(&str, &str)]) -> TableMeta {
+        TableMeta {
+            database: Some(database.into()),
+            schema: schema.map(str::to_string),
+            name: name.into(),
+            comment: None,
+            columns: columns
+                .iter()
+                .map(|(name, data_type)| ColumnMeta {
+                    name: (*name).into(),
+                    data_type: (*data_type).into(),
+                    primary_key: false,
+                    not_null: false,
+                    auto_increment: false,
+                    default_value: None,
+                    computed: None,
+                    persisted: false,
+                })
+                .collect(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+            triggers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_definition_targets() {
+        let mut metadata = Metadata {
+            current_database: Some("db".into()),
+            ..Metadata::default()
+        };
+        metadata
+            .tables
+            .push(table_meta("other", None, "users", &[("id", "bigint")]));
+        metadata
+            .tables
+            .push(table_meta("db", None, "users", &[("id", "bigint")]));
+        metadata
+            .tables
+            .push(table_meta("other", None, "orders", &[("amount", "decimal")]));
+        metadata.routines.push(RoutineMeta {
+            database: Some("db".into()),
+            schema: None,
+            name: "fn_double".into(),
+            kind: RoutineKind::Function,
+        });
+
+        match find_definition(&metadata, "users") {
+            Some(DefinitionTarget::Table(table)) => {
+                assert_eq!(table.database.as_deref(), Some("db"));
+            }
+            _ => panic!("users should resolve to the current database table"),
+        }
+        match find_definition(&metadata, "amount") {
+            Some(DefinitionTarget::Table(table)) => assert_eq!(table.name, "orders"),
+            _ => panic!("a unique column should resolve to its table"),
+        }
+        match find_definition(&metadata, "fn_double") {
+            Some(DefinitionTarget::Routine(routine)) => {
+                assert_eq!(routine.kind, RoutineKind::Function);
+                assert_eq!(routine.database.as_deref(), Some("db"));
+            }
+            _ => panic!("fn_double should resolve to a routine"),
+        }
+        assert!(find_definition(&metadata, "missing").is_none());
+    }
+
+    #[test]
+    fn renames_and_truncates_sqlite_tables() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\
+                     INSERT INTO users (name) VALUES ('a');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let sql = rename_table_sql(ConnectionKind::Sqlite, None, None, "users", "members")
+            .unwrap();
+        session.execute(&sql, 10).unwrap();
+        let rows = session.execute("SELECT name FROM members", 10).unwrap();
+        assert_eq!(rows.rows[0][0], DbValue::Text("a".into()));
+
+        let sql = truncate_table_sql(ConnectionKind::Sqlite, None, None, "members");
+        session.execute(&sql, 10).unwrap();
+        let rows = session.execute("SELECT COUNT(*) FROM members", 10).unwrap();
+        assert_eq!(rows.rows[0][0], DbValue::Integer(0));
+        let info = session.execute("PRAGMA table_info(members)", 10).unwrap();
+        assert_eq!(info.rows.len(), 2);
     }
 
     #[test]
     fn builds_table_comment_sql() {
         assert_eq!(
-            table_comment_sql(ConnectionKind::Mysql, Some("db"), "users", "hello").unwrap(),
+            table_comment_sql(ConnectionKind::Mysql, Some("db"),
+                None, "users", "hello").unwrap(),
             "ALTER TABLE `db`.`users` COMMENT = 'hello';"
         );
         assert!(
-            table_comment_sql(ConnectionKind::Sqlite, None, "users", "hello").is_err()
+            table_comment_sql(ConnectionKind::Sqlite, None,
+                None, "users", "hello").is_err()
         );
 
-        let add = table_comment_sql(ConnectionKind::Mssql, Some("dbo"), "users", "hello").unwrap();
+        let add = table_comment_sql(ConnectionKind::Mssql, Some("dbo"),
+            None, "users", "hello").unwrap();
         assert!(add.contains("sp_updateextendedproperty"));
         assert!(add.contains("sp_addextendedproperty"));
         assert!(add.contains("OBJECT_ID(N'[dbo].[users]')"));
         assert!(add.contains("@value=N'hello'"));
 
-        let drop = table_comment_sql(ConnectionKind::Mssql, Some("dbo"), "users", "").unwrap();
+        let drop = table_comment_sql(ConnectionKind::Mssql, Some("dbo"),
+            None, "users", "").unwrap();
         assert!(drop.contains("sp_dropextendedproperty"));
         assert!(!drop.contains("sp_addextendedproperty"));
     }
@@ -8675,6 +10291,7 @@ mod app_tests {
             add_foreign_key_sql(
                 ConnectionKind::Mysql,
                 Some("db"),
+                None,
                 "orders",
                 &ForeignKeySpec {
                     name: "fk_user",
@@ -8692,6 +10309,7 @@ mod app_tests {
         assert_eq!(
             add_foreign_key_sql(
                 ConnectionKind::Mssql,
+                None,
                 Some("dbo"),
                 "orders",
                 &ForeignKeySpec {
@@ -8711,6 +10329,7 @@ mod app_tests {
             add_foreign_key_sql(
                 ConnectionKind::Sqlite,
                 None,
+                None,
                 "orders",
                 &ForeignKeySpec {
                     name: "fk_user",
@@ -8724,16 +10343,19 @@ mod app_tests {
             .is_err()
         );
         assert_eq!(
-            drop_foreign_key_sql(ConnectionKind::Mysql, Some("db"), "orders", "fk_user")
+            drop_foreign_key_sql(ConnectionKind::Mysql, Some("db"),
+                None, "orders", "fk_user")
                 .unwrap(),
             "ALTER TABLE `db`.`orders` DROP FOREIGN KEY `fk_user`;"
         );
         assert_eq!(
-            drop_foreign_key_sql(ConnectionKind::Mssql, Some("dbo"), "orders", "fk_user")
+            drop_foreign_key_sql(ConnectionKind::Mssql,
+                None, Some("dbo"), "orders", "fk_user")
                 .unwrap(),
             "ALTER TABLE [dbo].[orders] DROP CONSTRAINT [fk_user];"
         );
-        assert!(drop_foreign_key_sql(ConnectionKind::Sqlite, None, "orders", "fk_user").is_err());
+        assert!(drop_foreign_key_sql(ConnectionKind::Sqlite, None,
+            None, "orders", "fk_user").is_err());
     }
 
     #[test]
@@ -8752,6 +10374,7 @@ mod app_tests {
             create_trigger_sql(
                 ConnectionKind::Sqlite,
                 None,
+                None,
                 "users",
                 "trg_users",
                 "AFTER",
@@ -8765,6 +10388,7 @@ mod app_tests {
             create_trigger_sql(
                 ConnectionKind::Mysql,
                 Some("db"),
+                None,
                 "users",
                 "trg_users",
                 "BEFORE",
@@ -8777,6 +10401,7 @@ mod app_tests {
         assert_eq!(
             create_trigger_sql(
                 ConnectionKind::Mssql,
+                None,
                 Some("dbo"),
                 "users",
                 "trg_users",
@@ -8791,6 +10416,7 @@ mod app_tests {
             create_trigger_sql(
                 ConnectionKind::Mysql,
                 Some("db"),
+                None,
                 "users",
                 "trg_users",
                 "INSTEAD OF",
@@ -8803,6 +10429,7 @@ mod app_tests {
             create_trigger_sql(
                 ConnectionKind::Sqlite,
                 None,
+                None,
                 "users",
                 "",
                 "AFTER",
@@ -8814,6 +10441,7 @@ mod app_tests {
         assert!(
             create_trigger_sql(
                 ConnectionKind::Sqlite,
+                None,
                 None,
                 "users",
                 "trg_users",
@@ -8835,6 +10463,7 @@ mod app_tests {
             .execute(
                 &create_trigger_sql(
                     ConnectionKind::Sqlite,
+                    None,
                     None,
                     "users",
                     "trg_users",
@@ -8862,6 +10491,7 @@ mod app_tests {
             create_view_sql(
                 ConnectionKind::Sqlite,
                 None,
+                None,
                 "active_users",
                 "SELECT * FROM users;"
             )
@@ -8869,17 +10499,21 @@ mod app_tests {
             "CREATE VIEW \"active_users\" AS\nSELECT * FROM users;"
         );
         assert_eq!(
-            create_view_sql(ConnectionKind::Mysql, Some("db"), "active_users", "SELECT 1")
+            create_view_sql(ConnectionKind::Mysql, Some("db"),
+                None, "active_users", "SELECT 1")
                 .unwrap(),
             "CREATE VIEW `db`.`active_users` AS\nSELECT 1;"
         );
         assert_eq!(
-            create_view_sql(ConnectionKind::Mssql, Some("dbo"), "active_users", "SELECT 1")
+            create_view_sql(ConnectionKind::Mssql, None,
+                Some("dbo"), "active_users", "SELECT 1")
                 .unwrap(),
             "CREATE VIEW [dbo].[active_users] AS\nSELECT 1;"
         );
-        assert!(create_view_sql(ConnectionKind::Sqlite, None, "", "SELECT 1").is_err());
-        assert!(create_view_sql(ConnectionKind::Sqlite, None, "v", " ; ").is_err());
+        assert!(create_view_sql(ConnectionKind::Sqlite, None,
+            None, "", "SELECT 1").is_err());
+        assert!(create_view_sql(ConnectionKind::Sqlite, None,
+            None, "v", " ; ").is_err());
 
         let session = SqliteSession::open_in_memory().unwrap();
         session
@@ -8892,6 +10526,7 @@ mod app_tests {
             .execute(
                 &create_view_sql(
                     ConnectionKind::Sqlite,
+                    None,
                     None,
                     "active_users",
                     "SELECT * FROM users",
@@ -8913,7 +10548,8 @@ mod app_tests {
     #[test]
     fn builds_check_constraint_sql() {
         assert_eq!(
-            add_check_sql(ConnectionKind::Mysql, Some("db"), "users", "chk_age", "age >= 0")
+            add_check_sql(ConnectionKind::Mysql, Some("db"),
+                None, "users", "chk_age", "age >= 0")
                 .unwrap(),
             "ALTER TABLE `db`.`users` ADD CONSTRAINT `chk_age` CHECK (age >= 0);"
         );
@@ -8921,6 +10557,7 @@ mod app_tests {
             add_check_sql(
                 ConnectionKind::Mssql,
                 Some("dbo"),
+                None,
                 "users",
                 "chk_age",
                 "age >= 0"
@@ -8932,6 +10569,7 @@ mod app_tests {
             add_check_sql(
                 ConnectionKind::Sqlite,
                 None,
+                None,
                 "users",
                 "chk_age",
                 "age >= 0"
@@ -8939,32 +10577,40 @@ mod app_tests {
             .is_err()
         );
         assert!(
-            add_check_sql(ConnectionKind::Mysql, None, "users", "", "age >= 0").is_err()
+            add_check_sql(ConnectionKind::Mysql, None,
+                None, "users", "", "age >= 0").is_err()
         );
-        assert!(add_check_sql(ConnectionKind::Mysql, None, "users", "chk_age", " ").is_err());
+        assert!(add_check_sql(ConnectionKind::Mysql, None,
+            None, "users", "chk_age", " ").is_err());
         assert_eq!(
-            drop_check_sql(ConnectionKind::Mysql, Some("db"), "users", "chk_age").unwrap(),
+            drop_check_sql(ConnectionKind::Mysql, Some("db"),
+                None, "users", "chk_age").unwrap(),
             "ALTER TABLE `db`.`users` DROP CHECK `chk_age`;"
         );
         assert_eq!(
-            drop_check_sql(ConnectionKind::Mssql, Some("dbo"), "users", "chk_age").unwrap(),
+            drop_check_sql(ConnectionKind::Mssql, Some("dbo"),
+                None, "users", "chk_age").unwrap(),
             "ALTER TABLE [dbo].[users] DROP CONSTRAINT [chk_age];"
         );
-        assert!(drop_check_sql(ConnectionKind::Sqlite, None, "users", "chk_age").is_err());
+        assert!(drop_check_sql(ConnectionKind::Sqlite, None,
+            None, "users", "chk_age").is_err());
     }
 
     #[test]
     fn builds_and_runs_drop_trigger_sql() {
         assert_eq!(
-            drop_trigger_sql(ConnectionKind::Sqlite, None, "trg_users_ai"),
+            drop_trigger_sql(ConnectionKind::Sqlite, None,
+                None, "trg_users_ai"),
             "DROP TRIGGER \"trg_users_ai\";"
         );
         assert_eq!(
-            drop_trigger_sql(ConnectionKind::Mysql, Some("db"), "trg_users_ai"),
+            drop_trigger_sql(ConnectionKind::Mysql, Some("db"),
+                None, "trg_users_ai"),
             "DROP TRIGGER `db`.`trg_users_ai`;"
         );
         assert_eq!(
-            drop_trigger_sql(ConnectionKind::Mssql, Some("dbo"), "trg_users_ai"),
+            drop_trigger_sql(ConnectionKind::Mssql, None,
+                Some("dbo"), "trg_users_ai"),
             "DROP TRIGGER [dbo].[trg_users_ai];"
         );
 
@@ -8981,7 +10627,8 @@ mod app_tests {
             .unwrap();
         session
             .execute(
-                &drop_trigger_sql(ConnectionKind::Sqlite, None, "trg_users_ai"),
+                &drop_trigger_sql(ConnectionKind::Sqlite, None,
+                    None, "trg_users_ai"),
                 10,
             )
             .unwrap();
@@ -9007,17 +10654,20 @@ mod app_tests {
             persisted: false,
         };
         assert_eq!(
-            modify_column_sql(ConnectionKind::Mysql, Some("db"), "users", &column, "BIGINT")
+            modify_column_sql(ConnectionKind::Mysql, Some("db"),
+                None, "users", &column, "BIGINT")
                 .unwrap(),
             "ALTER TABLE `db`.`users` MODIFY COLUMN `age` BIGINT NOT NULL DEFAULT 0;"
         );
         assert_eq!(
-            modify_column_sql(ConnectionKind::Mssql, Some("dbo"), "users", &column, "BIGINT")
+            modify_column_sql(ConnectionKind::Mssql, Some("dbo"),
+                None, "users", &column, "BIGINT")
                 .unwrap(),
             "ALTER TABLE [dbo].[users] ALTER COLUMN [age] BIGINT NOT NULL;"
         );
         assert!(
-            modify_column_sql(ConnectionKind::Sqlite, None, "users", &column, "BIGINT").is_err()
+            modify_column_sql(ConnectionKind::Sqlite, None,
+                None, "users", &column, "BIGINT").is_err()
         );
 
         let identity = ColumnMeta {
@@ -9031,7 +10681,8 @@ mod app_tests {
             persisted: false,
         };
         assert_eq!(
-            modify_column_sql(ConnectionKind::Mysql, Some("db"), "users", &identity, "BIGINT")
+            modify_column_sql(ConnectionKind::Mysql, Some("db"),
+                None, "users", &identity, "BIGINT")
                 .unwrap(),
             "ALTER TABLE `db`.`users` MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT;"
         );
@@ -9049,7 +10700,8 @@ mod app_tests {
                 Ok(())
             })
             .unwrap();
-        let sql = rename_column_sql(ConnectionKind::Sqlite, None, "users", "note", "label").unwrap();
+        let sql = rename_column_sql(ConnectionKind::Sqlite, None,
+            None, "users", "note", "label").unwrap();
         session.execute(&sql, 10).unwrap();
         let rows = session.execute("SELECT label FROM users", 10).unwrap();
         assert_eq!(rows.rows[0][0], DbValue::Text("a".into()));
@@ -9074,6 +10726,7 @@ mod app_tests {
         let add = add_column_sql(
             ConnectionKind::Sqlite,
             None,
+            None,
             "users",
             "age",
             "INTEGER",
@@ -9085,7 +10738,8 @@ mod app_tests {
         let rows = session.execute("SELECT age FROM users", 10).unwrap();
         assert_eq!(rows.rows[0][0], DbValue::Integer(7));
 
-        let drop = drop_column_sql(ConnectionKind::Sqlite, None, "users", "age");
+        let drop = drop_column_sql(ConnectionKind::Sqlite, None,
+            None, "users", "age");
         session.execute(&drop, 10).unwrap();
         let info = session.execute("PRAGMA table_info(users)", 10).unwrap();
         assert!(!info.rows.iter().any(|row| {
@@ -9107,12 +10761,14 @@ mod app_tests {
         assert_eq!(quote_identifier_for(ConnectionKind::Mssql, "a]b"), "[a]]b]");
         let users = TableRef {
             database: None,
+            schema: None,
             name: "users".into(),
         };
         assert!(select_preview_sql(ConnectionKind::Mysql, &users).contains("LIMIT 100"));
         assert!(select_preview_sql(ConnectionKind::Mssql, &users).contains("TOP 100"));
         let qualified = TableRef {
             database: Some("shop".into()),
+            schema: None,
             name: "users".into(),
         };
         assert!(
@@ -9126,6 +10782,7 @@ mod app_tests {
             ConnectionKind::Mysql,
             &TableRef {
                 database: Some("shop".into()),
+                schema: None,
                 name: "a`b".into(),
             },
             1,
@@ -9162,7 +10819,8 @@ mod app_tests {
     #[test]
     fn builds_mssql_create_table_ddl() {
         let table = TableMeta {
-            database: Some("dbo".into()),
+            database: None,
+            schema: Some("dbo".into()),
             name: "users".into(),
             comment: None,
             columns: vec![
@@ -9206,7 +10864,8 @@ mod app_tests {
     #[test]
     fn mssql_table_query_uses_schema_and_offset_fetch() {
         let table = TableRef {
-            database: Some("dbo".into()),
+            database: None,
+            schema: Some("dbo".into()),
             name: "users".into(),
         };
         let (sql, params) = table_sql(ConnectionKind::Mssql, &table, 2, 50, "", &[], &[]);
@@ -9255,6 +10914,7 @@ mod app_tests {
             ConnectionKind::Sqlite,
             &TableRef {
                 database: None,
+                schema: None,
                 name: "users".into(),
             },
             2,
@@ -9284,6 +10944,7 @@ mod app_tests {
             ConnectionKind::Sqlite,
             &TableRef {
                 database: None,
+                schema: None,
                 name: "users".into(),
             },
             0,
@@ -9328,6 +10989,7 @@ mod app_tests {
             ConnectionKind::Sqlite,
             &TableRef {
                 database: None,
+                schema: None,
                 name: "users".into(),
             },
             0,
@@ -9364,6 +11026,7 @@ mod app_tests {
             connection_id: 1,
             kind: ConnectionKind::Sqlite,
             database: None,
+            schema: None,
             name: "users".into(),
             columns: vec![id, test_column("name", "TEXT", false)],
             error: None,
@@ -9382,6 +11045,7 @@ mod app_tests {
             connection_id: 1,
             kind: ConnectionKind::Mysql,
             database: Some("shop".into()),
+            schema: None,
             name: "users".into(),
             columns: vec![id, test_column("name", "VARCHAR(255)", false)],
             error: None,
@@ -9399,7 +11063,8 @@ mod app_tests {
         let draft = CreateTableDraft {
             connection_id: 1,
             kind: ConnectionKind::Mssql,
-            database: Some("dbo".into()),
+            database: None,
+            schema: Some("dbo".into()),
             name: "users".into(),
             columns: vec![id, test_column("name", "NVARCHAR(255)", false)],
             error: None,
@@ -9416,6 +11081,7 @@ mod app_tests {
             connection_id: 1,
             kind: ConnectionKind::Sqlite,
             database: None,
+            schema: None,
             name: "members".into(),
             columns: vec![
                 test_column("team_id", "INTEGER", true),
@@ -9434,6 +11100,7 @@ mod app_tests {
             connection_id: 1,
             kind: ConnectionKind::Sqlite,
             database: None,
+            schema: None,
             name: "bad".into(),
             columns: vec![
                 test_column("id", "INTEGER", true),

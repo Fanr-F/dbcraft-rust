@@ -5,7 +5,7 @@ use craftdb_sql::{Dialect, mask_sql, mssql_placeholders};
 use futures_util::StreamExt;
 use tiberius::{
     AuthMethod, Client, ColumnData, ColumnType, Config, EncryptionLevel, QueryItem, QueryStream,
-    ToSql,
+    SqlBrowser, ToSql,
 };
 use tokio::net::TcpStream;
 use tokio::runtime::Runtime;
@@ -21,6 +21,9 @@ pub struct MssqlConfig {
     pub user: String,
     pub password: String,
     pub database: Option<String>,
+    /// SQL Server named instance (`host\instance`); the SQL Browser resolves
+    /// the actual TCP port.
+    pub instance: Option<String>,
 }
 
 type MssqlClient = Client<Compat<TcpStream>>;
@@ -215,7 +218,11 @@ impl Session for MssqlSession {
 async fn connect_client(config: &MssqlConfig) -> Result<MssqlClient, DbError> {
     let mut sql_config = Config::new();
     sql_config.host(&config.host);
-    sql_config.port(config.port);
+    if let Some(instance) = &config.instance {
+        sql_config.instance_name(instance);
+    } else {
+        sql_config.port(config.port);
+    }
     sql_config.application_name("CraftDB");
     if let Some(database) = &config.database {
         sql_config.database(database);
@@ -224,9 +231,15 @@ async fn connect_client(config: &MssqlConfig) -> Result<MssqlClient, DbError> {
     sql_config.encryption(EncryptionLevel::Required);
     sql_config.trust_cert();
 
-    let tcp = TcpStream::connect(sql_config.get_addr())
-        .await
-        .map_err(mssql_io_error)?;
+    let tcp = if config.instance.is_some() {
+        TcpStream::connect_named(&sql_config)
+            .await
+            .map_err(mssql_error)?
+    } else {
+        TcpStream::connect(sql_config.get_addr())
+            .await
+            .map_err(mssql_io_error)?
+    };
     tcp.set_nodelay(true).map_err(mssql_io_error)?;
     Client::connect(sql_config, tcp.compat_write())
         .await
