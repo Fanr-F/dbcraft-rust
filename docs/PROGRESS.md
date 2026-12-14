@@ -1,10 +1,10 @@
 # CraftDB 进度
 
-更新日期：2026-12-13
+更新日期：2026-12-14
 
 ## 当前状态
 
-SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键、含例程 / 触发器的数据库导出已接入；MSSQL 当前库对象树、表数据浏览 / 编辑、DDL 查看、Showplan 计划图、含例程 / 触发器的数据库导出已接入；连接支持搜索、最近使用排序与分组；三种数据库支持新建 / 删除索引；MariaDB 暂缓。便携单文件 exe 约 16.0 MB。
+SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多库对象树、表数据浏览 / 编辑、SHOW CREATE、EXPLAIN JSON、索引外键、含例程 / 触发器的数据库导出已接入；MSSQL 当前库对象树、表数据浏览 / 编辑、DDL 查看、Showplan 计划图、含例程 / 触发器的数据库导出已接入；连接支持搜索、最近使用排序与分组；三种数据库支持新建 / 删除索引，并可在对象树查看 / 删除触发器；MariaDB 暂缓。便携单文件 exe 约 16.0 MB。
 
 ## 已完成（按提交顺序）
 
@@ -54,6 +54,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 45. `aed4399` 外键管理：表右键「新建外键…」填写名称 / 本地列 / 引用表 / 引用列 / ON DELETE / ON UPDATE 并预览 SQL；外键行右键「删除外键…」；SQLite 通过 `PRAGMA foreign_key_list` 显示外键，编辑提示需重建表
 46. `7c8d95b` 表注释：MySQL `ALTER TABLE ... COMMENT`；MSSQL 读取 / 写入 `MS_Description` 扩展属性，存在则更新、否则新增、留空删除；SQLite 提示不支持
 40. `baa5a3f` MySQL 事件（EVENT）导出：读取 `information_schema.EVENTS`，`SHOW CREATE EVENT` 取第 4 列定义，去掉 `DEFINER` 并用 `DELIMITER ;;` 包裹
+47. 触发器查看与删除：SQLite 读 `sqlite_schema` 并从定义头部解析时机 / 事件，MySQL 读 `information_schema.TRIGGERS`，MSSQL 读 `sys.triggers` / `sys.trigger_events`；对象树表节点下显示「触发器 (n)」，右键「查看定义」用 `sqlite_schema.sql` / `SHOW CREATE TRIGGER` / `OBJECT_DEFINITION` 打开只读 SQL 窗口，「删除触发器…」确认后执行方言化 `DROP TRIGGER`
 
 ## 当前能力（第二批）
 
@@ -81,6 +82,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - 列管理：表右键「添加列…」填写列名、类型、NOT NULL、默认值并预览 `ALTER TABLE ... ADD / ADD COLUMN`；「删除列…」从元数据列下拉选择并确认；「重命名列…」选择列、填写新名称并预览 `RENAME COLUMN` / `sp_rename`；「修改列类型…」选择列和新类型，MySQL 保留 NOT NULL / 默认值 / AUTO_INCREMENT；执行后刷新对象树并关闭该表数据标签
 - 外键管理：表右键「新建外键…」填写名称、本地列、引用表 / 列、ON DELETE / UPDATE 并预览 `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`；外键行右键「删除外键…」（MySQL `DROP FOREIGN KEY`、MSSQL `DROP CONSTRAINT`）；SQLite 用 `PRAGMA foreign_key_list` 显示，编辑需重建表
 - 表注释：MySQL `ALTER TABLE ... COMMENT = '...'`；MSSQL 用 `MS_Description` 扩展属性，存在则 `sp_updateextendedproperty`，否则 `sp_addextendedproperty`，留空用 `sp_dropextendedproperty`；元数据读取 MSSQL `sys.extended_properties`；SQLite 不支持
+- 触发器：对象树表节点下显示名称、时机（BEFORE / AFTER / INSTEAD OF）与事件；SQLite 从 `sqlite_schema.sql` 头部解析，MySQL 读 `information_schema.TRIGGERS`，MSSQL 读 `sys.triggers` + `sys.trigger_events`（多事件合并为 `INSERT/UPDATE`）；查看定义分别使用 `sqlite_schema.sql`、`SHOW CREATE TRIGGER` 第 3 列、`OBJECT_DEFINITION`；删除使用 `DROP TRIGGER`，MySQL 按库、MSSQL 按 schema 限定
 - 连接管理：对象树按名称 / 地址 / 类型 / 分组搜索，并按 `last_used` 最近使用排序；连接可设置分组（服务端连接窗口或右键「分组…」），对象树按分组折叠，未分组连接排在最后；重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项，分组随配置一起导出 / 导入
 - 系统数据库：设置中「显示系统数据库（MySQL）」开启后，`information_schema` / `mysql` / `performance_schema` / `sys` 也显示在对象树；切换时刷新所有 MySQL 元数据
 - 表 / 视图删除：三种数据库右键确认后执行方言化、带库 / schema 的 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
@@ -105,7 +107,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：103 个测试全部通过
+- `cargo test --workspace`：105 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -126,6 +128,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 外键：临时父子表上 `ADD CONSTRAINT ... FOREIGN KEY ... ON DELETE CASCADE` 与 `DROP FOREIGN KEY` 执行成功，`information_schema.TABLE_CONSTRAINTS` 计数 1 → 0
   - 表注释：`ALTER TABLE craftdb_auto COMMENT = 'probe comment'` 后 `TABLE_COMMENT` 读取正确，随后清空
   - 事件导出：创建 `craftdb_ev_probe` 后导出，生成 `DELIMITER ;;` 包裹的 `CREATE EVENT`，无 `DEFINER`，事件体完整
+  - 触发器：在 `craftdb_auto` 创建 `trg_craftdb_probe` 后对象树显示「触发器 (1) · AFTER INSERT」（`mysql-triggers-tree.png`）；`SHOW CREATE TRIGGER` 窗口显示完整定义（`mysql-trigger.png`）
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
@@ -146,6 +149,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 修改列类型：`ALTER TABLE ... ALTER COLUMN [v] BIGINT NOT NULL` 执行成功，`DATA_TYPE` 为 `bigint`
   - 外键：临时父子表上 `ADD CONSTRAINT [fk_parent] FOREIGN KEY ... ON DELETE CASCADE` 与 `DROP CONSTRAINT` 执行成功，`sys.foreign_keys` 计数 1 → 0
   - 表注释：`sp_addextendedproperty` / `sp_updateextendedproperty` 写入 `MS_Description`，`sys.extended_properties` 读取为 `probe comment`
+  - 触发器：在 `dbo.craftdb_auto` 创建 `trg_craftdb_probe` 后对象树显示「触发器 (1) · AFTER INSERT」（`mssql-triggers-tree.png`）；定义窗口通过 `OBJECT_DEFINITION` 显示 `CREATE TRIGGER`（`mssql-trigger.png`）
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 连接分组：`本地 (1)` / `生产 (2)` 折叠分组，未分组连接排在最后（`groups.png`）
@@ -164,6 +168,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - MySQL 多库对象树与带库限定的表数据页（`mysql-multidb.png`）
   - MySQL `EXPLAIN FORMAT=JSON` 节点图（`mysql-plan.png`）
   - MySQL 多库对象树加载索引元数据（`mysql-index.png`）
+  - MySQL 触发器元数据与定义窗口（`mysql-triggers-tree.png` / `mysql-trigger.png`）
+  - MSSQL 触发器元数据与定义窗口（`mssql-triggers-tree.png` / `mssql-trigger.png`）
   - MSSQL 对象树、表数据、筛选与服务端排序（`mssql-fanr.png` / `mssql-table.png` / `mssql-filter.png`）
   - MSSQL 建表 DDL 与视图 DDL（`mssql-ddl.png` / `mssql-view-ddl.png`）
   - MSSQL 对象树加载索引 / 外键元数据（`mssql-index.png`）
@@ -176,8 +182,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 未验证 / 需要环境
 
-- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射 / 当前库对象树 / 索引外键元数据 / 表数据编辑 / DDL 查看 / Showplan / 含例程与触发器的数据库导出；命名实例、多库尚未接入
-- MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 索引外键元数据 / 表数据编辑 / SHOW CREATE / `EXPLAIN FORMAT=JSON` / 含例程与触发器的数据库导出；Showplan 尚未接入
+- MSSQL 2016 SP2 真机已验证查询 / 取消 / 类型映射 / 当前库对象树 / 索引外键元数据 / 触发器查看 / 表数据编辑 / DDL 查看 / Showplan / 含例程与触发器的数据库导出；命名实例、多库尚未接入
+- MySQL 已验证查询 / 取消 / 类型映射 / 多库对象树 / 索引外键元数据 / 触发器查看 / 表数据编辑 / SHOW CREATE / `EXPLAIN FORMAT=JSON` / 含例程与触发器的数据库导出；Showplan 尚未接入
 - MySQL 导出暂不含用户与权限；MSSQL 导出暂不含同义词、包含列与筛选索引
 - MariaDB 暂缓（用户要求先不做）；Percona 还没有单独测试实例
 - 真实前台窗口下的启动时间、滚动帧率、内存
@@ -190,7 +196,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；同义词 / 包含列索引导出。
 3. **连接管理收尾**：拖拽调整分组 / 顺序。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
-5. **表设计器**：已有三种数据库的新建表、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、表注释；继续补 CHECK 约束 / 视图 / 触发器 UI、SQLite 整表重建。
+5. **表设计器**：已有三种数据库的新建表、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、表注释、触发器查看 / 删除；继续补 CHECK 约束、视图定义编辑、新建触发器 UI、SQLite 整表重建。
 6. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。
 7. **分发**：CJK 字体子集、代码签名、自动更新 / 安装包。
 
