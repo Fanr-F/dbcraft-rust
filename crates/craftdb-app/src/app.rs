@@ -60,6 +60,8 @@ pub struct CraftDbApp {
     drop_column_dialog: Option<DropColumnDraft>,
     rename_column_dialog: Option<RenameColumnDraft>,
     modify_column_dialog: Option<ModifyColumnDraft>,
+    foreign_key_dialog: Option<ForeignKeyDraft>,
+    pending_foreign_key_drop: Option<PendingForeignKeyDrop>,
     rename_dialog: Option<RenameDraft>,
     group_dialog: Option<GroupDraft>,
     server_dialog: Option<ServerDraft>,
@@ -194,6 +196,24 @@ struct ModifyColumnDraft {
     error: Option<String>,
 }
 
+struct ForeignKeyDraft {
+    connection_id: u64,
+    table: TableRef,
+    name: String,
+    columns: String,
+    referenced_table: String,
+    referenced_columns: String,
+    on_delete: String,
+    on_update: String,
+    error: Option<String>,
+}
+
+struct PendingForeignKeyDrop {
+    connection_id: u64,
+    table: TableRef,
+    name: String,
+}
+
 struct InsertDraft {
     tab_id: u64,
     database: Option<String>,
@@ -249,6 +269,8 @@ enum TreeAction {
     DropColumn(u64, TableRef),
     RenameColumn(u64, TableRef),
     ModifyColumn(u64, TableRef),
+    AddForeignKey(u64, TableRef),
+    DropForeignKey(u64, TableRef, String),
     Rename(u64),
     Group(u64),
     EditServer(u64),
@@ -458,6 +480,8 @@ impl CraftDbApp {
             drop_column_dialog: None,
             rename_column_dialog: None,
             modify_column_dialog: None,
+            foreign_key_dialog: None,
+            pending_foreign_key_drop: None,
             rename_dialog: None,
             group_dialog: None,
             server_dialog: None,
@@ -529,6 +553,10 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_MODIFY_COLUMN") {
                 let table = app.table_ref(first, &table);
                 app.open_modify_column_dialog(first, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_FOREIGN_KEY") {
+                let table = app.table_ref(first, &table);
+                app.open_foreign_key_dialog(first, table);
             }
         }
         if let Ok(path) = std::env::var("CRAFTDB_OPEN_SQL") {
@@ -1860,6 +1888,94 @@ impl CraftDbApp {
         }
     }
 
+    fn open_foreign_key_dialog(&mut self, connection_id: u64, table: TableRef) {
+        self.foreign_key_dialog = Some(ForeignKeyDraft {
+            connection_id,
+            table,
+            name: String::new(),
+            columns: String::new(),
+            referenced_table: String::new(),
+            referenced_columns: String::new(),
+            on_delete: "NO ACTION".into(),
+            on_update: "NO ACTION".into(),
+            error: None,
+        });
+    }
+
+    fn add_foreign_key(&mut self, mut draft: ForeignKeyDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let columns = parse_index_columns(&draft.columns);
+        let referenced_columns = parse_index_columns(&draft.referenced_columns);
+        let sql = match add_foreign_key_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            &ForeignKeySpec {
+                name: draft.name.trim(),
+                columns: &columns,
+                referenced_table: draft.referenced_table.trim(),
+                referenced_columns: &referenced_columns,
+                on_delete: &draft.on_delete,
+                on_update: &draft.on_update,
+            },
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.foreign_key_dialog = Some(draft);
+                return;
+            }
+        };
+        match self.run_admin_sql(draft.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!(
+                    "已在 {} 创建外键 {}",
+                    draft.table.label(),
+                    draft.name.trim()
+                );
+                self.foreign_key_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.foreign_key_dialog = Some(draft);
+            }
+        }
+    }
+
+    fn execute_foreign_key_drop(&mut self, pending: PendingForeignKeyDrop) {
+        let Some(profile) = self.connections.get(pending.connection_id).cloned() else {
+            return;
+        };
+        let sql = match drop_foreign_key_sql(
+            profile.kind,
+            pending.table.database.as_deref(),
+            &pending.table.name,
+            &pending.name,
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                self.status = format!("删除外键失败：{error}");
+                return;
+            }
+        };
+        match self.run_admin_sql(pending.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(pending.connection_id);
+                self.status = format!(
+                    "已删除外键 {}（{}）",
+                    pending.name,
+                    pending.table.label()
+                );
+            }
+            Err(error) => {
+                self.status = format!("删除外键失败：{error}");
+            }
+        }
+    }
+
     /// Runs one schema-changing statement on a fresh session for the profile.
     fn run_admin_sql(&mut self, connection_id: u64, sql: &str) -> Result<(), String> {
         let Some(profile) = self.connections.get(connection_id).cloned() else {
@@ -2955,6 +3071,16 @@ impl CraftDbApp {
             }
             Some(TreeAction::ModifyColumn(id, table)) => {
                 self.open_modify_column_dialog(id, table);
+            }
+            Some(TreeAction::AddForeignKey(id, table)) => {
+                self.open_foreign_key_dialog(id, table);
+            }
+            Some(TreeAction::DropForeignKey(id, table, name)) => {
+                self.pending_foreign_key_drop = Some(PendingForeignKeyDrop {
+                    connection_id: id,
+                    table,
+                    name,
+                });
             }
             Some(TreeAction::Rename(id)) => self.rename_connection(id),
             Some(TreeAction::Group(id)) => self.group_connection(id),
@@ -4626,6 +4752,167 @@ impl CraftDbApp {
         }
     }
 
+    fn show_foreign_key_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.foreign_key_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview_columns = parse_index_columns(&draft.columns);
+        let preview_referenced = parse_index_columns(&draft.referenced_columns);
+        let preview = add_foreign_key_sql(
+            kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            &ForeignKeySpec {
+                name: draft.name.trim(),
+                columns: &preview_columns,
+                referenced_table: draft.referenced_table.trim(),
+                referenced_columns: &preview_referenced,
+                on_delete: &draft.on_delete,
+                on_update: &draft.on_update,
+            },
+        )
+        .ok();
+
+        egui::Window::new("新建外键")
+            .open(&mut open)
+            .default_width(560.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(340.0)
+                            .hint_text("fk_orders_user"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("本地列");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.columns)
+                            .desired_width(340.0)
+                            .hint_text("user_id"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("引用表");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.referenced_table)
+                            .desired_width(340.0)
+                            .hint_text("db.users 或 users"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("引用列");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.referenced_columns)
+                            .desired_width(340.0)
+                            .hint_text("id"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("ON DELETE");
+                    egui::ComboBox::from_id_salt("fk-on-delete")
+                        .selected_text(&draft.on_delete)
+                        .show_ui(ui, |ui| {
+                            for action in ["NO ACTION", "CASCADE", "SET NULL", "SET DEFAULT"] {
+                                ui.selectable_value(
+                                    &mut draft.on_delete,
+                                    action.to_string(),
+                                    action,
+                                );
+                            }
+                        });
+                    ui.label("ON UPDATE");
+                    egui::ComboBox::from_id_salt("fk-on-update")
+                        .selected_text(&draft.on_update)
+                        .show_ui(ui, |ui| {
+                            for action in ["NO ACTION", "CASCADE", "SET NULL", "SET DEFAULT"] {
+                                ui.selectable_value(
+                                    &mut draft.on_update,
+                                    action.to_string(),
+                                    action,
+                                );
+                            }
+                        });
+                });
+                if kind == ConnectionKind::Sqlite {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 70),
+                        "SQLite 需要重建表才能添加外键。",
+                    );
+                }
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let enabled = kind != ConnectionKind::Sqlite;
+                    if ui.add_enabled(enabled, egui::Button::new("创建")).clicked() {
+                        create = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if create {
+            self.add_foreign_key(draft);
+        } else if open && !cancelled {
+            self.foreign_key_dialog = Some(draft);
+        }
+    }
+
+    fn show_foreign_key_drop_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_foreign_key_drop.take() else {
+            return;
+        };
+        let mut decision = None;
+
+        egui::Modal::new(egui::Id::unique("confirm-drop-foreign-key")).show(ctx, |ui| {
+            ui.heading("删除外键");
+            ui.label(format!(
+                "将从 {} 删除外键「{}」，此操作不可撤销。",
+                pending.table.label(),
+                pending.name
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("删除").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+
+        match decision {
+            Some(true) => self.execute_foreign_key_drop(pending),
+            Some(false) => {}
+            None => self.pending_foreign_key_drop = Some(pending),
+        }
+    }
+
     fn show_create_table_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.create_table_dialog.take() else {
             return;
@@ -5295,6 +5582,7 @@ impl eframe::App for CraftDbApp {
         self.show_drop_column_window(ui.ctx());
         self.show_rename_column_window(ui.ctx());
         self.show_modify_column_window(ui.ctx());
+        self.show_foreign_key_window(ui.ctx());
         self.show_rename_window(ui.ctx());
         self.show_group_window(ui.ctx());
         self.show_server_window(ui.ctx());
@@ -5302,6 +5590,7 @@ impl eframe::App for CraftDbApp {
         self.show_delete_modal(ui.ctx());
         self.show_drop_modal(ui.ctx());
         self.show_index_drop_modal(ui.ctx());
+        self.show_foreign_key_drop_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
         if self.auto_run && !self.auto_run_done && self.frame_count >= 8 {
@@ -5966,7 +6255,7 @@ fn show_table_group<'a, I>(
                             .id_salt((connection_id, database, label, &table.name, "foreign-keys"))
                             .show(ui, |ui| {
                                 for foreign_key in &table.foreign_keys {
-                                    ui.horizontal(|ui| {
+                                    let row = ui.horizontal(|ui| {
                                         ui.label(&foreign_key.name);
                                         ui.weak(format!(
                                             "({}) → {}({})",
@@ -5975,6 +6264,18 @@ fn show_table_group<'a, I>(
                                             foreign_key.referenced_columns.join(", ")
                                         ));
                                     });
+                                    if kind != ConnectionKind::Sqlite {
+                                        row.response.context_menu(|ui| {
+                                            if ui.button("删除外键…").clicked() {
+                                                *action = Some(TreeAction::DropForeignKey(
+                                                    connection_id,
+                                                    table_ref.clone(),
+                                                    foreign_key.name.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                        });
+                                    }
                                     ui.weak(format!(
                                         "ON DELETE {} · ON UPDATE {}",
                                         foreign_key.on_delete, foreign_key.on_update
@@ -6014,6 +6315,10 @@ fn show_table_group<'a, I>(
                     }
                     if !is_view && ui.button("修改列类型…").clicked() {
                         *action = Some(TreeAction::ModifyColumn(connection_id, table_ref.clone()));
+                        ui.close();
+                    }
+                    if !is_view && ui.button("新建外键…").clicked() {
+                        *action = Some(TreeAction::AddForeignKey(connection_id, table_ref.clone()));
                         ui.close();
                     }
                     if ui.button("复制名称").clicked() {
@@ -6333,6 +6638,96 @@ fn modify_column_sql(
             sql.push(';');
             Ok(sql)
         }
+    }
+}
+
+struct ForeignKeySpec<'a> {
+    name: &'a str,
+    columns: &'a [String],
+    referenced_table: &'a str,
+    referenced_columns: &'a [String],
+    on_delete: &'a str,
+    on_update: &'a str,
+}
+
+fn add_foreign_key_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    spec: &ForeignKeySpec<'_>,
+) -> Result<String, String> {
+    if kind == ConnectionKind::Sqlite {
+        return Err("SQLite 需要重建表才能添加外键".into());
+    }
+    if spec.name.trim().is_empty() {
+        return Err("外键名不能为空".into());
+    }
+    if spec.columns.is_empty() || spec.referenced_columns.is_empty() {
+        return Err("本地列和引用列都不能为空".into());
+    }
+    if spec.referenced_table.trim().is_empty() {
+        return Err("引用表不能为空".into());
+    }
+    let referenced = quote_reference(kind, database, spec.referenced_table.trim())?;
+    let mut sql = format!(
+        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {referenced} ({})",
+        quote_qualified_table(kind, database, table),
+        quote_identifier_for(kind, spec.name.trim()),
+        spec.columns
+            .iter()
+            .map(|column| quote_identifier_for(kind, column))
+            .collect::<Vec<_>>()
+            .join(", "),
+        spec.referenced_columns
+            .iter()
+            .map(|column| quote_identifier_for(kind, column))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    for (clause, action) in [("DELETE", spec.on_delete), ("UPDATE", spec.on_update)] {
+        let action = action.trim().to_ascii_uppercase();
+        if action.is_empty() || action == "NO ACTION" {
+            continue;
+        }
+        sql.push_str(&format!(" ON {clause} {action}"));
+    }
+    sql.push(';');
+    Ok(sql)
+}
+
+fn quote_reference(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    reference: &str,
+) -> Result<String, String> {
+    let parts: Vec<&str> = reference
+        .split('.')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [table] => Ok(quote_qualified_table(kind, database, table)),
+        [schema, table] => Ok(format!(
+            "{}.{}",
+            quote_identifier_for(kind, schema),
+            quote_identifier_for(kind, table)
+        )),
+        _ => Err("引用表应写成 table 或 schema.table".into()),
+    }
+}
+
+fn drop_foreign_key_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    name: &str,
+) -> Result<String, String> {
+    let table = quote_qualified_table(kind, database, table);
+    let name = quote_identifier_for(kind, name);
+    match kind {
+        ConnectionKind::Sqlite => Err("SQLite 需要重建表才能删除外键".into()),
+        ConnectionKind::Mysql => Ok(format!("ALTER TABLE {table} DROP FOREIGN KEY {name};")),
+        ConnectionKind::Mssql => Ok(format!("ALTER TABLE {table} DROP CONSTRAINT {name};")),
     }
 }
 
@@ -6809,6 +7204,75 @@ mod app_tests {
             "EXEC sp_rename N'[dbo].[users].[old]', N'new', N'COLUMN';"
         );
         assert!(rename_column_sql(ConnectionKind::Sqlite, None, "users", "old", "").is_err());
+    }
+
+    #[test]
+    fn builds_foreign_key_sql() {
+        let columns = vec!["user_id".to_string()];
+        let referenced = vec!["id".to_string()];
+        assert_eq!(
+            add_foreign_key_sql(
+                ConnectionKind::Mysql,
+                Some("db"),
+                "orders",
+                &ForeignKeySpec {
+                    name: "fk_user",
+                    columns: &columns,
+                    referenced_table: "users",
+                    referenced_columns: &referenced,
+                    on_delete: "CASCADE",
+                    on_update: "NO ACTION",
+                },
+            )
+            .unwrap(),
+            "ALTER TABLE `db`.`orders` ADD CONSTRAINT `fk_user` FOREIGN KEY (`user_id`) \
+             REFERENCES `db`.`users` (`id`) ON DELETE CASCADE;"
+        );
+        assert_eq!(
+            add_foreign_key_sql(
+                ConnectionKind::Mssql,
+                Some("dbo"),
+                "orders",
+                &ForeignKeySpec {
+                    name: "fk_user",
+                    columns: &columns,
+                    referenced_table: "dbo.users",
+                    referenced_columns: &referenced,
+                    on_delete: "NO ACTION",
+                    on_update: "SET NULL",
+                },
+            )
+            .unwrap(),
+            "ALTER TABLE [dbo].[orders] ADD CONSTRAINT [fk_user] FOREIGN KEY ([user_id]) \
+             REFERENCES [dbo].[users] ([id]) ON UPDATE SET NULL;"
+        );
+        assert!(
+            add_foreign_key_sql(
+                ConnectionKind::Sqlite,
+                None,
+                "orders",
+                &ForeignKeySpec {
+                    name: "fk_user",
+                    columns: &columns,
+                    referenced_table: "users",
+                    referenced_columns: &referenced,
+                    on_delete: "NO ACTION",
+                    on_update: "NO ACTION",
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(
+            drop_foreign_key_sql(ConnectionKind::Mysql, Some("db"), "orders", "fk_user")
+                .unwrap(),
+            "ALTER TABLE `db`.`orders` DROP FOREIGN KEY `fk_user`;"
+        );
+        assert_eq!(
+            drop_foreign_key_sql(ConnectionKind::Mssql, Some("dbo"), "orders", "fk_user")
+                .unwrap(),
+            "ALTER TABLE [dbo].[orders] DROP CONSTRAINT [fk_user];"
+        );
+        assert!(drop_foreign_key_sql(ConnectionKind::Sqlite, None, "orders", "fk_user").is_err());
     }
 
     #[test]

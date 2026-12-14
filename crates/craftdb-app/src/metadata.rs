@@ -108,7 +108,11 @@ impl Metadata {
                 } else {
                     load_sqlite_indexes(session, name)
                 },
-                foreign_keys: Vec::new(),
+                foreign_keys: if kind == "view" {
+                    Vec::new()
+                } else {
+                    load_sqlite_foreign_keys(session, name)
+                },
             };
             if kind == "view" {
                 metadata.views.push(table);
@@ -868,6 +872,41 @@ fn load_sqlite_index_columns(session: &SqliteSession, index: &str) -> Vec<String
         .collect()
 }
 
+fn load_sqlite_foreign_keys(session: &SqliteSession, table: &str) -> Vec<ForeignKeyMeta> {
+    let sql = format!("PRAGMA foreign_key_list({})", quote_identifier(table));
+    let Ok(result) = session.execute(&sql, 10_000) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<(i64, ForeignKeyMeta)> = Vec::new();
+    for row in result.rows {
+        let Some(DbValue::Integer(id)) = row.first() else {
+            continue;
+        };
+        let referenced_table = row.get(2).map(DbValue::display).unwrap_or_default();
+        let column = row.get(3).map(DbValue::display).unwrap_or_default();
+        let referenced_column = row.get(4).map(DbValue::display).unwrap_or_default();
+        let on_update = row.get(5).map(DbValue::display).unwrap_or_default();
+        let on_delete = row.get(6).map(DbValue::display).unwrap_or_default();
+        if let Some((_, key)) = keys.iter_mut().find(|(key_id, _)| key_id == id) {
+            key.columns.push(column);
+            key.referenced_columns.push(referenced_column);
+        } else {
+            keys.push((
+                *id,
+                ForeignKeyMeta {
+                    name: format!("fk_{table}_{id}"),
+                    columns: vec![column],
+                    referenced_table,
+                    referenced_columns: vec![referenced_column],
+                    on_delete,
+                    on_update,
+                },
+            ));
+        }
+    }
+    keys.into_iter().map(|(_, key)| key).collect()
+}
+
 pub fn quote_identifier(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
@@ -1274,5 +1313,29 @@ mod tests {
         assert!(metadata.tables[0].indexes[0].droppable);
         assert_eq!(metadata.views.len(), 1);
         assert_eq!(metadata.catalog().tables.len(), 2);
+    }
+
+    #[test]
+    fn loads_sqlite_foreign_keys() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY);\
+                     CREATE TABLE orders (\
+                         id INTEGER PRIMARY KEY,\
+                         user_id INTEGER REFERENCES users(id) ON DELETE CASCADE\
+                     );",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let metadata = Metadata::from_session(&session);
+        let orders = metadata.find_table(None, "orders").unwrap();
+        assert_eq!(orders.foreign_keys.len(), 1);
+        assert_eq!(orders.foreign_keys[0].columns, vec!["user_id"]);
+        assert_eq!(orders.foreign_keys[0].referenced_table, "users");
+        assert_eq!(orders.foreign_keys[0].referenced_columns, vec!["id"]);
+        assert_eq!(orders.foreign_keys[0].on_delete, "CASCADE");
     }
 }
