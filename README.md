@@ -40,7 +40,7 @@
 - 对象搜索：按名称搜索表与视图，可直接查询或打开表数据（Ctrl+Shift+F）
 - 多查询标签：每个标签独立物理连接，查询与取消互不阻塞
 - SQL 编辑器：egui-pop-editors、SQL 高亮、行号、中文注释、关键字 / 函数 / 表 / 列补全、hover
-- SQL 文件：打开 / 保存 / 另存为、最近文件、未保存星号标记（Ctrl+O / Ctrl+S / Ctrl+Shift+S）
+- SQL 文件：打开 / 保存 / 另存为、最近文件、未保存星号标记（Ctrl+O / Ctrl+S / Ctrl+Shift+S）；把 `.sql` / `.txt` 文件拖进窗口即可打开
 - 执行：多语句按 `;` 拆分，遇错停止，F5 执行 / 取消，危险语句确认
   - Ctrl+Enter 执行选区；没有选区时执行光标所在语句
 - 格式化：sqlformat，按钮或 Shift+Alt+F

@@ -61,6 +61,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 51. 数据库导出模式：连接 / 库分组右键先打开「导出数据库 SQL」选择仅结构、仅数据或结构 + 数据；三种导出器按模式跳过数据或结构段，仅数据保留 `USE`；同时 MSSQL 生成的建表 DDL 补上 `CONSTRAINT ... CHECK (...)`
 52. 拖拽换组：连接标题使用 egui 拖拽载荷，拖到分组标题或组内连接上即写入目标分组并保存连接配置；分组标题和连接标题都接受释放
 53. 小改进：查询历史双击条目在新标签打开 SQL；表菜单新增「复制限定名」，按方言复制带库 / schema 的标识符
+54. 拖入打开 SQL：读取 egui 拖放文件路径，`.sql` / `.txt`（大小写不敏感）直接打开到新标签，其它扩展名忽略
 
 ## 当前能力（第二批）
 
@@ -71,7 +72,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - 表数据编辑、删除整批放入一个事务（SQLite / MySQL）；任一行影响 0 行（主键 + 原值乐观锁）或 SQL 错误时整体回滚
 - 冲突时保留网格中的输入，可重试或「放弃修改」；成功后重新加载当前页
 - 网格用隐藏稳定序号抵消控件内部 HashMap 顺序，默认保持 SQL 返回顺序，并让服务端排序不被客户端排序覆盖
-- SQL 文件：打开 / 保存 / 另存为、最近 10 个文件、未保存星号；Ctrl+O / Ctrl+S / Ctrl+Shift+S
+- SQL 文件：打开 / 保存 / 另存为、最近 10 个文件、未保存星号；Ctrl+O / Ctrl+S / Ctrl+Shift+S；拖入 `.sql` / `.txt` 文件直接打开
 - Ctrl+Enter 执行选区；无选区时用字符偏移定位光标所在语句，F5 仍执行整个脚本
 - 表数据列级筛选：包含 / 等于 / 不等于 / 比较 / NULL，多条件 AND；值按列类型绑定为参数，LIKE 使用 `ESCAPE '!'` 转义 `%` / `_` / `!`
 - 表数据查询走 `Session::query_params`，筛选值不拼接进 SQL
@@ -116,7 +117,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：109 个测试全部通过
+- `cargo test --workspace`：110 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
