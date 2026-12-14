@@ -20,10 +20,11 @@
   - `SET SHOWPLAN_XML ON` 的计划 XML 转换为节点图，显示物理 / 逻辑操作、估算行数和代价
   - 服务器密码只保存在当前进程内；重启后通过「连接设置…」重新输入
 - 连接管理：对象树内按名称 / 地址 / 类型 / 分组搜索，并按最近使用时间排序；连接可设置分组，对象树按分组折叠显示；重命名、复制连接、测试连接、导出 / 导入连接配置 JSON（不含 ID 和密码）
-- 对象树：SQLite 显示库、表、视图、列、主键、显式索引；MySQL 显示所有非系统库，并按库分组表、视图、列、主键、自增、索引、外键；MSSQL 按 schema 分组当前库的表、视图、列、主键、索引、外键
+- 对象树：SQLite 显示库、表、视图、列、主键、显式索引、外键；MySQL 显示所有非系统库，并按库分组表、视图、列、主键、自增、索引、外键；MSSQL 按 schema 分组当前库的表、视图、列、主键、索引、外键
 - 对象操作：新建查询 / 预览前 100 行 / 刷新 / 移除；三种数据库均支持表数据、查看 SQL、新建表和删除表 / 视图
 - 索引管理：表右键「新建索引…」填写名称、逗号分隔的列和唯一性，实时预览方言化 SQL；索引节点右键「删除索引…」；SQLite 只把 `CREATE INDEX` 创建的索引标记为可删除，MSSQL 主键 / 唯一约束索引不可直接删除
 - 列管理：表右键「添加列…」填写列名、类型、NOT NULL 和默认值，实时预览 `ALTER TABLE ... ADD COLUMN`；「删除列…」选择列并确认后执行 `DROP COLUMN`；「重命名列…」选择列、填写新名称并预览方言化 SQL（MSSQL 使用 `sp_rename`）；「修改列类型…」选择列和新类型，MySQL 保留 NOT NULL / 默认值 / AUTO_INCREMENT，MSSQL 使用 `ALTER COLUMN`，SQLite 提示需要重建表；执行后刷新对象树并关闭该表的旧数据标签
+- 外键管理：表右键「新建外键…」填写名称、本地列、引用表 / 列和 ON DELETE / UPDATE 动作并预览 SQL；外键行右键「删除外键…」二次确认；MySQL 使用 `DROP FOREIGN KEY`，MSSQL 使用 `DROP CONSTRAINT`，SQLite 显示外键但提示需要重建表才能编辑
 - 新建表：列名 / 类型 / 主键 / 自增 / NOT NULL / 默认值，实时 SQL 预览，创建后自动刷新并打开表数据
   - 方言化 DDL：SQLite `AUTOINCREMENT`、MySQL `AUTO_INCREMENT`、MSSQL `IDENTITY(1,1)`；MySQL / MSSQL 使用库 / schema 限定名
 - 删除表 / 视图：对象树右键确认删除，使用方言化、带库 / schema 的 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
@@ -161,6 +162,7 @@ crates/
 - `CRAFTDB_SHOW_MSSQL_INDEX=<table>`：启动时打开 MSSQL 表的新建索引窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
 - `CRAFTDB_SHOW_INDEX=<table>`：启动时打开 SQLite 表的新建索引窗口
 - `CRAFTDB_SHOW_ADD_COLUMN=<table>` / `CRAFTDB_SHOW_DROP_COLUMN=<table>` / `CRAFTDB_SHOW_RENAME_COLUMN=<table>` / `CRAFTDB_SHOW_MODIFY_COLUMN=<table>`：启动时打开 SQLite 表的添加 / 删除 / 重命名 / 修改列类型窗口
+- `CRAFTDB_SHOW_FOREIGN_KEY=<table>`：启动时打开 SQLite 表的新建外键窗口
 - `CRAFTDB_OPEN_SQL=<path>`：启动时打开 SQL 文件
 - `CRAFTDB_CURSOR=<line>:<col>`：启动时设置编辑器光标（0 基）
 - `CRAFTDB_AUTO_RUN_CURRENT=1`：第 8 帧执行选区 / 光标所在语句
@@ -192,7 +194,7 @@ crates/
 - 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，按编辑器第一条语句生成
 - 数据库导出只支持「结构 + 数据」一种模式；已在后台线程写文件，但还没有逐表进度和流式取消；超大库会一次性读入内存
 - MySQL 导出暂不包含用户与权限；MSSQL 导出暂不包含同义词、包含列 / 筛选条件的索引；MSSQL「查看 SQL」仍是由元数据生成的简化 DDL
-- 表结构目前支持新建表、删除表 / 视图、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型（SQLite 不支持修改列类型）；约束 / 触发器编辑还没有专门 UI
+- 表结构目前支持新建表、删除表 / 视图、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除（SQLite 修改列类型与外键编辑需重建表）；CHECK 约束 / 触发器编辑还没有专门 UI
 - 对象搜索只匹配对象名，尚未搜索存储过程 / 视图定义
 - 中文字体目前从 Windows 字体目录加载；跨语言系统需要嵌入字体子集
 - 未做代码签名与自动更新

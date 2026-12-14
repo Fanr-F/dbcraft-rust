@@ -51,6 +51,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 42. `7093c58` 列重命名：表右键「重命名列…」选择列并预览 SQL；SQLite / MySQL 使用 `RENAME COLUMN`，MSSQL 使用 `sp_rename`，执行后刷新对象树并关闭旧数据标签
 43. `b45fa17` 修改列类型：表右键「修改列类型…」选择列后自动填入当前类型；MySQL `MODIFY COLUMN` 保留 NOT NULL / 默认值 / AUTO_INCREMENT，MSSQL `ALTER COLUMN`，SQLite 提示需重建表
 44. `54bb2a0` 系统数据库开关：设置新增「显示系统数据库（MySQL）」；开启后 `information_schema` / `mysql` / `performance_schema` / `sys` 也进入对象树，切换时自动刷新所有服务器连接元数据
+45. `aed4399` 外键管理：表右键「新建外键…」填写名称 / 本地列 / 引用表 / 引用列 / ON DELETE / ON UPDATE 并预览 SQL；外键行右键「删除外键…」；SQLite 通过 `PRAGMA foreign_key_list` 显示外键，编辑提示需重建表
 40. `baa5a3f` MySQL 事件（EVENT）导出：读取 `information_schema.EVENTS`，`SHOW CREATE EVENT` 取第 4 列定义，去掉 `DEFINER` 并用 `DELIMITER ;;` 包裹
 
 ## 当前能力（第二批）
@@ -77,6 +78,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - 新建表支持 SQLite / MySQL / MSSQL：自增语法依次为 `AUTOINCREMENT` / `AUTO_INCREMENT` / `IDENTITY(1,1)`，MySQL / MSSQL 使用带库 / schema 的限定名执行
 - 索引管理：表右键「新建索引…」填写名称、逗号分隔列、唯一性并实时预览 SQL；索引行右键「删除索引…」二次确认；SQLite 用 `PRAGMA index_list` / `index_info` 读取显式索引，主键与约束索引标记为不可删除
 - 列管理：表右键「添加列…」填写列名、类型、NOT NULL、默认值并预览 `ALTER TABLE ... ADD / ADD COLUMN`；「删除列…」从元数据列下拉选择并确认；「重命名列…」选择列、填写新名称并预览 `RENAME COLUMN` / `sp_rename`；「修改列类型…」选择列和新类型，MySQL 保留 NOT NULL / 默认值 / AUTO_INCREMENT；执行后刷新对象树并关闭该表数据标签
+- 外键管理：表右键「新建外键…」填写名称、本地列、引用表 / 列、ON DELETE / UPDATE 并预览 `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`；外键行右键「删除外键…」（MySQL `DROP FOREIGN KEY`、MSSQL `DROP CONSTRAINT`）；SQLite 用 `PRAGMA foreign_key_list` 显示，编辑需重建表
 - 连接管理：对象树按名称 / 地址 / 类型 / 分组搜索，并按 `last_used` 最近使用排序；连接可设置分组（服务端连接窗口或右键「分组…」），对象树按分组折叠，未分组连接排在最后；重命名（同步打开标签）、复制、测试、导出 / 导入 JSON；导入重新分配 ID 并按「名称 + 目标」跳过重复项，分组随配置一起导出 / 导入
 - 系统数据库：设置中「显示系统数据库（MySQL）」开启后，`information_schema` / `mysql` / `performance_schema` / `sys` 也显示在对象树；切换时刷新所有 MySQL 元数据
 - 表 / 视图删除：三种数据库右键确认后执行方言化、带库 / schema 的 `DROP ... IF EXISTS`，刷新对象树并关闭对应表数据标签
@@ -101,7 +103,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：100 个测试全部通过
+- `cargo test --workspace`：102 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -119,6 +121,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 列 SQL：`ALTER TABLE ... ADD COLUMN` / `DROP COLUMN` 在 `craftdb_test.new_table` 执行成功，`information_schema.COLUMNS` 计数 1 → 0
   - 重命名列：`ALTER TABLE ... RENAME COLUMN` 在临时表执行成功，`information_schema.COLUMNS` 中出现新列名
   - 修改列类型：`MODIFY COLUMN v BIGINT NOT NULL DEFAULT 0` 执行成功，`COLUMN_TYPE` 为 `bigint`
+  - 外键：临时父子表上 `ADD CONSTRAINT ... FOREIGN KEY ... ON DELETE CASCADE` 与 `DROP FOREIGN KEY` 执行成功，`information_schema.TABLE_CONSTRAINTS` 计数 1 → 0
   - 事件导出：创建 `craftdb_ev_probe` 后导出，生成 `DELIMITER ;;` 包裹的 `CREATE EVENT`，无 `DEFINER`，事件体完整
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
@@ -138,6 +141,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 列 SQL：`ALTER TABLE [dbo].[craftdb_col_probe] ADD [probe_col]` / `DROP COLUMN` 执行成功，`INFORMATION_SCHEMA.COLUMNS` 计数 1 → 0
   - 重命名列：`EXEC sp_rename N'[dbo].[craftdb_rename_probe].[old_name]', N'new_name', N'COLUMN'` 执行成功，新列名存在
   - 修改列类型：`ALTER TABLE ... ALTER COLUMN [v] BIGINT NOT NULL` 执行成功，`DATA_TYPE` 为 `bigint`
+  - 外键：临时父子表上 `ADD CONSTRAINT [fk_parent] FOREIGN KEY ... ON DELETE CASCADE` 与 `DROP CONSTRAINT` 执行成功，`sys.foreign_keys` 计数 1 → 0
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 连接分组：`本地 (1)` / `生产 (2)` 折叠分组，未分组连接排在最后（`groups.png`）
@@ -182,7 +186,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 2. **MSSQL 收尾**：多库；代价 / 缺失索引分析；命名实例；索引 / 外键编辑 UI；同义词 / 包含列索引导出。
 3. **连接管理收尾**：拖拽调整分组 / 顺序。
 4. **SQLite 打磨**：多行粘贴 / 撤销、列隐藏 / 固定、事务面板、无主键表 rowid 编辑。
-5. **表设计器**：已有三种数据库的新建表、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型；继续补约束 / 视图 / 触发器 UI、SQLite 整表重建。
+5. **表设计器**：已有三种数据库的新建表、删除表 / 视图、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除；继续补 CHECK 约束 / 视图 / 触发器 UI、SQLite 整表重建。
 6. **编辑器**：草稿自动保存 / 崩溃恢复、片段 Tab 跳转、转到定义、上下文感知补全、对象定义搜索。
 7. **分发**：CJK 字体子集、代码签名、自动更新 / 安装包。
 
