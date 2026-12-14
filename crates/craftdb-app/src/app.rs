@@ -62,6 +62,7 @@ pub struct CraftDbApp {
     modify_column_dialog: Option<ModifyColumnDraft>,
     foreign_key_dialog: Option<ForeignKeyDraft>,
     pending_foreign_key_drop: Option<PendingForeignKeyDrop>,
+    table_comment_dialog: Option<TableCommentDraft>,
     rename_dialog: Option<RenameDraft>,
     group_dialog: Option<GroupDraft>,
     server_dialog: Option<ServerDraft>,
@@ -214,6 +215,13 @@ struct PendingForeignKeyDrop {
     name: String,
 }
 
+struct TableCommentDraft {
+    connection_id: u64,
+    table: TableRef,
+    comment: String,
+    error: Option<String>,
+}
+
 struct InsertDraft {
     tab_id: u64,
     database: Option<String>,
@@ -271,6 +279,7 @@ enum TreeAction {
     ModifyColumn(u64, TableRef),
     AddForeignKey(u64, TableRef),
     DropForeignKey(u64, TableRef, String),
+    EditTableComment(u64, TableRef),
     Rename(u64),
     Group(u64),
     EditServer(u64),
@@ -482,6 +491,7 @@ impl CraftDbApp {
             modify_column_dialog: None,
             foreign_key_dialog: None,
             pending_foreign_key_drop: None,
+            table_comment_dialog: None,
             rename_dialog: None,
             group_dialog: None,
             server_dialog: None,
@@ -557,6 +567,10 @@ impl CraftDbApp {
             if let Ok(table) = std::env::var("CRAFTDB_SHOW_FOREIGN_KEY") {
                 let table = app.table_ref(first, &table);
                 app.open_foreign_key_dialog(first, table);
+            }
+            if let Ok(table) = std::env::var("CRAFTDB_SHOW_TABLE_COMMENT") {
+                let table = app.table_ref(first, &table);
+                app.open_table_comment_dialog(first, table);
             }
         }
         if let Ok(path) = std::env::var("CRAFTDB_OPEN_SQL") {
@@ -1976,6 +1990,51 @@ impl CraftDbApp {
         }
     }
 
+    fn open_table_comment_dialog(&mut self, connection_id: u64, table: TableRef) {
+        let comment = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| metadata.find_table(table.database.as_deref(), &table.name))
+            .and_then(|table| table.comment.clone())
+            .unwrap_or_default();
+        self.table_comment_dialog = Some(TableCommentDraft {
+            connection_id,
+            table,
+            comment,
+            error: None,
+        });
+    }
+
+    fn apply_table_comment(&mut self, mut draft: TableCommentDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let sql = match table_comment_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            &draft.comment,
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.table_comment_dialog = Some(draft);
+                return;
+            }
+        };
+        match self.run_admin_sql(draft.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!("已更新 {} 的注释", draft.table.label());
+                self.table_comment_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.table_comment_dialog = Some(draft);
+            }
+        }
+    }
+
     /// Runs one schema-changing statement on a fresh session for the profile.
     fn run_admin_sql(&mut self, connection_id: u64, sql: &str) -> Result<(), String> {
         let Some(profile) = self.connections.get(connection_id).cloned() else {
@@ -3081,6 +3140,9 @@ impl CraftDbApp {
                     table,
                     name,
                 });
+            }
+            Some(TreeAction::EditTableComment(id, table)) => {
+                self.open_table_comment_dialog(id, table);
             }
             Some(TreeAction::Rename(id)) => self.rename_connection(id),
             Some(TreeAction::Group(id)) => self.group_connection(id),
@@ -4913,6 +4975,75 @@ impl CraftDbApp {
         }
     }
 
+    fn show_table_comment_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.table_comment_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut save = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview = table_comment_sql(
+            kind,
+            draft.table.database.as_deref(),
+            &draft.table.name,
+            &draft.comment,
+        )
+        .ok();
+
+        egui::Window::new("表注释")
+            .open(&mut open)
+            .default_width(560.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!("表 {}", draft.table.label()));
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.comment)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("留空表示删除注释"),
+                );
+                if kind == ConnectionKind::Sqlite {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 70),
+                        "SQLite 不支持表注释。",
+                    );
+                }
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let enabled = kind != ConnectionKind::Sqlite;
+                    if ui.add_enabled(enabled, egui::Button::new("保存")).clicked() {
+                        save = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if save {
+            self.apply_table_comment(draft);
+        } else if open && !cancelled {
+            self.table_comment_dialog = Some(draft);
+        }
+    }
+
     fn show_create_table_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.create_table_dialog.take() else {
             return;
@@ -5583,6 +5714,7 @@ impl eframe::App for CraftDbApp {
         self.show_rename_column_window(ui.ctx());
         self.show_modify_column_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
+        self.show_table_comment_window(ui.ctx());
         self.show_rename_window(ui.ctx());
         self.show_group_window(ui.ctx());
         self.show_server_window(ui.ctx());
@@ -6321,6 +6453,16 @@ fn show_table_group<'a, I>(
                         *action = Some(TreeAction::AddForeignKey(connection_id, table_ref.clone()));
                         ui.close();
                     }
+                    if !is_view
+                        && kind != ConnectionKind::Sqlite
+                        && ui.button("编辑表注释…").clicked()
+                    {
+                        *action = Some(TreeAction::EditTableComment(
+                            connection_id,
+                            table_ref.clone(),
+                        ));
+                        ui.close();
+                    }
                     if ui.button("复制名称").clicked() {
                         ui.ctx().copy_text(table.name.clone());
                         ui.close();
@@ -6728,6 +6870,58 @@ fn drop_foreign_key_sql(
         ConnectionKind::Sqlite => Err("SQLite 需要重建表才能删除外键".into()),
         ConnectionKind::Mysql => Ok(format!("ALTER TABLE {table} DROP FOREIGN KEY {name};")),
         ConnectionKind::Mssql => Ok(format!("ALTER TABLE {table} DROP CONSTRAINT {name};")),
+    }
+}
+
+fn table_comment_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    table: &str,
+    comment: &str,
+) -> Result<String, String> {
+    match kind {
+        ConnectionKind::Sqlite => Err("SQLite 不支持表注释".into()),
+        ConnectionKind::Mysql => Ok(format!(
+            "ALTER TABLE {} COMMENT = {};",
+            quote_qualified_table(kind, database, table),
+            sql_string_literal(comment)
+        )),
+        ConnectionKind::Mssql => {
+            let schema = database.filter(|schema| !schema.is_empty()).unwrap_or("dbo");
+            let object = format!(
+                "{}.{}",
+                quote_identifier_for(kind, schema),
+                quote_identifier_for(kind, table)
+            );
+            let check = format!(
+                "SELECT 1 FROM sys.extended_properties \
+                 WHERE major_id = OBJECT_ID(N{}) AND minor_id = 0 AND name = N'MS_Description'",
+                sql_string_literal(&object)
+            );
+            let level0 = format!(
+                "@level0type=N'SCHEMA', @level0name=N{}",
+                sql_string_literal(schema)
+            );
+            if comment.trim().is_empty() {
+                Ok(format!(
+                    "IF EXISTS ({check}) EXEC sp_dropextendedproperty \
+                     @name=N'MS_Description', {level0}, \
+                     @level1type=N'TABLE', @level1name=N{};",
+                    sql_string_literal(table)
+                ))
+            } else {
+                let value = format!(
+                    "@name=N'MS_Description', @value=N{}, {level0}, \
+                     @level1type=N'TABLE', @level1name=N{}",
+                    sql_string_literal(comment),
+                    sql_string_literal(table)
+                );
+                Ok(format!(
+                    "IF EXISTS ({check}) EXEC sp_updateextendedproperty {value}; \
+                     ELSE EXEC sp_addextendedproperty {value};"
+                ))
+            }
+        }
     }
 }
 
@@ -7207,6 +7401,27 @@ mod app_tests {
     }
 
     #[test]
+    fn builds_table_comment_sql() {
+        assert_eq!(
+            table_comment_sql(ConnectionKind::Mysql, Some("db"), "users", "hello").unwrap(),
+            "ALTER TABLE `db`.`users` COMMENT = 'hello';"
+        );
+        assert!(
+            table_comment_sql(ConnectionKind::Sqlite, None, "users", "hello").is_err()
+        );
+
+        let add = table_comment_sql(ConnectionKind::Mssql, Some("dbo"), "users", "hello").unwrap();
+        assert!(add.contains("sp_updateextendedproperty"));
+        assert!(add.contains("sp_addextendedproperty"));
+        assert!(add.contains("OBJECT_ID(N'[dbo].[users]')"));
+        assert!(add.contains("@value=N'hello'"));
+
+        let drop = table_comment_sql(ConnectionKind::Mssql, Some("dbo"), "users", "").unwrap();
+        assert!(drop.contains("sp_dropextendedproperty"));
+        assert!(!drop.contains("sp_addextendedproperty"));
+    }
+
+    #[test]
     fn builds_foreign_key_sql() {
         let columns = vec!["user_id".to_string()];
         let referenced = vec!["id".to_string()];
@@ -7445,6 +7660,7 @@ mod app_tests {
         let table = TableMeta {
             database: Some("dbo".into()),
             name: "users".into(),
+            comment: None,
             columns: vec![
                 ColumnMeta {
                     name: "id".into(),

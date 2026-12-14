@@ -26,6 +26,7 @@ pub struct Metadata {
 pub struct TableMeta {
     pub database: Option<String>,
     pub name: String,
+    pub comment: Option<String>,
     pub columns: Vec<ColumnMeta>,
     pub indexes: Vec<IndexMeta>,
     pub foreign_keys: Vec<ForeignKeyMeta>,
@@ -102,6 +103,7 @@ impl Metadata {
             let table = TableMeta {
                 database: None,
                 name: name.clone(),
+                comment: None,
                 columns: load_columns(session, name),
                 indexes: if kind == "view" {
                     Vec::new()
@@ -166,7 +168,7 @@ impl Metadata {
 
         let objects = match session.execute(
             &format!(
-                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE, TABLE_COMMENT \
                  FROM information_schema.TABLES \
                  WHERE {} \
                  ORDER BY TABLE_SCHEMA, TABLE_NAME",
@@ -194,6 +196,7 @@ impl Metadata {
             let table = TableMeta {
                 database: Some(database.clone()),
                 name: name.clone(),
+                comment: row.get(3).map(DbValue::display).filter(|comment| !comment.is_empty()),
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
@@ -461,6 +464,7 @@ impl Metadata {
             let table = TableMeta {
                 database: Some(schema.clone()),
                 name: name.clone(),
+                comment: None,
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
@@ -723,6 +727,32 @@ impl Metadata {
             }
             Err(error) => {
                 metadata.error = Some(format!("读取 MSSQL 外键失败：{error}"));
+            }
+        }
+
+        if let Ok(result) = session.execute(
+            "SELECT s.name, t.name, CAST(ep.value AS NVARCHAR(MAX)) \
+             FROM sys.tables t \
+             JOIN sys.schemas s ON s.schema_id = t.schema_id \
+             JOIN sys.extended_properties ep \
+               ON ep.major_id = t.object_id AND ep.minor_id = 0 \
+             WHERE ep.name = N'MS_Description'",
+            100_000,
+        ) {
+            for row in result.rows {
+                let (Some(DbValue::Text(schema)), Some(DbValue::Text(name))) =
+                    (row.first(), row.get(1))
+                else {
+                    continue;
+                };
+                let Some(comment) = row.get(2).map(DbValue::display) else {
+                    continue;
+                };
+                if let Some(table) = metadata.tables.iter_mut().find(|table| {
+                    table.name == *name && table.database.as_deref() == Some(schema.as_str())
+                }) {
+                    table.comment = Some(comment);
+                }
             }
         }
         metadata
