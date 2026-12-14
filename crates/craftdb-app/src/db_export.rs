@@ -983,6 +983,7 @@ mod tests {
         let users = TableMeta {
             database: Some("dbo".into()),
             name: "users".into(),
+            comment: None,
             columns: vec![
                 crate::metadata::ColumnMeta {
                     name: "id".into(),
@@ -1037,6 +1038,7 @@ mod tests {
             views: vec![TableMeta {
                 database: Some("dbo".into()),
                 name: "active_users".into(),
+                comment: None,
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
