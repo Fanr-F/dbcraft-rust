@@ -1272,6 +1272,7 @@ impl Metadata {
         let mut tables = Vec::with_capacity(self.tables.len() + self.views.len());
         for table in self.tables.iter().chain(self.views.iter()) {
             tables.push(TableInfo {
+                database: table.database.clone(),
                 schema: table.schema.clone().or_else(|| table.database.clone()),
                 name: table.name.clone(),
                 columns: table
@@ -1284,7 +1285,10 @@ impl Metadata {
                     .collect(),
             });
         }
-        Catalog { tables }
+        Catalog {
+            tables,
+            snippets: Vec::new(),
+        }
     }
 }
 

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use craftdb_core::{
     DbError, DbValue, MssqlConfig, MssqlSession, MysqlConfig, MysqlSession, ParamStatement,
@@ -11,10 +11,12 @@ use craftdb_core::{
 use craftdb_export::{InsertDialect, to_csv, to_insert_sql_dialect, to_json, to_xlsx};
 use craftdb_sql::{Dialect, check_statement, split_statements, statement_at};
 use craftdb_storage::{
-    AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, HistoryStore, ThemeMode,
+    AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, CustomSnippet, HistoryStore,
+    ThemeMode,
 };
 use eframe::egui;
 use egui_pop_editors::buffer::Pos;
+use egui_pop_editors::history::EditKind;
 use egui_pop_editors::selection::Selection;
 use egui_pop_editors::{CodeEditor, EditorState};
 
@@ -50,6 +52,10 @@ pub struct CraftDbApp {
     object_search: String,
     object_search_selected: usize,
     focus_object_search: bool,
+    search_definitions: bool,
+    definition_search_job: Option<DefinitionSearchJob>,
+    definition_search_due: Option<(String, Instant)>,
+    definition_matches: Vec<ObjectMatch>,
     connection_search: String,
     ddl_view: Option<DdlView>,
     history_search: String,
@@ -138,6 +144,10 @@ struct QueryTab {
     plan: Option<PlanView>,
     plan_error: Option<String>,
     plan_actual: bool,
+    /// Remaining `{{cursor}}` stops from the last expanded snippet, as
+    /// absolute character offsets.
+    snippet_jumps: Vec<usize>,
+    snippet_text_len: usize,
 }
 
 struct PendingRun {
@@ -617,6 +627,7 @@ enum SearchTarget {
     Trigger(TableRef, String),
 }
 
+#[derive(Clone)]
 struct ObjectMatch {
     connection_id: u64,
     connection_kind: ConnectionKind,
@@ -624,6 +635,11 @@ struct ObjectMatch {
     label: String,
     detail: String,
     target: SearchTarget,
+}
+
+struct DefinitionSearchJob {
+    receiver: std::sync::mpsc::Receiver<Vec<ObjectMatch>>,
+    query: String,
 }
 
 enum SearchAction {
@@ -664,6 +680,10 @@ impl CraftDbApp {
             object_search: std::env::var("CRAFTDB_SEARCH").unwrap_or_default(),
             object_search_selected: 0,
             focus_object_search: false,
+            search_definitions: false,
+            definition_search_job: None,
+            definition_search_due: None,
+            definition_matches: Vec::new(),
             connection_search: String::new(),
             ddl_view: None,
             history_search: String::new(),
@@ -1500,11 +1520,20 @@ impl CraftDbApp {
         self.connections.mark_used(connection_id, now_millis());
         self.save_connections();
 
-        let catalog = self
+        let mut catalog = self
             .metadata
             .get(&connection_id)
             .map(Metadata::catalog)
             .unwrap_or_default();
+        catalog.snippets = self
+            .settings
+            .custom_snippets
+            .iter()
+            .map(|snippet| craftdb_sql::SnippetInfo {
+                name: snippet.name.clone(),
+                body: snippet.body.clone(),
+            })
+            .collect();
         let default_table = self
             .metadata
             .get(&connection_id)
@@ -1556,6 +1585,8 @@ impl CraftDbApp {
             plan: None,
             plan_error: None,
             plan_actual: false,
+            snippet_jumps: Vec::new(),
+            snippet_text_len: 0,
         });
         self.active_tab = Some(self.tabs.len() - 1);
         Some(self.tabs.len() - 1)
@@ -4901,6 +4932,52 @@ impl CraftDbApp {
                 goto_definition = true;
             }
 
+            let editor_id = egui::Id::unique(("egui_pop_editors", tab.editor.id()));
+            let editor_focused = ui.memory(|memory| memory.has_focus(editor_id));
+            let tab_pressed = editor_focused
+                && ui.input(|input| {
+                    input.key_pressed(egui::Key::Tab) && !input.modifiers.any()
+                });
+            if tab_pressed {
+                let expansion = snippet_word(&tab.editor).and_then(|(replace, selected, word)| {
+                    find_snippet(&self.settings.custom_snippets, tab.dialect, &word)
+                        .map(|body| (replace, selected, body))
+                });
+                if let Some((replace, selected, body)) = expansion {
+                    ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                    });
+                    let (insert, cursors) = expand_snippet(body, &selected);
+                    let start = pos_to_char_index(&tab.editor.text(), replace.span().start);
+                    tab.editor.set_selection(replace);
+                    let _ = tab.editor.insert(None, &insert, EditKind::Completion, "snippet");
+                    let text = tab.editor.text();
+                    let stops: Vec<usize> = cursors.iter().map(|cursor| start + cursor).collect();
+                    tab.snippet_text_len = text.chars().count();
+                    if let Some(first) = stops.first() {
+                        tab.editor.set_selection(Selection::caret(char_index_to_pos(
+                            &text,
+                            (*first).min(tab.snippet_text_len),
+                        )));
+                    }
+                    tab.snippet_jumps = stops.into_iter().skip(1).collect();
+                } else if !tab.snippet_jumps.is_empty() {
+                    ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
+                    });
+                    let text = tab.editor.text();
+                    let length = text.chars().count();
+                    let delta = length as isize - tab.snippet_text_len as isize;
+                    for stop in &mut tab.snippet_jumps {
+                        *stop = (*stop as isize + delta).max(0) as usize;
+                    }
+                    let next = tab.snippet_jumps.remove(0);
+                    tab.editor
+                        .set_selection(Selection::caret(char_index_to_pos(&text, next.min(length))));
+                    tab.snippet_text_len = length;
+                }
+            }
+
             let height = ui.available_height().max(220.0);
             let _ = CodeEditor::new()
                 .label(&tab.title)
@@ -5316,6 +5393,7 @@ impl CraftDbApp {
         let mut open = self.show_settings;
         let mut draft = self.settings.clone();
         let data_dir = self.data_dir.clone();
+        let mut snippet_message: Option<String> = None;
 
         egui::Window::new("设置")
             .open(&mut open)
@@ -5345,6 +5423,82 @@ impl CraftDbApp {
                             .speed(10.0),
                     );
                 });
+                ui.add_space(8.0);
+                ui.heading("SQL 片段");
+                ui.weak(
+                    "输入短码后按 Tab 展开；{{cursor}} 定位光标，{{selection}} 插入选中的文本。\
+                     保存后对当前标签的 Tab 展开立即生效，补全列表对新标签生效。",
+                );
+                let mut remove_snippet = None;
+                for (index, snippet) in draft.custom_snippets.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut snippet.name)
+                                .desired_width(90.0)
+                                .hint_text("短码"),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut snippet.body)
+                                .desired_width(360.0)
+                                .hint_text("SELECT {{cursor}};"),
+                        );
+                        if ui.small_button("删除").clicked() {
+                            remove_snippet = Some(index);
+                        }
+                    });
+                }
+                if let Some(index) = remove_snippet {
+                    draft.custom_snippets.remove(index);
+                }
+                if ui.button("添加片段").clicked() {
+                    draft.custom_snippets.push(CustomSnippet {
+                        name: format!("snip{}", draft.custom_snippets.len() + 1),
+                        body: "SELECT {{cursor}};".into(),
+                    });
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("导入 JSON…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("JSON", &["json"])
+                            .set_title("导入 SQL 片段")
+                            .pick_file()
+                    {
+                        match std::fs::read(&path)
+                            .map_err(|error| error.to_string())
+                            .and_then(|bytes| {
+                                serde_json::from_slice::<Vec<CustomSnippet>>(&bytes)
+                                    .map_err(|error| error.to_string())
+                            }) {
+                            Ok(snippets) => {
+                                draft.custom_snippets = snippets;
+                                snippet_message = Some(format!(
+                                    "已导入 {} 个片段",
+                                    draft.custom_snippets.len()
+                                ));
+                            }
+                            Err(error) => snippet_message = Some(format!("导入失败：{error}")),
+                        }
+                    }
+                    if ui.button("导出 JSON…").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .set_file_name("craftdb-snippets.json")
+                            .add_filter("JSON", &["json"])
+                            .set_title("导出 SQL 片段")
+                            .save_file()
+                    {
+                        let bytes = serde_json::to_vec_pretty(&draft.custom_snippets)
+                            .unwrap_or_else(|_| b"[]".to_vec());
+                        match std::fs::write(&path, bytes) {
+                            Ok(()) => {
+                                snippet_message = Some(format!("已导出 {}", path.display()))
+                            }
+                            Err(error) => snippet_message = Some(format!("导出失败：{error}")),
+                        }
+                    }
+                });
+                if let Some(message) = &snippet_message {
+                    ui.weak(message);
+                }
                 ui.add_space(8.0);
                 ui.heading("对象树");
                 ui.checkbox(
@@ -5847,6 +6001,14 @@ impl CraftDbApp {
         let mut query = self.object_search.clone();
         let mut action: Option<SearchAction> = None;
         let needle = query.to_lowercase();
+        let mut search_definitions = self.search_definitions;
+        self.poll_definition_search();
+        if search_definitions {
+            self.schedule_definition_search();
+        } else {
+            self.definition_matches.clear();
+            self.definition_search_due = None;
+        }
 
         let mut matches = Vec::new();
         for profile in self.connections.list() {
@@ -5929,6 +6091,9 @@ impl CraftDbApp {
                 }
             }
         }
+        if search_definitions {
+            matches.extend(self.definition_matches.iter().cloned());
+        }
         matches.sort_by(|left, right| {
             left.connection_name
                 .to_lowercase()
@@ -5974,6 +6139,10 @@ impl CraftDbApp {
                             .desired_width(360.0),
                     );
                     ui.weak(format!("{} 个匹配", matches.len()));
+                    if ui.checkbox(&mut search_definitions, "搜索定义正文").changed() {
+                        self.definition_search_due = None;
+                        self.definition_matches.clear();
+                    }
                     if !matches.is_empty() {
                         ui.weak("↑ ↓ 选择 · Enter 打开 · 双击打开");
                     }
@@ -6062,6 +6231,7 @@ impl CraftDbApp {
         self.show_object_search = open;
         self.object_search = query;
         self.object_search_selected = selected;
+        self.search_definitions = search_definitions;
         if action.is_none()
             && activate
             && let Some(item) = matches.get(selected)
@@ -6102,6 +6272,82 @@ impl CraftDbApp {
             }
             None => {}
         }
+    }
+
+    fn poll_definition_search(&mut self) {
+        let Some(job) = &self.definition_search_job else {
+            return;
+        };
+        match job.receiver.try_recv() {
+            Ok(matches) => {
+                let query = job.query.clone();
+                self.definition_search_job = None;
+                if query == self.object_search {
+                    self.definition_matches = matches;
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.definition_search_job = None;
+            }
+        }
+    }
+
+    fn schedule_definition_search(&mut self) {
+        if self.object_search.chars().count() < 2 {
+            self.definition_matches.clear();
+            self.definition_search_due = None;
+            return;
+        }
+        if self.definition_search_job.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        match &self.definition_search_due {
+            Some((query, at)) if query == &self.object_search => {
+                if now >= *at {
+                    self.definition_search_due = None;
+                    self.start_definition_search();
+                }
+            }
+            Some(_) => {
+                self.definition_matches.clear();
+                self.definition_search_due =
+                    Some((self.object_search.clone(), now + Duration::from_millis(350)));
+            }
+            None => {
+                self.definition_search_due =
+                    Some((self.object_search.clone(), now + Duration::from_millis(350)));
+            }
+        }
+    }
+
+    fn start_definition_search(&mut self) {
+        let needle = self.object_search.to_lowercase();
+        let connections: Vec<(ConnectionProfile, Option<ServerConfig>, Option<String>)> = self
+            .connections
+            .list()
+            .iter()
+            .map(|profile| {
+                (
+                    profile.clone(),
+                    self.server_configs.get(&profile.id).cloned(),
+                    self.metadata
+                        .get(&profile.id)
+                        .and_then(|metadata| metadata.current_database.clone())
+                        .or_else(|| profile.database.clone()),
+                )
+            })
+            .collect();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let matches = search_definition_text(&connections, &needle);
+            let _ = sender.send(matches);
+        });
+        self.definition_search_job = Some(DefinitionSearchJob {
+            receiver,
+            query: self.object_search.clone(),
+        });
     }
 
     fn show_plan_window(&mut self, ctx: &egui::Context) {
@@ -8990,6 +9236,339 @@ fn group_connections(
     groups
 }
 
+/// Searches object definition bodies on every loaded connection. Runs on a
+/// background thread because it opens one short-lived session per connection.
+fn search_definition_text(
+    connections: &[(ConnectionProfile, Option<ServerConfig>, Option<String>)],
+    needle: &str,
+) -> Vec<ObjectMatch> {
+    let pattern = format!("%{}%", needle.to_ascii_lowercase());
+    let mut matches = Vec::new();
+    for (profile, config, database) in connections {
+        if matches.len() >= 200 {
+            break;
+        }
+        match profile.kind {
+            ConnectionKind::Sqlite => {
+                let Ok(session) = SqliteSession::open(&profile.target) else {
+                    continue;
+                };
+                let Ok(result) = session.query_params(
+                    "SELECT type, name, tbl_name, sql FROM sqlite_schema \
+                     WHERE sql IS NOT NULL AND type IN ('table','view','trigger') \
+                       AND LOWER(sql) LIKE ?1 LIMIT 60",
+                    &[DbValue::Text(pattern.clone())],
+                    100,
+                ) else {
+                    continue;
+                };
+                for row in result.rows {
+                    let (Some(kind), Some(name), Some(sql)) = (
+                        definition_text(&row, 0),
+                        definition_text(&row, 1),
+                        definition_text(&row, 3),
+                    ) else {
+                        continue;
+                    };
+                    let table = definition_text(&row, 2).unwrap_or_else(|| name.clone());
+                    let (label, target) = match kind.as_str() {
+                        "table" => (
+                            name.clone(),
+                            SearchTarget::Table(TableRef {
+                                database: None,
+                                schema: None,
+                                name,
+                            }),
+                        ),
+                        "view" => (
+                            name.clone(),
+                            SearchTarget::View(TableRef {
+                                database: None,
+                                schema: None,
+                                name,
+                            }),
+                        ),
+                        "trigger" => (
+                            format!("{table}.{name}"),
+                            SearchTarget::Trigger(
+                                TableRef {
+                                    database: None,
+                                    schema: None,
+                                    name: table,
+                                },
+                                name,
+                            ),
+                        ),
+                        _ => continue,
+                    };
+                    matches.push(definition_match(
+                        profile,
+                        label,
+                        &sql,
+                        needle,
+                        target,
+                    ));
+                }
+            }
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) = config else {
+                    continue;
+                };
+                let Some(database) = database.clone().or_else(|| config.database.clone()) else {
+                    continue;
+                };
+                let Ok(session) = MysqlSession::connect(config.clone()) else {
+                    continue;
+                };
+                let params = [
+                    DbValue::Text(database.clone()),
+                    DbValue::Text(pattern.clone()),
+                ];
+                if let Ok(result) = session.query_params(
+                    "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS \
+                     WHERE TABLE_SCHEMA = ? AND LOWER(VIEW_DEFINITION) LIKE ? LIMIT 50",
+                    &params,
+                    100,
+                ) {
+                    for row in result.rows {
+                        let (Some(schema), Some(name), Some(definition)) = (
+                            definition_text(&row, 0),
+                            definition_text(&row, 1),
+                            definition_text(&row, 2),
+                        ) else {
+                            continue;
+                        };
+                        matches.push(definition_match(
+                            profile,
+                            format!("{schema}.{name}"),
+                            &definition,
+                            needle,
+                            SearchTarget::View(TableRef {
+                                database: Some(schema),
+                                schema: None,
+                                name,
+                            }),
+                        ));
+                    }
+                }
+                if let Ok(result) = session.query_params(
+                    "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION \
+                     FROM information_schema.ROUTINES \
+                     WHERE ROUTINE_SCHEMA = ? AND LOWER(ROUTINE_DEFINITION) LIKE ? LIMIT 50",
+                    &params,
+                    100,
+                ) {
+                    for row in result.rows {
+                        let (Some(schema), Some(name), Some(definition)) = (
+                            definition_text(&row, 0),
+                            definition_text(&row, 1),
+                            definition_text(&row, 3),
+                        ) else {
+                            continue;
+                        };
+                        let kind = if definition_text(&row, 2)
+                            .is_some_and(|kind| kind.eq_ignore_ascii_case("FUNCTION"))
+                        {
+                            RoutineKind::Function
+                        } else {
+                            RoutineKind::Procedure
+                        };
+                        matches.push(definition_match(
+                            profile,
+                            format!("{schema}.{name}"),
+                            &definition,
+                            needle,
+                            SearchTarget::Routine(RoutineRef {
+                                database: Some(schema),
+                                schema: None,
+                                name,
+                                kind,
+                            }),
+                        ));
+                    }
+                }
+                if let Ok(result) = session.query_params(
+                    "SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_STATEMENT \
+                     FROM information_schema.TRIGGERS \
+                     WHERE TRIGGER_SCHEMA = ? AND LOWER(ACTION_STATEMENT) LIKE ? LIMIT 50",
+                    &params,
+                    100,
+                ) {
+                    for row in result.rows {
+                        let (Some(schema), Some(name), Some(table), Some(definition)) = (
+                            definition_text(&row, 0),
+                            definition_text(&row, 1),
+                            definition_text(&row, 2),
+                            definition_text(&row, 3),
+                        ) else {
+                            continue;
+                        };
+                        matches.push(definition_match(
+                            profile,
+                            format!("{schema}.{table}.{name}"),
+                            &definition,
+                            needle,
+                            SearchTarget::Trigger(
+                                TableRef {
+                                    database: Some(schema),
+                                    schema: None,
+                                    name: table,
+                                },
+                                name,
+                            ),
+                        ));
+                    }
+                }
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(config)) = config else {
+                    continue;
+                };
+                let Some(database) = database.clone().or_else(|| config.database.clone()) else {
+                    continue;
+                };
+                let Ok(session) = MssqlSession::connect(config.clone()) else {
+                    continue;
+                };
+                if session
+                    .execute(
+                        &format!("USE {}", crate::metadata::quote_mssql(&database)),
+                        1,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                if let Ok(result) = session.execute_params(
+                    "SELECT OBJECT_SCHEMA_NAME(o.object_id), o.name, o.type, m.definition \
+                     FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id \
+                     WHERE o.is_ms_shipped = 0 AND o.type IN ('V','P','FN','IF','TF','FS','FT') \
+                       AND LOWER(m.definition) LIKE ?",
+                    &[DbValue::Text(pattern.clone())],
+                ) {
+                    for row in result.rows {
+                        let (Some(schema), Some(name), Some(kind), Some(definition)) = (
+                            definition_text(&row, 0),
+                            definition_text(&row, 1),
+                            definition_text(&row, 2),
+                            definition_text(&row, 3),
+                        ) else {
+                            continue;
+                        };
+                        let label = format!("{database}.{schema}.{name}");
+                        let target = match kind.to_ascii_uppercase().as_str() {
+                            "V" => SearchTarget::View(TableRef {
+                                database: Some(database.clone()),
+                                schema: Some(schema),
+                                name,
+                            }),
+                            "P" => SearchTarget::Routine(RoutineRef {
+                                database: Some(database.clone()),
+                                schema: Some(schema),
+                                name,
+                                kind: RoutineKind::Procedure,
+                            }),
+                            _ => SearchTarget::Routine(RoutineRef {
+                                database: Some(database.clone()),
+                                schema: Some(schema),
+                                name,
+                                kind: RoutineKind::Function,
+                            }),
+                        };
+                        matches.push(definition_match(
+                            profile,
+                            label,
+                            &definition,
+                            needle,
+                            target,
+                        ));
+                    }
+                }
+                if let Ok(result) = session.execute_params(
+                    "SELECT OBJECT_SCHEMA_NAME(t.parent_id), OBJECT_NAME(t.parent_id), t.name, m.definition \
+                     FROM sys.triggers t JOIN sys.sql_modules m ON m.object_id = t.object_id \
+                     WHERE t.is_ms_shipped = 0 AND LOWER(m.definition) LIKE ?",
+                    &[DbValue::Text(pattern.clone())],
+                ) {
+                    for row in result.rows {
+                        let (Some(schema), Some(table), Some(name), Some(definition)) = (
+                            definition_text(&row, 0),
+                            definition_text(&row, 1),
+                            definition_text(&row, 2),
+                            definition_text(&row, 3),
+                        ) else {
+                            continue;
+                        };
+                        matches.push(definition_match(
+                            profile,
+                            format!("{database}.{schema}.{table}.{name}"),
+                            &definition,
+                            needle,
+                            SearchTarget::Trigger(
+                                TableRef {
+                                    database: Some(database.clone()),
+                                    schema: Some(schema),
+                                    name: table,
+                                },
+                                name,
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    matches
+}
+
+fn definition_match(
+    profile: &ConnectionProfile,
+    label: String,
+    definition: &str,
+    needle: &str,
+    target: SearchTarget,
+) -> ObjectMatch {
+    ObjectMatch {
+        connection_id: profile.id,
+        connection_kind: profile.kind,
+        connection_name: profile.name.clone(),
+        label,
+        detail: format!("定义 · {}", definition_snippet(definition, needle)),
+        target,
+    }
+}
+
+fn definition_text(row: &[DbValue], index: usize) -> Option<String> {
+    row.get(index).map(DbValue::display).filter(|text| !text.is_empty())
+}
+
+/// A one-line excerpt around the first case-insensitive hit.
+fn definition_snippet(text: &str, needle: &str) -> String {
+    if needle.is_empty() {
+        return "定义命中".into();
+    }
+    let hay: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = hay.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let needle: Vec<char> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let position = lower
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice());
+    let Some(position) = position else {
+        return "定义命中".into();
+    };
+    let start = position.saturating_sub(30);
+    let end = (position + needle.len() + 70).min(hay.len());
+    let mut snippet: String = hay[start..end].iter().collect();
+    snippet = snippet.replace(['\r', '\n', '\t'], " ");
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    if end < hay.len() {
+        snippet.push('…');
+    }
+    snippet
+}
+
 fn push_object_match(
     matches: &mut Vec<ObjectMatch>,
     profile: &ConnectionProfile,
@@ -10072,6 +10651,98 @@ fn add_column_sql(
     }
     sql.push(';');
     Ok(sql)
+}
+
+/// Returns the snippet short name before the cursor, the selection to replace
+/// and the text currently selected.
+fn snippet_word(editor: &EditorState) -> Option<(Selection, String, String)> {
+    let selection = editor.selection();
+    let text = editor.text();
+    let line = text.split('\n').nth(selection.head.line)?;
+    let chars: Vec<char> = line.chars().collect();
+    let col = selection.head.col.min(chars.len());
+    let mut start = col;
+    while start > 0 && is_word_char(chars[start - 1]) {
+        start -= 1;
+    }
+    if start == col {
+        return None;
+    }
+    if start > 0 && chars[start - 1] == '.' {
+        return None;
+    }
+    let word: String = chars[start..col].iter().collect();
+    let selected = if selection.is_empty() {
+        String::new()
+    } else {
+        editor.selected_text()
+    };
+    let replace = if selection.is_empty() {
+        Selection::new(Pos::new(selection.head.line, start), selection.head)
+    } else {
+        selection
+    };
+    Some((replace, selected, word))
+}
+
+fn find_snippet<'a>(
+    custom: &'a [CustomSnippet],
+    dialect: Dialect,
+    name: &str,
+) -> Option<&'a str> {
+    custom
+        .iter()
+        .find(|snippet| snippet.name.eq_ignore_ascii_case(name))
+        .map(|snippet| snippet.body.as_str())
+        .or_else(|| craftdb_sql::builtin_snippet(dialect, name))
+}
+
+/// Expands `{{selection}}` and returns the text plus every `{{cursor}}`
+/// position (as character offsets in the cleaned text).
+fn expand_snippet(body: &str, selected: &str) -> (String, Vec<usize>) {
+    let expanded = body.replace("{{selection}}", selected);
+    let mut cleaned = String::new();
+    let mut cursors = Vec::new();
+    let mut rest = expanded.as_str();
+    while let Some(position) = rest.find("{{cursor}}") {
+        cleaned.push_str(&rest[..position]);
+        cursors.push(cleaned.chars().count());
+        rest = &rest[position + "{{cursor}}".len()..];
+    }
+    cleaned.push_str(rest);
+    (cleaned, cursors)
+}
+
+fn pos_to_char_index(text: &str, position: Pos) -> usize {
+    let mut index = 0;
+    for (line_number, line) in text.split('\n').enumerate() {
+        if line_number == position.line {
+            return index + position.col.min(line.chars().count());
+        }
+        index += line.chars().count() + 1;
+    }
+    index
+}
+
+fn char_index_to_pos(text: &str, target: usize) -> Pos {
+    let mut line = 0;
+    let mut column = 0;
+    for (index, character) in text.chars().enumerate() {
+        if index >= target {
+            return Pos::new(line, column);
+        }
+        if character == '\n' {
+            line += 1;
+            column = 0;
+        } else {
+            column += 1;
+        }
+    }
+    Pos::new(line, column)
+}
+
+fn is_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_' || character == '$'
 }
 
 struct SqliteRebuildPlan {
@@ -12632,6 +13303,82 @@ mod app_tests {
         assert_eq!(insert_value("NULL", "TEXT", true), DbValue::Null);
         assert_eq!(insert_value("", "TEXT", false), DbValue::Null);
         assert_eq!(insert_value("", "TEXT", true), DbValue::Text(String::new()));
+    }
+
+    #[test]
+    fn definition_snippets_are_case_insensitive_and_trimmed() {
+        let text = "CREATE VIEW v AS\nSELECT * FROM users WHERE name = 'NEEDLE'";
+        let snippet = definition_snippet(text, "needle");
+        assert!(snippet.contains("NEEDLE"));
+        assert!(!snippet.contains('\n'));
+    }
+
+    #[test]
+    fn searches_sqlite_definition_bodies() {
+        let path = std::env::temp_dir().join(format!(
+            "craftdb-def-search-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let session = SqliteSession::open(&path).unwrap();
+            session
+                .with_connection(|connection| {
+                    connection.execute_batch(
+                        "CREATE TABLE needle_table (id INTEGER, note TEXT);\
+                         CREATE VIEW needle_view AS SELECT id, note FROM needle_table;",
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let mut connection = profile(7, "local", None);
+        connection.target = path.to_string_lossy().to_string();
+        let matches = search_definition_text(&[(connection, None, None)], "needle");
+        assert!(matches.iter().any(|item| item.label == "needle_table"));
+        assert!(matches.iter().any(|item| item.label == "needle_view"));
+        assert!(matches.iter().all(|item| item.detail.starts_with("定义 · ")));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn expands_snippet_placeholders() {
+        let (text, cursors) =
+            expand_snippet("SELECT {{selection}} FROM {{cursor}} WHERE {{cursor}}", "name");
+        assert_eq!(text, "SELECT name FROM  WHERE ");
+        assert_eq!(
+            cursors,
+            vec![
+                "SELECT name FROM ".chars().count(),
+                "SELECT name FROM  WHERE ".chars().count()
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_the_snippet_word_before_the_cursor() {
+        let editor = EditorState::new("snippet-test", "SELECT sel");
+        editor.set_selection(Selection::caret(Pos::new(0, 10)));
+        let (replace, selected, word) = snippet_word(&editor).unwrap();
+        assert_eq!(word, "sel");
+        assert!(selected.is_empty());
+        assert_eq!(replace.span().start, Pos::new(0, 7));
+    }
+
+    #[test]
+    fn finds_builtin_and_custom_snippets() {
+        let custom = vec![CustomSnippet {
+            name: "my".into(),
+            body: "SELECT 1;".into(),
+        }];
+        assert_eq!(
+            find_snippet(&custom, Dialect::Sqlite, "my"),
+            Some("SELECT 1;")
+        );
+        assert!(find_snippet(&custom, Dialect::Sqlite, "sel").is_some());
     }
 
     #[test]

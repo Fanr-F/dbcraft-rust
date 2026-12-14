@@ -26,10 +26,20 @@ pub struct Completion {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Catalog {
     pub tables: Vec<TableInfo>,
+    /// User-defined snippets, appended to the dialect's built-ins.
+    pub snippets: Vec<SnippetInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnippetInfo {
+    pub name: String,
+    pub body: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableInfo {
+    /// MySQL / MSSQL database, when the catalog spans databases.
+    pub database: Option<String>,
     pub schema: Option<String>,
     pub name: String,
     pub columns: Vec<ColumnInfo>,
@@ -79,9 +89,10 @@ impl CompletionEngine {
         let prefix_lower = prefix.to_lowercase();
 
         let mut items = Vec::new();
+        let (virtual_tables, cte_names) = self.virtual_tables(sql);
 
         if let Some(qualifier) = qualifier {
-            if let Some(table) = self.table_by_qualifier(&qualifier, sql) {
+            if let Some(table) = self.table_by_qualifier(&qualifier, sql, &virtual_tables) {
                 for column in &table.columns {
                     items.push(Completion {
                         label: column.name.clone(),
@@ -90,6 +101,9 @@ impl CompletionEngine {
                         kind: CompletionKind::Column,
                     });
                 }
+            } else {
+                self.push_tables_in_namespace(&mut items, &qualifier);
+                self.push_mssql_system(&mut items, &qualifier);
             }
         } else {
             let context = context_before(before, self.dialect);
@@ -97,15 +111,18 @@ impl CompletionEngine {
                 matches!(context, Some("FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE"));
 
             if wants_tables {
-                self.push_tables(&mut items);
+                self.push_tables(&mut items, &cte_names);
             } else {
                 self.push_keywords(&mut items);
                 self.push_functions(&mut items);
                 self.push_types(&mut items);
-                self.push_tables(&mut items);
-                let referenced = self.referenced_tables(sql);
+                self.push_tables(&mut items, &cte_names);
+                let referenced = self.referenced_tables(sql, &virtual_tables);
                 self.push_columns(&mut items, &referenced);
                 self.push_snippets(&mut items);
+                if self.after_dbcc(before) {
+                    self.push_dbcc(&mut items);
+                }
             }
         }
 
@@ -127,19 +144,115 @@ impl CompletionEngine {
         items
     }
 
-    fn push_tables(&self, out: &mut Vec<Completion>) {
+    fn push_tables(&self, out: &mut Vec<Completion>, cte_names: &[String]) {
         for table in &self.catalog.tables {
-            let label = match &table.schema {
-                Some(schema) if !schema.is_empty() => format!("{schema}.{}", table.name),
-                _ => table.name.clone(),
-            };
             out.push(Completion {
-                label,
+                label: table_display_name(table),
                 insert: quote_identifier(&table.name, self.dialect),
                 detail: "table".into(),
                 kind: CompletionKind::Table,
             });
         }
+        for name in cte_names {
+            out.push(Completion {
+                label: name.clone(),
+                insert: quote_identifier(name, self.dialect),
+                detail: "CTE".into(),
+                kind: CompletionKind::Table,
+            });
+        }
+    }
+
+    /// After `db.` or `schema.`, lists the tables in that namespace.
+    fn push_tables_in_namespace(&self, out: &mut Vec<Completion>, qualifier: &str) {
+        for table in &self.catalog.tables {
+            let in_database = table
+                .database
+                .as_deref()
+                .is_some_and(|database| database.eq_ignore_ascii_case(qualifier));
+            let in_schema = table
+                .schema
+                .as_deref()
+                .is_some_and(|schema| schema.eq_ignore_ascii_case(qualifier));
+            if in_database || in_schema {
+                out.push(Completion {
+                    label: table.name.clone(),
+                    insert: quote_identifier(&table.name, self.dialect),
+                    detail: "table".into(),
+                    kind: CompletionKind::Table,
+                });
+            }
+        }
+    }
+
+    fn push_mssql_system(&self, out: &mut Vec<Completion>, qualifier: &str) {
+        if self.dialect != Dialect::MsSql {
+            return;
+        }
+        if qualifier.eq_ignore_ascii_case("sys") {
+            for (name, columns) in mssql_sys_views() {
+                out.push(Completion {
+                    label: (*name).to_string(),
+                    insert: (*name).to_string(),
+                    detail: format!("system view · {} columns", columns.len()),
+                    kind: CompletionKind::Table,
+                });
+            }
+        } else if let Some((_, columns)) = mssql_sys_views()
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(qualifier))
+        {
+            for column in *columns {
+                out.push(Completion {
+                    label: (*column).to_string(),
+                    insert: (*column).to_string(),
+                    detail: "sys column".into(),
+                    kind: CompletionKind::Column,
+                });
+            }
+        }
+    }
+
+    fn push_dbcc(&self, out: &mut Vec<Completion>) {
+        for command in [
+            "CHECKALLOC",
+            "CHECKCATALOG",
+            "CHECKCONSTRAINTS",
+            "CHECKDB",
+            "CHECKFILEGROUP",
+            "CHECKIDENT",
+            "CHECKTABLE",
+            "CLEANTABLE",
+            "DROPCLEANBUFFERS",
+            "FREEPROCCACHE",
+            "HELP",
+            "INDEXDEFRAG",
+            "INPUTBUFFER",
+            "OPENTRAN",
+            "REINDEX",
+            "SHOWCONTIG",
+            "SQLPERF",
+            "TRACESTATUS",
+            "USEROPTIONS",
+        ] {
+            out.push(Completion {
+                label: command.to_string(),
+                insert: format!("{command} "),
+                detail: "DBCC command".into(),
+                kind: CompletionKind::Keyword,
+            });
+        }
+    }
+
+    fn after_dbcc(&self, before: &str) -> bool {
+        if self.dialect != Dialect::MsSql {
+            return false;
+        }
+        let masked = crate::mask::mask_sql(before, self.dialect);
+        masked
+            .split(|character: char| !character.is_alphanumeric() && character != '_')
+            .rfind(|word| !word.is_empty())
+            .is_some_and(|word| word.eq_ignore_ascii_case("DBCC"))
     }
 
     fn push_columns(&self, out: &mut Vec<Completion>, referenced: &[&TableInfo]) {
@@ -175,11 +288,20 @@ impl CompletionEngine {
 
     /// Tables mentioned after FROM / JOIN / UPDATE / INTO in the current
     /// statement. Used to keep unqualified column suggestions relevant.
-    fn referenced_tables(&self, sql: &str) -> Vec<&TableInfo> {
+    fn referenced_tables<'a>(
+        &'a self,
+        sql: &str,
+        virtual_tables: &'a [TableInfo],
+    ) -> Vec<&'a TableInfo> {
         let names = referenced_table_names(sql, self.dialect);
         let mut tables = Vec::new();
         for name in names {
-            for table in &self.catalog.tables {
+            for table in self
+                .catalog
+                .tables
+                .iter()
+                .chain(virtual_tables.iter())
+            {
                 if table.name.eq_ignore_ascii_case(&name) && !tables.contains(&table) {
                     tables.push(table);
                 }
@@ -225,19 +347,36 @@ impl CompletionEngine {
         for (short, body) in snippets(self.dialect) {
             out.push(Completion {
                 label: format!("{short} (snippet)"),
-                insert: (*body).to_string(),
+                insert: body.replace("{{cursor}}", "").replace("{{selection}}", ""),
                 detail: "snippet".into(),
+                kind: CompletionKind::Snippet,
+            });
+        }
+        for snippet in &self.catalog.snippets {
+            out.push(Completion {
+                label: format!("{} (snippet)", snippet.name),
+                insert: snippet
+                    .body
+                    .replace("{{cursor}}", "")
+                    .replace("{{selection}}", ""),
+                detail: "custom snippet".into(),
                 kind: CompletionKind::Snippet,
             });
         }
     }
 
-    fn table_by_qualifier(&self, qualifier: &str, before: &str) -> Option<&TableInfo> {
+    fn table_by_qualifier<'a>(
+        &'a self,
+        qualifier: &str,
+        before: &str,
+        virtual_tables: &'a [TableInfo],
+    ) -> Option<&'a TableInfo> {
         let lower = qualifier.to_lowercase();
         if let Some(table) = self
             .catalog
             .tables
             .iter()
+            .chain(virtual_tables.iter())
             .find(|table| table.name.eq_ignore_ascii_case(&lower))
         {
             return Some(table);
@@ -246,8 +385,761 @@ impl CompletionEngine {
         self.catalog
             .tables
             .iter()
+            .chain(virtual_tables.iter())
             .find(|table| table.name.eq_ignore_ascii_case(&alias))
     }
+
+    fn virtual_tables(&self, sql: &str) -> (Vec<TableInfo>, Vec<String>) {
+        if !has_virtual_sources(sql, self.dialect) {
+            return (Vec::new(), Vec::new());
+        }
+        let mut known = self.catalog.tables.clone();
+        let mut virtuals = Vec::new();
+        let mut cte_names = Vec::new();
+        for cte in cte_definitions(sql, self.dialect) {
+            let columns = if cte.columns.is_empty() {
+                self.infer_columns(&cte.body, &known)
+            } else {
+                cte.columns
+                    .iter()
+                    .map(|name| ColumnInfo {
+                        name: name.clone(),
+                        data_type: "CTE".into(),
+                    })
+                    .collect()
+            };
+            let table = TableInfo {
+                database: None,
+                schema: None,
+                name: cte.name.clone(),
+                columns,
+            };
+            known.push(table.clone());
+            cte_names.push(cte.name.clone());
+            virtuals.push(table);
+        }
+        for (name, body) in derived_tables(sql, self.dialect) {
+            let columns = self.infer_columns(&body, &known);
+            let table = TableInfo {
+                database: None,
+                schema: None,
+                name,
+                columns,
+            };
+            known.push(table.clone());
+            virtuals.push(table);
+        }
+        (virtuals, cte_names)
+    }
+
+    /// Infers the output columns of a subquery or CTE body.
+    fn infer_columns(&self, body: &str, known: &[TableInfo]) -> Vec<ColumnInfo> {
+        let mut known = known.to_vec();
+        for cte in cte_definitions(body, self.dialect) {
+            let columns = if cte.columns.is_empty() {
+                self.infer_columns(&cte.body, &known)
+            } else {
+                cte.columns
+                    .iter()
+                    .map(|name| ColumnInfo {
+                        name: name.clone(),
+                        data_type: "CTE".into(),
+                    })
+                    .collect()
+            };
+            known.push(TableInfo {
+                database: None,
+                schema: None,
+                name: cte.name,
+                columns,
+            });
+        }
+        let chars: Vec<char> = body.chars().collect();
+        let Some(select_start) = find_top_level_word_chars(&chars, "SELECT", self.dialect, 0)
+        else {
+            return Vec::new();
+        };
+        let from_start =
+            find_top_level_word_chars(&chars, "FROM", self.dialect, select_start + 6)
+                .unwrap_or(chars.len());
+        let select_list: String = chars[select_start + 6..from_start].iter().collect();
+        let mut columns = Vec::new();
+        for item in split_top_level(&select_list, self.dialect) {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item == "*" {
+                for table in referenced_from(body, self.dialect, &known) {
+                    columns.extend(table.columns.iter().cloned());
+                }
+                continue;
+            }
+            if let Some(prefix) = item.strip_suffix(".*") {
+                let prefix = prefix.trim();
+                let resolved = self
+                    .catalog
+                    .tables
+                    .iter()
+                    .chain(known.iter())
+                    .find(|table| table.name.eq_ignore_ascii_case(prefix))
+                    .or_else(|| {
+                        alias_table(body, prefix, self.dialect)
+                            .and_then(|name| {
+                                known
+                                    .iter()
+                                    .find(|table| table.name.eq_ignore_ascii_case(&name))
+                            })
+                    });
+                if let Some(table) = resolved {
+                    columns.extend(table.columns.iter().cloned());
+                }
+                continue;
+            }
+            let (name, data_type) = select_item_name(item, self.dialect, &known);
+            if let Some(name) = name {
+                columns.push(ColumnInfo { name, data_type });
+            }
+        }
+        columns
+    }
+}
+
+struct CteDef {
+    name: String,
+    columns: Vec<String>,
+    body: String,
+}
+
+fn table_display_name(table: &TableInfo) -> String {
+    match (&table.database, &table.schema) {
+        (Some(database), Some(schema))
+            if !database.is_empty() && !database.eq_ignore_ascii_case(schema) =>
+        {
+            format!("{database}.{schema}.{}", table.name)
+        }
+        (_, Some(schema)) if !schema.is_empty() => format!("{schema}.{}", table.name),
+        (Some(database), None) if !database.is_empty() => format!("{database}.{}", table.name),
+        _ => table.name.clone(),
+    }
+}
+
+fn mssql_sys_views() -> Vec<(&'static str, &'static [&'static str])> {
+    vec![
+        (
+            "columns",
+            &[
+                "object_id",
+                "name",
+                "column_id",
+                "system_type_id",
+                "user_type_id",
+                "max_length",
+                "precision",
+                "scale",
+                "is_nullable",
+                "is_identity",
+                "is_computed",
+            ],
+        ),
+        (
+            "databases",
+            &[
+                "database_id",
+                "name",
+                "state_desc",
+                "recovery_model_desc",
+                "is_read_only",
+                "create_date",
+            ],
+        ),
+        (
+            "foreign_keys",
+            &[
+                "object_id",
+                "name",
+                "parent_object_id",
+                "referenced_object_id",
+                "delete_referential_action_desc",
+                "update_referential_action_desc",
+                "is_disabled",
+            ],
+        ),
+        (
+            "indexes",
+            &[
+                "object_id",
+                "name",
+                "index_id",
+                "type",
+                "type_desc",
+                "is_unique",
+                "is_primary_key",
+                "is_disabled",
+            ],
+        ),
+        (
+            "objects",
+            &[
+                "object_id",
+                "name",
+                "schema_id",
+                "parent_object_id",
+                "type",
+                "type_desc",
+                "create_date",
+                "modify_date",
+                "is_ms_shipped",
+            ],
+        ),
+        (
+            "procedures",
+            &["object_id", "name", "schema_id", "type", "type_desc"],
+        ),
+        ("schemas", &["schema_id", "name", "principal_id"]),
+        ("sql_modules", &["object_id", "definition", "uses_ansi_nulls"]),
+        (
+            "tables",
+            &[
+                "object_id",
+                "name",
+                "schema_id",
+                "create_date",
+                "modify_date",
+                "is_ms_shipped",
+            ],
+        ),
+    ]
+}
+
+/// True when the statement contains a CTE or a parenthesized derived table.
+fn has_virtual_sources(sql: &str, dialect: Dialect) -> bool {
+    let chars: Vec<char> = sql.chars().collect();
+    if find_top_level_word_chars(&chars, "WITH", dialect, 0).is_some() {
+        return true;
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(next) = skip_quoted_or_comment(&chars, i, dialect) {
+            i = next;
+            continue;
+        }
+        if is_word_start(chars[i]) {
+            let end = word_end(&chars, i);
+            let word: String = chars[i..end].iter().collect();
+            if word.eq_ignore_ascii_case("FROM") || word.eq_ignore_ascii_case("JOIN") {
+                let next = skip_space(&chars, end, dialect);
+                if chars.get(next) == Some(&'(') {
+                    return true;
+                }
+            }
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn cte_definitions(sql: &str, dialect: Dialect) -> Vec<CteDef> {
+    let chars: Vec<char> = sql.chars().collect();
+    let Some(with_position) = find_top_level_word_chars(&chars, "WITH", dialect, 0) else {
+        return Vec::new();
+    };
+    let mut i = skip_space(&chars, with_position + 4, dialect);
+    if let Some((word, end)) = read_word(&chars, i, dialect)
+        && word.eq_ignore_ascii_case("RECURSIVE")
+    {
+        i = skip_space(&chars, end, dialect);
+    }
+    let mut defs = Vec::new();
+    while let Some((name, end)) = read_word(&chars, i, dialect) {
+        i = skip_space(&chars, end, dialect);
+        let mut columns = Vec::new();
+        if chars.get(i) == Some(&'(') {
+            let Some(close) = matching_paren(&chars, i, dialect) else {
+                break;
+            };
+            let list: String = chars[i + 1..close].iter().collect();
+            columns = split_top_level(&list, dialect)
+                .iter()
+                .map(|column| unquote_identifier(column.trim()))
+                .filter(|column| !column.is_empty())
+                .collect();
+            i = skip_space(&chars, close + 1, dialect);
+        }
+        let Some((word, end)) = read_word(&chars, i, dialect) else {
+            break;
+        };
+        if !word.eq_ignore_ascii_case("AS") {
+            break;
+        }
+        i = skip_space(&chars, end, dialect);
+        if let Some((word, end)) = read_word(&chars, i, dialect) {
+            if word.eq_ignore_ascii_case("NOT") {
+                if let Some((word, end)) = read_word(&chars, end, dialect)
+                    && word.eq_ignore_ascii_case("MATERIALIZED")
+                {
+                    i = skip_space(&chars, end, dialect);
+                }
+            } else if word.eq_ignore_ascii_case("MATERIALIZED") {
+                i = skip_space(&chars, end, dialect);
+            }
+        }
+        if chars.get(i) != Some(&'(') {
+            break;
+        }
+        let Some(close) = matching_paren(&chars, i, dialect) else {
+            break;
+        };
+        defs.push(CteDef {
+            name,
+            columns,
+            body: chars[i + 1..close].iter().collect(),
+        });
+        i = skip_space(&chars, close + 1, dialect);
+        if chars.get(i) == Some(&',') {
+            i = skip_space(&chars, i + 1, dialect);
+        } else {
+            break;
+        }
+    }
+    defs
+}
+
+/// `(alias, body)` for every `FROM (SELECT ...) alias` / `JOIN (...) alias`.
+fn derived_tables(sql: &str, dialect: Dialect) -> Vec<(String, String)> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut tables = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(next) = skip_quoted_or_comment(&chars, i, dialect) {
+            i = next;
+            continue;
+        }
+        if !is_word_start(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let end = word_end(&chars, i);
+        let word: String = chars[i..end].iter().collect();
+        if !word.eq_ignore_ascii_case("FROM") && !word.eq_ignore_ascii_case("JOIN") {
+            i = end;
+            continue;
+        }
+        let open = skip_space(&chars, end, dialect);
+        if chars.get(open) != Some(&'(') {
+            i = open;
+            continue;
+        }
+        let Some(close) = matching_paren(&chars, open, dialect) else {
+            i = open + 1;
+            continue;
+        };
+        let mut alias_at = skip_space(&chars, close + 1, dialect);
+        if let Some((word, end)) = read_word(&chars, alias_at, dialect)
+            && word.eq_ignore_ascii_case("AS")
+        {
+            alias_at = skip_space(&chars, end, dialect);
+        }
+        if let Some((alias, _)) = read_word(&chars, alias_at, dialect)
+            && !is_reserved_alias(&alias)
+        {
+            tables.push((alias, chars[open + 1..close].iter().collect()));
+            i = close + 1;
+            continue;
+        }
+        i = open + 1;
+    }
+    tables
+}
+
+fn referenced_from<'a>(
+    body: &str,
+    dialect: Dialect,
+    known: &'a [TableInfo],
+) -> Vec<&'a TableInfo> {
+    referenced_table_names(body, dialect)
+        .into_iter()
+        .filter_map(|name| {
+            known
+                .iter()
+                .find(|table| table.name.eq_ignore_ascii_case(&name))
+        })
+        .collect()
+}
+
+fn select_item_name(
+    item: &str,
+    dialect: Dialect,
+    known: &[TableInfo],
+) -> (Option<String>, String) {
+    let item = item.trim();
+    if item.is_empty() {
+        return (None, String::new());
+    }
+    if let Some((expression, alias)) = split_alias(item, dialect) {
+        let alias = unquote_identifier(&alias);
+        if !alias.is_empty() {
+            let data_type = source_column_type(&expression, known).unwrap_or_else(|| "expression".into());
+            return (Some(alias), data_type);
+        }
+    }
+    let simple = unquote_identifier(item);
+    if let Some(column) = known
+        .iter()
+        .flat_map(|table| table.columns.iter())
+        .find(|column| column.name.eq_ignore_ascii_case(&simple))
+    {
+        return (Some(column.name.clone()), column.data_type.clone());
+    }
+    let last = simple.rsplit('.').next().unwrap_or(&simple).to_string();
+    if !last.is_empty() && last.chars().all(is_word_char) {
+        (Some(last), "expression".into())
+    } else {
+        (None, String::new())
+    }
+}
+
+fn source_column_type(expression: &str, known: &[TableInfo]) -> Option<String> {
+    let expression = expression.trim();
+    let name = unquote_identifier(expression);
+    known
+        .iter()
+        .flat_map(|table| table.columns.iter())
+        .find(|column| column.name.eq_ignore_ascii_case(&name))
+        .map(|column| column.data_type.clone())
+}
+
+/// Returns `(expression, alias)` for `expr AS alias` or `expr alias`.
+fn split_alias(item: &str, dialect: Dialect) -> Option<(String, String)> {
+    let chars: Vec<char> = item.chars().collect();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut as_at = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let current = chars[i];
+        if let Some(expected) = quote {
+            if current == expected {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match current {
+            '\'' | '"' | '`' => quote = Some(current),
+            '[' => quote = Some(']'),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && is_word_start(current) => {
+                let end = word_end(&chars, i);
+                let word: String = chars[i..end].iter().collect();
+                if word.eq_ignore_ascii_case("AS") {
+                    as_at = Some((i, end));
+                }
+                i = end;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if let Some((start, end)) = as_at {
+        let expression: String = chars[..start].iter().collect();
+        let alias: String = chars[end..].iter().collect();
+        return Some((expression.trim().to_string(), alias.trim().to_string()));
+    }
+    // Implicit alias: `COUNT(*) total`, but not `users.id`.
+    let last_end = chars.len();
+    let mut last_start = last_end;
+    while last_start > 0 && is_word_char(chars[last_start - 1]) {
+        last_start -= 1;
+    }
+    if last_start == last_end || last_start == 0 || !chars[last_start - 1].is_whitespace() {
+        return None;
+    }
+    let alias: String = chars[last_start..last_end].iter().collect();
+    if is_reserved_alias(&alias) {
+        return None;
+    }
+    let expression: String = chars[..last_start].iter().collect();
+    if expression.trim().is_empty() {
+        return None;
+    }
+    let _ = dialect;
+    Some((expression.trim().to_string(), alias))
+}
+
+fn unquote_identifier(value: &str) -> String {
+    let value = value.trim();
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let close = match first {
+        '"' | '`' => first,
+        '[' => ']',
+        _ => return value.to_string(),
+    };
+    if !value.ends_with(close) || value.len() < 2 {
+        return value.to_string();
+    }
+    let inner = &value[first.len_utf8()..value.len() - close.len_utf8()];
+    inner.replace(close, &close.to_string())
+}
+
+fn is_reserved_alias(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "AS" | "FROM"
+            | "WHERE"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "OUTER"
+            | "ON"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "UNION"
+            | "EXCEPT"
+            | "INTERSECT"
+            | "SELECT"
+            | "VALUES"
+            | "SET"
+            | "USING"
+            | "AND"
+            | "OR"
+            | "NOT"
+            | "NULL"
+    )
+}
+
+fn split_top_level(text: &str, dialect: Dialect) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let character = chars[i];
+        if let Some(expected) = quote {
+            current.push(character);
+            if character == expected {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match character {
+            '\'' | '"' | '`' => {
+                quote = Some(character);
+                current.push(character);
+            }
+            '[' => {
+                quote = Some(']');
+                current.push(character);
+            }
+            '(' => {
+                depth += 1;
+                current.push(character);
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                current.push(character);
+            }
+            ',' if depth == 0 => {
+                items.push(std::mem::take(&mut current));
+            }
+            _ => current.push(character),
+        }
+        let _ = dialect;
+        i += 1;
+    }
+    if !current.trim().is_empty() {
+        items.push(current);
+    }
+    items
+}
+
+fn find_top_level_word_chars(
+    chars: &[char],
+    word: &str,
+    dialect: Dialect,
+    start: usize,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < chars.len() {
+        if let Some(next) = skip_quoted_or_comment(chars, i, dialect) {
+            i = next;
+            continue;
+        }
+        match chars[i] {
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            character if depth == 0 && is_word_start(character) => {
+                let end = word_end(chars, i);
+                let candidate: String = chars[i..end].iter().collect();
+                if candidate.eq_ignore_ascii_case(word) {
+                    return Some(i);
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// If `i` starts a quoted identifier / string or a comment, returns the index
+/// after it.
+fn skip_quoted_or_comment(chars: &[char], i: usize, dialect: Dialect) -> Option<usize> {
+    let current = *chars.get(i)?;
+    if current == '-' && chars.get(i + 1) == Some(&'-') {
+        let mut j = i + 2;
+        while j < chars.len() && chars[j] != '\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    if current == '/' && chars.get(i + 1) == Some(&'*') {
+        let mut j = i + 2;
+        while j + 1 < chars.len() {
+            if chars[j] == '*' && chars[j + 1] == '/' {
+                return Some(j + 2);
+            }
+            j += 1;
+        }
+        return Some(chars.len());
+    }
+    if current == '#' && dialect.is_mysql_family() {
+        let mut j = i + 1;
+        while j < chars.len() && chars[j] != '\n' {
+            j += 1;
+        }
+        return Some(j);
+    }
+    let close = match current {
+        '\'' | '"' | '`' => current,
+        '[' => ']',
+        _ => return None,
+    };
+    let mut j = i + 1;
+    while j < chars.len() {
+        if chars[j] == close {
+            if chars.get(j + 1) == Some(&close) {
+                j += 2;
+                continue;
+            }
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    Some(chars.len())
+}
+
+fn skip_space(chars: &[char], mut i: usize, dialect: Dialect) -> usize {
+    loop {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if let Some(next) = skip_quoted_or_comment(chars, i, dialect) {
+            // Only whitespace-like comments advance; a quoted literal is a
+            // token and must be returned to the caller.
+            let is_comment = chars
+                .get(i)
+                .is_some_and(|character| *character == '-' || *character == '/' || *character == '#');
+            if is_comment {
+                i = next;
+                continue;
+            }
+        }
+        return i;
+    }
+}
+
+fn read_word(chars: &[char], i: usize, dialect: Dialect) -> Option<(String, usize)> {
+    let i = skip_space(chars, i, dialect);
+    let first = *chars.get(i)?;
+    let close = match first {
+        '"' | '`' => Some(first),
+        '[' => Some(']'),
+        _ => None,
+    };
+    if let Some(close) = close {
+        let mut value = String::new();
+        let mut j = i + 1;
+        while j < chars.len() {
+            if chars[j] == close {
+                if chars.get(j + 1) == Some(&close) {
+                    value.push(close);
+                    j += 2;
+                    continue;
+                }
+                return Some((value, j + 1));
+            }
+            value.push(chars[j]);
+            j += 1;
+        }
+        return None;
+    }
+    if !is_word_start(first) {
+        return None;
+    }
+    let end = word_end(chars, i);
+    Some((chars[i..end].iter().collect(), end))
+}
+
+fn matching_paren(chars: &[char], open: usize, dialect: Dialect) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < chars.len() {
+        if let Some(next) = skip_quoted_or_comment(chars, i, dialect) {
+            i = next;
+            continue;
+        }
+        match chars[i] {
+            '(' => {
+                depth += 1;
+                i += 1;
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn is_word_start(character: char) -> bool {
+    character.is_alphanumeric() || character == '_' || character == '$'
+}
+
+fn word_end(chars: &[char], start: usize) -> usize {
+    let mut end = start;
+    while end < chars.len() && is_word_char(chars[end]) {
+        end += 1;
+    }
+    end
 }
 
 fn floor_char_boundary(text: &str, mut index: usize) -> usize {
@@ -774,24 +1666,32 @@ fn types(dialect: Dialect) -> Vec<&'static str> {
     list
 }
 
+/// Returns the body of a built-in snippet by short name.
+pub fn builtin_snippet(dialect: Dialect, name: &str) -> Option<&'static str> {
+    snippets(dialect)
+        .iter()
+        .find(|(short, _)| short.eq_ignore_ascii_case(name))
+        .map(|(_, body)| *body)
+}
+
 fn snippets(dialect: Dialect) -> &'static [(&'static str, &'static str)] {
     match dialect {
         Dialect::MsSql => &[
-            ("sel", "SELECT TOP (100) *\nFROM "),
-            ("selc", "SELECT COUNT(*)\nFROM \nWHERE ;"),
-            ("ins", "INSERT INTO  ()\nVALUES ();"),
+            ("sel", "SELECT TOP (100) *\nFROM {{cursor}}{{cursor}}"),
+            ("selc", "SELECT COUNT(*)\nFROM {{cursor}}\nWHERE {{cursor}};"),
+            ("ins", "INSERT INTO {{cursor}} ()\nVALUES ({{cursor}});"),
             ("insel", "INSERT INTO  ()\nSELECT \nFROM ;"),
-            ("upd", "UPDATE  SET \nWHERE ;"),
-            ("del", "DELETE FROM \nWHERE ;"),
-            ("join", "SELECT *\nFROM a\nJOIN b ON a.id = b.a_id\nWHERE ;"),
-            ("leftjoin", "SELECT *\nFROM a\nLEFT JOIN b ON a.id = b.a_id\nWHERE ;"),
+            ("upd", "UPDATE {{cursor}} SET \nWHERE {{cursor}};"),
+            ("del", "DELETE FROM {{cursor}}\nWHERE {{cursor}};"),
+            ("join", "SELECT *\nFROM a\nJOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
+            ("leftjoin", "SELECT *\nFROM a\nLEFT JOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
             (
                 "cte",
                 "WITH cte AS (\n    SELECT *\n    FROM \n)\nSELECT * FROM cte;",
             ),
             ("case", "CASE\n    WHEN  THEN \n    ELSE \nEND"),
-            ("idx", "CREATE INDEX  ON  ();"),
-            ("view", "CREATE VIEW  AS\nSELECT *\nFROM ;"),
+            ("idx", "CREATE INDEX {{cursor}} ON {{cursor}} ();"),
+            ("view", "CREATE VIEW {{cursor}} AS\nSELECT *\nFROM {{cursor}};"),
             (
                 "upsert",
                 "MERGE INTO  AS target\nUSING  AS source ON target.id = source.id\nWHEN MATCHED THEN UPDATE SET \nWHEN NOT MATCHED THEN INSERT () VALUES ();",
@@ -799,21 +1699,21 @@ fn snippets(dialect: Dialect) -> &'static [(&'static str, &'static str)] {
             ("tran", "BEGIN TRANSACTION;\n\nCOMMIT TRANSACTION;"),
         ],
         Dialect::MySql | Dialect::MariaDb => &[
-            ("sel", "SELECT *\nFROM \nLIMIT 100;"),
-            ("selc", "SELECT COUNT(*)\nFROM \nWHERE ;"),
-            ("ins", "INSERT INTO  ()\nVALUES ();"),
+            ("sel", "SELECT *\nFROM {{cursor}}\nLIMIT 100;"),
+            ("selc", "SELECT COUNT(*)\nFROM {{cursor}}\nWHERE {{cursor}};"),
+            ("ins", "INSERT INTO {{cursor}} ()\nVALUES ({{cursor}});"),
             ("insel", "INSERT INTO  ()\nSELECT \nFROM ;"),
-            ("upd", "UPDATE  SET \nWHERE ;"),
-            ("del", "DELETE FROM \nWHERE ;"),
-            ("join", "SELECT *\nFROM a\nJOIN b ON a.id = b.a_id\nWHERE ;"),
-            ("leftjoin", "SELECT *\nFROM a\nLEFT JOIN b ON a.id = b.a_id\nWHERE ;"),
+            ("upd", "UPDATE {{cursor}} SET \nWHERE {{cursor}};"),
+            ("del", "DELETE FROM {{cursor}}\nWHERE {{cursor}};"),
+            ("join", "SELECT *\nFROM a\nJOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
+            ("leftjoin", "SELECT *\nFROM a\nLEFT JOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
             (
                 "cte",
                 "WITH cte AS (\n    SELECT *\n    FROM \n)\nSELECT * FROM cte;",
             ),
             ("case", "CASE\n    WHEN  THEN \n    ELSE \nEND"),
-            ("idx", "CREATE INDEX  ON  ();"),
-            ("view", "CREATE VIEW  AS\nSELECT *\nFROM ;"),
+            ("idx", "CREATE INDEX {{cursor}} ON {{cursor}} ();"),
+            ("view", "CREATE VIEW {{cursor}} AS\nSELECT *\nFROM {{cursor}};"),
             (
                 "upsert",
                 "INSERT INTO  ()\nVALUES ()\nON DUPLICATE KEY UPDATE ;",
@@ -821,21 +1721,21 @@ fn snippets(dialect: Dialect) -> &'static [(&'static str, &'static str)] {
             ("tran", "START TRANSACTION;\n\nCOMMIT;"),
         ],
         Dialect::Sqlite => &[
-            ("sel", "SELECT *\nFROM \nLIMIT 100;"),
-            ("selc", "SELECT COUNT(*)\nFROM \nWHERE ;"),
-            ("ins", "INSERT INTO  ()\nVALUES ();"),
+            ("sel", "SELECT *\nFROM {{cursor}}\nLIMIT 100;"),
+            ("selc", "SELECT COUNT(*)\nFROM {{cursor}}\nWHERE {{cursor}};"),
+            ("ins", "INSERT INTO {{cursor}} ()\nVALUES ({{cursor}});"),
             ("insel", "INSERT INTO  ()\nSELECT \nFROM ;"),
-            ("upd", "UPDATE  SET \nWHERE ;"),
-            ("del", "DELETE FROM \nWHERE ;"),
-            ("join", "SELECT *\nFROM a\nJOIN b ON a.id = b.a_id\nWHERE ;"),
-            ("leftjoin", "SELECT *\nFROM a\nLEFT JOIN b ON a.id = b.a_id\nWHERE ;"),
+            ("upd", "UPDATE {{cursor}} SET \nWHERE {{cursor}};"),
+            ("del", "DELETE FROM {{cursor}}\nWHERE {{cursor}};"),
+            ("join", "SELECT *\nFROM a\nJOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
+            ("leftjoin", "SELECT *\nFROM a\nLEFT JOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
             (
                 "cte",
                 "WITH cte AS (\n    SELECT *\n    FROM \n)\nSELECT * FROM cte;",
             ),
             ("case", "CASE\n    WHEN  THEN \n    ELSE \nEND"),
-            ("idx", "CREATE INDEX  ON  ();"),
-            ("view", "CREATE VIEW  AS\nSELECT *\nFROM ;"),
+            ("idx", "CREATE INDEX {{cursor}} ON {{cursor}} ();"),
+            ("view", "CREATE VIEW {{cursor}} AS\nSELECT *\nFROM {{cursor}};"),
             (
                 "upsert",
                 "INSERT INTO  ()\nVALUES ()\nON CONFLICT (id) DO UPDATE SET ;",
@@ -852,8 +1752,10 @@ mod tests {
     fn engine() -> CompletionEngine {
         let mut engine = CompletionEngine::new(Dialect::Sqlite);
         engine.set_catalog(Catalog {
+            snippets: Vec::new(),
             tables: vec![
                 TableInfo {
+                    database: None,
                     schema: None,
                     name: "users".into(),
                     columns: vec![
@@ -868,6 +1770,7 @@ mod tests {
                     ],
                 },
                 TableInfo {
+                    database: None,
                     schema: None,
                     name: "orders".into(),
                     columns: vec![
@@ -916,7 +1819,9 @@ mod tests {
     fn scopes_columns_through_qualified_and_quoted_names() {
         let mut engine = CompletionEngine::new(Dialect::MsSql);
         engine.set_catalog(Catalog {
+            snippets: Vec::new(),
             tables: vec![TableInfo {
+                database: None,
                 schema: Some("dbo".into()),
                 name: "orders".into(),
                 columns: vec![ColumnInfo {
@@ -928,6 +1833,87 @@ mod tests {
         let items = engine.complete("SELECT  FROM [dbo].[orders]", 7);
         assert!(items.iter().any(|item| item.label == "total"));
         assert!(engine.complete("SELECT  FROM", 7).iter().any(|item| item.label == "total"));
+    }
+
+    #[test]
+    fn completes_cte_columns_from_the_select_list() {
+        let engine = engine();
+        let sql = "WITH recent AS (SELECT id, name FROM users) SELECT recent. FROM recent";
+        let cursor = sql.find("recent. FROM").unwrap() + "recent.".len();
+        let items = engine.complete(sql, cursor);
+        assert!(items.iter().any(|item| item.label == "id"));
+        assert!(items.iter().any(|item| item.label == "name"));
+        assert!(!items.iter().any(|item| item.label == "total"));
+    }
+
+    #[test]
+    fn expands_wildcards_when_inferring_cte_columns() {
+        let engine = engine();
+        let sql = "WITH all_users AS (SELECT * FROM users) SELECT all_users. FROM all_users";
+        let cursor = sql.find("all_users. FROM").unwrap() + "all_users.".len();
+        let items = engine.complete(sql, cursor);
+        assert!(items.iter().any(|item| item.label == "id"));
+        assert!(items.iter().any(|item| item.label == "name"));
+        assert!(!items.iter().any(|item| item.label == "total"));
+    }
+
+    #[test]
+    fn honours_explicit_cte_column_names() {
+        let engine = engine();
+        let sql = "WITH cte(a, b) AS (SELECT id, name FROM users) SELECT cte. FROM cte";
+        let cursor = sql.find("cte. FROM").unwrap() + "cte.".len();
+        let items = engine.complete(sql, cursor);
+        assert!(items.iter().any(|item| item.label == "a"));
+        assert!(items.iter().any(|item| item.label == "b"));
+        assert!(!items.iter().any(|item| item.label == "id"));
+    }
+
+    #[test]
+    fn completes_derived_table_columns() {
+        let engine = engine();
+        let sql = "SELECT x. FROM (SELECT id, name FROM users) AS x";
+        let cursor = sql.find("x. FROM").unwrap() + "x.".len();
+        let items = engine.complete(sql, cursor);
+        assert!(items.iter().any(|item| item.label == "id"));
+        assert!(items.iter().any(|item| item.label == "name"));
+    }
+
+    #[test]
+    fn lists_tables_after_a_database_qualifier() {
+        let mut engine = engine();
+        engine.catalog.tables.push(TableInfo {
+            database: Some("sales".into()),
+            schema: Some("sales".into()),
+            name: "orders_history".into(),
+            columns: vec![ColumnInfo {
+                name: "total".into(),
+                data_type: "DECIMAL".into(),
+            }],
+        });
+        let sql = "SELECT * FROM sales.";
+        let items = engine.complete(sql, sql.len());
+        assert!(items.iter().any(|item| item.label == "orders_history"));
+    }
+
+    #[test]
+    fn suggests_mssql_system_views_and_their_columns() {
+        let mut engine = CompletionEngine::new(Dialect::MsSql);
+        engine.set_catalog(Catalog::default());
+        let items = engine.complete("SELECT * FROM sys.", 18);
+        assert!(items.iter().any(|item| item.label == "objects"));
+        assert!(items.iter().any(|item| item.label == "tables"));
+        let items = engine.complete("SELECT sys.objects.", 19);
+        assert!(items.iter().any(|item| item.label == "object_id"));
+        assert!(items.iter().any(|item| item.label == "name"));
+    }
+
+    #[test]
+    fn suggests_dbcc_commands_after_dbcc() {
+        let mut engine = CompletionEngine::new(Dialect::MsSql);
+        engine.set_catalog(Catalog::default());
+        let items = engine.complete("DBCC ", 5);
+        assert!(items.iter().any(|item| item.label == "CHECKDB"));
+        assert!(items.iter().any(|item| item.label == "FREEPROCCACHE"));
     }
 
     #[test]
@@ -956,6 +1942,21 @@ mod tests {
                 .iter()
                 .any(|(name, body)| *name == "upsert" && body.contains("ON CONFLICT"))
         );
+    }
+
+    #[test]
+    fn includes_custom_snippets_in_completion() {
+        let mut engine = engine();
+        engine.catalog.snippets.push(SnippetInfo {
+            name: "my_sel".into(),
+            body: "SELECT {{cursor}};".into(),
+        });
+        let items = engine.complete("my_sel", 6);
+        let snippet = items
+            .iter()
+            .find(|item| item.label == "my_sel (snippet)")
+            .unwrap();
+        assert_eq!(snippet.insert, "SELECT ;");
     }
 
     #[test]

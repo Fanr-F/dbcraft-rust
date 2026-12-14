@@ -6,7 +6,8 @@ pub mod safety;
 pub mod split;
 
 pub use completion::{
-    Catalog, ColumnInfo, Completion, CompletionEngine, CompletionKind, TableInfo,
+    Catalog, ColumnInfo, Completion, CompletionEngine, CompletionKind, SnippetInfo, TableInfo,
+    builtin_snippet,
 };
 pub use dialect::Dialect;
 pub use mask::mask_sql;

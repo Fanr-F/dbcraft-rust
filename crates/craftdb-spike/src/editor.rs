@@ -245,13 +245,16 @@ fn load_catalog(session: &SqliteSession) -> Catalog {
         .unwrap_or_default();
 
     Catalog {
+        snippets: Vec::new(),
         tables: vec![
             TableInfo {
+                database: None,
                 schema: None,
                 name: "users".into(),
                 columns,
             },
             TableInfo {
+                database: None,
                 schema: None,
                 name: "orders".into(),
                 columns: vec![
@@ -438,7 +441,9 @@ mod tests {
     fn assist() -> SqlAssist {
         let mut engine = CompletionEngine::new(Dialect::Sqlite);
         engine.set_catalog(Catalog {
+            snippets: Vec::new(),
             tables: vec![TableInfo {
+                database: None,
                 schema: None,
                 name: "users".into(),
                 columns: vec![

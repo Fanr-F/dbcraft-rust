@@ -174,7 +174,9 @@ mod tests {
 
     fn assist() -> SqlAssist {
         SqlAssist::new(Catalog {
+            snippets: Vec::new(),
             tables: vec![TableInfo {
+                database: None,
                 schema: None,
                 name: "users".into(),
                 columns: vec![

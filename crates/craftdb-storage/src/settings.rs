@@ -12,6 +12,14 @@ pub enum ThemeMode {
     Dark,
 }
 
+/// A user-defined SQL snippet expanded by typing its short name and pressing
+/// Tab (or accepting it from completion).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSnippet {
+    pub name: String,
+    pub body: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemeMode,
@@ -21,6 +29,8 @@ pub struct AppSettings {
     pub recent_sql_files: Vec<String>,
     #[serde(default)]
     pub show_system_objects: bool,
+    #[serde(default)]
+    pub custom_snippets: Vec<CustomSnippet>,
 }
 
 impl Default for AppSettings {
@@ -31,6 +41,7 @@ impl Default for AppSettings {
             history_limit: 500,
             recent_sql_files: Vec::new(),
             show_system_objects: false,
+            custom_snippets: Vec::new(),
         }
     }
 }
@@ -66,5 +77,15 @@ mod tests {
         let settings: AppSettings = serde_json::from_slice(json).unwrap();
         assert!(settings.recent_sql_files.is_empty());
         assert!(!settings.show_system_objects);
+        assert!(settings.custom_snippets.is_empty());
+    }
+
+    #[test]
+    fn stores_custom_snippets() {
+        let json = br#"{"theme":"Dark","max_result_rows":100,"history_limit":10,
+            "custom_snippets":[{"name":"sel1","body":"SELECT {{cursor}};"}]}"#;
+        let settings: AppSettings = serde_json::from_slice(json).unwrap();
+        assert_eq!(settings.custom_snippets.len(), 1);
+        assert_eq!(settings.custom_snippets[0].name, "sel1");
     }
 }
