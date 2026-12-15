@@ -117,15 +117,23 @@ vendor/
 └─ egui-selectable-table/  # 结果表格控件分叉（支持冻结列）
 ```
 
-## 开发环境（全部在项目内）
+## 开发环境（Rust 在 D:\Program Files，依赖在项目内）
 
-本机没有管理员权限，因此工具链不装 C 盘：
+本机没有管理员权限，工具链都放在 D 盘：
 
-- `.toolchain/cargo`、`.toolchain/rustup`：Rust 1.100.1，`x86_64-pc-windows-gnu`
-- `.toolchain/msys64/ucrt64`：GCC 16.2（MinGW-w64 UCRT）
-- `.toolchain`、`target`、`artifacts` 均已 gitignore
+- `D:\Program Files\Rust`：Rust 1.100.1 / Cargo（`bin` 已加入当前用户 `PATH`，`RUSTUP_HOME` 指向 `D:\Program Files\Rust\rustup`，目标为 `x86_64-pc-windows-gnu`）
+- `.toolchain\cargo`：`CARGO_HOME`，只保存 crate registry 缓存（依赖仍在项目内）
+- `.toolchain\msys64\ucrt64`：GCC 16.2（MinGW-w64 UCRT，已加入当前用户 `PATH` 作为链接器）
+- `target`：构建产物（`.toolchain`、`target`、`artifacts` 均已 gitignore）
 
-构建与运行：
+在新终端中可以直接运行（`scripts\env.ps1` 会为当前会话补齐同样的环境）：
+
+```powershell
+cargo run -p craftdb-app
+cargo test --workspace
+```
+
+也可以继续使用脚本：
 
 ```powershell
 .\scripts\cargo.ps1 test

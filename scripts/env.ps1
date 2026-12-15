@@ -1,5 +1,8 @@
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
-$env:RUSTUP_HOME = Join-Path $ProjectRoot ".toolchain\rustup"
+# Rust/Cargo live in D:\Program Files\Rust so they are available on PATH globally;
+# crate registry dependencies and the target directory stay inside the project.
+$RustBin = "D:\Program Files\Rust\bin"
+$env:RUSTUP_HOME = "D:\Program Files\Rust\rustup"
 $env:CARGO_HOME = Join-Path $ProjectRoot ".toolchain\cargo"
 $env:CARGO_TARGET_DIR = Join-Path $ProjectRoot "target"
 $MingwBin = Join-Path $ProjectRoot ".toolchain\msys64\ucrt64\bin"
@@ -10,5 +13,5 @@ $env:CARGO_BUILD_TARGET = "x86_64-pc-windows-gnu"
 # Cargo/libcurl otherwise picks up a stale 127.0.0.1 proxy on this machine.
 $env:NO_PROXY = "*"
 $env:no_proxy = "*"
-$env:PATH = "$MingwBin;$env:CARGO_HOME\bin;$env:PATH"
+$env:PATH = "$RustBin;$MingwBin;$env:PATH"
 $env:RUSTUP_TOOLCHAIN = "stable-x86_64-pc-windows-gnu"
