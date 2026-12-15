@@ -61,7 +61,7 @@
   - 执行成功的 `USE <db>` 会同步连接当前库、刷新对象树，并在状态栏提示
   - Ctrl+Enter 执行选区；没有选区时执行光标所在语句
 - 格式化：sqlformat，按钮或 Shift+Alt+F
-- 执行计划：SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL `SET SHOWPLAN_XML ON`，节点图 + 缩放平移，Ctrl+Shift+E；脚本含多条语句时分别生成估计计划并在计划窗口下拉切换；实际计划执行第一条语句
+- 执行计划：SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL `SET SHOWPLAN_XML ON`，节点图 + 缩放平移，Ctrl+Shift+E；脚本含多条语句时估计计划与实际计划都逐条生成并在计划窗口下拉切换
   - 「实际计划」按钮对 MySQL 使用 `EXPLAIN ANALYZE`、对 MSSQL 使用 `SET STATISTICS XML ON`；执行前二次确认，节点显示真实行数 / 时间，SQLite 不提供实际计划
   - 计划窗口支持节点图 / 树 / 原始 / 表格四种视图，搜索框高亮或过滤命中节点，点击节点查看完整属性；可复制原始计划、保存原始文件或导出 SVG；再次生成计划时与上一次计划对比总代价、新增 / 删除节点与代价变化
   - 节点显示绝对代价与相对总代价占比；MSSQL 显示 parallel、估算 CPU / IO 标记，实际计划附带读取行数、耗时、CPU、逻辑 / 物理读取；解析 DOP、内存授予、编译信息与等待统计，提取谓词 / Seek / 输出列；缺失索引以 `CREATE NONCLUSTERED INDEX` 建议呈现，不支持的语句在执行前说明原因
@@ -249,7 +249,7 @@ crates/
 - 补全已覆盖 FROM / JOIN 列作用域、别名、CTE / 派生表、临时表 / 表变量、跨库命名空间、MSSQL `sys.` / `DBCC`、通配符展开，并支持模糊匹配与历史词频排序；仍缺手动收藏 / 置顶；转到定义已支持表 / 视图 / 例程 / 列名（F12）
 - SQL 文件支持打开 / 保存 / 拖入，查询标签具备 500ms 防抖的草稿自动保存与启动恢复；最近文件的跨设备同步不做
 - 表数据尚未支持列固定；列隐藏 / 恢复、自适应列宽、框选区域导出与 SQLite 无主键表 rowid 编辑已支持
-- 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，估计计划按脚本内每条语句分别生成并可下拉切换；MySQL / MSSQL 另有实际计划（`EXPLAIN ANALYZE` / `SET STATISTICS XML ON`），需要二次确认并会真正执行语句（只针对第一条语句），SQLite 没有实际计划；计划窗口已有图 / 树 / 原始 / 表格视图、搜索与代价过滤、节点属性（谓词 / Seek / 输出列）、DOP / 内存 / 等待、缺失索引建议、计划对比与 SVG 导出，尚未支持多语句实际计划和 `EXEC` 存储过程内部语句展开
+- 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，估计计划按脚本内每条语句分别生成并可下拉切换；MySQL / MSSQL 另有实际计划（`EXPLAIN ANALYZE` / `SET STATISTICS XML ON`），需要二次确认并会真正执行语句（多语句脚本逐条执行并分别生成计划），SQLite 没有实际计划；计划窗口已有图 / 树 / 原始 / 表格视图、搜索与代价过滤、节点属性（谓词 / Seek / 输出列）、DOP / 内存 / 等待、缺失索引建议、计划对比与 SVG 导出，尚未支持 `EXEC` 存储过程内部语句展开
 - 数据库导出支持「仅结构 / 仅数据 / 结构 + 数据」三种模式、按表 / 视图 / 例程 / 触发器勾选、逐表进度与取消；行数据按 500 行一批流式写入，单表内存占用有上限；MySQL 用户与权限可通过连接菜单单独导出
 - 数据库导出支持 SQL / 以及表 / 视图数据的 CSV / JSON / Excel 导出（CSV / JSON / Excel 多表时按表逐文件写入所选目录）；结果网格可对每条查询结果单独导出这些格式；MSSQL 导出已包含同义词、包含列索引与筛选索引；MSSQL「查看 SQL」已包含索引、外键与触发器，列排序规则与扩展属性仍由元数据拼装省略
 - 表结构目前支持新建表、新建视图、编辑视图定义、删除表 / 视图、重命名表、清空表、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除（MySQL / MSSQL）、表注释（MySQL / MSSQL）、触发器新建 / 查看 / 删除（三种数据库）；SQLite 修改列类型 / 外键 / CHECK 约束编辑通过「重建表…」向导完成

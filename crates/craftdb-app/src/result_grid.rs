@@ -522,8 +522,8 @@ impl ResultGrid {
         self.table.get_total_selected_rows()
     }
 
-    /// Full rows that contain selected cells, in display order. Used by the
-    /// "export selected rows" actions.
+    /// Full rows that contain selected cells, in display order.
+    #[cfg(test)]
     pub fn selected_rows(&mut self) -> Option<Vec<Vec<DbValue>>> {
         let rows = self
             .table

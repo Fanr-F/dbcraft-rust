@@ -6020,61 +6020,69 @@ impl CraftDbApp {
         }
         let sql = tab.editor.text();
         let statements = split_statements(&sql, tab.dialect);
-        let Some(statement) = statements.first() else {
+        if statements.is_empty() {
             tab.plans.clear();
             tab.plan_labels.clear();
             tab.plan_selected = 0;
             tab.plan_error = Some("没有可分析的语句".into());
             tab.plan_actual = false;
             return;
-        };
-        if let Some(reason) = plan_unsupported_reason(tab.kind, statement, true) {
-            tab.plans.clear();
-            tab.plan_labels.clear();
-            tab.plan_selected = 0;
-            tab.plan_error = Some(reason);
-            tab.plan_actual = false;
-            return;
         }
-
-        let plan = tab
-            .session
-            .actual_plan(statement)
-            .and_then(|text| {
-                let view = match tab.kind {
-                    ConnectionKind::Mssql => PlanView::from_mssql_showplan_xml(&text),
-                    _ => PlanView::from_mysql_analyze(&text),
-                };
-                view.map_err(DbError::Other)
-            });
-
-        match plan {
-            Ok(mut plan) => {
-                let comparison = tab
-                    .previous_plans
-                    .first()
-                    .and_then(|previous| previous.as_ref())
-                    .map(|previous| plan.compare(previous));
-                let snapshot = plan.snapshot();
-                if tab.previous_plans.is_empty() {
-                    tab.previous_plans.push(None);
+        let multiple = statements.len() > 1;
+        let mut plans = Vec::new();
+        let mut labels = Vec::new();
+        let mut errors = Vec::new();
+        for (statement_index, statement) in statements.iter().enumerate() {
+            if let Some(reason) = plan_unsupported_reason(tab.kind, statement, true) {
+                errors.push(if multiple {
+                    format!("第 {} 条：{reason}", statement_index + 1)
+                } else {
+                    reason
+                });
+                continue;
+            }
+            let plan = tab
+                .session
+                .actual_plan(statement)
+                .and_then(|text| {
+                    let view = match tab.kind {
+                        ConnectionKind::Mssql => PlanView::from_mssql_showplan_xml(&text),
+                        _ => PlanView::from_mysql_analyze(&text),
+                    };
+                    view.map_err(DbError::Other)
+                });
+            match plan {
+                Ok(mut plan) => {
+                    let comparison = tab
+                        .previous_plans
+                        .get(statement_index)
+                        .and_then(|previous| previous.as_ref())
+                        .map(|previous| plan.compare(previous));
+                    let snapshot = plan.snapshot();
+                    if tab.previous_plans.len() <= statement_index {
+                        tab.previous_plans.resize(statement_index + 1, None);
+                    }
+                    tab.previous_plans[statement_index] = Some(snapshot);
+                    plan.set_comparison(comparison);
+                    plans.push(plan);
+                    labels.push(if multiple {
+                        format!("{}. {}", statement_index + 1, sql_preview(statement, 60))
+                    } else {
+                        format!("1. {}", sql_preview(statement, 60))
+                    });
                 }
-                tab.previous_plans[0] = Some(snapshot);
-                plan.set_comparison(comparison);
-                tab.plans = vec![plan];
-                tab.plan_labels = vec![format!("1. {}", sql_preview(statement, 60))];
-                tab.plan_selected = 0;
-                tab.plan_error = None;
-                tab.plan_actual = true;
-            }
-            Err(error) => {
-                tab.plans.clear();
-                tab.plan_labels.clear();
-                tab.plan_selected = 0;
-                tab.plan_error = Some(format!("实际计划失败：{error}"));
-                tab.plan_actual = true;
+                Err(error) => errors.push(if multiple {
+                    format!("第 {} 条实际计划失败：{error}", statement_index + 1)
+                } else {
+                    format!("实际计划失败：{error}")
+                }),
             }
         }
+        tab.plans = plans;
+        tab.plan_labels = labels;
+        tab.plan_selected = 0;
+        tab.plan_error = (!errors.is_empty()).then(|| errors.join("\n"));
+        tab.plan_actual = true;
         self.status = if tab.plan_error.is_some() {
             "实际执行计划生成失败".into()
         } else {
@@ -8085,24 +8093,47 @@ impl CraftDbApp {
             self.pending_actual_plan = None;
             return;
         };
-        let statement = {
+        let statements = {
             let sql = tab.editor.text();
             split_statements(&sql, tab.dialect)
-                .first()
-                .cloned()
-                .unwrap_or_default()
         };
+        let multiple = statements.len() > 1;
         let mut decision = None;
 
         egui::Modal::new(egui::Id::unique("confirm-actual-plan")).show(ctx, |ui| {
             ui.set_width(460.0);
             ui.heading("实际执行计划");
-            ui.label(
-                "实际计划会真正执行当前语句。若语句包含 INSERT / UPDATE / DELETE / DDL，\
-                 数据会被修改且不能自动回滚。建议只对 SELECT 使用。",
-            );
+            if multiple {
+                ui.label(format!(
+                    "实际计划会真正执行当前脚本中的全部 {} 条语句。若包含 INSERT / UPDATE / DELETE / DDL，\
+                     数据会被修改且不能自动回滚。建议只对 SELECT 使用。",
+                    statements.len()
+                ));
+            } else {
+                ui.label(
+                    "实际计划会真正执行当前语句。若语句包含 INSERT / UPDATE / DELETE / DDL，\
+                     数据会被修改且不能自动回滚。建议只对 SELECT 使用。",
+                );
+            }
             ui.add_space(6.0);
-            ui.label(egui::RichText::new(sql_preview(&statement, 160)).monospace());
+            if multiple {
+                for (index, statement) in statements.iter().enumerate().take(5) {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}. {}",
+                            index + 1,
+                            sql_preview(statement, 160)
+                        ))
+                        .monospace(),
+                    );
+                }
+                if statements.len() > 5 {
+                    ui.weak(format!("… 以及其余 {} 条语句", statements.len() - 5));
+                }
+            } else {
+                let statement = statements.first().map(String::as_str).unwrap_or("");
+                ui.label(egui::RichText::new(sql_preview(statement, 160)).monospace());
+            }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 if ui.button("执行并生成实际计划").clicked() {
