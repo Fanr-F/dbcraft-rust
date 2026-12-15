@@ -511,6 +511,7 @@ dependencies = [
  "egui_extras",
  "png",
  "rfd",
+ "serde",
  "serde_json",
  "sqlformat",
  "windows-sys 0.61.2",

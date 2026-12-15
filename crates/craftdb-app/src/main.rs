@@ -9,6 +9,7 @@ mod result_grid;
 mod screenshot;
 mod secrets;
 mod sql_assist;
+mod update;
 
 use eframe::egui;
 

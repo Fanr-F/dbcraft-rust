@@ -31,6 +31,7 @@ use crate::plan_view::{PlanSnapshot, PlanView};
 use crate::query::{QueryEvent, QueryJob};
 use crate::result_grid::{ResultGrid, SortSpec};
 use crate::sql_assist::SqlAssist;
+use crate::update;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -133,6 +134,19 @@ pub struct CraftDbApp {
     auto_export_sql_done: bool,
     pending_actual_plan: Option<usize>,
     cancel_frame: Option<u64>,
+    update_job: Option<UpdateJob>,
+    show_update: bool,
+    update_manifest: Option<update::UpdateManifest>,
+    update_manifest_source: String,
+    update_manual: bool,
+    update_error: Option<String>,
+    update_downloaded: Option<PathBuf>,
+    auto_update_checked: bool,
+}
+
+enum UpdateJob {
+    Checking(std::sync::mpsc::Receiver<Result<update::UpdateManifest, String>>),
+    Downloading(std::sync::mpsc::Receiver<Result<PathBuf, String>>),
 }
 
 struct QueryTab {
@@ -883,6 +897,14 @@ impl CraftDbApp {
             cancel_frame: std::env::var("CRAFTDB_CANCEL_FRAME")
                 .ok()
                 .and_then(|value| value.parse().ok()),
+            update_job: None,
+            show_update: false,
+            update_manifest: None,
+            update_manifest_source: String::new(),
+            update_manual: false,
+            update_error: None,
+            update_downloaded: None,
+            auto_update_checked: false,
         };
 
         fonts::install_cjk_font(&cc.egui_ctx);
@@ -5110,6 +5132,282 @@ impl CraftDbApp {
         }
     }
 
+    fn poll_update(&mut self) {
+        let Some(job) = self.update_job.take() else {
+            return;
+        };
+        match job {
+            UpdateJob::Checking(receiver) => match receiver.try_recv() {
+                Ok(Ok(manifest)) => {
+                    let newer = update::is_newer(&manifest.version, VERSION);
+                    let version = manifest.version.clone();
+                    self.update_manifest = Some(manifest);
+                    self.update_error = None;
+                    if newer {
+                        self.show_update = true;
+                        self.status = format!("发现新版本 {version}（当前 {VERSION}）");
+                    } else if self.update_manual {
+                        self.show_update = true;
+                        self.status = "当前已是最新版本".into();
+                    } else {
+                        self.status = "当前已是最新版本".into();
+                    }
+                }
+                Ok(Err(error)) => {
+                    if self.update_manual {
+                        self.show_update = true;
+                    }
+                    self.status = format!("检查更新失败：{error}");
+                    self.update_error = Some(error);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.update_job = Some(UpdateJob::Checking(receiver));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if self.update_manual {
+                        self.show_update = true;
+                    }
+                    self.update_error = Some("检查更新线程异常退出".into());
+                }
+            },
+            UpdateJob::Downloading(receiver) => match receiver.try_recv() {
+                Ok(Ok(path)) => {
+                    self.update_error = None;
+                    self.status = format!("更新已下载：{}", path.display());
+                    self.update_downloaded = Some(path);
+                }
+                Ok(Err(error)) => {
+                    self.status = format!("下载更新失败：{error}");
+                    self.update_error = Some(error);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.update_job = Some(UpdateJob::Downloading(receiver));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.update_error = Some("下载更新线程异常退出".into());
+                }
+            },
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_job.is_some() {
+            if manual {
+                self.show_update = true;
+            }
+            return;
+        }
+        let url = self.settings.update_manifest_url.trim().to_string();
+        if url.is_empty() {
+            self.update_manual = manual;
+            self.update_error = Some("请在设置中填写更新清单地址".into());
+            self.show_update = true;
+            return;
+        }
+        self.update_manual = manual;
+        self.update_manifest = None;
+        self.update_error = None;
+        self.update_downloaded = None;
+        self.update_manifest_source = url.clone();
+        if manual {
+            self.show_update = true;
+        }
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = update::fetch_text(&url, 256 * 1024)
+                .and_then(|text| update::parse_manifest(&text));
+            let _ = sender.send(result);
+        });
+        self.update_job = Some(UpdateJob::Checking(receiver));
+    }
+
+    fn start_update_download(&mut self) {
+        if self.update_job.is_some() {
+            return;
+        }
+        let Some(manifest) = self.update_manifest.clone() else {
+            self.update_error = Some("请先检查更新".into());
+            return;
+        };
+        let Some(url) = manifest
+            .url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+        else {
+            self.update_error = Some("更新清单没有提供下载地址".into());
+            return;
+        };
+        if let Err(error) = update::parse_url(&url) {
+            self.update_error = Some(error);
+            return;
+        }
+        let destination = update::download_path(&self.data_dir, &manifest.version);
+        self.update_error = None;
+        self.update_downloaded = None;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = update::download_update(&url, &destination);
+            let _ = sender.send(result);
+        });
+        self.update_job = Some(UpdateJob::Downloading(receiver));
+    }
+
+    fn install_downloaded_update(&mut self, ctx: &egui::Context) {
+        let Some(new_exe) = self.update_downloaded.clone() else {
+            self.update_error = Some("还没有下载更新文件".into());
+            return;
+        };
+        if !new_exe.exists() {
+            self.update_error = Some(format!("更新文件不存在：{}", new_exe.display()));
+            return;
+        }
+        let target = match std::env::current_exe() {
+            Ok(path) => path,
+            Err(error) => {
+                self.update_error = Some(format!("无法确定当前程序路径：{error}"));
+                return;
+            }
+        };
+        let script_dir = self.data_dir.join("updates");
+        match update::launch_installer(&script_dir, &new_exe, &target) {
+            Ok(_) => {
+                self.status = "正在安装更新并重启 CraftDB…".into();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Err(error) => {
+                self.update_error = Some(error);
+            }
+        }
+    }
+
+    fn show_update_window(&mut self, ctx: &egui::Context) {
+        if !self.show_update {
+            return;
+        }
+        let mut open = self.show_update;
+        let mut close = false;
+        let mut check = false;
+        let mut download = false;
+        let mut install = false;
+        let mut open_url: Option<String> = None;
+        let error = self.update_error.clone();
+        let manifest = self.update_manifest.clone();
+        let downloaded = self.update_downloaded.clone();
+        let source = self.update_manifest_source.clone();
+        let checking = matches!(self.update_job, Some(UpdateJob::Checking(_)));
+        let downloading = matches!(self.update_job, Some(UpdateJob::Downloading(_)));
+        let busy = self.update_job.is_some();
+
+        egui::Window::new("检查更新")
+            .open(&mut open)
+            .default_width(560.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("当前版本");
+                    ui.strong(VERSION);
+                });
+                if !source.is_empty() {
+                    ui.weak(format!("更新清单：{source}"));
+                }
+                if let Some(error) = &error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                if checking {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("正在检查更新…");
+                    });
+                } else if downloading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("正在下载更新…");
+                    });
+                }
+                if let Some(manifest) = &manifest {
+                    let newer = update::is_newer(&manifest.version, VERSION);
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.label("最新版本");
+                        ui.strong(&manifest.version);
+                        if newer {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(120, 200, 120),
+                                "有新版本可用",
+                            );
+                        } else {
+                            ui.label("已是最新版本");
+                        }
+                    });
+                    if !manifest.notes.trim().is_empty() {
+                        ui.weak("更新说明");
+                        egui::ScrollArea::vertical()
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(manifest.notes.as_str())
+                                        .wrap()
+                                        .selectable(true),
+                                );
+                            });
+                    }
+                    if newer {
+                        ui.separator();
+                        if let Some(path) = &downloaded {
+                            ui.weak(format!("已下载：{}", path.display()));
+                            ui.label("安装会用新版本替换当前程序并重启 CraftDB。");
+                            if ui.button("安装并重启").clicked() {
+                                install = true;
+                            }
+                        } else if manifest
+                            .url
+                            .as_deref()
+                            .is_some_and(|url| !url.trim().is_empty())
+                        {
+                            if ui.add_enabled(!busy, egui::Button::new("下载更新")).clicked() {
+                                download = true;
+                            }
+                        } else {
+                            ui.weak("更新清单没有提供下载地址");
+                        }
+                    }
+                    let page = manifest
+                        .page_url
+                        .clone()
+                        .filter(|url| !url.trim().is_empty())
+                        .or_else(|| manifest.url.clone().filter(|url| !url.trim().is_empty()));
+                    if let Some(page) = page
+                        && ui.button("打开发布页").clicked()
+                    {
+                        open_url = Some(page);
+                    }
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new("重新检查")).clicked() {
+                        check = true;
+                    }
+                    if ui.button("关闭").clicked() {
+                        close = true;
+                    }
+                });
+            });
+
+        self.show_update = open && !close;
+        if let Some(url) = open_url {
+            ctx.open_url(egui::OpenUrl::new_tab(url));
+        }
+        if check {
+            self.start_update_check(true);
+        }
+        if download {
+            self.start_update_download();
+        }
+        if install {
+            self.install_downloaded_update(ctx);
+        }
+    }
+
     fn show_object_tree(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
 
@@ -6373,6 +6671,7 @@ impl CraftDbApp {
         let mut draft = self.settings.clone();
         let data_dir = self.data_dir.clone();
         let mut snippet_message: Option<String> = None;
+        let mut check_update = false;
 
         egui::Window::new("设置")
             .open(&mut open)
@@ -6518,6 +6817,23 @@ impl CraftDbApp {
                         "显示 information_schema、mysql、performance_schema、sys 中的对象。",
                     );
                 ui.add_space(8.0);
+                ui.heading("更新");
+                ui.horizontal(|ui| {
+                    ui.label("更新清单地址");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.update_manifest_url)
+                            .desired_width(360.0)
+                            .hint_text("https://example.com/craftdb-update.json"),
+                    );
+                });
+                ui.weak(
+                    "清单 JSON 字段：version、url（更新程序下载地址）、notes、page_url。",
+                );
+                ui.checkbox(&mut draft.auto_check_updates, "启动时自动检查更新");
+                if ui.button("检查更新…").clicked() {
+                    check_update = true;
+                }
+                ui.add_space(8.0);
                 ui.heading("数据目录");
                 ui.label(data_dir.display().to_string());
                 if ui.button("打开数据目录").clicked() {
@@ -6536,6 +6852,9 @@ impl CraftDbApp {
         }
         if refresh_metadata {
             self.refresh_all_metadata();
+        }
+        if check_update {
+            self.start_update_check(true);
         }
     }
 
@@ -10277,6 +10596,10 @@ impl eframe::App for CraftDbApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs(ctx);
         self.poll_export();
+        self.poll_update();
+        if self.update_job.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.open_dropped_files(ctx);
     }
 
@@ -10319,6 +10642,7 @@ impl eframe::App for CraftDbApp {
         let mut new_query = false;
         let mut quit = false;
         let mut toggle_theme = false;
+        let mut check_update = false;
 
         let (open_key, save_key, save_as_key, close_tab_key) = ui.ctx().input(|input| {
             let ctrl = input.modifiers.ctrl;
@@ -10435,6 +10759,11 @@ impl eframe::App for CraftDbApp {
                 ui.menu_button("帮助", |ui| {
                     ui.label(format!("CraftDB {VERSION}"));
                     ui.label("Rust + egui 重写版");
+                    ui.separator();
+                    if ui.button("检查更新…").clicked() {
+                        check_update = true;
+                        ui.close();
+                    }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -10446,6 +10775,9 @@ impl eframe::App for CraftDbApp {
                 });
             });
         });
+        if check_update {
+            self.start_update_check(true);
+        }
 
         egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
 
@@ -10551,6 +10883,7 @@ impl eframe::App for CraftDbApp {
         }
 
         self.show_settings_window(ui.ctx());
+        self.show_update_window(ui.ctx());
         self.show_history_window(ui.ctx());
         self.show_object_search_window(ui.ctx());
         self.show_ddl_window(ui.ctx());
@@ -10594,6 +10927,14 @@ impl eframe::App for CraftDbApp {
         self.show_clear_history_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
+        if !self.auto_update_checked && self.frame_count >= 30 {
+            self.auto_update_checked = true;
+            if self.settings.auto_check_updates
+                && !self.settings.update_manifest_url.trim().is_empty()
+            {
+                self.start_update_check(false);
+            }
+        }
         if self.auto_run && !self.auto_run_done && self.frame_count >= 8 {
             self.auto_run_done = true;
             if let Some(index) = self.active_tab {

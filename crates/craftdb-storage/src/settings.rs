@@ -43,6 +43,12 @@ pub struct AppSettings {
     /// Completion labels pinned to the top by the user.
     #[serde(default)]
     pub pinned_completions: Vec<String>,
+    /// URL of the JSON update manifest. Empty disables update checks.
+    #[serde(default)]
+    pub update_manifest_url: String,
+    /// Check the update manifest automatically on startup.
+    #[serde(default)]
+    pub auto_check_updates: bool,
 }
 
 fn default_sidebar_width() -> u32 {
@@ -62,6 +68,8 @@ impl Default for AppSettings {
             collapsed_tree_nodes: Vec::new(),
             sidebar_width: default_sidebar_width(),
             pinned_completions: Vec::new(),
+            update_manifest_url: String::new(),
+            auto_check_updates: false,
         }
     }
 }
@@ -102,6 +110,8 @@ mod tests {
         assert!(settings.collapsed_tree_nodes.is_empty());
         assert_eq!(settings.sidebar_width, 270);
         assert!(settings.pinned_completions.is_empty());
+        assert!(settings.update_manifest_url.is_empty());
+        assert!(!settings.auto_check_updates);
     }
 
     #[test]
