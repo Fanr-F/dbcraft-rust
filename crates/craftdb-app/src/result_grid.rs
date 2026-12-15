@@ -1115,6 +1115,24 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
             .unwrap_or_else(|| "?".to_string());
 
         let index = self.0.saturating_sub(1);
+        // Double-clicking the right border of a header cell auto-fits that
+        // column, matching spreadsheet behavior.
+        let border_double_click = {
+            let rect = ui.max_rect();
+            ui.input(|input| {
+                input
+                    .pointer
+                    .button_double_clicked(egui::PointerButton::Primary)
+                    && input.pointer.latest_pos().is_some_and(|pos| {
+                        (pos.x - rect.right()).abs() <= 5.0
+                            && pos.y >= rect.top()
+                            && pos.y <= rect.bottom()
+                    })
+            })
+        };
+        if border_double_click {
+            table.config.column_action = Some(ColumnAction::AutoFit(index));
+        }
         if table.config.server_sort {
             let found = table
                 .config
