@@ -13703,6 +13703,10 @@ fn mssql_table_view_ddl(table: &TableMeta, trigger_ddls: &[String]) -> String {
         sql.push_str("\n\n");
         sql.push_str(&crate::db_export::mssql_foreign_key_ddl(table, foreign_key));
     }
+    for statement in crate::metadata::mssql_extended_property_ddl(table) {
+        sql.push_str("\n\n");
+        sql.push_str(&statement);
+    }
     for ddl in trigger_ddls {
         let ddl = ddl.trim();
         if ddl.is_empty() {
@@ -15190,6 +15194,7 @@ mod app_tests {
                     default_value: None,
                     computed: None,
                     comment: None,
+                    collation: None,
                     persisted: false,
                 })
                 .collect(),
@@ -15766,6 +15771,7 @@ mod app_tests {
                 default_value: None,
                 computed: None,
                 comment: None,
+                collation: None,
                 persisted: false,
             }],
             indexes: vec![
@@ -15987,6 +15993,7 @@ mod app_tests {
             default_value: Some("0".into()),
             computed: None,
             comment: None,
+            collation: None,
             persisted: false,
         };
         assert_eq!(
@@ -16015,6 +16022,7 @@ mod app_tests {
             default_value: None,
             computed: None,
             comment: None,
+            collation: None,
             persisted: false,
         };
         assert_eq!(
@@ -16106,6 +16114,7 @@ mod app_tests {
             default_value: Some("0".into()),
             computed: None,
             comment: None,
+            collation: None,
             persisted: false,
         };
         assert_eq!(
@@ -16177,6 +16186,7 @@ mod app_tests {
             default_value: Some("((0))".into()),
             computed: None,
             comment: Some("old".into()),
+            collation: None,
             persisted: false,
         };
         let statements = column_attr_sql(
@@ -16373,6 +16383,7 @@ mod app_tests {
                     default_value: None,
                     computed: None,
                     comment: None,
+                    collation: None,
                     persisted: false,
                 },
                 ColumnMeta {
@@ -16384,6 +16395,7 @@ mod app_tests {
                     default_value: Some("('')".into()),
                     computed: None,
                     comment: None,
+                    collation: None,
                     persisted: false,
                 },
             ],

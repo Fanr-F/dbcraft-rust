@@ -148,6 +148,8 @@ pub struct ColumnMeta {
     /// MSSQL computed column expression, when the column is computed.
     pub computed: Option<String>,
     pub persisted: bool,
+    /// MSSQL column collation (`COLLATION_NAME`), when applicable.
+    pub collation: Option<String>,
 }
 
 impl Metadata {
@@ -396,6 +398,7 @@ impl Metadata {
                     computed: None,
                     comment,
                     persisted: false,
+                    collation: None,
                 });
         }
 
@@ -879,7 +882,7 @@ impl Metadata {
                     c.IS_NULLABLE, c.COLUMN_DEFAULT, \
                     COLUMNPROPERTY(OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)), \
                                    c.COLUMN_NAME, 'IsIdentity') AS is_identity, \
-                    cc.definition, cc.is_persisted \
+                    cc.definition, cc.is_persisted, c.COLLATION_NAME \
              FROM INFORMATION_SCHEMA.COLUMNS c \
              LEFT JOIN sys.computed_columns cc \
                ON cc.object_id = OBJECT_ID(QUOTENAME(c.TABLE_SCHEMA) + '.' + QUOTENAME(c.TABLE_NAME)) \
@@ -924,6 +927,10 @@ impl Metadata {
                 row.get(11),
                 Some(DbValue::Integer(value)) if *value != 0
             );
+            let collation = row
+                .get(12)
+                .map(DbValue::display)
+                .filter(|value| !value.trim().is_empty());
             columns_by_table
                 .entry((schema.clone(), table.clone()))
                 .or_default()
@@ -937,6 +944,7 @@ impl Metadata {
                     computed,
                     comment: None,
                     persisted,
+                    collation,
                 });
         }
 
@@ -1622,6 +1630,7 @@ fn load_columns(session: &SqliteSession, table: &str) -> Vec<ColumnMeta> {
                 default_value,
                 computed: None,
                 comment: None,
+                collation: None,
                 persisted: false,
             })
         })
@@ -1739,6 +1748,14 @@ pub fn mssql_create_table_ddl(table: &TableMeta) -> String {
             quote_mssql(&column.name),
             column.data_type
         );
+        if let Some(collation) = column
+            .collation
+            .as_deref()
+            .map(str::trim)
+            .filter(|collation| !collation.is_empty())
+        {
+            line.push_str(&format!(" COLLATE {collation}"));
+        }
         if column.auto_increment {
             line.push_str(" IDENTITY(1,1)");
         }
@@ -1778,6 +1795,48 @@ pub fn mssql_create_table_ddl(table: &TableMeta) -> String {
         mssql_qualified(table.schema.as_deref(), &table.name),
         lines.join(",\n")
     )
+}
+
+/// `sp_addextendedproperty` statements for table / column `MS_Description`
+/// comments, so restored databases keep their comments.
+pub fn mssql_extended_property_ddl(table: &TableMeta) -> Vec<String> {
+    fn nstring(value: &str) -> String {
+        format!("N'{}'", value.replace('\'', "''"))
+    }
+    let schema = table.schema.as_deref().filter(|value| !value.is_empty()).unwrap_or("dbo");
+    let level0 = format!("@level0type=N'SCHEMA', @level0name={}", nstring(schema));
+    let level1 = format!("@level1type=N'TABLE', @level1name={}", nstring(&table.name));
+    let mut statements = Vec::new();
+    if let Some(comment) = table
+        .comment
+        .as_deref()
+        .map(str::trim)
+        .filter(|comment| !comment.is_empty())
+    {
+        statements.push(format!(
+            "EXEC sys.sp_addextendedproperty @name=N'MS_Description', \
+             @value={}, {level0}, {level1};",
+            nstring(comment)
+        ));
+    }
+    for column in &table.columns {
+        let Some(comment) = column
+            .comment
+            .as_deref()
+            .map(str::trim)
+            .filter(|comment| !comment.is_empty())
+        else {
+            continue;
+        };
+        statements.push(format!(
+            "EXEC sys.sp_addextendedproperty @name=N'MS_Description', \
+             @value={}, {level0}, {level1}, \
+             @level2type=N'COLUMN', @level2name={};",
+            nstring(comment),
+            nstring(&column.name)
+        ));
+    }
+    statements
 }
 
 pub fn mssql_qualified(schema: Option<&str>, name: &str) -> String {
@@ -2117,6 +2176,7 @@ mod tests {
                         DbValue::Null,
                         DbValue::Null,
                         DbValue::Null,
+                        DbValue::Text("Chinese_PRC_CI_AS".into()),
                     ],
                     vec![
                         DbValue::Text("dbo".into()),
@@ -2238,6 +2298,10 @@ mod tests {
         assert!(users.indexes[0].primary);
         assert_eq!(users.indexes[0].columns, vec!["id"]);
         assert_eq!(users.columns[1].data_type, "nvarchar(100)");
+        assert_eq!(
+            users.columns[1].collation.as_deref(),
+            Some("Chinese_PRC_CI_AS")
+        );
         assert_eq!(users.columns[1].default_value.as_deref(), Some("('')"));
         assert_eq!(users.check_constraints.len(), 1);
         assert_eq!(users.check_constraints[0].name, "CK_users_name");
@@ -2272,6 +2336,54 @@ mod tests {
                 .iter()
                 .all(|routine| routine.schema.as_deref() != Some("sys"))
         );
+    }
+
+    #[test]
+    fn mssql_ddl_keeps_collation_and_extended_property_comments() {
+        let table = TableMeta {
+            database: Some("fanr".into()),
+            schema: Some("dbo".into()),
+            name: "users".into(),
+            comment: Some("用户 O'Brien".into()),
+            columns: vec![
+                ColumnMeta {
+                    name: "id".into(),
+                    data_type: "int".into(),
+                    primary_key: true,
+                    not_null: true,
+                    auto_increment: true,
+                    default_value: None,
+                    comment: None,
+                    computed: None,
+                    persisted: false,
+                    collation: None,
+                },
+                ColumnMeta {
+                    name: "name".into(),
+                    data_type: "nvarchar(100)".into(),
+                    primary_key: false,
+                    not_null: true,
+                    auto_increment: false,
+                    default_value: None,
+                    comment: Some("名称".into()),
+                    computed: None,
+                    persisted: false,
+                    collation: Some("Chinese_PRC_CI_AS".into()),
+                },
+            ],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            check_constraints: Vec::new(),
+            triggers: Vec::new(),
+        };
+        let ddl = mssql_create_table_ddl(&table);
+        assert!(ddl.contains("[name] nvarchar(100) COLLATE Chinese_PRC_CI_AS NOT NULL"));
+        let statements = mssql_extended_property_ddl(&table);
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0].contains("@value=N'用户 O''Brien'"));
+        assert!(statements[0].contains("@level1name=N'users'"));
+        assert!(statements[1].contains("@level2name=N'name'"));
+        assert!(statements[1].contains("@value=N'名称'"));
     }
 
     #[test]

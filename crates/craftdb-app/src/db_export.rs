@@ -763,6 +763,9 @@ pub fn write_mssql_database(
             reporter.check()?;
             reporter.object(format!("{}.{}", table.schema.as_deref().unwrap_or("dbo"), table.name));
             write_mssql_statement(out, &mssql_create_table_ddl(table))?;
+            for statement in crate::metadata::mssql_extended_property_ddl(table) {
+                write_mssql_statement(out, &statement)?;
+            }
         }
     }
 
@@ -1665,6 +1668,7 @@ mod tests {
                     default_value: None,
                     computed: None,
                     comment: None,
+                    collation: None,
                     persisted: false,
                 },
                 crate::metadata::ColumnMeta {
@@ -1676,6 +1680,7 @@ mod tests {
                     default_value: None,
                     computed: None,
                     comment: None,
+                    collation: None,
                     persisted: false,
                 },
             ],

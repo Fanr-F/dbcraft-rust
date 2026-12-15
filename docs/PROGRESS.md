@@ -120,6 +120,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 106. 多语句实际计划：实际计划确认弹窗列出脚本内全部将真正执行的语句（最多预览 5 条），逐条调用引擎 `actual_plan` 生成计划并按语句分别保存、对比上次快照，单条不支持或失败时继续其余语句并把错误汇总显示在计划窗口
 107. MSSQL `EXEC` 存储过程计划展开：`Session` 新增 `estimated_plans` / `actual_plans`，MSSQL 通过 `simple_query` 收集 `SHOWPLAN_XML` / `STATISTICS XML` 全部结果集中的 Showplan XML 文档；估计与实际计划把 `EXEC` / `EXECUTE` 存储过程内部语句的多个 Showplan 合并解析为多个根节点，不再直接拒绝 `EXEC`；MySQL `CALL` 仍提示需分析过程内 SQL
 108. MSSQL 系统对象细分：关闭「显示系统数据库」时，MSSQL 对象查询排除 `sys` schema 的表 / 视图（`TABLE_SCHEMA <> 'sys'`）与例程（`o.is_ms_shipped = 0 AND s.name <> 'sys'`），加载后再从结果剔除 `sys` schema；开启开关时系统库与 `sys` 对象一并显示
+109. MSSQL 列排序规则与扩展属性 DDL：`ColumnMeta` 新增 `collation` 并读取 `COLLATION_NAME`，建表 DDL 输出 `COLLATE`；`mssql_extended_property_ddl` 将表 / 列 `MS_Description` 注释生成为 `EXEC sys.sp_addextendedproperty` 语句并加入「查看 SQL」与数据库导出
 
 ## 当前能力（第二批）
 
