@@ -54,6 +54,9 @@ pub struct ColumnInfo {
 pub struct CompletionEngine {
     dialect: Dialect,
     catalog: Catalog,
+    /// Identifier usage counts (lower-case word -> count), used to rank
+    /// candidates that share the same match tier and kind.
+    usage: BTreeMap<String, u64>,
 }
 
 impl CompletionEngine {
@@ -61,7 +64,12 @@ impl CompletionEngine {
         Self {
             dialect,
             catalog: Catalog::default(),
+            usage: BTreeMap::new(),
         }
+    }
+
+    pub fn set_usage(&mut self, usage: BTreeMap<String, u64>) {
+        self.usage = usage;
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -126,22 +134,35 @@ impl CompletionEngine {
             }
         }
 
-        let mut seen = BTreeMap::new();
+        let mut seen: BTreeMap<String, (u8, Completion)> = BTreeMap::new();
         for item in items {
             let key = item.label.to_lowercase();
-            if prefix_lower.is_empty() || key.starts_with(&prefix_lower) {
-                seen.entry(key).or_insert(item);
+            let Some(tier) = match_tier(&item.label, &prefix_lower) else {
+                continue;
+            };
+            match seen.get(&key) {
+                Some((existing, _)) if *existing <= tier => {}
+                _ => {
+                    seen.insert(key, (tier, item));
+                }
             }
         }
 
-        let mut items: Vec<Completion> = seen.into_values().collect();
-        items.sort_by(|a, b| {
-            a.kind
-                .cmp(&b.kind)
-                .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+        let usage = &self.usage;
+        let mut items: Vec<(u8, Completion)> = seen.into_values().collect();
+        items.sort_by(|(left_tier, left), (right_tier, right)| {
+            left_tier
+                .cmp(right_tier)
+                .then_with(|| left.kind.cmp(&right.kind))
+                .then_with(|| {
+                    let left_usage = usage_of(usage, &left.label);
+                    let right_usage = usage_of(usage, &right.label);
+                    right_usage.cmp(&left_usage)
+                })
+                .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
         });
         items.truncate(200);
-        items
+        items.into_iter().map(|(_, item)| item).collect()
     }
 
     fn push_tables(&self, out: &mut Vec<Completion>, named_sources: &[(String, &'static str)]) {
@@ -738,6 +759,65 @@ struct CteDef {
     name: String,
     columns: Vec<String>,
     body: String,
+}
+
+fn usage_of(usage: &BTreeMap<String, u64>, label: &str) -> u64 {
+    let lower = label.to_lowercase();
+    // Snippet labels end with " (snippet)"; rank by the short name too.
+    let short = lower.strip_suffix(" (snippet)").unwrap_or(&lower);
+    usage
+        .get(&lower)
+        .or_else(|| usage.get(short))
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Match tier for a candidate:
+/// 0 = prefix, 1 = substring, 2 = word / camel-case initials,
+/// 3 = ordered subsequence fuzzy match.
+fn match_tier(label: &str, prefix: &str) -> Option<u8> {
+    if prefix.is_empty() {
+        return Some(0);
+    }
+    let lower = label.to_lowercase();
+    if lower.starts_with(prefix) {
+        return Some(0);
+    }
+    if lower.contains(prefix) {
+        return Some(1);
+    }
+    let initials: String = label
+        .chars()
+        .filter(|character| character.is_uppercase())
+        .collect::<String>()
+        .to_lowercase();
+    if !initials.is_empty() && initials.starts_with(prefix) {
+        return Some(2);
+    }
+    let words: Vec<&str> = label
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if words.len() > 1 {
+        let word_initials: String = words
+            .iter()
+            .filter_map(|word| word.chars().next())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if word_initials.starts_with(prefix) {
+            return Some(2);
+        }
+    }
+    let mut remaining = lower.chars();
+    let mut matched = true;
+    for wanted in prefix.chars() {
+        if remaining.by_ref().any(|candidate| candidate == wanted) {
+            continue;
+        }
+        matched = false;
+        break;
+    }
+    matched.then_some(3)
 }
 
 fn table_display_name(table: &TableInfo) -> String {
@@ -2115,6 +2195,62 @@ mod tests {
             ],
         });
         engine
+    }
+
+    #[test]
+    fn ranks_frequently_used_candidates_first() {
+        let mut engine = CompletionEngine::new(Dialect::Sqlite);
+        engine.set_catalog(Catalog {
+            snippets: Vec::new(),
+            tables: vec![
+                TableInfo {
+                    database: None,
+                    schema: None,
+                    name: "orders".into(),
+                    columns: Vec::new(),
+                },
+                TableInfo {
+                    database: None,
+                    schema: None,
+                    name: "users".into(),
+                    columns: Vec::new(),
+                },
+            ],
+        });
+        let alphabetically = engine.complete("SELECT * FROM ", 14);
+        let position = |items: &[Completion], label: &str| {
+            items.iter().position(|item| item.label == label).unwrap()
+        };
+        assert!(position(&alphabetically, "orders") < position(&alphabetically, "users"));
+        let mut usage = BTreeMap::new();
+        usage.insert("users".to_string(), 12);
+        engine.set_usage(usage);
+        let ranked = engine.complete("SELECT * FROM ", 14);
+        assert!(position(&ranked, "users") < position(&ranked, "orders"));
+    }
+
+    #[test]
+    fn matches_contains_camel_and_fuzzy_candidates() {
+        assert_eq!(match_tier("users", "sers"), Some(1));
+        assert_eq!(match_tier("UserAccounts", "ua"), Some(2));
+        assert_eq!(match_tier("SELECT", "slct"), Some(3));
+        assert_eq!(match_tier("SELECT", "xyz"), None);
+        let mut camel_engine = CompletionEngine::new(Dialect::Sqlite);
+        camel_engine.set_catalog(Catalog {
+            snippets: Vec::new(),
+            tables: vec![TableInfo {
+                database: None,
+                schema: None,
+                name: "UserAccounts".into(),
+                columns: Vec::new(),
+            }],
+        });
+        let camel = camel_engine.complete("SELECT * FROM ua", 16);
+        assert!(camel.iter().any(|item| item.label == "UserAccounts"));
+        let contains = engine().complete("SELECT * FROM sers", 18);
+        assert!(contains.iter().any(|item| item.label == "users"));
+        let fuzzy = camel_engine.complete("sel", 3);
+        assert!(fuzzy.iter().any(|item| item.label == "SELECT"));
     }
 
     #[test]

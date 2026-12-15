@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use craftdb_sql::{Catalog, CompletionEngine, CompletionKind, Dialect};
 use egui_pop_editors::assist::{
     AssistProvider, CompletionItem, Hover, ItemKind, Reply, Request, Trigger,
@@ -11,8 +13,13 @@ pub struct SqlAssist {
 
 impl SqlAssist {
     pub fn new(catalog: Catalog) -> Self {
+        Self::new_with_usage(catalog, BTreeMap::new())
+    }
+
+    pub fn new_with_usage(catalog: Catalog, usage: BTreeMap<String, u64>) -> Self {
         let mut engine = CompletionEngine::new(Dialect::Sqlite);
         engine.set_catalog(catalog);
+        engine.set_usage(usage);
         Self { engine }
     }
 }

@@ -51,6 +51,7 @@
   - 解析 CTE（显式列名、`*` / `table.*` 展开、表达式别名）和派生表并补全其输出列；`db.` / `schema.` 列出对应库表；MSSQL 支持 `sys.` 系统视图 / 常用列和 `DBCC` 命令
   - 补全脚本内声明的临时表（`CREATE TABLE #t`、`CREATE TEMP / TEMPORARY TABLE`、`SELECT ... INTO #t`）与 MSSQL 表变量（`DECLARE @t TABLE (...)`）的列，`FROM` 后也会列出临时表 / 表变量
   - 每种方言 14 条内置片段，设置窗口可增删自定义片段并导入 / 导出 JSON；输入短码按 Tab 展开，`{{selection}}` 插入选中文本，多个 `{{cursor}}` 依次 Tab 跳转
+  - 补全支持前缀 / 包含 / 驼峰首字母 / 子序列匹配，并按查询历史词频（最近 20 条加权）排序候选
 - 草稿自动保存 / 崩溃恢复：打开的查询标签在编辑停止 500ms 后自动写入 `drafts.json`，重启或异常退出后按原连接、标题与文件路径恢复（表数据页不写入草稿）
 - 转到定义：光标放在表、视图、存储过程、函数或列名上按 F12，打开对应 DDL / 例程定义
 - SQL 文件：打开 / 保存 / 另存为、最近文件、未保存星号标记（Ctrl+O / Ctrl+S / Ctrl+Shift+S）；把 `.sql` / `.txt` 文件拖进窗口即可打开
@@ -242,7 +243,7 @@ crates/
 - MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已支持命名实例、多库对象树、`USE` 同步、表数据编辑、DDL 查看和 Showplan；命名实例仍需在有实例的服务器上做最终验收
 - 保存的密码由 Windows DPAPI 按当前用户加密；换 Windows 用户或换机器后无法解密，需要重新输入
 - MySQL 已在 8.4.7 真机验证查询、取消、类型映射、多库对象树、表数据编辑、批量回滚和 `EXPLAIN FORMAT=JSON`
-- 补全已覆盖 FROM / JOIN 列作用域、别名、CTE / 派生表、临时表 / 表变量、跨库命名空间、MSSQL `sys.` / `DBCC` 与通配符展开；仍缺使用频率 / 收藏排序；转到定义已支持表 / 视图 / 例程 / 列名（F12）
+- 补全已覆盖 FROM / JOIN 列作用域、别名、CTE / 派生表、临时表 / 表变量、跨库命名空间、MSSQL `sys.` / `DBCC`、通配符展开，并支持模糊匹配与历史词频排序；仍缺手动收藏 / 置顶；转到定义已支持表 / 视图 / 例程 / 列名（F12）
 - SQL 文件支持打开 / 保存 / 拖入，查询标签具备 500ms 防抖的草稿自动保存与启动恢复；最近文件的跨设备同步不做
 - 表数据尚未支持列固定；列隐藏 / 恢复、自适应列宽与 SQLite 无主键表 rowid 编辑已支持；选中区域导出目前按整行导出
 - 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，按编辑器第一条语句生成；MySQL / MSSQL 另有实际计划（`EXPLAIN ANALYZE` / `SET STATISTICS XML ON`），需要二次确认并会真正执行语句，SQLite 没有实际计划；计划窗口已有图 / 树 / 原始 / 表格视图、搜索、节点属性、缺失索引建议、计划对比与 SVG 导出，尚未支持多语句计划和完整 CPU / 读取 / 内存 / 等待属性

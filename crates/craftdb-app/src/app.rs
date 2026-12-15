@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1671,6 +1671,7 @@ impl CraftDbApp {
         self.connections.mark_used(connection_id, now_millis());
         self.save_connections();
 
+        let usage = completion_usage(&self.history);
         let mut catalog = self
             .metadata
             .get(&connection_id)
@@ -1707,7 +1708,7 @@ impl CraftDbApp {
         let id = self.next_tab_id;
         let editor = EditorState::new(format!("query-{id}"), &sql)
             .language("sql")
-            .assist(Box::new(SqlAssist::new(catalog)));
+            .assist(Box::new(SqlAssist::new_with_usage(catalog, usage)));
 
         let dialect = match profile.kind {
             ConnectionKind::Sqlite => Dialect::Sqlite,
@@ -12643,6 +12644,27 @@ fn export_request(
     })
 }
 
+/// Word frequencies from query history, used to rank completion candidates.
+/// The 20 most recent entries are weighted three times.
+fn completion_usage(history: &HistoryStore) -> BTreeMap<String, u64> {
+    let mut usage = BTreeMap::new();
+    let entries = history.entries();
+    let total = entries.len();
+    for (index, entry) in entries.iter().enumerate() {
+        let weight = if index + 20 >= total { 3 } else { 1 };
+        let masked = craftdb_sql::mask_sql(&entry.sql, Dialect::Sqlite);
+        for word in masked.split(|character: char| {
+            !(character.is_alphanumeric() || matches!(character, '_' | '$'))
+        }) {
+            if word.chars().count() < 2 {
+                continue;
+            }
+            *usage.entry(word.to_lowercase()).or_insert(0) += weight;
+        }
+    }
+    usage
+}
+
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -12767,6 +12789,17 @@ mod app_tests {
             plan_unsupported_reason(ConnectionKind::Sqlite, "-- note\nWITH x AS (SELECT 1) SELECT * FROM x", false),
             None
         );
+    }
+
+    #[test]
+    fn completion_usage_counts_history_words_and_ignores_strings() {
+        let mut history = HistoryStore::default();
+        history.add("SELECT * FROM users WHERE name = 'orders'", 1, true);
+        history.add("select id from orders", 1, true);
+        let usage = completion_usage(&history);
+        assert_eq!(usage.get("users"), Some(&3));
+        assert_eq!(usage.get("orders"), Some(&3));
+        assert_eq!(usage.get("select"), Some(&6));
     }
 
     #[test]
