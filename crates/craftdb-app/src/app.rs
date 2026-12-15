@@ -49,6 +49,7 @@ pub struct CraftDbApp {
     /// debounce timer.
     draft_signature: Vec<(u64, u64, bool, bool, String, Option<PathBuf>)>,
     draft_dirty_since: Option<Instant>,
+    sidebar_width_dirty: bool,
     show_settings: bool,
     show_history: bool,
     confirm_clear_history: bool,
@@ -740,6 +741,7 @@ impl CraftDbApp {
             next_tab_id: 0,
             draft_signature: Vec::new(),
             draft_dirty_since: None,
+            sidebar_width_dirty: false,
             show_settings: std::env::var_os("CRAFTDB_SHOW_SETTINGS").is_some(),
             show_history: std::env::var_os("CRAFTDB_SHOW_HISTORY").is_some(),
             confirm_clear_history: false,
@@ -4709,13 +4711,18 @@ impl CraftDbApp {
         }
         let groups = group_connections(&profiles);
         let metadata = &self.metadata;
+        let collapsed_nodes = &mut self.settings.collapsed_tree_nodes;
+        let mut tree_changed = false;
         for (group, members) in groups {
             match group {
                 Some(name) => {
+                    let group_key = format!("group:{name}");
+                    let default_open = true;
+                    let open = collapsing_is_open(collapsed_nodes, &group_key, default_open);
                     let group_response =
                         egui::CollapsingHeader::new(format!("{name} ({})", members.len()))
                             .id_salt(("connection-group", &name))
-                            .default_open(true)
+                            .default_open(open)
                             .show(ui, |ui| {
                                 for profile in members {
                                     show_connection_entry(
@@ -4723,9 +4730,15 @@ impl CraftDbApp {
                                         profile,
                                         metadata.get(&profile.id),
                                         &mut action,
+                                        collapsed_nodes,
+                                        &mut tree_changed,
                                     );
                                 }
                             });
+                    if group_response.header_response.clicked() {
+                        tree_changed |=
+                            record_collapsing_click(collapsed_nodes, &group_key, default_open);
+                    }
                     if let Some(id) =
                         group_response.header_response.dnd_release_payload::<u64>()
                     {
@@ -4734,10 +4747,20 @@ impl CraftDbApp {
                 }
                 None => {
                     for profile in members {
-                        show_connection_entry(ui, profile, metadata.get(&profile.id), &mut action);
+                        show_connection_entry(
+                            ui,
+                            profile,
+                            metadata.get(&profile.id),
+                            &mut action,
+                            collapsed_nodes,
+                            &mut tree_changed,
+                        );
                     }
                 }
             }
+        }
+        if tree_changed {
+            self.save_settings();
         }
 
         match action {
@@ -9410,11 +9433,20 @@ impl eframe::App for CraftDbApp {
             .min_size(260.0)
             .show(ui, |ui| self.show_results(ui));
 
-        egui::Panel::left("objects")
+        let panel = egui::Panel::left("objects")
             .resizable(true)
-            .default_size(270.0)
+            .default_size(self.settings.sidebar_width.max(180) as f32)
             .min_size(180.0)
             .show(ui, |ui| self.show_object_tree(ui));
+        let width = panel.response.rect.width().round() as u32;
+        if width != self.settings.sidebar_width {
+            self.settings.sidebar_width = width;
+            self.sidebar_width_dirty = true;
+        }
+        if self.sidebar_width_dirty && !ui.ctx().egui_is_using_pointer() {
+            self.sidebar_width_dirty = false;
+            self.save_settings();
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             self.show_tabs(ui);
@@ -10437,16 +10469,47 @@ fn show_export_selection(
         });
 }
 
+fn collapsing_is_open(nodes: &[String], key: &str, default_open: bool) -> bool {
+    let collapse_key = format!("-{key}");
+    let expand_key = format!("+{key}");
+    if nodes.iter().any(|item| item == &expand_key) {
+        true
+    } else if nodes.iter().any(|item| item == &collapse_key) {
+        false
+    } else {
+        default_open
+    }
+}
+
+/// Flips the stored open state after a header click and returns whether the
+/// settings need saving.
+fn record_collapsing_click(nodes: &mut Vec<String>, key: &str, default_open: bool) -> bool {
+    let was_open = collapsing_is_open(nodes, key, default_open);
+    let collapse_key = format!("-{key}");
+    let expand_key = format!("+{key}");
+    nodes.retain(|item| item != &collapse_key && item != &expand_key);
+    if was_open {
+        nodes.push(collapse_key);
+    } else {
+        nodes.push(expand_key);
+    }
+    true
+}
+
 fn show_connection_entry(
     ui: &mut egui::Ui,
     profile: &ConnectionProfile,
     metadata: Option<&Metadata>,
     action: &mut Option<TreeAction>,
+    collapsed_nodes: &mut Vec<String>,
+    tree_changed: &mut bool,
 ) {
     let header = format!("{}  ·  {}", profile.name, profile.kind.label());
+    let connection_key = format!("connection:{}", profile.id);
+    let connection_open = collapsing_is_open(collapsed_nodes, &connection_key, true);
     let response = egui::CollapsingHeader::new(header)
         .id_salt(("connection", profile.id))
-        .default_open(true)
+        .default_open(connection_open)
         .show(ui, |ui| {
             ui.add(egui::Label::new(
                 egui::RichText::new(connection_target_label(profile))
@@ -10487,12 +10550,17 @@ fn show_connection_entry(
                                 }
                                 _ => database.to_string(),
                             };
+                            let database_key = format!("database:{}:{}", profile.id, database);
+                            let database_default_open =
+                                metadata.current_database.as_deref() == Some(database);
+                            let database_open = collapsing_is_open(
+                                collapsed_nodes,
+                                &database_key,
+                                database_default_open,
+                            );
                             let group = egui::CollapsingHeader::new(header)
                                 .id_salt(("database-group", profile.id, database))
-                                .default_open(
-                                    metadata.current_database.as_deref()
-                                        == Some(database),
-                                )
+                                .default_open(database_open)
                                 .show(ui, |ui| {
                                     if profile.kind == ConnectionKind::Mssql {
                                         let mut schemas = std::collections::BTreeSet::new();
@@ -10519,14 +10587,24 @@ fn show_connection_entry(
                                             metadata.current_database.as_deref()
                                                 == Some(database);
                                         for schema in schemas {
-                                            egui::CollapsingHeader::new(&schema)
+                                            let schema_key = format!(
+                                                "schema:{}:{}:{}",
+                                                profile.id, database, schema
+                                            );
+                                            let schema_open = collapsing_is_open(
+                                                collapsed_nodes,
+                                                &schema_key,
+                                                can_edit,
+                                            );
+                                            let schema_response =
+                                                egui::CollapsingHeader::new(&schema)
                                                 .id_salt((
                                                     "schema-group",
                                                     profile.id,
                                                     database,
                                                     &schema,
                                                 ))
-                                                .default_open(can_edit)
+                                                .default_open(schema_open)
                                                 .show(ui, |ui| {
                                                     show_table_group(
                                                         ui,
@@ -10582,6 +10660,13 @@ fn show_connection_entry(
                                                         action,
                                                     );
                                                 });
+                                            if schema_response.header_response.clicked() {
+                                                *tree_changed |= record_collapsing_click(
+                                                    collapsed_nodes,
+                                                    &schema_key,
+                                                    can_edit,
+                                                );
+                                            }
                                         }
                                         if metadata.tables.iter().all(|table| {
                                             !in_database(table.database.as_deref())
@@ -10632,6 +10717,13 @@ fn show_connection_entry(
                                         );
                                     }
                                 });
+                            if group.header_response.clicked() {
+                                *tree_changed |= record_collapsing_click(
+                                    collapsed_nodes,
+                                    &database_key,
+                                    database_default_open,
+                                );
+                            }
                             group.header_response.context_menu(|ui| {
                                 if profile.kind == ConnectionKind::Mysql
                                     && ui.button("新建视图…").clicked()
@@ -10722,6 +10814,9 @@ fn show_connection_entry(
                 }
             }
         });
+    if response.header_response.clicked() {
+        *tree_changed |= record_collapsing_click(collapsed_nodes, &connection_key, true);
+    }
 
     response.header_response.context_menu(|ui| {
         if ui.button("新建查询").clicked() {
@@ -13194,6 +13289,23 @@ mod app_tests {
         assert_eq!(usage.get("users"), Some(&3));
         assert_eq!(usage.get("orders"), Some(&3));
         assert_eq!(usage.get("select"), Some(&6));
+    }
+
+    #[test]
+    fn remembers_collapsed_tree_nodes() {
+        let mut nodes = Vec::new();
+        assert!(collapsing_is_open(&nodes, "connection:1", true));
+        assert!(!collapsing_is_open(&nodes, "database:1:sales", false));
+        assert!(record_collapsing_click(&mut nodes, "connection:1", true));
+        assert!(!collapsing_is_open(&nodes, "connection:1", true));
+        assert!(nodes.contains(&"-connection:1".to_string()));
+        assert!(record_collapsing_click(&mut nodes, "connection:1", true));
+        assert!(collapsing_is_open(&nodes, "connection:1", true));
+        assert!(nodes.contains(&"+connection:1".to_string()));
+        assert!(!nodes.contains(&"-connection:1".to_string()));
+        assert!(record_collapsing_click(&mut nodes, "database:1:sales", false));
+        assert!(collapsing_is_open(&nodes, "database:1:sales", false));
+        assert!(nodes.contains(&"+database:1:sales".to_string()));
     }
 
     #[test]

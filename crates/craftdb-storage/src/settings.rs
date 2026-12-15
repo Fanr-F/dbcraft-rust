@@ -34,6 +34,16 @@ pub struct AppSettings {
     /// Cancels a running query after this many seconds. `0` disables it.
     #[serde(default)]
     pub query_timeout_secs: u64,
+    /// Tree node open/closed overrides (`-key` collapsed, `+key` expanded).
+    #[serde(default)]
+    pub collapsed_tree_nodes: Vec<String>,
+    /// Remembered width of the object-tree side panel, in logical pixels.
+    #[serde(default = "default_sidebar_width")]
+    pub sidebar_width: u32,
+}
+
+fn default_sidebar_width() -> u32 {
+    270
 }
 
 impl Default for AppSettings {
@@ -46,6 +56,8 @@ impl Default for AppSettings {
             show_system_objects: false,
             custom_snippets: Vec::new(),
             query_timeout_secs: 0,
+            collapsed_tree_nodes: Vec::new(),
+            sidebar_width: default_sidebar_width(),
         }
     }
 }
@@ -83,6 +95,8 @@ mod tests {
         assert!(!settings.show_system_objects);
         assert!(settings.custom_snippets.is_empty());
         assert_eq!(settings.query_timeout_secs, 0);
+        assert!(settings.collapsed_tree_nodes.is_empty());
+        assert_eq!(settings.sidebar_width, 270);
     }
 
     #[test]

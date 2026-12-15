@@ -76,7 +76,7 @@
 | 外键编辑 | ✅ | 外键行右键「编辑外键…」预填名称、本地列、引用表 / 列与 ON DELETE / UPDATE 动作（MSSQL 动作名自动转换空格），保存时先删除旧外键再按新定义重建并刷新对象树；SQLite 仍通过「重建表…」编辑 | P2 |
 | 列属性编辑 | 🟡 | 已有添加 / 删除 / 重命名 / 修改类型；不能修改默认值、注释、列顺序 | P2 |
 | 对象搜索 | ✅ | 跨连接搜索名称，结果可直接查询 / 打开表数据 / 查看 SQL 或例程 / 触发器定义；搜索框自动聚焦，↑ / ↓ 选择、Enter 打开、双击打开；可勾选「搜索定义正文」，后台线程按连接查询 SQLite `sqlite_schema`、MySQL `information_schema`、MSSQL `sys.sql_modules / sys.triggers`，结果附带命中片段 | P1 |
-| 对象树交互 | 🟡 | 侧栏可拖动调整宽度；但不按连接记忆展开状态，也没有旧版的单击 / 双击分工与双击恢复默认宽度 | P2 |
+| 对象树交互 | 🟡 | 侧栏可拖动调整宽度并把宽度保存到设置；连接、分组、数据库与 schema 的展开 / 折叠状态写入 `settings.json` 并在重启后恢复；尚无旧版的单击 / 双击分工与双击恢复默认宽度 | P2 |
 | MSSQL 表 DDL 完整性 | ✅ | 「查看 SQL」输出由 `INFORMATION_SCHEMA` / `sys` 元数据生成：`CREATE TABLE`（IDENTITY、默认值、计算列、主键、CHECK）、非主键索引（含 `INCLUDE` / 筛选条件）、外键 `ALTER TABLE`，并通过 `OBJECT_DEFINITION` 追加触发器定义 | P2 |
 
 ## 4. 结果网格与表数据
