@@ -126,6 +126,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 112. 双击列头边界自适应列宽：`create_header` 检测表头单元格右边界附近双击并设置 `ColumnAction::AutoFit`，与按钮和右键菜单共用同一套 200 行采样宽度计算
 113. 内嵌中文字体子集：从 Noto Sans SC Regular 生成子集（ASCII、拉丁补充、常用标点 / 箭头、GB2312 符号与 6763 个汉字、源码中全部非 ASCII 字符，2.2 MB）并附 OFL 1.1 许可；`fonts.rs` 用 `include_bytes!` 内嵌并优先注册，Windows 上如存在 Deng / SimHei / SimSun 仍作为扩展字符回退
 114. 自动更新：新增 `update.rs`（URL 解析、语义版本比较、JSON 清单解析、WinHTTP 下载、PowerShell 自替换脚本）；设置新增「更新清单地址」与「启动时自动检查更新」，帮助菜单与设置提供「检查更新…」窗口展示最新版本、更新说明与发布页，可后台下载新 exe 到 `updates/` 并「安装并重启」；本地 HTTP 清单与下载逻辑有单测覆盖
+115. 发布与签名脚本：新增 `scripts/sign.ps1`（查找 signtool.exe，支持 PFX 或证书指纹，SHA256 时间戳签名并 verify）与 `scripts/release.ps1`（构建 release、按环境变量自动签名、输出大小与 SHA256）；未配置证书时给出警告并继续输出便携 exe
 
 ## 当前能力（第二批）
 

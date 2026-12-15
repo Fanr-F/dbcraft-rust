@@ -141,6 +141,21 @@ crates/
 
 产物：`target/x86_64-pc-windows-gnu/release/craftdb.exe`
 
+也可以使用发布脚本一次完成构建、可选签名与 SHA256 输出：
+
+```powershell
+.\scripts\release.ps1
+# 使用 PFX 证书签名
+$env:CRAFTDB_SIGN_PFX = "C:\certs\craftdb.pfx"
+$env:CRAFTDB_SIGN_PASSWORD = "..."
+.\scripts\release.ps1
+# 或使用证书存储中的指纹
+$env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
+.\scripts\release.ps1
+```
+
+`scripts/sign.ps1` 会自动查找 Windows SDK 的 `signtool.exe`，执行 SHA256 签名 + 时间戳并校验签名；未配置证书时输出未签名提示与文件 SHA256。
+
 - 约 **16.0 MB** 单文件，无需安装、不写注册表
 - 静态 CRT、LTO、strip、`panic=abort`
 - exe 图标与窗口图标已嵌入
@@ -258,4 +273,4 @@ crates/
 - MSSQL 结构修改（加列、索引、外键、CHECK、触发器、重命名 / 清空表）只在当前库可用；跨库浏览、查询、表数据与 DDL 查看不受限；手动事务按钮只跟踪通过按钮开启的事务，编辑器内手写的 `BEGIN / COMMIT` 不会更新面板状态
 - MSSQL 刷新对象树会逐个加载所有可访问数据库，库很多或网络较慢时刷新会变慢
 - 中文字体已内嵌 Noto Sans SC 子集（OFL 1.1），非中文系统无需额外字体；子集之外的罕见汉字在无中文字体的系统上可能缺字
-- 自动更新需要自行提供更新清单地址；当前未做代码签名，SmartScreen 仍会提示未知发布者
+- 自动更新需要自行提供更新清单地址；签名流程已提供（`scripts/release.ps1` / `scripts/sign.ps1`），但需要自备代码签名证书才能消除 SmartScreen 未知发布者提示
