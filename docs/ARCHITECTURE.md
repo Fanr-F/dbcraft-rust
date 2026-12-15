@@ -121,7 +121,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 
 ## 便携数据目录
 
-运行时数据（连接配置、历史、设置）默认放在 exe 同目录的 `data/`。若目录不可写，回退到 `%LOCALAPPDATA%\CraftDB`。不写注册表，不依赖系统字体（后续嵌入 CJK 字体子集）。
+运行时数据（连接配置、历史、设置）默认放在 exe 同目录的 `data/`。若目录不可写，回退到 `%LOCALAPPDATA%\CraftDB`。不写注册表；内置 Noto Sans SC 中文子集字体，不依赖系统字体也能显示中文，Windows 系统字体仅作为扩展字符回退。
 
 ## 待定
 

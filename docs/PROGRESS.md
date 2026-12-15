@@ -124,6 +124,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 110. 补全置顶：设置新增 `pinned_completions` 与「补全置顶」列表，可增删 / 编辑名称；`CompletionEngine` 新增 `set_pinned`，置顶候选（忽略大小写）排序优先于匹配分级、类型与词频，保存后对新标签的补全生效
 111. 对象树单击 / 双击分工与宽度重置：表 / 视图行使用 `CollapsingState` 自定义表头，展开箭头独立切换子对象；单击表名打开查询预览、单击视图名打开 `查看 SQL` 定义窗口、双击表名打开表数据；双击对象树侧栏分隔线恢复默认宽度 270 并把宽度写回设置
 112. 双击列头边界自适应列宽：`create_header` 检测表头单元格右边界附近双击并设置 `ColumnAction::AutoFit`，与按钮和右键菜单共用同一套 200 行采样宽度计算
+113. 内嵌中文字体子集：从 Noto Sans SC Regular 生成子集（ASCII、拉丁补充、常用标点 / 箭头、GB2312 符号与 6763 个汉字、源码中全部非 ASCII 字符，2.2 MB）并附 OFL 1.1 许可；`fonts.rs` 用 `include_bytes!` 内嵌并优先注册，Windows 上如存在 Deng / SimHei / SimSun 仍作为扩展字符回退
 
 ## 当前能力（第二批）
 
