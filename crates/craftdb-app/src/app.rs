@@ -6141,7 +6141,7 @@ impl CraftDbApp {
                                         ui.weak(&summary);
                                         if has_columns {
                                             let selected_count = tab.results[result_index]
-                                                .selected_row_count();
+                                                .selected_cell_count();
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
@@ -6166,7 +6166,7 @@ impl CraftDbApp {
                                                     ui.add_enabled_ui(selected_count > 0, |ui| {
                                                         ui.menu_button(
                                                             format!(
-                                                                "导出选中行 ({selected_count})"
+                                                                "导出选中区域 ({selected_count} 格)"
                                                             ),
                                                             |ui| {
                                                                 for (kind, label) in [
@@ -14015,15 +14015,15 @@ fn export_request(
     } else {
         suffix
     };
-    let rows = if selected_only {
-        grid.selected_rows()?
+    let (columns, rows) = if selected_only {
+        grid.selected_cells()?
     } else {
-        grid.rows()
+        (grid.column_names(), grid.rows())
     };
     Some(ExportRequest {
         kind,
         connection_kind: tab.kind,
-        columns: grid.column_names(),
+        columns,
         rows,
         default_name: format!("{}{}.{}", tab.title.replace(' ', "_"), suffix, extension),
     })

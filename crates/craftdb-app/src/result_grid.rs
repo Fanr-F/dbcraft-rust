@@ -534,6 +534,66 @@ impl ResultGrid {
         (!rows.is_empty()).then_some(rows)
     }
 
+    /// Selected cell values limited to the columns that are actually selected,
+    /// in visible column order. Used by "export selected area".
+    pub fn selected_cells(&mut self) -> Option<(Vec<String>, Vec<Vec<DbValue>>)> {
+        let visible = self.visible_indices();
+        let selected_rows = self.table.get_selected_rows();
+        if selected_rows.is_empty() {
+            return None;
+        }
+        let mut columns = HashSet::new();
+        for row in &selected_rows {
+            for &column in &row.selected_columns {
+                if column.0 >= 1 && !self.table.config.hidden.contains(&(column.0 - 1)) {
+                    columns.insert(column.0 - 1);
+                }
+            }
+        }
+        let columns: Vec<usize> = visible
+            .into_iter()
+            .filter(|index| columns.contains(index))
+            .collect();
+        if columns.is_empty() {
+            return None;
+        }
+        let names = columns
+            .iter()
+            .filter_map(|index| {
+                self.table
+                    .config
+                    .columns
+                    .get(*index)
+                    .map(|column| column.name.clone())
+            })
+            .collect::<Vec<_>>();
+        let rows = selected_rows
+            .iter()
+            .map(|row| {
+                columns
+                    .iter()
+                    .map(|index| row.row_data.get(index + 1).cloned().unwrap_or(DbValue::Null))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        Some((names, rows))
+    }
+
+    /// Number of selected cells across all selected rows.
+    pub fn selected_cell_count(&mut self) -> usize {
+        let hidden = self.table.config.hidden.clone();
+        self.table
+            .get_selected_rows()
+            .iter()
+            .map(|row| {
+                row.selected_columns
+                    .iter()
+                    .filter(|column| column.0 >= 1 && !hidden.contains(&(column.0 - 1)))
+                    .count()
+            })
+            .sum()
+    }
+
     /// Primary keys of the selected rows, for parameterized DELETE.
     pub fn selected_primary_keys(&mut self) -> Vec<Vec<(String, DbValue)>> {
         let Some((_, pk_columns)) = self.edit_target.clone() else {
@@ -2114,6 +2174,49 @@ mod tests {
                 DbValue::Text("name-1".into()),
                 DbValue::Text("note-1".into()),
             ]])
+        );
+    }
+
+    #[test]
+    fn exports_only_selected_cell_rectangle() {
+        let mut grid = editable_grid();
+        assert_eq!(grid.selected_cells(), None);
+        grid.table
+            .mark_row_as_selected(0, Some(vec![ColumnId(2), ColumnId(3)]));
+        grid.table
+            .mark_row_as_selected(1, Some(vec![ColumnId(2), ColumnId(3)]));
+        assert_eq!(grid.selected_cell_count(), 4);
+        let (columns, rows) = grid.selected_cells().unwrap();
+        assert_eq!(columns, vec!["name".to_string(), "note".to_string()]);
+        assert_eq!(
+            rows,
+            vec![
+                vec![
+                    DbValue::Text("name-0".into()),
+                    DbValue::Text("note-0".into()),
+                ],
+                vec![
+                    DbValue::Text("name-1".into()),
+                    DbValue::Text("note-1".into()),
+                ],
+            ]
+        );
+        // Hidden columns are excluded from the exported rectangle and count
+        // even if a stale selection still references them.
+        grid.hide_column("name");
+        grid.table
+            .mark_row_as_selected(0, Some(vec![ColumnId(2), ColumnId(3)]));
+        grid.table
+            .mark_row_as_selected(1, Some(vec![ColumnId(2), ColumnId(3)]));
+        assert_eq!(grid.selected_cell_count(), 2);
+        let (columns, rows) = grid.selected_cells().unwrap();
+        assert_eq!(columns, vec!["note".to_string()]);
+        assert_eq!(
+            rows,
+            vec![
+                vec![DbValue::Text("note-0".into())],
+                vec![DbValue::Text("note-1".into())],
+            ]
         );
     }
 
