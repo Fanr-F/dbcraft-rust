@@ -39,6 +39,8 @@ pub struct Metadata {
     pub current_database: Option<String>,
     /// MSSQL current schema, used for unqualified DDL.
     pub current_schema: Option<String>,
+    /// MSSQL database status labels (mirroring / availability group / read-only).
+    pub database_status: HashMap<String, String>,
     pub tables: Vec<TableMeta>,
     pub views: Vec<TableMeta>,
     pub routines: Vec<RoutineMeta>,
@@ -761,6 +763,7 @@ impl Metadata {
         }
 
         metadata.databases = databases;
+        metadata.database_status = load_mssql_database_status(session, filter);
         if let Some(database) = metadata.current_database.clone() {
             let _ = session.execute(&format!("USE {}", quote_mssql(&database)), 1);
         }
@@ -1320,6 +1323,141 @@ impl Metadata {
     }
 }
 
+fn load_mssql_database_status(
+    session: &dyn Session,
+    filter: &str,
+) -> HashMap<String, String> {
+    let query = format!(
+        "SELECT d.name, d.state_desc, d.is_read_only, \
+                COALESCE(m.mirroring_role_desc, ''), COALESCE(m.mirroring_state_desc, ''), \
+                COALESCE(ag.name, ''), COALESCE(ars.synchronization_state_desc, '') \
+         FROM sys.databases d \
+         LEFT JOIN sys.database_mirroring m ON m.database_id = d.database_id \
+         LEFT JOIN sys.dm_hadr_database_replica_states ars \
+           ON ars.database_id = d.database_id AND ars.is_local = 1 \
+         LEFT JOIN sys.availability_replicas ar ON ar.replica_id = ars.replica_id \
+         LEFT JOIN sys.availability_groups ag ON ag.group_id = ar.group_id \
+         WHERE d.state = 0 AND HAS_DBACCESS(d.name) = 1 AND {filter} \
+         ORDER BY d.database_id"
+    );
+    let result = session.execute(&query, 10_000).or_else(|_| {
+        session.execute(
+            &format!(
+                "SELECT name, state_desc, is_read_only, '', '', '', '' \
+                 FROM sys.databases \
+                 WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND {filter} \
+                 ORDER BY database_id"
+            ),
+            10_000,
+        )
+    });
+    let Ok(result) = result else {
+        return HashMap::new();
+    };
+    let mut status = HashMap::new();
+    for row in result.rows {
+        let Some(name) = row.first().map(DbValue::display) else {
+            continue;
+        };
+        if name.trim().is_empty() {
+            continue;
+        }
+        let state = row.get(1).map(DbValue::display).unwrap_or_default();
+        let read_only = matches!(row.get(2), Some(DbValue::Integer(value)) if *value != 0)
+            || row
+                .get(2)
+                .map(DbValue::display)
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        let mirror_role = mssql_text_or_empty(row.get(3));
+        let mirror_state = mssql_text_or_empty(row.get(4));
+        let ag_name = mssql_text_or_empty(row.get(5));
+        let sync_state = mssql_text_or_empty(row.get(6));
+        let label = mssql_database_status_label(
+            &state,
+            read_only,
+            &mirror_role,
+            &mirror_state,
+            &ag_name,
+            &sync_state,
+        );
+        if !label.is_empty() {
+            status.insert(name, label);
+        }
+    }
+    status
+}
+
+fn mssql_text_or_empty(value: Option<&DbValue>) -> String {
+    match value {
+        Some(DbValue::Text(text)) => text.clone(),
+        _ => String::new(),
+    }
+}
+
+fn translate_mssql_status(value: &str) -> String {
+    match value.trim().to_ascii_uppercase().as_str() {
+        "PRINCIPAL" => "主体",
+        "MIRROR" => "镜像",
+        "SYNCHRONIZED" => "已同步",
+        "SYNCHRONIZING" => "同步中",
+        "SUSPENDED" => "已挂起",
+        "PENDING_FAILOVER" => "等待故障转移",
+        "DISCONNECTED" => "已断开",
+        "RESTORING" => "正在还原",
+        "NOT SYNCHRONIZING" => "未同步",
+        "RECOVERY_PENDING" => "恢复挂起",
+        "SUSPECT" => "可疑",
+        "OFFLINE" => "离线",
+        "ONLINE" => "在线",
+        _ => "",
+    }
+    .to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mssql_database_status_label(
+    state: &str,
+    read_only: bool,
+    mirror_role: &str,
+    mirror_state: &str,
+    ag_name: &str,
+    sync_state: &str,
+) -> String {
+    let mut parts = Vec::new();
+    let role = translate_mssql_status(mirror_role);
+    let mirror = translate_mssql_status(mirror_state);
+    if !role.is_empty() || !mirror.is_empty() {
+        parts.push(
+            [role, mirror]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join("，"),
+        );
+    }
+    if !ag_name.trim().is_empty() {
+        let sync = translate_mssql_status(sync_state);
+        let suffix = if sync.is_empty() {
+            String::new()
+        } else {
+            format!("，{sync}")
+        };
+        parts.push(format!("可用性组 {}{suffix}", ag_name.trim()));
+    }
+    if read_only {
+        parts.push("只读".into());
+    }
+    if !state.trim().is_empty() && !state.eq_ignore_ascii_case("ONLINE") {
+        let translated = translate_mssql_status(state);
+        parts.push(if translated.is_empty() {
+            state.trim().to_string()
+        } else {
+            translated
+        });
+    }
+    parts.join("；")
+}
+
 fn mssql_column_type(
     base: &str,
     character_length: Option<&DbValue>,
@@ -1820,6 +1958,27 @@ mod tests {
                     vec![DbValue::Text("fanr".into())],
                     vec![DbValue::Text("sales".into())],
                 ]
+            } else if sql.starts_with("SELECT d.name, d.state_desc") {
+                vec![
+                    vec![
+                        DbValue::Text("fanr".into()),
+                        DbValue::Text("ONLINE".into()),
+                        DbValue::Integer(0),
+                        DbValue::Text("PRINCIPAL".into()),
+                        DbValue::Text("SYNCHRONIZED".into()),
+                        DbValue::Null,
+                        DbValue::Null,
+                    ],
+                    vec![
+                        DbValue::Text("sales".into()),
+                        DbValue::Text("ONLINE".into()),
+                        DbValue::Integer(0),
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Text("AG1".into()),
+                        DbValue::Text("SYNCHRONIZING".into()),
+                    ],
+                ]
             } else if sql.starts_with("SELECT SCHEMA_NAME()") {
                 vec![vec![DbValue::Text("dbo".into())]]
             } else if sql.starts_with("SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE") {
@@ -1966,6 +2125,14 @@ mod tests {
         assert_eq!(metadata.current_database.as_deref(), Some("fanr"));
         assert_eq!(metadata.current_schema.as_deref(), Some("dbo"));
         assert_eq!(metadata.databases, vec!["fanr", "sales"]);
+        assert_eq!(
+            metadata.database_status.get("fanr").map(String::as_str),
+            Some("主体，已同步")
+        );
+        assert_eq!(
+            metadata.database_status.get("sales").map(String::as_str),
+            Some("可用性组 AG1，同步中")
+        );
         assert_eq!(metadata.tables.len(), 2);
         assert_eq!(metadata.views.len(), 2);
         let users = metadata

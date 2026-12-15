@@ -105,6 +105,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 91. 无主键 SQLite 表 rowid 编辑：打开 SQLite 表时若没有主键，依次探测 `rowid` / `_rowid_` / `oid`（跳过已被同名列占用的名称并验证可查询），表数据 SQL 变为 `SELECT *, <rowid>`，网格通过 `hide_column` 自动隐藏该列并用它作为乐观锁主键与删除键；工具栏提示「无主键：使用隐藏的 rowid 定位行」；重建表后主键出现时清除 rowid 标记
 92. 补全候选匹配与使用频率排序：`CompletionEngine` 支持前缀 / 包含 / 单词与驼峰首字母 / 顺序子序列四级匹配，按 `Catalog` 外的词频表在同级同类型内降序排序；应用从查询历史统计标识符词频（`mask_sql` 忽略字符串与注释，最近 20 条权重 ×3），创建查询标签时通过 `SqlAssist::new_with_usage` 注入
 93. MSSQL 事务面板：查询标签工具栏为 MSSQL 增加「开始事务」按钮，开启后在当前标签的持久连接上执行 `BEGIN TRANSACTION` 并显示「事务中」及「提交」/「回滚」按钮（分别执行 `COMMIT / ROLLBACK TRANSACTION`）；查询运行中按钮禁用，状态与 `QueryTab::in_transaction` 同步
+94. MSSQL 数据库状态展示：`Metadata` 新增 `database_status`，加载 MSSQL 元数据时查询 `sys.databases` + `sys.database_mirroring` + 可用性组 DMV（失败回退到只含基础字段的查询），把镜像角色 / 状态、可用性组与同步状态、只读、非在线状态翻译为「主体，已同步」「可用性组 AG1，同步中」「只读」等标签并显示在对象树数据库标题后
 
 ## 当前能力（第二批）
 
@@ -216,6 +217,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 无主键 rowid 编辑：单测覆盖 `SELECT *, rowid` 查询生成、隐藏 rowid 列后网格数据仍完整，以及内存 SQLite 表通过 rowid 更新指定行且不影响其他行
   - 补全排序：单测覆盖历史词频提升同类型候选顺序、`contains` / 驼峰首字母 / 子序列匹配与不匹配过滤；应用单测覆盖历史词频统计忽略字符串字面量并加权最近条目
   - MSSQL 事务面板：单测覆盖 `BEGIN / COMMIT / ROLLBACK TRANSACTION` 语句映射与按钮文案；实际事务行为依赖 MSSQL 连接，待在真机复验
+  - MSSQL 数据库状态：元数据单测用假会话覆盖镜像「主体，已同步」与可用性组「可用性组 AG1，同步中」标签解析
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等

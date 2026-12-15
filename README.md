@@ -14,7 +14,7 @@
   - 表数据页支持分页、服务端排序、列级筛选、内联编辑、新增行和删除选中；SQL 使用反引号并按库限定表名，乐观锁使用 `<=>`
   - `EXPLAIN FORMAT=JSON` 转换为节点图，显示 query block、表访问方式、索引、扫描行数和代价
 - MSSQL 连接：主机 / 实例（例如 `SQLEXPRESS`）/ 端口 / 用户 / 密码 / 数据库；命名实例通过 SQL Browser 解析端口；每标签独立连接，支持多语句、`GO` 分句、参数化查询与 `KILL` 取消
-  - 对象树读取当前库的 `INFORMATION_SCHEMA` 和 `sys`，按 schema 分组显示表 / 视图 / 列 / 主键 / 索引 / 外键 / CHECK 约束 / 触发器
+  - 对象树读取当前库的 `INFORMATION_SCHEMA` 和 `sys`，按 schema 分组显示表 / 视图 / 列 / 主键 / 索引 / 外键 / CHECK 约束 / 触发器；数据库标题附带镜像 / 可用性组 / 只读等状态标签
   - 表数据页支持分页、服务端排序、列级筛选（`OFFSET / FETCH`）、内联编辑、新增行和删除选中；标识符使用方括号，乐观锁比较 NULL
   - 「查看 SQL」从 `INFORMATION_SCHEMA` 生成建表 DDL，视图使用 `OBJECT_DEFINITION`
   - `SET SHOWPLAN_XML ON` 的计划 XML 转换为节点图，显示物理 / 逻辑操作、估算行数和代价

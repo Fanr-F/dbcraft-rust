@@ -43,7 +43,7 @@
 | MSSQL `USE` 同步 | ✅ | 执行成功的 `USE <db>` 会更新连接当前库、刷新对象树，并在状态栏提示 | P0 |
 | 服务器密码持久化 | ✅ | 连接窗口新增「保存密码」；使用 Windows DPAPI 按当前用户加密后写入 `connections.json`，启动时解密装载；导出的连接配置不包含密码，取消勾选即清除已保存密码 | P1 |
 | 语句超时 | ✅ | 设置窗口可配置查询超时秒数（0 为不限）；`QueryJob` 看门狗到点后设置取消标志并调用 `Session::interrupt`（MySQL `KILL QUERY`、MSSQL `KILL`、SQLite interrupt），状态栏显示「查询超时（已取消）」 | P2 |
-| MSSQL 数据库状态展示 | ❌ | 旧版在对象树中显示镜像 / 可用性组状态（如「主体，已同步」），并阻止展开不可查询的库；当前未迁移 | P2 |
+| MSSQL 数据库状态展示 | ✅ | 读取 `sys.databases`、`sys.database_mirroring` 与可用性组 DMV（失败时回退基础查询），在对象树数据库标题显示如「主体，已同步」「可用性组 AG1，同步中」「只读」等状态；离线或无访问权限的库不进入对象树、不会被展开 | P2 |
 | SQL Server Agent | ❌ | 旧版支持作业列表、作业详情、启动 / 停止 / 启用 / 禁用、`sp_update_job*` 脚本生成；当前完全没有 | P2 |
 | MSSQL 系统对象开关 | 🟡 | 已与 MySQL 共用「显示系统数据库（MySQL / MSSQL）」开关；还没有按 schema 进一步过滤 `sys` 系统对象 | P2 |
 | MariaDB | ⏸ | 明确暂缓，本轮不实现 | — |

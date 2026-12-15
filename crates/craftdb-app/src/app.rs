@@ -10278,7 +10278,13 @@ fn show_connection_entry(
                                 .views
                                 .iter()
                                 .filter(|view| in_database(view.database.as_deref()));
-                            let group = egui::CollapsingHeader::new(database)
+                            let header = match metadata.database_status.get(database) {
+                                Some(status) if !status.is_empty() => {
+                                    format!("{database}  ·  {status}")
+                                }
+                                _ => database.to_string(),
+                            };
+                            let group = egui::CollapsingHeader::new(header)
                                 .id_salt(("database-group", profile.id, database))
                                 .default_open(
                                     metadata.current_database.as_deref()

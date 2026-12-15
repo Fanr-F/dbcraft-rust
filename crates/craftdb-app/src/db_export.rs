@@ -1508,6 +1508,7 @@ mod tests {
             databases: vec!["fanr".into()],
             current_database: Some("fanr".into()),
             current_schema: Some("dbo".into()),
+            database_status: std::collections::HashMap::new(),
             tables: vec![users],
             views: vec![TableMeta {
                 database: Some("fanr".into()),
