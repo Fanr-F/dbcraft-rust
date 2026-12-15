@@ -4,7 +4,7 @@
 
 未完成功能与优先级见 [`prd/ROADMAP.md`](../prd/ROADMAP.md)。
 
-当前阶段：**P2**（P0 / P1 已全部完成）。已完成计划窗口的多视图、节点搜索、属性面板、原始计划复制 / 保存；下一步是缺失索引、计划对比与网格 / 事务相关能力。
+当前阶段：**P2**（P0 / P1 已全部完成）。已完成计划窗口的多视图、节点搜索、属性面板、原始计划复制 / 保存、缺失索引建议、不支持语句说明；结果网格已支持列隐藏 / 恢复、自适应列宽与导出选中行。下一步是计划对比 / 多语句计划、列固定与行号事务等能力。
 
 ## 当前状态
 
@@ -94,6 +94,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 80. 对象定义正文搜索：对象搜索窗口新增「搜索定义正文」，350ms 防抖后在后台线程按连接查询 SQLite `sqlite_schema`、MySQL `information_schema.VIEWS / ROUTINES / TRIGGERS`、MSSQL `sys.sql_modules / sys.triggers`；结果附命中上下文片段，可直接查询或打开定义
 81. 执行计划视图与分析：计划窗口支持节点图 / 树 / 原始 / 表格四种视图；搜索框在节点图中高亮命中、树视图只保留命中及祖先、表格按详情过滤；点击任意节点的标题或表格行显示完整节点文本、代价与占比；可复制原始计划或保存为文件；解析 `cost:` / `cost=` 计算相对代价占比，MSSQL 显示 parallel 标记，实际计划继续显示真实行数 / 时间
 82. 查询超时：设置窗口新增「查询超时（秒，0 表示不限）」；`QueryJob` 启动看门狗线程，到点后设置取消标志并调用 `Session::interrupt`（MySQL `KILL QUERY`、MSSQL `KILL`、SQLite interrupt），worker 收到结果后按超时标记返回「查询超时（已取消）」；普通取消仍显示「已取消」
+83. 计划缺失索引与不支持语句说明：解析 MSSQL Showplan XML 的 `MissingIndexes`（`MissingIndexGroup Impact`、`Equal` / `Inequality` / `Include` 列），在计划窗口顶部显示表名、预计提升与可复制的 `CREATE NONCLUSTERED INDEX ... INCLUDE (...)` 建议；执行计划 / 实际计划前按关键字识别不支持的语句并给出原因（MySQL CALL / DDL / SHOW、MSSQL SET / USE / EXEC 与实际计划 DDL、SQLite PRAGMA / DDL、已是 EXPLAIN 等）
+84. 结果网格列工具与选中行导出：网格顶部新增「列 x/y」菜单可隐藏 / 恢复任意列（编辑模式下禁用，至少保留一列），隐藏与宽度按列名在刷新 / 重跑后保留；「自适应列宽」按钮与表头右键「自适应此列宽」按表头与前 200 行内容计算宽度（50–520 px）；结果块导出菜单新增「导出选中行」，仅导出包含选中单元格的整行（CSV / JSON / INSERT SQL / Excel）
 
 ## 当前能力（第二批）
 
@@ -149,7 +151,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：155 个测试全部通过
+- `cargo test --workspace`：161 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -194,6 +196,8 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 定义搜索：单测在临时 SQLite 库创建 `needle_table` / `needle_view` 并按定义正文命中，大小写不敏感且结果带单行摘要
   - 计划视图：单测覆盖 `cost:` / `cost=` 解析、搜索命中节点与树视图祖先保留、MySQL JSON / ANALYZE 与 MSSQL Showplan 节点、真实计数器与 parallel 标记；SQLite 演示库截图确认视图切换、搜索、复制 / 保存按钮与节点图（`plan-view-modes.png`）
   - 查询超时：单测用 200ms 慢会话 + 30ms 超时，确认看门狗触发后返回「查询超时（已取消）」并结束任务；设置结构测试覆盖超时字段持久化
+  - 缺失索引：单测覆盖 Showplan `MissingIndexes` 解析（数据库 / schema / 表、EQUALITY / INEQUALITY / INCLUDE 列顺序、Impact、生成的 CREATE INDEX 语句）以及无键列建议被忽略；不支持的语句说明单测覆盖 MySQL CALL / DDL、SQLite PRAGMA、MSSQL SET / 实际计划 DDL、注释前缀与 WITH 语句
+  - 网格列工具与选中行：单测覆盖隐藏列在 `set_result` 刷新后按列名保留、隐藏后重建保留行与编辑缓冲、仅导出选中行；演示库截图确认列菜单按钮、「自适应列宽」与「导出选中行」入口（`grid-columns.png`）
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
@@ -249,6 +253,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - MySQL 视图定义编辑窗口（`mysql-edit-view.png`）
   - SQLite 重建表窗口：原始建表语句、可编辑列定义与重建脚本预览（`sqlite-rebuild.png`）
   - 计划窗口多视图：节点图 / 树 / 原始 / 表格切换、搜索、复制与保存原始计划（`plan-view-modes.png`）
+  - 结果网格列工具与导出选中行入口（`grid-columns.png`）
   - 导出内容选择窗口：仅结构 / 仅数据 / 结构 + 数据（`mysql-export-dialog.png`）
   - MSSQL 对象树、表数据、筛选与服务端排序（`mssql-fanr.png` / `mssql-table.png` / `mssql-filter.png`）
   - MSSQL 建表 DDL 与视图 DDL（`mssql-ddl.png` / `mssql-view-ddl.png`）

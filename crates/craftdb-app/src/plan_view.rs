@@ -29,6 +29,97 @@ struct PlanDef {
     cost: Option<f64>,
 }
 
+/// One entry from a SQL Server Showplan `<MissingIndexes>` section.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MissingIndex {
+    database: String,
+    schema: String,
+    table: String,
+    equality: Vec<String>,
+    inequality: Vec<String>,
+    include: Vec<String>,
+    impact: Option<f64>,
+}
+
+impl MissingIndex {
+    /// Key columns: equality columns first (the optimizer's preferred order),
+    /// then inequality columns.
+    fn key_columns(&self) -> Vec<&str> {
+        self.equality
+            .iter()
+            .chain(self.inequality.iter())
+            .map(String::as_str)
+            .collect()
+    }
+
+    fn index_name(&self) -> String {
+        let mut name = format!(
+            "IX_{}_{}_{}",
+            self.schema,
+            self.table,
+            self.key_columns().join("_")
+        );
+        name = name
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || character == '_' {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .take(128)
+            .collect();
+        name
+    }
+
+    /// A ready-to-run `CREATE NONCLUSTERED INDEX` statement. Empty when the
+    /// plan only names included columns, which cannot form an index key.
+    pub fn create_sql(&self) -> String {
+        let keys = self.key_columns();
+        if keys.is_empty() {
+            return String::new();
+        }
+        let mut sql = format!(
+            "CREATE NONCLUSTERED INDEX {} ON {}.{}.{} ({})",
+            mssql_quote(&self.index_name()),
+            mssql_quote(&self.database),
+            mssql_quote(&self.schema),
+            mssql_quote(&self.table),
+            keys.iter()
+                .map(|column| mssql_quote(column))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        if !self.include.is_empty() {
+            sql.push_str(" INCLUDE (");
+            sql.push_str(
+                &self
+                    .include
+                    .iter()
+                    .map(|column| mssql_quote(column))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            sql.push(')');
+        }
+        sql.push(';');
+        sql
+    }
+
+    pub fn table_label(&self) -> String {
+        format!("{}.{}.{}", self.database, self.schema, self.table)
+    }
+
+    pub fn impact(&self) -> Option<f64> {
+        self.impact
+    }
+}
+
+fn mssql_quote(identifier: &str) -> String {
+    format!("[{}]", identifier.replace(']', "]]"))
+}
+
 impl PlanDef {
     fn new(id: i64, parent: i64, detail: String) -> Self {
         let cost = parse_cost(&detail);
@@ -63,6 +154,7 @@ pub struct PlanView {
     total_cost: Option<f64>,
     selected: Option<i64>,
     notice: Option<String>,
+    missing_indexes: Vec<MissingIndex>,
 }
 
 impl PlanView {
@@ -204,7 +296,9 @@ impl PlanView {
         if defs.is_empty() {
             return Err("Showplan XML 中没有 RelOp 节点".into());
         }
-        Ok(Self::from_defs(defs, xml.to_string()))
+        let mut view = Self::from_defs(defs, xml.to_string());
+        view.missing_indexes = parse_missing_indexes(xml);
+        Ok(view)
     }
 
     fn from_defs(defs: Vec<PlanDef>, raw: String) -> Self {
@@ -256,6 +350,7 @@ impl PlanView {
             total_cost,
             selected: None,
             notice: None,
+            missing_indexes: Vec::new(),
         }
     }
 
@@ -313,6 +408,62 @@ impl PlanView {
                 ui.weak(notice);
             }
         });
+        if !self.missing_indexes.is_empty() {
+            let mut copy: Option<String> = None;
+            egui::CollapsingHeader::new(format!(
+                "缺失索引建议 ({})",
+                self.missing_indexes.len()
+            ))
+            .id_salt("plan-missing-indexes")
+            .default_open(true)
+            .show(ui, |ui| {
+                ui.weak("来自优化器对当前语句的估算，仅供参考；创建前请确认索引名称与列顺序。");
+                for index in &self.missing_indexes {
+                    ui.horizontal(|ui| {
+                        ui.strong(index.table_label());
+                        if let Some(impact) = index.impact() {
+                            ui.weak(format!("预计提升 {impact:.1}%"));
+                        }
+                        let sql = index.create_sql();
+                        if sql.is_empty() {
+                            ui.weak("仅有 INCLUDE 列，无法单独建索引");
+                        } else {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("复制").clicked() {
+                                        copy = Some(sql.clone());
+                                    }
+                                },
+                            );
+                        }
+                    });
+                    let sql = index.create_sql();
+                    if !sql.is_empty() {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(sql).monospace().size(12.0))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                    ui.add_space(4.0);
+                }
+                if self.missing_indexes.len() > 1 && ui.small_button("复制全部建议").clicked() {
+                    copy = Some(
+                        self.missing_indexes
+                            .iter()
+                            .map(MissingIndex::create_sql)
+                            .filter(|sql| !sql.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                }
+            });
+            if let Some(sql) = copy {
+                ui.ctx().copy_text(sql);
+                self.notice = Some("已复制缺失索引建议".into());
+            }
+        }
         ui.separator();
 
         match self.mode {
@@ -697,6 +848,127 @@ fn xml_attr(tag: &str, name: &str) -> Option<String> {
     None
 }
 
+/// Lower-case element name of an opening or closing tag.
+fn xml_tag_name(tag: &str) -> &str {
+    tag.trim()
+        .trim_start_matches('/')
+        .split(|character: char| character.is_whitespace() || character == '/')
+        .next()
+        .unwrap_or("")
+}
+
+/// Strips the square brackets SQL Server puts around identifiers in Showplan
+/// attributes (`Table="[users]"`) and unescapes doubled closing brackets.
+fn unquote_mssql(value: &str) -> String {
+    let trimmed = value.trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    inner.replace("]]", "]")
+}
+
+/// Parses the `<MissingIndexes>` section of a Showplan XML document.
+///
+/// Example:
+/// `<MissingIndexGroup Impact="83.2"><MissingIndex Database="[db]" ...>`
+/// `<ColumnGroup Usage="EQUALITY"><Column Name="[id]" .../></ColumnGroup>`.
+fn parse_missing_indexes(xml: &str) -> Vec<MissingIndex> {
+    #[derive(Clone, Copy)]
+    enum Group {
+        Equality,
+        Inequality,
+        Include,
+    }
+
+    let mut result = Vec::new();
+    let mut current: Option<(MissingIndex, Option<Group>)> = None;
+    let mut group_impact: Option<f64> = None;
+    let mut pos = 0;
+    while let Some(offset) = xml[pos..].find('<') {
+        let start = pos + offset;
+        let Some(end_offset) = xml[start..].find('>') else {
+            break;
+        };
+        let end = start + end_offset;
+        let tag = &xml[start + 1..end];
+        let closing = tag.starts_with('/');
+        match xml_tag_name(tag) {
+            "MissingIndexGroup" => {
+                if closing {
+                    group_impact = None;
+                } else {
+                    group_impact = xml_attr(tag, "Impact").and_then(|value| value.parse().ok());
+                }
+            }
+            "MissingIndex" if !closing => {
+                current = Some((
+                    MissingIndex {
+                        database: xml_attr(tag, "Database")
+                            .map(|value| unquote_mssql(&value))
+                            .unwrap_or_default(),
+                        schema: xml_attr(tag, "Schema")
+                            .map(|value| unquote_mssql(&value))
+                            .unwrap_or_default(),
+                        table: xml_attr(tag, "Table")
+                            .map(|value| unquote_mssql(&value))
+                            .unwrap_or_default(),
+                        equality: Vec::new(),
+                        inequality: Vec::new(),
+                        include: Vec::new(),
+                        impact: group_impact,
+                    },
+                    None,
+                ));
+            }
+            "MissingIndex" => {
+                if let Some((index, _)) = current.take()
+                    && !index.table.is_empty()
+                    && !index.key_columns().is_empty()
+                {
+                    result.push(index);
+                }
+            }
+            "ColumnGroup" => {
+                if let Some((_, group)) = current.as_mut() {
+                    let usage = if closing {
+                        None
+                    } else {
+                        xml_attr(tag, "Usage")
+                    };
+                    *group = usage.and_then(|usage| match usage.to_ascii_uppercase().as_str() {
+                        "EQUALITY" => Some(Group::Equality),
+                        "INEQUALITY" => Some(Group::Inequality),
+                        "INCLUDE" => Some(Group::Include),
+                        _ => None,
+                    });
+                }
+            }
+            "Column" if !closing => {
+                if let Some((index, Some(group))) = current.as_mut()
+                    && let Some(name) = xml_attr(tag, "Name")
+                {
+                    let name = unquote_mssql(&name);
+                    match group {
+                        Group::Equality => index.equality.push(name),
+                        Group::Inequality => index.inequality.push(name),
+                        Group::Include => index.include.push(name),
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos = end + 1;
+    }
+    if let Some((index, _)) = current.take()
+        && !index.table.is_empty()
+        && !index.key_columns().is_empty()
+    {
+        result.push(index);
+    }
+    result
+}
+
 fn insert_subtree(
     snarl: &mut Snarl<PlanNode>,
     def: &PlanDef,
@@ -845,6 +1117,63 @@ impl SnarlViewer<PlanNode> for PlanViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_missing_index_suggestions() {
+        let xml = r#"<?xml version="1.0"?>
+        <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+          <BatchSequence><Batch><Statements><StmtSimple><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                   EstimateRows="2" EstimatedTotalSubtreeCost="0.01" />
+            <MissingIndexes>
+              <MissingIndexGroup Impact="87.25">
+                <MissingIndex Database="[fanr]" Schema="[dbo]" Table="[orders]">
+                  <ColumnGroup Usage="EQUALITY">
+                    <Column Name="[user_id]" ColumnId="2" />
+                    <Column Name="[state]" ColumnId="3" />
+                  </ColumnGroup>
+                  <ColumnGroup Usage="INEQUALITY">
+                    <Column Name="[created_at]" ColumnId="4" />
+                  </ColumnGroup>
+                  <ColumnGroup Usage="INCLUDE">
+                    <Column Name="[total]" ColumnId="5" />
+                  </ColumnGroup>
+                </MissingIndex>
+              </MissingIndexGroup>
+            </MissingIndexes>
+          </QueryPlan></StmtSimple></Statements></Batch></BatchSequence>
+        </ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        assert_eq!(view.missing_indexes.len(), 1);
+        let index = &view.missing_indexes[0];
+        assert_eq!(index.table_label(), "fanr.dbo.orders");
+        assert_eq!(index.key_columns(), vec!["user_id", "state", "created_at"]);
+        assert_eq!(index.include, vec!["total".to_string()]);
+        assert_eq!(index.impact(), Some(87.25));
+        assert_eq!(
+            index.create_sql(),
+            "CREATE NONCLUSTERED INDEX [IX_dbo_orders_user_id_state_created_at] ON [fanr].[dbo].[orders] ([user_id], [state], [created_at]) INCLUDE ([total]);"
+        );
+    }
+
+    #[test]
+    fn missing_index_without_key_columns_is_ignored() {
+        let xml = r#"<ShowPlanXML><MissingIndexes>
+            <MissingIndexGroup Impact="10">
+              <MissingIndex Database="[db]" Schema="[dbo]" Table="[t]">
+                <ColumnGroup Usage="INCLUDE"><Column Name="[x]" /></ColumnGroup>
+              </MissingIndex>
+            </MissingIndexGroup>
+        </MissingIndexes></ShowPlanXML>"#;
+        let mut view = PlanView::from_rows(&[vec![
+            DbValue::Integer(1),
+            DbValue::Integer(0),
+            DbValue::Integer(0),
+            DbValue::Text("SCAN t".into()),
+        ]]);
+        view.missing_indexes = parse_missing_indexes(xml);
+        assert!(view.missing_indexes.is_empty());
+    }
 
     #[test]
     fn builds_nodes_from_mysql_json() {

@@ -5042,6 +5042,12 @@ impl CraftDbApp {
             tab.plan_error = Some("没有可分析的语句".into());
             return;
         };
+        if let Some(reason) = plan_unsupported_reason(tab.kind, statement, false) {
+            tab.plan = None;
+            tab.plan_error = Some(reason);
+            tab.plan_actual = false;
+            return;
+        }
 
         let plan = if tab.kind == ConnectionKind::Mssql {
             let on = tab.session.execute("SET SHOWPLAN_XML ON", 10);
@@ -5121,6 +5127,12 @@ impl CraftDbApp {
             tab.plan_actual = false;
             return;
         };
+        if let Some(reason) = plan_unsupported_reason(tab.kind, statement, true) {
+            tab.plan = None;
+            tab.plan_error = Some(reason);
+            tab.plan_actual = false;
+            return;
+        }
 
         let plan = tab
             .session
@@ -5225,6 +5237,8 @@ impl CraftDbApp {
                                         ui.separator();
                                         ui.weak(&summary);
                                         if has_columns {
+                                            let selected_count = tab.results[result_index]
+                                                .selected_row_count();
                                             ui.with_layout(
                                                 egui::Layout::right_to_left(egui::Align::Center),
                                                 |ui| {
@@ -5240,10 +5254,39 @@ impl CraftDbApp {
                                                                     tab,
                                                                     result_index,
                                                                     kind,
+                                                                    false,
                                                                 );
                                                                 ui.close();
                                                             }
                                                         }
+                                                    });
+                                                    ui.add_enabled_ui(selected_count > 0, |ui| {
+                                                        ui.menu_button(
+                                                            format!(
+                                                                "导出选中行 ({selected_count})"
+                                                            ),
+                                                            |ui| {
+                                                                for (kind, label) in [
+                                                                    (ExportKind::Csv, "CSV"),
+                                                                    (ExportKind::Json, "JSON"),
+                                                                    (
+                                                                        ExportKind::Sql,
+                                                                        "INSERT SQL",
+                                                                    ),
+                                                                    (ExportKind::Xlsx, "Excel"),
+                                                                ] {
+                                                                    if ui.button(label).clicked() {
+                                                                        export = export_request(
+                                                                            tab,
+                                                                            result_index,
+                                                                            kind,
+                                                                            true,
+                                                                        );
+                                                                        ui.close();
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
                                                     });
                                                 },
                                             );
@@ -10476,6 +10519,103 @@ fn insert_value(text: &str, data_type: &str, not_null: bool) -> DbValue {
     DbValue::Text(text.to_string())
 }
 
+/// First keyword of a statement, skipping leading whitespace, `--` comments
+/// and `/* ... */` blocks.
+fn leading_statement_keyword(sql: &str) -> String {
+    let mut rest = sql.trim_start();
+    loop {
+        if let Some(tail) = rest.strip_prefix("--") {
+            rest = tail.find('\n').map_or("", |index| &tail[index + 1..]);
+            rest = rest.trim_start();
+        } else if let Some(tail) = rest.strip_prefix("/*") {
+            rest = tail.find("*/").map_or("", |index| &tail[index + 2..]);
+            rest = rest.trim_start();
+        } else {
+            break;
+        }
+    }
+    rest.split(|character: char| {
+        character.is_whitespace() || matches!(character, '(' | ';' | '\n' | '\r')
+    })
+    .next()
+    .unwrap_or("")
+    .to_ascii_uppercase()
+}
+
+/// Explains why a statement cannot be analysed, instead of letting the engine
+/// return a generic syntax error. `actual` selects the "actual plan" path,
+/// which truly executes the statement on MySQL / MSSQL.
+fn plan_unsupported_reason(
+    kind: ConnectionKind,
+    statement: &str,
+    actual: bool,
+) -> Option<String> {
+    let keyword = leading_statement_keyword(statement);
+    if keyword.is_empty() {
+        return Some("没有可分析的语句".into());
+    }
+    if keyword == "EXPLAIN" {
+        return Some("语句已经是 EXPLAIN；请直接分析原始 SELECT / DML 语句".into());
+    }
+    match kind {
+        ConnectionKind::Mysql => {
+            if ["SELECT", "WITH", "TABLE", "VALUES", "INSERT", "UPDATE", "DELETE", "REPLACE"]
+                .contains(&keyword.as_str())
+            {
+                return None;
+            }
+            Some(match keyword.as_str() {
+                "CALL" | "EXEC" => {
+                    "MySQL 的 EXPLAIN 不会展开存储过程内部语句：请打开过程定义，分析其中的 SQL"
+                        .into()
+                }
+                "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" => {
+                    format!("MySQL 的 EXPLAIN 不支持 {keyword} 等 DDL 语句")
+                }
+                "SHOW" | "DESCRIBE" | "DESC" | "USE" | "SET" | "GRANT" | "REVOKE"
+                | "ANALYZE" | "OPTIMIZE" | "REPAIR" | "LOCK" | "UNLOCK" => format!(
+                    "MySQL 的 EXPLAIN 只支持 SELECT / INSERT / UPDATE / DELETE / REPLACE，不支持 {keyword}"
+                ),
+                _ => format!("MySQL 的 EXPLAIN 不支持 {keyword} 语句"),
+            })
+        }
+        ConnectionKind::Mssql => {
+            if keyword == "SET" || keyword == "USE" || keyword == "GO" {
+                return Some(format!(
+                    "MSSQL 的执行计划不支持 {keyword}：请分析查询或 DML 语句"
+                ));
+            }
+            if ["EXEC", "EXECUTE"].contains(&keyword.as_str()) {
+                return Some(
+                    "MSSQL 不会展开 EXEC 存储过程内所有语句的计划；请打开过程定义，分析其中的 SQL"
+                        .into(),
+                );
+            }
+            if actual && ["CREATE", "ALTER", "DROP", "TRUNCATE"].contains(&keyword.as_str()) {
+                return Some(format!(
+                    "实际计划会真正执行语句，因此不支持 {keyword} 等 DDL；请改用「执行计划」"
+                ));
+            }
+            None
+        }
+        ConnectionKind::Sqlite => {
+            if ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE"].contains(&keyword.as_str())
+            {
+                return None;
+            }
+            Some(match keyword.as_str() {
+                "PRAGMA" | "ATTACH" | "DETACH" | "VACUUM" | "ANALYZE" | "REINDEX" => format!(
+                    "SQLite 的 EXPLAIN QUERY PLAN 对 {keyword} 没有可用的计划"
+                ),
+                "CREATE" | "ALTER" | "DROP" => format!(
+                    "SQLite 的 EXPLAIN QUERY PLAN 只分析查询与 DML，不支持 {keyword}"
+                ),
+                _ => format!("SQLite 的 EXPLAIN QUERY PLAN 不支持 {keyword} 语句"),
+            })
+        }
+    }
+}
+
 fn format_sql(sql: &str) -> String {
     let options = sqlformat::FormatOptions {
         indent: sqlformat::Indent::Spaces(4),
@@ -11745,8 +11885,14 @@ fn like_pattern(value: &str) -> String {
     pattern
 }
 
-fn export_request(tab: &QueryTab, selected: usize, kind: ExportKind) -> Option<ExportRequest> {
-    let grid = tab.results.get(selected)?;
+fn export_request(
+    tab: &mut QueryTab,
+    selected: usize,
+    kind: ExportKind,
+    selected_only: bool,
+) -> Option<ExportRequest> {
+    let result_count = tab.results.len();
+    let grid = tab.results.get_mut(selected)?;
     if !grid.has_result() {
         return None;
     }
@@ -11756,16 +11902,26 @@ fn export_request(tab: &QueryTab, selected: usize, kind: ExportKind) -> Option<E
         ExportKind::Sql => "sql",
         ExportKind::Xlsx => "xlsx",
     };
-    let suffix = if tab.results.len() > 1 {
+    let suffix = if result_count > 1 {
         format!("_{}", selected + 1)
     } else {
         String::new()
+    };
+    let suffix = if selected_only {
+        format!("{suffix}_selection")
+    } else {
+        suffix
+    };
+    let rows = if selected_only {
+        grid.selected_rows()?
+    } else {
+        grid.rows()
     };
     Some(ExportRequest {
         kind,
         connection_kind: tab.kind,
         columns: grid.column_names(),
-        rows: grid.rows(),
+        rows,
         default_name: format!("{}{}.{}", tab.title.replace(' ', "_"), suffix, extension),
     })
 }
@@ -11852,6 +12008,48 @@ mod app_tests {
             group: group.map(str::to_string),
             last_used: 0,
         }
+    }
+
+    #[test]
+    fn explains_unsupported_plan_statements() {
+        assert!(plan_unsupported_reason(
+            ConnectionKind::Mysql,
+            "CALL refresh_stats()",
+            false
+        )
+        .is_some_and(|reason| reason.contains("存储过程")));
+        assert!(plan_unsupported_reason(
+            ConnectionKind::Mysql,
+            "CREATE TABLE t (id INT)",
+            false
+        )
+        .is_some_and(|reason| reason.contains("DDL")));
+        assert_eq!(
+            plan_unsupported_reason(ConnectionKind::Mysql, "SELECT 1", false),
+            None
+        );
+        assert!(plan_unsupported_reason(
+            ConnectionKind::Sqlite,
+            "PRAGMA table_info(users)",
+            false
+        )
+        .is_some_and(|reason| reason.contains("PRAGMA")));
+        assert!(plan_unsupported_reason(
+            ConnectionKind::Mssql,
+            "SET NOCOUNT ON",
+            false
+        )
+        .is_some_and(|reason| reason.contains("SET")));
+        assert!(plan_unsupported_reason(
+            ConnectionKind::Mssql,
+            "DROP TABLE t",
+            true
+        )
+        .is_some_and(|reason| reason.contains("实际计划")));
+        assert_eq!(
+            plan_unsupported_reason(ConnectionKind::Sqlite, "-- note\nWITH x AS (SELECT 1) SELECT * FROM x", false),
+            None
+        );
     }
 
     #[test]

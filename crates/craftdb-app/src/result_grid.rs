@@ -25,7 +25,25 @@ pub struct GridConfig {
     pending_sort: Option<(usize, bool)>,
     cell_activated: Option<(i64, usize)>,
     edit: Option<EditConfig>,
+    /// Config indices of columns hidden from the grid.
+    hidden: HashSet<usize>,
+    /// User / auto-fit column widths keyed by config index.
+    widths: HashMap<usize, f32>,
+    column_action: Option<ColumnAction>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnAction {
+    SetHidden(usize, bool),
+    ShowAll,
+    AutoFitAll,
+    AutoFit(usize),
+}
+
+const DEFAULT_COLUMN_WIDTH: f32 = 140.0;
+const MIN_COLUMN_WIDTH: f32 = 50.0;
+const MAX_COLUMN_WIDTH: f32 = 520.0;
+const AUTO_FIT_SAMPLE_ROWS: usize = 200;
 
 /// Typing in one cell is coalesced into a single undo step while the user
 /// keeps editing without a long pause.
@@ -322,11 +340,46 @@ impl ResultGrid {
 
     pub fn set_result(&mut self, result: &QueryResult) {
         let columns = result.columns.clone();
+        // Keep column visibility and widths across page reloads / reruns when
+        // the same column name is still present.
+        let previous: Vec<(String, bool, Option<f32>)> = self
+            .table
+            .config
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                (
+                    column.name.clone(),
+                    self.table.config.hidden.contains(&index),
+                    self.table.config.widths.get(&index).copied(),
+                )
+            })
+            .collect();
+        let mut hidden = HashSet::new();
+        let mut widths = HashMap::new();
+        for (index, column) in columns.iter().enumerate() {
+            if let Some((_, was_hidden, width)) = previous
+                .iter()
+                .find(|(name, _, _)| name.eq_ignore_ascii_case(&column.name))
+            {
+                if *was_hidden {
+                    hidden.insert(index);
+                }
+                if let Some(width) = width {
+                    widths.insert(index, *width);
+                }
+            }
+        }
+        if hidden.len() >= columns.len() {
+            hidden.clear();
+        }
         // ColumnId(0) is reserved for the hidden stable-order key. Real
         // columns start at 1 so the widget crate's default `sorted_by`
         // preserves the SQL result order instead of sorting by column 0.
         let mut table = SelectableTable::new(
             (0..columns.len())
+                .filter(|index| !hidden.contains(index))
                 .map(|index| ColumnId(index + 1))
                 .collect(),
         )
@@ -346,6 +399,8 @@ impl ResultGrid {
         });
         table.set_config(GridConfig {
             columns: columns.clone(),
+            hidden,
+            widths,
             edit,
             ..GridConfig::default()
         });
@@ -465,6 +520,18 @@ impl ResultGrid {
 
     pub fn selected_row_count(&mut self) -> usize {
         self.table.get_total_selected_rows()
+    }
+
+    /// Full rows that contain selected cells, in display order. Used by the
+    /// "export selected rows" actions.
+    pub fn selected_rows(&mut self) -> Option<Vec<Vec<DbValue>>> {
+        let rows = self
+            .table
+            .get_selected_rows()
+            .iter()
+            .map(|row| row.row_data.iter().skip(1).cloned().collect())
+            .collect::<Vec<_>>();
+        (!rows.is_empty()).then_some(rows)
     }
 
     /// Primary keys of the selected rows, for parameterized DELETE.
@@ -665,18 +732,255 @@ impl ResultGrid {
         }
 
         self.handle_edit_shortcuts(ui);
+        self.show_column_bar(ui);
 
-        let column_count = self.table.config.columns.len();
+        let widths: Vec<f32> = self
+            .visible_indices()
+            .into_iter()
+            .map(|index| {
+                self.table
+                    .config
+                    .widths
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(DEFAULT_COLUMN_WIDTH)
+            })
+            .collect();
         self.table.show_ui(ui, |builder| {
             let mut builder = builder
                 .striped(true)
                 .resizable(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-            for _ in 0..column_count {
-                builder = builder.column(TableColumn::initial(140.0).at_least(60.0).clip(true));
+            for width in widths {
+                builder = builder.column(
+                    TableColumn::initial(width)
+                        .at_least(MIN_COLUMN_WIDTH)
+                        .clip(true),
+                );
             }
             builder
         });
+        self.apply_pending_column_action(ui);
+    }
+
+    fn visible_indices(&self) -> Vec<usize> {
+        (0..self.table.config.columns.len())
+            .filter(|index| !self.table.config.hidden.contains(index))
+            .collect()
+    }
+
+    fn editing_locked(&self) -> bool {
+        self.table
+            .config
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.editing)
+    }
+
+    /// Slim toolbar above the grid: hide / show columns and fit widths.
+    fn show_column_bar(&mut self, ui: &mut egui::Ui) {
+        let total = self.table.config.columns.len();
+        if total <= 1 {
+            return;
+        }
+        let names: Vec<String> = self
+            .table
+            .config
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        let hidden = self.table.config.hidden.clone();
+        let locked = self.editing_locked();
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.menu_button(
+                format!("列 {}/{}", total - hidden.len(), total),
+                |ui| {
+                    if locked {
+                        ui.weak("编辑模式下不能隐藏列，请先退出编辑");
+                        return;
+                    }
+                    if !hidden.is_empty() && ui.button("显示全部列").clicked() {
+                        action = Some(ColumnAction::ShowAll);
+                        ui.close();
+                    }
+                    ui.separator();
+                    for (index, name) in names.iter().enumerate() {
+                        let mut shown = !hidden.contains(&index);
+                        if ui.checkbox(&mut shown, name).changed() {
+                            action = Some(ColumnAction::SetHidden(index, !shown));
+                            ui.close();
+                        }
+                    }
+                },
+            );
+            if ui.small_button("自适应列宽").clicked() {
+                action = Some(ColumnAction::AutoFitAll);
+            }
+            if !hidden.is_empty() {
+                ui.weak(format!("已隐藏 {} 列", hidden.len()));
+            }
+        });
+        if let Some(action) = action {
+            self.apply_column_action(ui, action);
+        }
+    }
+
+    fn apply_pending_column_action(&mut self, ui: &mut egui::Ui) {
+        if let Some(action) = self.table.config.column_action.take() {
+            self.apply_column_action(ui, action);
+        }
+    }
+
+    fn apply_column_action(&mut self, ui: &mut egui::Ui, action: ColumnAction) {
+        let total = self.table.config.columns.len();
+        match action {
+            ColumnAction::SetHidden(index, hide) => {
+                if self.editing_locked() || index >= total {
+                    return;
+                }
+                if hide {
+                    if total.saturating_sub(self.table.config.hidden.len()) <= 1 {
+                        return;
+                    }
+                    if self.table.config.hidden.insert(index) {
+                        self.rebuild_visible_columns();
+                    }
+                } else if self.table.config.hidden.remove(&index) {
+                    self.rebuild_visible_columns();
+                }
+            }
+            ColumnAction::ShowAll => {
+                if !self.table.config.hidden.is_empty() {
+                    self.table.config.hidden.clear();
+                    self.rebuild_visible_columns();
+                }
+            }
+            ColumnAction::AutoFitAll => {
+                let indices = self.visible_indices();
+                self.fit_widths(ui, &indices);
+            }
+            ColumnAction::AutoFit(index) => {
+                if index < total && !self.table.config.hidden.contains(&index) {
+                    self.fit_widths(ui, &[index]);
+                }
+            }
+        }
+    }
+
+    fn fit_widths(&mut self, ui: &egui::Ui, indices: &[usize]) {
+        if indices.is_empty() {
+            return;
+        }
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let sample_rows = self
+            .table
+            .get_displayed_rows()
+            .iter()
+            .take(AUTO_FIT_SAMPLE_ROWS)
+            .map(|row| row.row_data.clone())
+            .collect::<Vec<_>>();
+        let measure = |text: &str| {
+            let text: String = text.chars().take(160).collect();
+            ui.ctx().fonts_mut(|fonts| {
+                fonts
+                    .layout_no_wrap(text, font.clone(), egui::Color32::PLACEHOLDER)
+                    .size()
+                    .x
+            })
+        };
+        for &index in indices {
+            let Some(column) = self.table.config.columns.get(index) else {
+                continue;
+            };
+            let mut width = measure(&column.name);
+            for row in &sample_rows {
+                let text = match row.get(index + 1) {
+                    Some(DbValue::Null) | None => "NULL".to_string(),
+                    Some(DbValue::Blob(_)) => "<BLOB>".to_string(),
+                    Some(value) => value.display(),
+                };
+                width = width.max(measure(&text));
+            }
+            self.table
+                .config
+                .widths
+                .insert(index, (width + 22.0).clamp(MIN_COLUMN_WIDTH, MAX_COLUMN_WIDTH));
+        }
+    }
+
+    /// Recreates the widget because the table crate fixes its column list at
+    /// construction. Rows keep their display order through the hidden ordinal
+    /// column, and edit state is remapped to the new row ids.
+    fn rebuild_visible_columns(&mut self) {
+        let visible = self.visible_indices();
+        let column_ids = visible
+            .iter()
+            .map(|index| ColumnId(index + 1))
+            .collect::<Vec<_>>();
+        let mut rows = self
+            .table
+            .get_all_rows()
+            .values()
+            .map(|row| (row.id, row.row_data.clone()))
+            .collect::<Vec<_>>();
+        rows.sort_by_key(|(_, data)| match data.first() {
+            Some(DbValue::Integer(ordinal)) => *ordinal,
+            _ => i64::MAX,
+        });
+        let new_ids: HashMap<i64, i64> = rows
+            .iter()
+            .enumerate()
+            .map(|(index, (old_id, _))| (*old_id, index as i64))
+            .collect();
+        let mut config = self.table.config.clone();
+        config.column_action = None;
+        if let Some(edit) = config.edit.as_mut() {
+            let buffers = edit
+                .buffers
+                .iter()
+                .filter_map(|(row_id, buffer)| {
+                    new_ids
+                        .get(row_id)
+                        .map(|new_id| (*new_id, buffer.clone()))
+                })
+                .collect();
+            edit.buffers = buffers;
+            edit.dirty = edit
+                .dirty
+                .iter()
+                .filter_map(|(row_id, column)| {
+                    new_ids
+                        .get(row_id)
+                        .map(|new_id| (*new_id, *column))
+                })
+                .collect();
+            for action in edit.undo.iter_mut().chain(edit.redo.iter_mut()) {
+                for change in &mut action.changes {
+                    if let Some(new_id) = new_ids.get(&change.row_id) {
+                        change.row_id = *new_id;
+                    }
+                }
+            }
+            if let Some(pending) = edit.pending_text.as_mut()
+                && let Some(new_id) = new_ids.get(&pending.row_id)
+            {
+                pending.row_id = *new_id;
+            }
+        }
+
+        let mut table = SelectableTable::new(column_ids)
+            .serial_column()
+            .horizontal_scroll()
+            .row_height(24.0)
+            .header_height(26.0);
+        table.set_config(config);
+        for (_, data) in rows {
+            table.add_unsorted_row(data);
+        }
+        table.recreate_rows();
+        self.table = table;
     }
 
     /// Renders the grid into a fixed-height block, used when several statement
@@ -732,6 +1036,7 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
             .map(|column| column.name.clone())
             .unwrap_or_else(|| "?".to_string());
 
+        let index = self.0.saturating_sub(1);
         if table.config.server_sort {
             let found = table
                 .config
@@ -748,6 +1053,7 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
             }
             let active = found.is_some();
             let response = ui.selectable_label(active, label);
+            let response = column_header_menu(response, index, table);
             if response.clicked() {
                 let shift = ui.ctx().input(|input| input.modifiers.shift);
                 table.config.pending_sort = Some((self.0, shift));
@@ -762,7 +1068,9 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
             Some(SortOrder::Descending) => " ▼",
             None => "",
         };
-        Some(ui.selectable_label(sort_order.is_some(), format!("{name}{arrow}")))
+        let response = ui.selectable_label(sort_order.is_some(), format!("{name}{arrow}"));
+        let response = column_header_menu(response, index, table);
+        Some(response)
     }
 
     fn create_table_row(
@@ -862,6 +1170,42 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
     fn column_text(&self, row: &Vec<DbValue>) -> String {
         row.get(self.0).unwrap_or(&DbValue::Null).display()
     }
+}
+
+/// Right-click actions on a column header. The action is applied after the
+/// table finishes drawing, because hiding a column rebuilds the widget.
+fn column_header_menu(
+    response: egui::Response,
+    index: usize,
+    table: &mut SelectableTable<Vec<DbValue>, ColumnId, GridConfig>,
+) -> egui::Response {
+    response.context_menu(|ui| {
+        let locked = table
+            .config
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.editing);
+        if locked {
+            ui.weak("编辑模式下不能隐藏列");
+            return;
+        }
+        let visible = table.config.columns.len() - table.config.hidden.len();
+        if visible > 1 && !table.config.hidden.contains(&index)
+            && ui.button("隐藏此列").clicked()
+        {
+            table.config.column_action = Some(ColumnAction::SetHidden(index, true));
+            ui.close();
+        }
+        if ui.button("自适应此列宽").clicked() {
+            table.config.column_action = Some(ColumnAction::AutoFit(index));
+            ui.close();
+        }
+        if !table.config.hidden.is_empty() && ui.button("显示全部列").clicked() {
+            table.config.column_action = Some(ColumnAction::ShowAll);
+            ui.close();
+        }
+    });
+    response
 }
 
 type EditableTable = SelectableTable<Vec<DbValue>, ColumnId, GridConfig>;
@@ -1631,6 +1975,76 @@ mod tests {
                 vec![DbValue::Integer(1)],
                 vec![DbValue::Integer(2)]
             ]
+        );
+    }
+
+    #[test]
+    fn hidden_columns_survive_a_reload_by_name() {
+        let mut grid = editable_grid();
+        grid.table.config.hidden.insert(1);
+        grid.table.config.widths.insert(2, 260.0);
+        let result = QueryResult {
+            columns: vec![
+                QueryColumn {
+                    name: "id".into(),
+                    declared_type: Some("INTEGER".into()),
+                },
+                QueryColumn {
+                    name: "name".into(),
+                    declared_type: Some("TEXT".into()),
+                },
+                QueryColumn {
+                    name: "note".into(),
+                    declared_type: Some("TEXT".into()),
+                },
+            ],
+            rows: vec![vec![
+                DbValue::Integer(3),
+                DbValue::Text("x".into()),
+                DbValue::Text("y".into()),
+            ]],
+            affected_rows: None,
+            elapsed: std::time::Duration::ZERO,
+            truncated: false,
+        };
+        grid.set_result(&result);
+        assert!(grid.table.config.hidden.contains(&1));
+        assert_eq!(grid.table.config.widths.get(&2), Some(&260.0));
+        assert_eq!(grid.rows()[0][1], DbValue::Text("x".into()));
+    }
+
+    #[test]
+    fn rebuilding_visible_columns_keeps_rows_and_edit_buffers() {
+        let mut grid = editable_grid();
+        {
+            let edit = grid.table.config.edit.as_mut().unwrap();
+            edit.buffers
+                .entry(0)
+                .or_insert_with(|| vec!["0".into(), "1".into(), "name-0".into(), "note-0".into()]);
+            edit.buffers.get_mut(&0).unwrap()[2] = "edited".into();
+            edit.dirty.insert((0, 2));
+        }
+        grid.table.config.hidden.insert(2);
+        grid.rebuild_visible_columns();
+        assert_eq!(grid.row_count(), 2);
+        assert_eq!(grid.rows()[0][0], DbValue::Integer(1));
+        let edit = grid.table.config.edit.as_ref().unwrap();
+        assert_eq!(edit.buffers[&0][2], "edited");
+        assert!(edit.dirty.contains(&(0, 2)));
+    }
+
+    #[test]
+    fn exports_only_selected_rows() {
+        let mut grid = editable_grid();
+        assert_eq!(grid.selected_rows(), None);
+        grid.table.mark_row_as_selected(1, None);
+        assert_eq!(
+            grid.selected_rows(),
+            Some(vec![vec![
+                DbValue::Integer(2),
+                DbValue::Text("name-1".into()),
+                DbValue::Text("note-1".into()),
+            ]])
         );
     }
 
