@@ -17306,4 +17306,287 @@ mod app_tests {
             .unwrap();
         assert!(temp.rows.is_empty());
     }
+
+    fn live_env(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+    }
+
+    fn live_mssql_session() -> Option<MssqlSession> {
+        let host = live_env("CRAFTDB_MSSQL_HOST")?;
+        let config = MssqlConfig {
+            host,
+            port: live_env("CRAFTDB_MSSQL_PORT")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(1433),
+            user: live_env("CRAFTDB_MSSQL_USER")?,
+            password: live_env("CRAFTDB_MSSQL_PASSWORD").unwrap_or_default(),
+            database: live_env("CRAFTDB_MSSQL_DATABASE"),
+            instance: live_env("CRAFTDB_MSSQL_INSTANCE"),
+        };
+        Some(MssqlSession::connect(config).expect("connect to live MSSQL"))
+    }
+
+    fn live_mysql_session() -> Option<MysqlSession> {
+        let host = live_env("CRAFTDB_MYSQL_HOST")?;
+        let config = MysqlConfig {
+            host,
+            port: live_env("CRAFTDB_MYSQL_PORT")
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(3306),
+            user: live_env("CRAFTDB_MYSQL_USER")?,
+            password: live_env("CRAFTDB_MYSQL_PASSWORD").unwrap_or_default(),
+            database: live_env("CRAFTDB_MYSQL_DATABASE"),
+            tls: live_env("CRAFTDB_MYSQL_TLS")
+                .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true")),
+        };
+        Some(MysqlSession::connect(config).expect("connect to live MySQL"))
+    }
+
+    #[test]
+    #[ignore = "requires CRAFTDB_MSSQL_* environment variables"]
+    fn live_mssql_metadata_ddl_agent_and_system_toggle() {
+        let Some(session) = live_mssql_session() else {
+            return;
+        };
+        let _ = session.execute(
+            "IF OBJECT_ID('dbo.craftdb_verify_meta', 'U') IS NOT NULL \
+             DROP TABLE dbo.craftdb_verify_meta",
+            10,
+        );
+        session
+            .execute(
+                "CREATE TABLE dbo.craftdb_verify_meta (\
+                   id INT IDENTITY(1,1) PRIMARY KEY, \
+                   name NVARCHAR(50) COLLATE Chinese_PRC_CI_AS NOT NULL DEFAULT (N''), \
+                   amount INT NOT NULL, \
+                   CONSTRAINT CK_craftdb_verify_amount CHECK (amount >= 0))",
+                10,
+            )
+            .unwrap();
+        session
+            .execute(
+                "CREATE INDEX IX_craftdb_verify_name ON dbo.craftdb_verify_meta(name) \
+                 INCLUDE (amount) WHERE amount > 0",
+                10,
+            )
+            .unwrap();
+        session
+            .execute(
+                "EXEC sp_addextendedproperty @name=N'MS_Description', @value=N'verify table', \
+                 @level0type=N'SCHEMA', @level0name=N'dbo', \
+                 @level1type=N'TABLE', @level1name=N'craftdb_verify_meta'",
+                10,
+            )
+            .unwrap();
+        session
+            .execute(
+                "EXEC sp_addextendedproperty @name=N'MS_Description', @value=N'名称', \
+                 @level0type=N'SCHEMA', @level0name=N'dbo', \
+                 @level1type=N'TABLE', @level1name=N'craftdb_verify_meta', \
+                 @level2type=N'COLUMN', @level2name=N'name'",
+                10,
+            )
+            .unwrap();
+
+        let metadata = Metadata::load_mssql(&session, false);
+        assert_eq!(metadata.error, None);
+        let current_database = metadata.current_database.clone().unwrap();
+        let table = metadata
+            .find_table(Some(&current_database), Some("dbo"), "craftdb_verify_meta")
+            .expect("verify table in metadata");
+        assert_eq!(table.comment.as_deref(), Some("verify table"));
+        assert_eq!(
+            table.columns[1].collation.as_deref(),
+            Some("Chinese_PRC_CI_AS")
+        );
+        assert_eq!(table.columns[1].comment.as_deref(), Some("名称"));
+        assert!(table.columns[0].auto_increment);
+        assert_eq!(table.check_constraints.len(), 1);
+        let index = table
+            .indexes
+            .iter()
+            .find(|index| index.name == "IX_craftdb_verify_name")
+            .expect("verify index");
+        assert_eq!(index.included, vec!["amount".to_string()]);
+        assert!(
+            index
+                .filter
+                .as_deref()
+                .is_some_and(|filter| filter.contains("amount"))
+        );
+        let ddl = mssql_table_view_ddl(table, &[]);
+        assert!(ddl.contains("COLLATE Chinese_PRC_CI_AS"));
+        assert!(ddl.contains("INCLUDE ([amount])"));
+        assert!(ddl.contains("sp_addextendedproperty"));
+        assert!(ddl.contains("@value=N'verify table'"));
+        assert!(ddl.contains("@level2name=N'name'"));
+
+        let jobs = parse_agent_jobs(&session.execute(mssql_agent_jobs_sql(), 100).unwrap());
+        if let Some(job) = jobs.first() {
+            let history_result = session
+                .execute(&mssql_agent_history_sql(&job.name), 100)
+                .unwrap();
+            let lines = parse_agent_history(&history_result);
+            if !history_result.rows.is_empty() {
+                assert!(!lines.is_empty());
+                assert!(lines[0].contains("步骤"));
+            }
+            assert_eq!(
+                mssql_agent_update_script(&job.name)
+                    .matches("sp_update_job")
+                    .count(),
+                2
+            );
+        }
+
+        let all = Metadata::load_mssql(&session, true);
+        assert!(all.databases.iter().any(|database| database == "master"));
+        assert!(
+            all.routines
+                .iter()
+                .any(|routine| routine.schema.as_deref() == Some("sys"))
+        );
+
+        session
+            .execute("DROP TABLE dbo.craftdb_verify_meta", 10)
+            .unwrap();
+        let metadata = Metadata::load_mssql(&session, false);
+        assert!(
+            metadata
+                .find_table(Some(&current_database), Some("dbo"), "craftdb_verify_meta")
+                .is_none()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires CRAFTDB_MSSQL_* environment variables"]
+    fn live_mssql_transactions_and_exec_plans() {
+        let Some(session) = live_mssql_session() else {
+            return;
+        };
+        session
+            .execute(mssql_tx_sql(MssqlTxAction::Begin), 1)
+            .unwrap();
+        let count = session.execute("SELECT @@TRANCOUNT", 10).unwrap();
+        assert_eq!(count.rows[0][0].display(), "1");
+        session
+            .execute(mssql_tx_sql(MssqlTxAction::Rollback), 1)
+            .unwrap();
+        let count = session.execute("SELECT @@TRANCOUNT", 10).unwrap();
+        assert_eq!(count.rows[0][0].display(), "0");
+
+        session
+            .execute(
+                "IF OBJECT_ID('dbo.craftdb_verify_plan_proc', 'P') IS NOT NULL \
+                 DROP PROCEDURE dbo.craftdb_verify_plan_proc",
+                10,
+            )
+            .unwrap();
+        session
+            .execute(
+                "IF OBJECT_ID('dbo.craftdb_verify_plan_table', 'U') IS NOT NULL \
+                 DROP TABLE dbo.craftdb_verify_plan_table",
+                10,
+            )
+            .unwrap();
+        session
+            .execute(
+                "CREATE TABLE dbo.craftdb_verify_plan_table (\
+                   id INT PRIMARY KEY, note NVARCHAR(50)); \
+                 INSERT INTO dbo.craftdb_verify_plan_table VALUES (1, N'a'), (2, N'b');",
+                10,
+            )
+            .unwrap();
+        session
+            .execute(
+                "CREATE PROCEDURE dbo.craftdb_verify_plan_proc AS \
+                 BEGIN SET NOCOUNT ON; \
+                   SELECT * FROM dbo.craftdb_verify_plan_table; \
+                   SELECT TOP 1 * FROM dbo.craftdb_verify_plan_table ORDER BY id DESC; \
+                 END",
+                10,
+            )
+            .unwrap();
+
+        let estimated = session
+            .estimated_plans("EXEC dbo.craftdb_verify_plan_proc")
+            .unwrap();
+        let estimated_xml = estimated.join("\n");
+        assert!(estimated_xml.matches("<RelOp").count() >= 2);
+        let estimated_view = PlanView::from_mssql_showplan_xml(&estimated_xml).unwrap();
+        assert!(estimated_view.to_svg().contains("Clustered Index Scan"));
+        assert!(estimated_xml.contains("craftdb_verify_plan_table"));
+
+        let actual = session
+            .actual_plan("EXEC dbo.craftdb_verify_plan_proc")
+            .unwrap();
+        assert!(actual.matches("<RelOp").count() >= 2);
+        let actual_view = PlanView::from_mssql_showplan_xml(&actual).unwrap();
+        let actual_svg = actual_view.to_svg();
+        assert!(actual_svg.contains("Clustered Index Scan"));
+        assert!(actual.contains("ActualRows"));
+
+        session
+            .execute("DROP PROCEDURE dbo.craftdb_verify_plan_proc", 10)
+            .unwrap();
+        session
+            .execute("DROP TABLE dbo.craftdb_verify_plan_table", 10)
+            .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires CRAFTDB_MYSQL_* environment variables"]
+    fn live_mysql_routine_rename_and_user_export() {
+        let Some(session) = live_mysql_session() else {
+            return;
+        };
+        let _ = session.execute(
+            "DROP PROCEDURE IF EXISTS `craftdb_verify_rename_old`",
+            10,
+        );
+        let _ = session.execute(
+            "DROP PROCEDURE IF EXISTS `craftdb_verify_rename_new`",
+            10,
+        );
+        session
+            .execute(
+                "CREATE PROCEDURE `craftdb_verify_rename_old`(IN p_id INT) BEGIN SELECT p_id; END",
+                10,
+            )
+            .unwrap();
+        let shown = session
+            .execute("SHOW CREATE PROCEDURE `craftdb_verify_rename_old`", 10)
+            .unwrap();
+        let definition = shown.rows[0][2].display();
+        let renamed =
+            rename_mysql_routine_definition(&definition, RoutineKind::Procedure, "craftdb_verify_rename_new")
+                .unwrap();
+        assert!(renamed.contains("craftdb_verify_rename_new"));
+        assert!(!renamed.contains("craftdb_verify_rename_old"));
+        session.execute(&renamed, 10).unwrap();
+        session
+            .execute("DROP PROCEDURE `craftdb_verify_rename_old`", 10)
+            .unwrap();
+        let routines = session
+            .execute(
+                "SELECT ROUTINE_NAME FROM information_schema.ROUTINES \
+                 WHERE ROUTINE_SCHEMA = DATABASE() \
+                   AND ROUTINE_NAME IN ('craftdb_verify_rename_old', 'craftdb_verify_rename_new')",
+                10,
+            )
+            .unwrap();
+        assert_eq!(routines.rows.len(), 1);
+        assert_eq!(routines.rows[0][0].display(), "craftdb_verify_rename_new");
+        session
+            .execute("DROP PROCEDURE `craftdb_verify_rename_new`", 10)
+            .unwrap();
+
+        let mut export = Vec::new();
+        crate::db_export::write_mysql_users(&session, &mut export)
+            .expect("export MySQL users and privileges");
+        let text = String::from_utf8(export).unwrap();
+        assert!(text.contains("CREATE USER"));
+        assert!(text.contains("GRANT "));
+        assert!(text.contains("FLUSH PRIVILEGES;"));
+    }
 }

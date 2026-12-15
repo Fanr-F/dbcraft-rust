@@ -424,6 +424,9 @@ fn needs_simple_batch(sql: &str) -> bool {
         || upper.starts_with("CREATE TRIGGER")
         || upper.starts_with("ALTER TRIGGER")
         || upper.starts_with("CREATE OR ALTER")
+        || upper.starts_with("BEGIN TRAN")
+        || upper.starts_with("COMMIT TRAN")
+        || upper.starts_with("ROLLBACK TRAN")
 }
 
 fn returns_rows(sql: &str) -> bool {
@@ -634,6 +637,9 @@ mod tests {
         assert!(needs_simple_batch("  set identity_insert [dbo].[t] on"));
         assert!(needs_simple_batch("CREATE VIEW dbo.v AS SELECT 1"));
         assert!(needs_simple_batch("CREATE OR ALTER PROCEDURE dbo.p AS SELECT 1"));
+        assert!(needs_simple_batch("BEGIN TRANSACTION"));
+        assert!(needs_simple_batch("COMMIT TRANSACTION"));
+        assert!(needs_simple_batch("ROLLBACK TRANSACTION"));
         assert!(!needs_simple_batch("CREATE TABLE t (id int)"));
         assert!(!needs_simple_batch("INSERT INTO t VALUES (1)"));
     }

@@ -383,6 +383,29 @@ impl PlanView {
                         stack.push(id);
                     }
                 }
+            } else if !closing && name == "Object" {
+                if let Some(id) = stack.last().copied()
+                    && let Some(table) = xml_attr(tag, "Table")
+                    && let Some(def) = defs.iter_mut().find(|def| def.id == id)
+                    && !def.detail.contains("\nobject: ")
+                {
+                    let table = unquote_mssql(&table);
+                    let schema = xml_attr(tag, "Schema")
+                        .map(|schema| unquote_mssql(&schema))
+                        .filter(|schema| !schema.is_empty());
+                    let mut line = match schema {
+                        Some(schema) => format!("\nobject: {schema}.{table}"),
+                        None => format!("\nobject: {table}"),
+                    };
+                    if let Some(index) = xml_attr(tag, "Index")
+                        .map(|index| unquote_mssql(&index))
+                        .filter(|index| !index.is_empty())
+                    {
+                        line.push_str(" · index: ");
+                        line.push_str(&index);
+                    }
+                    def.detail.push_str(&line);
+                }
             } else if name == "RunTimeCountersPerThread" && !closing {
                 let Some(id) = stack.last() else {
                     pos = end + 1;
@@ -1970,6 +1993,22 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("wait: SOS_SCHEDULER_YIELD 12 ms ×3"))
         );
+    }
+
+    #[test]
+    fn reads_mssql_relop_object_table_and_index() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements><StmtSimple><QueryPlan>
+          <RelOp NodeId="0" PhysicalOp="Clustered Index Seek" LogicalOp="Clustered Index Seek"
+                 EstimateRows="1" EstimatedTotalSubtreeCost="0.003">
+            <IndexScan>
+              <Object Database="[fanr]" Schema="[dbo]" Table="[users]"
+                      Index="[PK_users]" IndexKind="Clustered" />
+            </IndexScan>
+          </RelOp>
+        </QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        let detail = &view.snarl.nodes().next().unwrap().detail;
+        assert!(detail.contains("object: dbo.users · index: PK_users"));
     }
 
     #[test]

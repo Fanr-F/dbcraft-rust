@@ -1300,6 +1300,13 @@ impl Metadata {
             }
         }
 
+        // `sys.objects` omits shipped system routines; use `sys.all_objects`
+        // when the user explicitly asked to show system objects.
+        let routine_source = if include_system {
+            "sys.all_objects"
+        } else {
+            "sys.objects"
+        };
         let routine_filter = if include_system {
             ""
         } else {
@@ -1308,7 +1315,7 @@ impl Metadata {
         match session.execute(
             &format!(
                 "SELECT s.name, o.name, o.type \
-                 FROM sys.objects o \
+                 FROM {routine_source} o \
                  JOIN sys.schemas s ON s.schema_id = o.schema_id \
                  WHERE o.type IN ('P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT') \
                  {routine_filter}ORDER BY s.name, o.type, o.name"

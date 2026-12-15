@@ -113,6 +113,8 @@ crates/
 ├─ craftdb-storage/  # 便携连接配置、设置与查询历史
 ├─ craftdb-export/   # CSV / JSON / INSERT 导出
 └─ craftdb-spike/    # 控件与执行计划的技术验证程序
+vendor/
+└─ egui-selectable-table/  # 结果表格控件分叉（支持冻结列）
 ```
 
 ## 开发环境（全部在项目内）
@@ -130,6 +132,12 @@ crates/
 .\scripts\cargo.ps1 build --release -p craftdb-app
 .\scripts\app.ps1
 .\scripts\spike.ps1
+```
+
+设置 `CRAFTDB_MSSQL_*` / `CRAFTDB_MYSQL_*` 环境变量后，可运行会真正连接服务器的 ignored 真机测试（会创建并清理临时表 / 例程）：
+
+```powershell
+.\scripts\cargo.ps1 test -p craftdb-app live_ --% -- --ignored --nocapture --test-threads=1
 ```
 
 `scripts/env.ps1` 会设置 `RUSTUP_HOME`、`CARGO_HOME`、`CARGO_TARGET_DIR`、`CC`、`PATH`，并选择 GNU 目标。直接运行 `cargo` 前需要先 dot-source 它。
@@ -263,7 +271,8 @@ $env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
 
 - MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已支持命名实例、多库对象树、`USE` 同步、表数据编辑、DDL 查看和 Showplan；命名实例仍需在有实例的服务器上做最终验收
 - 保存的密码由 Windows DPAPI 按当前用户加密；换 Windows 用户或换机器后无法解密，需要重新输入
-- MySQL 已在 8.4.7 真机验证查询、取消、类型映射、多库对象树、表数据编辑、批量回滚和 `EXPLAIN FORMAT=JSON`
+- MySQL 已在 8.4.7 真机验证查询、取消、类型映射、多库对象树、表数据编辑、批量回滚、`EXPLAIN FORMAT=JSON`、例程重命名与用户权限导出
+- MSSQL 已在 2016 真机验证事务面板（`@@TRANCOUNT`）、`EXEC` 估计 / 实际计划、系统对象开关、列排序规则与扩展属性 DDL、Agent 作业 / 历史读取；Agent 启停 / 启禁用按钮未对系统作业实际执行
 - 补全已覆盖 FROM / JOIN 列作用域、别名、CTE / 派生表、临时表 / 表变量、跨库命名空间、MSSQL `sys.` / `DBCC`、通配符展开，并支持模糊匹配、历史词频排序与设置中的补全置顶；转到定义已支持表 / 视图 / 例程 / 列名（F12）
 - SQL 文件支持打开 / 保存 / 拖入，查询标签具备 500ms 防抖的草稿自动保存与启动恢复；最近文件的跨设备同步不做
 - 列隐藏 / 恢复、列固定、自适应列宽、框选区域导出与 SQLite 无主键表 rowid 编辑均已支持
@@ -273,6 +282,6 @@ $env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
 - 表结构目前支持新建表、新建视图、编辑视图定义、删除表 / 视图、重命名表、清空表、查看 SQL、新建 / 删除索引、添加 / 删除 / 重命名 / 修改列类型、外键新建 / 删除、CHECK 约束新建 / 删除（MySQL / MSSQL）、表注释（MySQL / MSSQL）、触发器新建 / 查看 / 删除（三种数据库）；SQLite 修改列类型 / 外键 / CHECK 约束编辑通过「重建表…」向导完成
 - 对象搜索支持名称与定义正文；定义搜索按连接的后台查询执行，库很大时可能较慢；例程支持查看定义、新建、重命名、删除与生成调用 SQL
 - MSSQL 结构修改（加列、索引、外键、CHECK、触发器、重命名 / 清空表）只在当前库可用；跨库浏览、查询、表数据与 DDL 查看不受限；手动事务按钮只跟踪通过按钮开启的事务，编辑器内手写的 `BEGIN / COMMIT` 不会更新面板状态
-- MSSQL 刷新对象树会逐个加载所有可访问数据库，库很多或网络较慢时刷新会变慢
+- MSSQL 刷新对象树会逐个加载所有可访问数据库，库很多或网络较慢时刷新会变慢；开启「显示系统数据库」后还会通过 `sys.all_objects` 加载系统例程，元数据量明显增加
 - 中文字体已内嵌 Noto Sans SC 子集（OFL 1.1），非中文系统无需额外字体；子集之外的罕见汉字在无中文字体的系统上可能缺字
 - 自动更新需要自行提供更新清单地址；签名流程已提供（`scripts/release.ps1` / `scripts/sign.ps1`），但需要自备代码签名证书才能消除 SmartScreen 未知发布者提示
