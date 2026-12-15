@@ -132,6 +132,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 118. SQL Server Agent 动作真机测试：新增需同时设置 `DBCRAFT_LIVE_AGENT=1` 的 ignored 测试，在 msdb 创建临时作业并验证 `sp_update_job` 启用 / 禁用后自动删除；启动按钮在测试服务器上因 SQLServerAgent 服务未运行返回预期错误并被跳过，清理确认无残留作业
 119. 签名脚本回退：`scripts/sign.ps1` 未找到 `signtool.exe` 时改用 PowerShell `Set-AuthenticodeSignature`（支持 PFX 与证书存储指纹，仍做 SHA256 签名、时间戳与状态校验）；使用临时自签名证书验证 PFX / 指纹两条路径均完成签名并附带时间戳，未受信任根证书按预期被校验拒绝（测试后清理临时证书与签名产物）
 120. 开发环境迁移：Rust / Cargo 移至 `D:\Program Files\Rust` 并写入当前用户 `PATH`、`RUSTUP_HOME`，`CARGO_HOME` 仍指向项目 `.toolchain\cargo` 保留依赖缓存；MinGW 链接器加入当前用户 `PATH`；`.cargo/config.toml` 固定 GNU 目标，新终端可直接 `cargo run / test`，`scripts/env.ps1` 与 README 同步更新
+121. 项目重命名与迁移：项目、workspace crate、二进制与显示名统一为 DBCraft（`dbcraft-app` / `dbcraft-core` / `dbcraft-export` / `dbcraft-spike` / `dbcraft-sql` / `dbcraft-storage`、`dbcraft.exe`、窗口标题与版本资源、导出头与默认文件名、`DBCRAFT_*` 环境变量及 `.env.example` / `.env.local` 键名、数据回退目录 `%LOCALAPPDATA%\DBCraft`）；项目目录迁移到 `D:\Code\dbcraft-rust`，用户环境变量 `CARGO_HOME` 与 PATH 同步更新；workspace 测试、release 构建与 smoke 启动通过
 
 ## 当前能力（第二批）
 
