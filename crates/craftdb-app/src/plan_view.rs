@@ -280,11 +280,25 @@ impl PlanView {
                 if let Some(rows) = xml_attr(tag, "ActualRows") {
                     actual.push(format!("actual rows: {rows}"));
                 }
-                if let Some(time) = xml_attr(tag, "ActualTotalTime") {
+                if let Some(rows) = xml_attr(tag, "ActualRowsRead") {
+                    actual.push(format!("rows read: {rows}"));
+                }
+                if let Some(time) = xml_attr(tag, "ActualTotalTime")
+                    .or_else(|| xml_attr(tag, "ActualElapsedms"))
+                {
                     actual.push(format!("actual time: {time} ms"));
+                }
+                if let Some(cpu) = xml_attr(tag, "ActualCPUms") {
+                    actual.push(format!("cpu: {cpu} ms"));
                 }
                 if let Some(executions) = xml_attr(tag, "ActualExecutions") {
                     actual.push(format!("executions: {executions}"));
+                }
+                if let Some(reads) = xml_attr(tag, "ActualLogicalReads") {
+                    actual.push(format!("logical reads: {reads}"));
+                }
+                if let Some(reads) = xml_attr(tag, "ActualPhysicalReads") {
+                    actual.push(format!("physical reads: {reads}"));
                 }
                 if !actual.is_empty() {
                     def.detail.push('\n');
@@ -402,6 +416,18 @@ impl PlanView {
                 self.notice = Some(match std::fs::write(&path, &self.raw) {
                     Ok(()) => format!("已保存 {}", path.display()),
                     Err(error) => format!("保存失败：{error}"),
+                });
+            }
+            if ui.button("导出 SVG…").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("execution-plan.svg")
+                    .add_filter("SVG", &["svg"])
+                    .set_title("导出执行计划 SVG")
+                    .save_file()
+            {
+                self.notice = Some(match std::fs::write(&path, self.to_svg()) {
+                    Ok(()) => format!("已导出 SVG {}", path.display()),
+                    Err(error) => format!("导出 SVG 失败：{error}"),
                 });
             }
             if let Some(notice) = &self.notice {
@@ -568,6 +594,101 @@ impl PlanView {
         }
     }
 
+    /// Renders the plan tree as a standalone SVG document (dark background,
+    /// one box per node, curved connectors).
+    pub fn to_svg(&self) -> String {
+        const NODE_WIDTH: f32 = 240.0;
+        const NODE_HEIGHT: f32 = 58.0;
+
+        let mut positions: HashMap<i64, (f32, f32)> = HashMap::new();
+        let mut cursor_x = 20.0 + NODE_WIDTH / 2.0;
+        let mut max_bottom = NODE_HEIGHT + 20.0;
+        let mut visited = HashSet::new();
+        for root in &self.roots {
+            place_svg_node(
+                *root,
+                0,
+                &self.children,
+                &mut positions,
+                &mut cursor_x,
+                &mut max_bottom,
+                &mut visited,
+            );
+        }
+        let width = (cursor_x + NODE_WIDTH / 2.0).max(320.0);
+        let height = max_bottom + 24.0;
+
+        let mut svg = String::new();
+        svg.push_str(&format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\">\n"
+        ));
+        svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#1e1e1e\"/>\n");
+        svg.push_str("<g font-family=\"Microsoft YaHei, Segoe UI, Arial, sans-serif\">\n");
+
+        for (parent, children) in &self.children {
+            let Some(&(parent_left, parent_top)) = positions.get(parent) else {
+                continue;
+            };
+            let px = parent_left + NODE_WIDTH / 2.0;
+            let py = parent_top + NODE_HEIGHT;
+            for child in children {
+                let Some(&(child_left, child_top)) = positions.get(child) else {
+                    continue;
+                };
+                let cx = child_left + NODE_WIDTH / 2.0;
+                svg.push_str(&format!(
+                    "<path d=\"M {px:.1} {py:.1} C {px:.1} {:.1}, {cx:.1} {:.1}, {cx:.1} {child_top:.1}\" fill=\"none\" stroke=\"#6b7280\" stroke-width=\"1.5\"/>\n",
+                    py + 22.0,
+                    child_top - 22.0
+                ));
+            }
+        }
+
+        for def in &self.defs {
+            let Some(&(left, top)) = positions.get(&def.id) else {
+                continue;
+            };
+            let title = truncate_chars(&format!("{} · {}", def.id, plan_title(&def.detail, 60)), 34);
+            let mut stats = def
+                .detail
+                .lines()
+                .skip(1)
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if let Some(cost) = def.cost {
+                if !stats.is_empty() {
+                    stats.push_str(" · ");
+                }
+                stats.push_str(&format!("{cost:.4}"));
+                if let Some(share) = self.share(Some(cost)) {
+                    stats.push_str(&format!(" ({share:.1}%)"));
+                }
+            }
+            let stats = truncate_chars(&stats, 40);
+            svg.push_str(&format!(
+                "<rect x=\"{left:.1}\" y=\"{top:.1}\" width=\"{NODE_WIDTH:.0}\" height=\"{NODE_HEIGHT:.0}\" rx=\"6\" fill=\"#2b2d31\" stroke=\"#5b6472\"/>\n"
+            ));
+            svg.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#e5e7eb\" font-size=\"12\" font-weight=\"600\">{}</text>\n",
+                left + 12.0,
+                top + 23.0,
+                xml_escape(&title)
+            ));
+            if !stats.is_empty() {
+                svg.push_str(&format!(
+                    "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#9ca3af\" font-size=\"11\">{}</text>\n",
+                    left + 12.0,
+                    top + 43.0,
+                    xml_escape(&stats)
+                ));
+            }
+        }
+        svg.push_str("</g>\n</svg>\n");
+        svg
+    }
+
     fn share(&self, cost: Option<f64>) -> Option<f64> {
         let total = self.total_cost?;
         let cost = cost?;
@@ -640,6 +761,77 @@ impl PlanView {
             .find(|def| def.id == id)
             .is_some_and(|def| self.def_matches(def))
     }
+}
+
+fn truncate_chars(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut result: String = text.chars().take(limit).collect();
+    result.push('…');
+    result
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(character),
+        }
+    }
+    escaped
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_svg_node(
+    id: i64,
+    depth: usize,
+    children: &HashMap<i64, Vec<i64>>,
+    positions: &mut HashMap<i64, (f32, f32)>,
+    cursor_x: &mut f32,
+    max_bottom: &mut f32,
+    visited: &mut HashSet<i64>,
+) -> f32 {
+    const NODE_WIDTH: f32 = 240.0;
+    const NODE_HEIGHT: f32 = 58.0;
+    const COLUMN_GAP: f32 = 36.0;
+    const LEVEL_GAP: f32 = 46.0;
+    if !visited.insert(id) {
+        return positions
+            .get(&id)
+            .map(|(left, _)| left + NODE_WIDTH / 2.0)
+            .unwrap_or(*cursor_x);
+    }
+    let mut centers = Vec::new();
+    if let Some(kids) = children.get(&id) {
+        for kid in kids {
+            centers.push(place_svg_node(
+                *kid,
+                depth + 1,
+                children,
+                positions,
+                cursor_x,
+                max_bottom,
+                visited,
+            ));
+        }
+    }
+    let center = if centers.is_empty() {
+        let center = *cursor_x;
+        *cursor_x += NODE_WIDTH + COLUMN_GAP;
+        center
+    } else {
+        (centers[0] + centers[centers.len() - 1]) / 2.0
+    };
+    let top = 20.0 + depth as f32 * (NODE_HEIGHT + LEVEL_GAP);
+    positions.insert(id, (center - NODE_WIDTH / 2.0, top));
+    *max_bottom = max_bottom.max(top + NODE_HEIGHT);
+    center
 }
 
 fn one_line(detail: &str) -> String {
@@ -818,6 +1010,12 @@ fn mssql_relop_detail(tag: &str) -> String {
     }
     if let Some(cost) = xml_attr(tag, "EstimatedTotalSubtreeCost") {
         stats.push(format!("cost: {cost}"));
+    }
+    if let Some(cpu) = xml_attr(tag, "EstimateCPU") {
+        stats.push(format!("est cpu: {cpu}"));
+    }
+    if let Some(io) = xml_attr(tag, "EstimateIO") {
+        stats.push(format!("est io: {io}"));
     }
     if xml_attr(tag, "Parallel").as_deref() == Some("1") {
         stats.push("parallel".into());
@@ -1173,6 +1371,58 @@ mod tests {
         ]]);
         view.missing_indexes = parse_missing_indexes(xml);
         assert!(view.missing_indexes.is_empty());
+    }
+
+    #[test]
+    fn exports_plan_as_svg_with_escaped_text() {
+        let rows = vec![
+            vec![
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN users".into()),
+            ],
+            vec![
+                DbValue::Integer(2),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Text("SEARCH <orders> & \"x\" (cost=1.25)".into()),
+            ],
+        ];
+        let view = PlanView::from_rows(&rows);
+        let svg = view.to_svg();
+        assert!(svg.starts_with("<?xml version=\"1.0\""));
+        assert!(svg.contains("</svg>"));
+        assert!(svg.contains("1 · SCAN users"));
+        assert!(svg.contains("SEARCH &lt;orders&gt; &amp; &quot;x&quot;"));
+        assert!(svg.contains("<path d=\"M "));
+        assert!(svg.contains("1.2500"));
+        assert_eq!(svg.matches("<rect x=").count(), 2);
+    }
+
+    #[test]
+    fn reads_extra_mssql_actual_counters_and_estimates() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements><StmtSimple><QueryPlan>
+          <RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                 EstimateRows="10" EstimateCPU="0.001" EstimateIO="0.02"
+                 EstimatedTotalSubtreeCost="0.021">
+            <RunTimeInformation>
+              <RunTimeCountersPerThread Thread="0" ActualRows="8" ActualRowsRead="9"
+                                        ActualElapsedms="4" ActualCPUms="2" ActualExecutions="1"
+                                        ActualLogicalReads="12" ActualPhysicalReads="3" />
+            </RunTimeInformation>
+          </RelOp>
+        </QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        let detail = &view.snarl.nodes().next().unwrap().detail;
+        assert!(detail.contains("est cpu: 0.001"));
+        assert!(detail.contains("est io: 0.02"));
+        assert!(detail.contains("actual rows: 8"));
+        assert!(detail.contains("rows read: 9"));
+        assert!(detail.contains("actual time: 4 ms"));
+        assert!(detail.contains("cpu: 2 ms"));
+        assert!(detail.contains("logical reads: 12"));
+        assert!(detail.contains("physical reads: 3"));
     }
 
     #[test]

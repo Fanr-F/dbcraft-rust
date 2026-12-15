@@ -59,9 +59,8 @@
 - 格式化：sqlformat，按钮或 Shift+Alt+F
 - 执行计划：SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL `SET SHOWPLAN_XML ON`，节点图 + 缩放平移，Ctrl+Shift+E
   - 「实际计划」按钮对 MySQL 使用 `EXPLAIN ANALYZE`、对 MSSQL 使用 `SET STATISTICS XML ON`；执行前二次确认，节点显示真实行数 / 时间，SQLite 不提供实际计划
-  - 计划窗口支持节点图 / 树 / 原始 / 表格四种视图，搜索框高亮或过滤命中节点，点击节点查看完整属性；可复制原始计划或保存为文件
-  - 节点显示绝对代价与相对总代价占比；MSSQL 显示 parallel 标记
-  - MSSQL 解析 Showplan 缺失索引建议，显示预计提升并可复制 `CREATE NONCLUSTERED INDEX`；不支持的语句在执行前给出明确原因
+  - 计划窗口支持节点图 / 树 / 原始 / 表格四种视图，搜索框高亮或过滤命中节点，点击节点查看完整属性；可复制原始计划、保存原始文件或导出 SVG
+  - 节点显示绝对代价与相对总代价占比；MSSQL 显示 parallel、估算 CPU / IO 标记，实际计划附带读取行数、耗时、CPU、逻辑 / 物理读取；缺失索引以 `CREATE NONCLUSTERED INDEX` 建议呈现，不支持的语句在执行前说明原因
 - 结果网格：虚拟滚动、客户端排序、框选、Ctrl+C、列宽调整、长文本 hover
   - 顶部「列 x/y」菜单可隐藏 / 恢复列（编辑模式外），刷新后保留；「自适应列宽」或表头右键按内容自动调宽
   - 多语句结果按语句顺序纵向堆叠，每块独立导出，并支持只导出选中行
