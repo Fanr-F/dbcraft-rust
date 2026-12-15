@@ -67,7 +67,7 @@
 | 功能 | 状态 | 现状与缺口 | 优先级 |
 |---|---|---|---|
 | 存储过程 / 函数对象树与定义 | ✅ | MySQL 读取 `information_schema.ROUTINES`，MSSQL 读取 `sys.objects`；对象树按库 / schema 显示「存储过程」「函数」，双击或右键「查看定义」打开 `SHOW CREATE` / `OBJECT_DEFINITION` | P0 |
-| 例程新建 / 删除 / 重命名 / 调用 SQL | ❌ | 目前只能查看定义；还没有新建、删除、重命名例程和生成 `EXEC` / `CALL` 模板的入口 | P2 |
+| 例程新建 / 删除 / 重命名 / 调用 SQL | 🟡 | 连接 / MySQL 库右键可新建存储过程或函数（类型、名称、参数、返回类型、过程体，实时预览 MySQL `CREATE PROCEDURE / FUNCTION` 与 MSSQL `CREATE PROCEDURE / FUNCTION`）；例程右键「生成调用 SQL」在新标签打开 `CALL` / `EXEC` / `SELECT` 模板，「删除…」二次确认后执行方言化 `DROP ... IF EXISTS` 并刷新对象树；尚未实现重命名例程 | P2 |
 | 编辑已有视图定义 | ✅ | 视图右键「编辑视图定义…」读取并解析当前定义；SQLite 在事务中 DROP + CREATE，MySQL 使用 `CREATE OR REPLACE VIEW`，MSSQL 使用 `CREATE OR ALTER VIEW` 并切换到目标库 | P1 |
 | 重命名表 | ✅ | 表右键「重命名表…」实时预览并执行 SQLite `ALTER TABLE ... RENAME TO`、MySQL `RENAME TABLE`、MSSQL `sp_rename`，执行后刷新对象树并关闭旧表数据标签 | P1 |
 | 清空表（TRUNCATE） | ✅ | 表右键「清空表…」二次确认后执行 MySQL / MSSQL `TRUNCATE TABLE`、SQLite `DELETE FROM`，并自动重新加载已打开的表数据页 | P1 |

@@ -99,6 +99,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 85. 临时表 / 表变量补全：`craftdb-sql` 解析脚本内 `CREATE TABLE #t (...)`、`CREATE TEMP / TEMPORARY TABLE [IF NOT EXISTS] t (...)`、`SELECT ... INTO #t FROM ...` 与 `DECLARE @t [AS] TABLE (...)`，支持列类型与括号长度、跳过约束、`SELECT INTO` 用输出列推断；`#t.` / `@t.` / 别名限定可补全列，`FROM` 后列出「临时表」/「表变量」候选，表变量插入保持 `@t` 不加引号；标识符扫描支持 `#` / `@` 前缀
 86. 草稿自动保存 / 崩溃恢复：打开的非空查询标签在编辑器版本、脏标记、标题或路径变化并静默 500ms 后写入数据目录 `drafts.json`（不保存表数据页）；启动时按原连接 ID（连接已被删除则回退首个连接）、标题、文件路径恢复标签，文件标签保留未保存星号；存储层新增 `DraftStore` / `QueryDraft` 与兼容旧格式的 serde 默认值
 87. 计划 SVG 导出与更完整的节点计数器：计划窗口新增「导出 SVG…」，按树层级排布节点框、绘制曲线连线并转义节点文本；MSSQL Showplan 解析 `EstimateCPU` / `EstimateIO`，实际计划计数器补充 `ActualRowsRead`、`ActualCPUms`、`ActualLogicalReads`、`ActualPhysicalReads`，并兼容 `ActualElapsedms` 作为耗时字段
+88. 例程管理：连接菜单 / MySQL 库分组菜单新增「新建存储过程…」「新建函数…」，填写名称、参数、返回类型与过程体并预览 MySQL / MSSQL `CREATE PROCEDURE / FUNCTION`；例程右键新增「生成调用 SQL」（MySQL `CALL`、MSSQL `EXEC`，函数生成 `SELECT ... AS result`）与「删除…」二次确认（`DROP PROCEDURE / FUNCTION IF EXISTS`，执行后刷新对象树）；SQLite 明确提示不支持
 
 ## 当前能力（第二批）
 
@@ -154,7 +155,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：169 个测试全部通过
+- `cargo test --workspace`：170 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -204,6 +205,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 临时表 / 表变量补全：单测覆盖 MSSQL `CREATE TABLE #tmp` 的限定列与无条件列、`#tmp` 候选与 `[#tmp]` 插入、`DECLARE @t TABLE`（含 `AS`、`DECIMAL(10, 2)` 类型与不加引号插入）、`SELECT ... INTO #copy` 列推断、MySQL `CREATE TEMPORARY TABLE IF NOT EXISTS` 与跳过 `UNIQUE KEY`
   - 草稿恢复：存储单测覆盖 `drafts.json` 往返与缺少可选字段的旧格式；smoke 运行确认数据目录生成 `drafts.json`，再次启动加载恢复不报错
   - 计划 SVG 与计数器：单测覆盖 SVG 文档结构、节点文本 XML 转义、连线与代价显示，以及 MSSQL `EstimateCPU` / `EstimateIO`、`ActualRowsRead` / `ActualElapsedms` / `ActualCPUms` / 逻辑与物理读取解析
+  - 例程管理：单测覆盖 MySQL / MSSQL 过程与函数的调用 SQL、删除 SQL、新建 DDL（含参数、返回类型、SQLite 拒绝与空名称校验）
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等

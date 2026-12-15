@@ -85,6 +85,8 @@ pub struct CraftDbApp {
     pending_check_drop: Option<PendingCheckDrop>,
     view_dialog: Option<ViewDraft>,
     view_edit_dialog: Option<ViewEditDraft>,
+    routine_dialog: Option<RoutineDraft>,
+    pending_routine_drop: Option<(u64, RoutineRef)>,
     pending_trigger_drop: Option<PendingTriggerDrop>,
     trigger_dialog: Option<TriggerDraft>,
     tab_rename_dialog: Option<TabRenameDraft>,
@@ -305,6 +307,18 @@ struct ViewEditDraft {
     error: Option<String>,
 }
 
+struct RoutineDraft {
+    connection_id: u64,
+    database: Option<String>,
+    schema: Option<String>,
+    kind: RoutineKind,
+    name: String,
+    params: String,
+    returns: String,
+    body: String,
+    error: Option<String>,
+}
+
 struct TabRenameDraft {
     tab_id: u64,
     name: String,
@@ -430,6 +444,9 @@ enum TreeAction {
     DropCheck(u64, TableRef, String),
     CreateView(u64, Option<String>),
     EditView(u64, TableRef),
+    CreateRoutine(u64, Option<String>, Option<String>, RoutineKind),
+    CallRoutine(u64, RoutineRef),
+    DropRoutine(u64, RoutineRef),
     MoveToGroup(u64, Option<String>),
     ShowTrigger(u64, TableRef, String),
     DropTrigger(u64, TableRef, String),
@@ -715,6 +732,8 @@ impl CraftDbApp {
             pending_check_drop: None,
             view_dialog: None,
             view_edit_dialog: None,
+            routine_dialog: None,
+            pending_routine_drop: None,
             pending_trigger_drop: None,
             trigger_dialog: None,
             tab_rename_dialog: None,
@@ -4613,6 +4632,15 @@ impl CraftDbApp {
             Some(TreeAction::EditView(id, table)) => {
                 self.open_view_edit_dialog(id, table);
             }
+            Some(TreeAction::CreateRoutine(id, database, schema, kind)) => {
+                self.open_routine_dialog(id, database, schema, kind);
+            }
+            Some(TreeAction::CallRoutine(id, routine)) => {
+                self.open_routine_call(id, &routine);
+            }
+            Some(TreeAction::DropRoutine(id, routine)) => {
+                self.pending_routine_drop = Some((id, routine));
+            }
             Some(TreeAction::MoveToGroup(id, group)) => {
                 self.move_to_group(id, group);
             }
@@ -6140,6 +6168,249 @@ impl CraftDbApp {
             Err(error) => {
                 self.status = format!("读取{}失败：{error}", routine.kind.label());
             }
+        }
+    }
+
+    fn open_routine_dialog(
+        &mut self,
+        connection_id: u64,
+        database: Option<String>,
+        schema: Option<String>,
+        kind: RoutineKind,
+    ) {
+        let Some(profile) = self.connections.get(connection_id) else {
+            return;
+        };
+        if profile.kind == ConnectionKind::Sqlite {
+            self.status = "SQLite 不支持存储过程或函数".into();
+            return;
+        }
+        let body = match (profile.kind, kind) {
+            (ConnectionKind::Mssql, RoutineKind::Procedure) => "    SELECT 1;".to_string(),
+            (ConnectionKind::Mssql, RoutineKind::Function) => "    RETURN 1;".to_string(),
+            (_, RoutineKind::Procedure) => "  SELECT 1;".to_string(),
+            (_, RoutineKind::Function) => "  RETURN 1;".to_string(),
+        };
+        self.routine_dialog = Some(RoutineDraft {
+            connection_id,
+            database,
+            schema,
+            kind,
+            name: String::new(),
+            params: String::new(),
+            returns: if kind == RoutineKind::Function {
+                "INT".into()
+            } else {
+                String::new()
+            },
+            body,
+            error: None,
+        });
+    }
+
+    fn open_routine_call(&mut self, connection_id: u64, routine: &RoutineRef) {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        let sql = match routine_call_sql(profile.kind, routine) {
+            Ok(sql) => sql,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        let Some(index) = self.create_tab(connection_id) else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.editor.load(&sql);
+            tab.summary = "例程调用模板".into();
+        }
+        self.status = format!("已生成{} {} 的调用 SQL", routine.kind.label(), routine.label());
+    }
+
+    fn create_routine(&mut self, mut draft: RoutineDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let sql = match create_routine_sql(profile.kind, &draft) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.routine_dialog = Some(draft);
+                return;
+            }
+        };
+        match self.run_admin_sql(draft.connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!(
+                    "已创建{} {}",
+                    draft.kind.label(),
+                    draft.name.trim()
+                );
+                self.routine_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error);
+                self.routine_dialog = Some(draft);
+            }
+        }
+    }
+
+    fn execute_routine_drop(&mut self, connection_id: u64, routine: RoutineRef) {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        let sql = match drop_routine_sql(profile.kind, &routine) {
+            Ok(sql) => sql,
+            Err(error) => {
+                self.status = error;
+                return;
+            }
+        };
+        match self.run_admin_sql(connection_id, &sql) {
+            Ok(()) => {
+                self.refresh_metadata(connection_id);
+                self.status = format!("已删除{} {}", routine.kind.label(), routine.label());
+            }
+            Err(error) => {
+                self.status = format!("删除{}失败：{error}", routine.kind.label());
+            }
+        }
+    }
+
+    fn show_routine_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.routine_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut create = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview = create_routine_sql(kind, &draft).ok();
+        let title = format!("新建{}", draft.kind.label());
+        let params_hint = match kind {
+            ConnectionKind::Mssql => "@p_id INT",
+            _ => "IN p_id INT",
+        };
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_width(640.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                let mut scope = Vec::new();
+                if let Some(database) = &draft.database {
+                    scope.push(database.clone());
+                }
+                if let Some(schema) = &draft.schema {
+                    scope.push(schema.clone());
+                }
+                if !scope.is_empty() {
+                    ui.weak(format!("范围 {}", scope.join(".")));
+                }
+                ui.horizontal(|ui| {
+                    ui.label("类型");
+                    for kind_option in [RoutineKind::Procedure, RoutineKind::Function] {
+                        ui.selectable_value(
+                            &mut draft.kind,
+                            kind_option,
+                            kind_option.label(),
+                        );
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(360.0)
+                            .hint_text("usp_get_user"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("参数");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.params)
+                            .desired_width(420.0)
+                            .hint_text(params_hint),
+                    );
+                });
+                if draft.kind == RoutineKind::Function {
+                    ui.horizontal(|ui| {
+                        ui.label("返回类型");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.returns)
+                                .desired_width(200.0)
+                                .hint_text("INT"),
+                        );
+                    });
+                }
+                ui.label("过程体 / 函数体");
+                ui.add(
+                    egui::TextEdit::multiline(&mut draft.body)
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY)
+                        .code_editor(),
+                );
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("创建").clicked() {
+                        create = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if create {
+            self.create_routine(draft);
+        } else if open && !cancelled {
+            self.routine_dialog = Some(draft);
+        }
+    }
+
+    fn show_routine_drop_modal(&mut self, ctx: &egui::Context) {
+        let Some((connection_id, routine)) = self.pending_routine_drop.take() else {
+            return;
+        };
+        let mut decision = None;
+        egui::Modal::new(egui::Id::unique("confirm-drop-routine")).show(ctx, |ui| {
+            ui.heading(format!("删除{}", routine.kind.label()));
+            ui.label(format!(
+                "将删除{}「{}」，此操作不可撤销。",
+                routine.kind.label(),
+                routine.label()
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("删除").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("取消").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+        match decision {
+            Some(true) => self.execute_routine_drop(connection_id, routine),
+            Some(false) => {}
+            None => self.pending_routine_drop = Some((connection_id, routine)),
         }
     }
 
@@ -8868,6 +9139,8 @@ impl eframe::App for CraftDbApp {
         self.show_trigger_window(ui.ctx());
         self.show_tab_rename_window(ui.ctx());
         self.show_view_window(ui.ctx());
+        self.show_routine_window(ui.ctx());
+        self.show_routine_drop_modal(ui.ctx());
         self.show_view_edit_window(ui.ctx());
         self.show_table_comment_window(ui.ctx());
         self.show_rename_window(ui.ctx());
@@ -10007,6 +10280,28 @@ fn show_connection_entry(
                                     ));
                                     ui.close();
                                 }
+                                if profile.kind == ConnectionKind::Mysql
+                                    && ui.button("新建存储过程…").clicked()
+                                {
+                                    *action = Some(TreeAction::CreateRoutine(
+                                        profile.id,
+                                        Some(database.to_string()),
+                                        None,
+                                        RoutineKind::Procedure,
+                                    ));
+                                    ui.close();
+                                }
+                                if profile.kind == ConnectionKind::Mysql
+                                    && ui.button("新建函数…").clicked()
+                                {
+                                    *action = Some(TreeAction::CreateRoutine(
+                                        profile.id,
+                                        Some(database.to_string()),
+                                        None,
+                                        RoutineKind::Function,
+                                    ));
+                                    ui.close();
+                                }
                                 if ui.button("导出此库 SQL…").clicked() {
                                     *action = Some(TreeAction::ExportDatabase(
                                         profile.id,
@@ -10079,6 +10374,30 @@ fn show_connection_entry(
             let database = metadata.and_then(|metadata| metadata.current_database.clone());
             *action = Some(TreeAction::CreateView(profile.id, database));
             ui.close();
+        }
+        if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql) {
+            if ui.button("新建存储过程…").clicked() {
+                let database = metadata.and_then(|metadata| metadata.current_database.clone());
+                let schema = metadata.and_then(|metadata| metadata.current_schema.clone());
+                *action = Some(TreeAction::CreateRoutine(
+                    profile.id,
+                    database,
+                    schema,
+                    RoutineKind::Procedure,
+                ));
+                ui.close();
+            }
+            if ui.button("新建函数…").clicked() {
+                let database = metadata.and_then(|metadata| metadata.current_database.clone());
+                let schema = metadata.and_then(|metadata| metadata.current_schema.clone());
+                *action = Some(TreeAction::CreateRoutine(
+                    profile.id,
+                    database,
+                    schema,
+                    RoutineKind::Function,
+                ));
+                ui.close();
+            }
         }
         if ui.button("刷新对象树").clicked() {
             *action = Some(TreeAction::Refresh(profile.id));
@@ -10508,17 +10827,25 @@ fn show_routine_groups<'a, I>(
             .default_open(std::env::var_os("CRAFTDB_EXPAND_ROUTINES").is_some())
             .show(ui, |ui| {
                 for routine in entries {
+                    let routine_ref = RoutineRef {
+                        database: routine.database.clone(),
+                        schema: routine.schema.clone(),
+                        name: routine.name.clone(),
+                        kind: routine.kind,
+                    };
                     let response = ui.label(&routine.name);
                     response.clone().context_menu(|ui| {
                         if ui.button("查看定义").clicked() {
                             *action = Some(TreeAction::ShowRoutine(
                                 connection_id,
-                                RoutineRef {
-                                    database: routine.database.clone(),
-                                    schema: routine.schema.clone(),
-                                    name: routine.name.clone(),
-                                    kind: routine.kind,
-                                },
+                                routine_ref.clone(),
+                            ));
+                            ui.close();
+                        }
+                        if ui.button("生成调用 SQL").clicked() {
+                            *action = Some(TreeAction::CallRoutine(
+                                connection_id,
+                                routine_ref.clone(),
                             ));
                             ui.close();
                         }
@@ -10535,16 +10862,22 @@ fn show_routine_groups<'a, I>(
                             ));
                             ui.close();
                         }
+                        ui.separator();
+                        if ui
+                            .button(egui::RichText::new("删除…").color(egui::Color32::from_rgb(230, 120, 120)))
+                            .clicked()
+                        {
+                            *action = Some(TreeAction::DropRoutine(
+                                connection_id,
+                                routine_ref.clone(),
+                            ));
+                            ui.close();
+                        }
                     });
                     if response.double_clicked() {
                         *action = Some(TreeAction::ShowRoutine(
                             connection_id,
-                            RoutineRef {
-                                database: routine.database.clone(),
-                                schema: routine.schema.clone(),
-                                name: routine.name.clone(),
-                                kind: routine.kind,
-                            },
+                            routine_ref,
                         ));
                     }
                 }
@@ -11603,6 +11936,116 @@ fn create_trigger_sql(
             quote_qualified_table(kind, None, schema, name.trim())
         )),
     }
+}
+
+fn routine_call_sql(kind: ConnectionKind, routine: &RoutineRef) -> Result<String, String> {
+    if kind == ConnectionKind::Sqlite {
+        return Err("SQLite 不支持存储过程或函数".into());
+    }
+    let qualified = quote_qualified_table(
+        kind,
+        routine.database.as_deref(),
+        routine.schema.as_deref(),
+        &routine.name,
+    );
+    Ok(match (kind, routine.kind) {
+        (ConnectionKind::Mysql, RoutineKind::Procedure) => {
+            format!("CALL {qualified}(/* 参数 */);")
+        }
+        (ConnectionKind::Mssql, RoutineKind::Procedure) => {
+            format!("EXEC {qualified} /* 参数 */;")
+        }
+        (_, RoutineKind::Function) => {
+            format!("SELECT {qualified}(/* 参数 */) AS result;")
+        }
+        (ConnectionKind::Sqlite, RoutineKind::Procedure) => unreachable!(),
+    })
+}
+
+fn drop_routine_sql(kind: ConnectionKind, routine: &RoutineRef) -> Result<String, String> {
+    if kind == ConnectionKind::Sqlite {
+        return Err("SQLite 不支持存储过程或函数".into());
+    }
+    let qualified = quote_qualified_table(
+        kind,
+        routine.database.as_deref(),
+        routine.schema.as_deref(),
+        &routine.name,
+    );
+    Ok(format!(
+        "DROP {} IF EXISTS {qualified};",
+        routine.kind.sql_keyword()
+    ))
+}
+
+fn create_routine_sql(kind: ConnectionKind, draft: &RoutineDraft) -> Result<String, String> {
+    if kind == ConnectionKind::Sqlite {
+        return Err("SQLite 不支持存储过程或函数".into());
+    }
+    let name = draft.name.trim();
+    if name.is_empty() {
+        return Err(format!("{}名不能为空", draft.kind.label()));
+    }
+    let params = draft.params.trim();
+    let body = draft.body.trim();
+    if body.is_empty() {
+        return Err("过程体 / 函数体不能为空".into());
+    }
+    let returns = draft.returns.trim();
+    if draft.kind == RoutineKind::Function && returns.is_empty() {
+        return Err("函数返回类型不能为空".into());
+    }
+    Ok(match (kind, draft.kind) {
+        (ConnectionKind::Mysql, RoutineKind::Procedure) => {
+            let qualified = quote_qualified_table(
+                ConnectionKind::Mysql,
+                draft.database.as_deref(),
+                None,
+                name,
+            );
+            format!("CREATE PROCEDURE {qualified}({params})\nBEGIN\n{body}\nEND;")
+        }
+        (ConnectionKind::Mysql, RoutineKind::Function) => {
+            let qualified = quote_qualified_table(
+                ConnectionKind::Mysql,
+                draft.database.as_deref(),
+                None,
+                name,
+            );
+            format!(
+                "CREATE FUNCTION {qualified}({params}) RETURNS {returns}\nBEGIN\n{body}\nEND;"
+            )
+        }
+        (ConnectionKind::Mssql, RoutineKind::Procedure) => {
+            let qualified = quote_qualified_table(
+                ConnectionKind::Mssql,
+                draft.database.as_deref(),
+                draft.schema.as_deref(),
+                name,
+            );
+            if params.is_empty() {
+                format!(
+                    "CREATE PROCEDURE {qualified}\nAS\nBEGIN\n    SET NOCOUNT ON;\n{body}\nEND;"
+                )
+            } else {
+                format!(
+                    "CREATE PROCEDURE {qualified}\n    {params}\nAS\nBEGIN\n    SET NOCOUNT ON;\n{body}\nEND;"
+                )
+            }
+        }
+        (ConnectionKind::Mssql, RoutineKind::Function) => {
+            let qualified = quote_qualified_table(
+                ConnectionKind::Mssql,
+                draft.database.as_deref(),
+                draft.schema.as_deref(),
+                name,
+            );
+            format!(
+                "CREATE FUNCTION {qualified}({params})\nRETURNS {returns}\nAS\nBEGIN\n{body}\nEND;"
+            )
+        }
+        (ConnectionKind::Sqlite, _) => unreachable!(),
+    })
 }
 
 fn create_view_sql(
@@ -12993,6 +13436,90 @@ mod app_tests {
             )
             .unwrap();
         assert_eq!(created.rows[0][0].display(), "1");
+    }
+
+    #[test]
+    fn builds_routine_call_drop_and_create_sql() {
+        let procedure = RoutineRef {
+            database: Some("db".into()),
+            schema: None,
+            name: "refresh".into(),
+            kind: RoutineKind::Procedure,
+        };
+        assert_eq!(
+            routine_call_sql(ConnectionKind::Mysql, &procedure).unwrap(),
+            "CALL `db`.`refresh`(/* 参数 */);"
+        );
+        let mssql_procedure = RoutineRef {
+            database: Some("fanr".into()),
+            schema: Some("dbo".into()),
+            name: "usp_aaa".into(),
+            kind: RoutineKind::Procedure,
+        };
+        assert_eq!(
+            routine_call_sql(ConnectionKind::Mssql, &mssql_procedure).unwrap(),
+            "EXEC [fanr].[dbo].[usp_aaa] /* 参数 */;"
+        );
+        let function = RoutineRef {
+            database: Some("fanr".into()),
+            schema: Some("dbo".into()),
+            name: "fn_double".into(),
+            kind: RoutineKind::Function,
+        };
+        assert_eq!(
+            routine_call_sql(ConnectionKind::Mssql, &function).unwrap(),
+            "SELECT [fanr].[dbo].[fn_double](/* 参数 */) AS result;"
+        );
+        assert!(routine_call_sql(ConnectionKind::Sqlite, &procedure).is_err());
+        assert_eq!(
+            drop_routine_sql(ConnectionKind::Mysql, &procedure).unwrap(),
+            "DROP PROCEDURE IF EXISTS `db`.`refresh`;"
+        );
+        assert_eq!(
+            drop_routine_sql(ConnectionKind::Mssql, &function).unwrap(),
+            "DROP FUNCTION IF EXISTS [fanr].[dbo].[fn_double];"
+        );
+
+        let mut draft = RoutineDraft {
+            connection_id: 1,
+            database: Some("db".into()),
+            schema: None,
+            kind: RoutineKind::Procedure,
+            name: " refresh ".into(),
+            params: "IN p_id INT".into(),
+            returns: String::new(),
+            body: "SELECT p_id;".into(),
+            error: None,
+        };
+        assert_eq!(
+            create_routine_sql(ConnectionKind::Mysql, &draft).unwrap(),
+            "CREATE PROCEDURE `db`.`refresh`(IN p_id INT)\nBEGIN\nSELECT p_id;\nEND;"
+        );
+        draft.kind = RoutineKind::Function;
+        draft.returns = "INT".into();
+        draft.body = "RETURN p_id * 2;".into();
+        assert_eq!(
+            create_routine_sql(ConnectionKind::Mysql, &draft).unwrap(),
+            "CREATE FUNCTION `db`.`refresh`(IN p_id INT) RETURNS INT\nBEGIN\nRETURN p_id * 2;\nEND;"
+        );
+        draft.database = Some("fanr".into());
+        draft.schema = Some("dbo".into());
+        draft.name = "fn_double".into();
+        draft.params = "@p_id INT".into();
+        assert_eq!(
+            create_routine_sql(ConnectionKind::Mssql, &draft).unwrap(),
+            "CREATE FUNCTION [fanr].[dbo].[fn_double](@p_id INT)\nRETURNS INT\nAS\nBEGIN\nRETURN p_id * 2;\nEND;"
+        );
+        draft.kind = RoutineKind::Procedure;
+        draft.name = "usp_do".into();
+        draft.params = String::new();
+        draft.returns = String::new();
+        assert_eq!(
+            create_routine_sql(ConnectionKind::Mssql, &draft).unwrap(),
+            "CREATE PROCEDURE [fanr].[dbo].[usp_do]\nAS\nBEGIN\n    SET NOCOUNT ON;\nRETURN p_id * 2;\nEND;"
+        );
+        draft.name = " ".into();
+        assert!(create_routine_sql(ConnectionKind::Mysql, &draft).is_err());
     }
 
     #[test]
