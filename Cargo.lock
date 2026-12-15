@@ -496,83 +496,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craftdb-app"
-version = "0.1.0"
-dependencies = [
- "craftdb-core",
- "craftdb-export",
- "craftdb-sql",
- "craftdb-storage",
- "eframe",
- "egui",
- "egui-pop-editors",
- "egui-selectable-table",
- "egui-snarl",
- "egui_extras",
- "png",
- "rfd",
- "serde",
- "serde_json",
- "sqlformat",
- "windows-sys 0.61.2",
- "winres",
-]
-
-[[package]]
-name = "craftdb-core"
-version = "0.1.0"
-dependencies = [
- "craftdb-sql",
- "futures-util",
- "mysql",
- "rusqlite",
- "serde",
- "thiserror 2.0.21",
- "tiberius-ng",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "craftdb-export"
-version = "0.1.0"
-dependencies = [
- "craftdb-core",
- "rust_xlsxwriter",
- "serde_json",
-]
-
-[[package]]
-name = "craftdb-spike"
-version = "0.1.0"
-dependencies = [
- "craftdb-core",
- "craftdb-sql",
- "eframe",
- "egui",
- "egui-pop-editors",
- "egui-selectable-table",
- "egui-snarl",
- "egui_extras",
- "png",
-]
-
-[[package]]
-name = "craftdb-sql"
-version = "0.1.0"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "craftdb-storage"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "crc32fast"
 version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -617,6 +540,83 @@ name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
+
+[[package]]
+name = "dbcraft-app"
+version = "0.1.0"
+dependencies = [
+ "dbcraft-core",
+ "dbcraft-export",
+ "dbcraft-sql",
+ "dbcraft-storage",
+ "eframe",
+ "egui",
+ "egui-pop-editors",
+ "egui-selectable-table",
+ "egui-snarl",
+ "egui_extras",
+ "png",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sqlformat",
+ "windows-sys 0.61.2",
+ "winres",
+]
+
+[[package]]
+name = "dbcraft-core"
+version = "0.1.0"
+dependencies = [
+ "dbcraft-sql",
+ "futures-util",
+ "mysql",
+ "rusqlite",
+ "serde",
+ "thiserror 2.0.21",
+ "tiberius-ng",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "dbcraft-export"
+version = "0.1.0"
+dependencies = [
+ "dbcraft-core",
+ "rust_xlsxwriter",
+ "serde_json",
+]
+
+[[package]]
+name = "dbcraft-spike"
+version = "0.1.0"
+dependencies = [
+ "dbcraft-core",
+ "dbcraft-sql",
+ "eframe",
+ "egui",
+ "egui-pop-editors",
+ "egui-selectable-table",
+ "egui-snarl",
+ "egui_extras",
+ "png",
+]
+
+[[package]]
+name = "dbcraft-sql"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "dbcraft-storage"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "derive_utils"

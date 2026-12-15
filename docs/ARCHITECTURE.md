@@ -1,4 +1,4 @@
-# CraftDB 架构
+# DBCraft 架构
 
 ## 目标
 
@@ -10,12 +10,12 @@
 ## 分层
 
 ```text
-craftdb-app (eframe / egui)
+dbcraft-app (eframe / egui)
     │
-    ├─ craftdb-sql      纯逻辑：方言、分句、掩码、安全校验、补全
-    ├─ craftdb-storage  便携配置、查询历史
-    ├─ craftdb-export   CSV / JSON / SQL / XLSX
-    └─ craftdb-core     会话 trait、值模型、驱动实现
+    ├─ dbcraft-sql      纯逻辑：方言、分句、掩码、安全校验、补全
+    ├─ dbcraft-storage  便携配置、查询历史
+    ├─ dbcraft-export   CSV / JSON / SQL / XLSX
+    └─ dbcraft-core     会话 trait、值模型、驱动实现
 ```
 
 多线程边界：
@@ -27,14 +27,14 @@ craftdb-app (eframe / egui)
 
 ## MVP 已实现
 
-- `craftdb-app`：便携数据目录、连接存储、对象树、多标签查询、设置、历史、危险语句确认
-- `craftdb-core`：SQLite / MySQL / MSSQL 会话、结果值模型、`execute` / `execute_params` / `query_params` / `execute_params_batch` / `interrupt`
-- `craftdb-sql`：SQLite/MySQL/MariaDB/MSSQL 分句、注释与字符串掩码、危险语句检测、基础补全
-- `craftdb-export`：CSV / JSON / INSERT SQL / XLSX
-- `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
-- 执行计划：SQLite `EXPLAIN QUERY PLAN`、MySQL `EXPLAIN FORMAT=JSON` 与 MSSQL Showplan XML 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
+- `dbcraft-app`：便携数据目录、连接存储、对象树、多标签查询、设置、历史、危险语句确认
+- `dbcraft-core`：SQLite / MySQL / MSSQL 会话、结果值模型、`execute` / `execute_params` / `query_params` / `execute_params_batch` / `interrupt`
+- `dbcraft-sql`：SQLite/MySQL/MariaDB/MSSQL 分句、注释与字符串掩码、危险语句检测、基础补全
+- `dbcraft-export`：CSV / JSON / INSERT SQL / XLSX
+- `dbcraft-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
+- 执行计划：SQLite `EXPLAIN QUERY PLAN`、MySQL `EXPLAIN FORMAT=JSON` 与 MSSQL Showplan XML 已接入正式应用，`dbcraft-app/src/plan_view.rs` 用 snarl 渲染节点图
 - 结果区：多语句结果纵向堆叠，每块独立导出；每个结果块用独立 egui ID 隔离控件状态，双击单元格打开文本 / BLOB 查看器；表格控件使用 `vendor/egui-selectable-table` 分叉版本，支持左侧冻结列与右侧横向滚动同步垂直滚动
-- 数据库导出：`craftdb-app/src/db_export.rs` 读取 `sqlite_schema` 生成可恢复 SQL；先建表、再写数据，最后建索引 / 触发器 / 视图，避免恢复时触发器重复写入；`table_xinfo` 用于跳过生成列
+- 数据库导出：`dbcraft-app/src/db_export.rs` 读取 `sqlite_schema` 生成可恢复 SQL；先建表、再写数据，最后建索引 / 触发器 / 视图，避免恢复时触发器重复写入；`table_xinfo` 用于跳过生成列
 - 新建表：`create_table_sql` 在内存里校验表名 / 列名 / 类型 / 复合主键 / 自增，并按方言生成 DDL（SQLite `AUTOINCREMENT`、MySQL `AUTO_INCREMENT`、MSSQL `IDENTITY(1,1)`）；确认后用独立会话执行，刷新元数据并打开对应库 / schema 的表数据页
 - 删除表 / 视图：确认弹窗后执行方言化、带库 / schema 的 `DROP TABLE/VIEW IF EXISTS`，刷新元数据，并按「连接 + 库 / schema + 名称」关闭对应表数据标签；不依赖当前查询标签的连接
 - 连接配置：`ConnectionStore::export_json` 只导出名称 / 类型 / 目标 / 生产标记 / 用户 / 默认库 / TLS，不含本地 ID 和密码；`import_json` 重新分配 ID，并按「名称 + 目标」跳过重复项
@@ -52,7 +52,7 @@ UI 线程 ──创建 QueryJob──> 后台线程 ──split_statements──
 MSSQL 适配：
 
 - `MssqlSession` 内部持有一个小型 Tokio runtime 和 `tiberius-ng` 客户端，对外仍是同步 `Session`；查询线程用 `block_on` 驱动 TDS 请求。
-- 参数化 SQL 的 `?` 由 `craftdb-sql::mssql_placeholders` 转成 `@P1...`，只替换字符串 / 注释 / 方括号标识符之外的占位符。
+- 参数化 SQL 的 `?` 由 `dbcraft-sql::mssql_placeholders` 转成 `@P1...`，只替换字符串 / 注释 / 方括号标识符之外的占位符。
 - 取消时用同一账号新建短连接并执行 `KILL <spid>`；取消后客户端查询返回错误，UI 标记为「已取消」。
 - TDS 类型映射到 `DbValue`：整数 / 浮点 / 布尔 / 字符串 / 二进制 / decimal / 日期时间 / GUID / XML；日期时间在驱动层格式化为可读文本。
 - 对象树读取当前库的 `INFORMATION_SCHEMA.TABLES` / `COLUMNS` / 主键约束，以及 `sys.indexes` / `sys.foreign_keys` 的索引和外键，按 schema 分组；表数据页使用 `ORDER BY ... OFFSET ... FETCH NEXT`，无排序时用 `ORDER BY (SELECT NULL)`。
@@ -86,7 +86,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 - MySQL 有默认值的列在留空时从列列表省略，使用数据库默认值；其余可空列留空按 NULL 写入。
 - 删除选中行通过主键 `DELETE FROM ... WHERE pk = ?`，整批放入同一事务，删除前弹确认框。
 - 表数据页排序由服务端 `ORDER BY` 完成；网格列头只负责收集排序请求，不做当前页的客户端排序。
-- 列级筛选在 `craftdb-app` 生成带 `?` 的 `WHERE` 条件，按声明类型绑定值；`QueryJob::start_with_params` 调用 `Session::query_params`，所以筛选值不会拼接进 SQL。LIKE 的 `%` / `_` / `!` 会转义并使用 `ESCAPE '!'`，避免 MySQL 的默认反斜杠转义差异。
+- 列级筛选在 `dbcraft-app` 生成带 `?` 的 `WHERE` 条件，按声明类型绑定值；`QueryJob::start_with_params` 调用 `Session::query_params`，所以筛选值不会拼接进 SQL。LIKE 的 `%` / `_` / `!` 会转义并使用 `ESCAPE '!'`，避免 MySQL 的默认反斜杠转义差异。
 
 ## 驱动
 
@@ -99,11 +99,11 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 
 ## UI 控件边界
 
-- 编辑器：`egui-pop-editors` 的 `AssistProvider` 是我们的 SQL 补全入口。补全内核在 `craftdb-sql`，不依赖 egui，便于单测和移植旧引擎。
-- 执行入口：F5 执行整个编辑器脚本；Ctrl+Enter 优先执行选区，没有选区时用 `craftdb-sql::statement_at` 按光标字符偏移定位语句。
+- 编辑器：`egui-pop-editors` 的 `AssistProvider` 是我们的 SQL 补全入口。补全内核在 `dbcraft-sql`，不依赖 egui，便于单测和移植旧引擎。
+- 执行入口：F5 执行整个编辑器脚本；Ctrl+Enter 优先执行选区，没有选区时用 `dbcraft-sql::statement_at` 按光标字符偏移定位语句。
 - SQL 文件：文件路径保存在 `QueryTab.file_path`，最近文件保存在 `settings.json` 的 `recent_sql_files`（最多 10 条，不含内容）。
-- 网格：`egui-selectable-table` 负责虚拟滚动、选择、复制；单元格编辑、类型校验、乐观锁提交由 `craftdb-app` 的表格层实现。行数据第 0 列是隐藏的稳定序号，用于抵消控件内部 `HashMap` 迭代顺序，保证默认按 SQL 返回顺序展示，同时让服务端排序不会被客户端排序覆盖。
-- 执行计划：`egui-snarl` 负责画布与节点 UI；`plan_view.rs` 把 SQLite 行、MySQL JSON 和 MSSQL Showplan XML 转成同一棵树。更细的成本分析和缺失索引分析在 `craftdb-plan`（待建）。
+- 网格：`egui-selectable-table` 负责虚拟滚动、选择、复制；单元格编辑、类型校验、乐观锁提交由 `dbcraft-app` 的表格层实现。行数据第 0 列是隐藏的稳定序号，用于抵消控件内部 `HashMap` 迭代顺序，保证默认按 SQL 返回顺序展示，同时让服务端排序不会被客户端排序覆盖。
+- 执行计划：`egui-snarl` 负责画布与节点 UI；`plan_view.rs` 把 SQLite 行、MySQL JSON 和 MSSQL Showplan XML 转成同一棵树。更细的成本分析和缺失索引分析在 `dbcraft-plan`（待建）。
 
 ## 版本策略
 
@@ -121,7 +121,7 @@ MySQL / Percona 适配（MariaDB 暂缓）：
 
 ## 便携数据目录
 
-运行时数据（连接配置、历史、设置）默认放在 exe 同目录的 `data/`。若目录不可写，回退到 `%LOCALAPPDATA%\CraftDB`。不写注册表；内置 Noto Sans SC 中文子集字体，不依赖系统字体也能显示中文，Windows 系统字体仅作为扩展字符回退。
+运行时数据（连接配置、历史、设置）默认放在 exe 同目录的 `data/`。若目录不可写，回退到 `%LOCALAPPDATA%\DBCraft`。不写注册表；内置 Noto Sans SC 中文子集字体，不依赖系统字体也能显示中文，Windows 系统字体仅作为扩展字符回退。
 
 ## 待定
 

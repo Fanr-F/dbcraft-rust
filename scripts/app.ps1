@@ -1,3 +1,3 @@
 . (Join-Path $PSScriptRoot "env.ps1")
-& cargo run --release -p craftdb-app @args
+& cargo run --release -p dbcraft-app @args
 exit $LASTEXITCODE

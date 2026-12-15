@@ -1,4 +1,4 @@
-# CraftDB 未完成功能清单
+# DBCraft 未完成功能清单
 
 | 项目 | 内容 |
 |---|---|
@@ -129,7 +129,7 @@
 
 | 功能 | 状态 | 现状与缺口 | 优先级 |
 |---|---|---|---|
-| 代码签名 | 🟡 | 已提供 `scripts/sign.ps1` 与 `scripts/release.ps1`：支持 PFX（`CRAFTDB_SIGN_PFX` + `CRAFTDB_SIGN_PASSWORD`）或证书存储指纹（`CRAFTDB_SIGN_THUMBPRINT`），自动定位 `signtool.exe`（找不到时回退 PowerShell `Set-AuthenticodeSignature`），SHA256 签名 + 时间戳并校验，未配置证书时输出未签名提示与 SHA256；已用临时自签名证书验证 PFX / 指纹签名与时间戳流程，未受信任根证书会被校验拦截；实际签发仍需用户自备受信任的代码签名证书 | P2 |
+| 代码签名 | 🟡 | 已提供 `scripts/sign.ps1` 与 `scripts/release.ps1`：支持 PFX（`DBCRAFT_SIGN_PFX` + `DBCRAFT_SIGN_PASSWORD`）或证书存储指纹（`DBCRAFT_SIGN_THUMBPRINT`），自动定位 `signtool.exe`（找不到时回退 PowerShell `Set-AuthenticodeSignature`），SHA256 签名 + 时间戳并校验，未配置证书时输出未签名提示与 SHA256；已用临时自签名证书验证 PFX / 指纹签名与时间戳流程，未受信任根证书会被校验拦截；实际签发仍需用户自备受信任的代码签名证书 | P2 |
 | 自动更新 | ✅ | 设置窗口可填写 JSON 更新清单地址（`version` / `url` / `notes` / `page_url`）并勾选启动时自动检查；帮助菜单与设置提供「检查更新…」，后台线程通过 WinHTTP 获取清单、比较语义版本并展示更新说明；可下载新 exe 到数据目录 `updates/`，点击「安装并重启」由 PowerShell 脚本等待当前进程退出后替换并重新启动便携程序 | P2 |
 | 内嵌中文字体子集 | ✅ | 内嵌 Noto Sans SC Regular 子集（ASCII / 标点 / GB2312 全部汉字 / 源码中全部非 ASCII 字符，约 2.2 MB，附 OFL 许可）；启动时优先加载内嵌字体，若系统存在 Deng / SimHei / SimSun 则作为扩展字符回退 | P2 |
 | 安装包 | ⏸ | 当前定位是便携单文件 exe；旧版的安装版暂不迁移 | — |

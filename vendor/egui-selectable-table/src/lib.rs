@@ -570,7 +570,7 @@ where
                 egui::vec2(frozen_width, available_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    let mut table = TableBuilder::new(ui).id_salt("craftdb-frozen-pane");
+                    let mut table = TableBuilder::new(ui).id_salt("dbcraft-frozen-pane");
                     if self.add_serial_column {
                         table = table.column(Column::initial(25.0).clip(true));
                     }
@@ -601,7 +601,7 @@ where
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ScrollArea::horizontal().show(ui, |ui| {
-                        let mut table = TableBuilder::new(ui).id_salt("craftdb-scroll-pane");
+                        let mut table = TableBuilder::new(ui).id_salt("dbcraft-scroll-pane");
                         table = table_builder(table, &scroll_cols);
                         table = table
                             .vertical_scroll_offset(shared_offset)

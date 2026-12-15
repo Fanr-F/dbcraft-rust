@@ -1,0 +1,23 @@
+[package]
+name = "dbcraft-spike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Widget and performance spike for DBCraft"
+
+[[bin]]
+name = "dbcraft-spike"
+path = "src/main.rs"
+
+[dependencies]
+dbcraft-core.workspace = true
+dbcraft-sql.workspace = true
+eframe = { workspace = true, default-features = false, features = ["default_fonts", "glow", "clipboard", "links"] }
+egui.workspace = true
+egui_extras.workspace = true
+egui-pop-editors.workspace = true
+egui-selectable-table.workspace = true
+egui-snarl.workspace = true
+png = "0.18"

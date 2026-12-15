@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/craftdb-app",
-    "crates/craftdb-core",
-    "crates/craftdb-export",
-    "crates/craftdb-spike",
-    "crates/craftdb-sql",
-    "crates/craftdb-storage",
+    "crates/dbcraft-app",
+    "crates/dbcraft-core",
+    "crates/dbcraft-export",
+    "crates/dbcraft-spike",
+    "crates/dbcraft-sql",
+    "crates/dbcraft-storage",
 ]
 
 [workspace.package]
@@ -37,10 +37,10 @@ sqlformat = "0.5.1"
 thiserror = "2.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
 
-craftdb-core = { path = "crates/craftdb-core" }
-craftdb-export = { path = "crates/craftdb-export" }
-craftdb-sql = { path = "crates/craftdb-sql" }
-craftdb-storage = { path = "crates/craftdb-storage" }
+dbcraft-core = { path = "crates/dbcraft-core" }
+dbcraft-export = { path = "crates/dbcraft-export" }
+dbcraft-sql = { path = "crates/dbcraft-sql" }
+dbcraft-storage = { path = "crates/dbcraft-storage" }
 
 [patch.crates-io]
 egui-selectable-table = { path = "vendor/egui-selectable-table" }

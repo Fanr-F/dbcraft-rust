@@ -1,0 +1,19 @@
+[package]
+name = "dbcraft-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Database sessions and result values for DBCraft"
+
+[dependencies]
+dbcraft-sql.workspace = true
+futures-util.workspace = true
+mysql.workspace = true
+rusqlite.workspace = true
+tiberius.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true

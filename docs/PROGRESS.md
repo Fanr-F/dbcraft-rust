@@ -1,4 +1,4 @@
-# CraftDB 进度
+# DBCraft 进度
 
 更新日期：2026-12-15
 
@@ -96,7 +96,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 82. 查询超时：设置窗口新增「查询超时（秒，0 表示不限）」；`QueryJob` 启动看门狗线程，到点后设置取消标志并调用 `Session::interrupt`（MySQL `KILL QUERY`、MSSQL `KILL`、SQLite interrupt），worker 收到结果后按超时标记返回「查询超时（已取消）」；普通取消仍显示「已取消」
 83. 计划缺失索引与不支持语句说明：解析 MSSQL Showplan XML 的 `MissingIndexes`（`MissingIndexGroup Impact`、`Equal` / `Inequality` / `Include` 列），在计划窗口顶部显示表名、预计提升与可复制的 `CREATE NONCLUSTERED INDEX ... INCLUDE (...)` 建议；执行计划 / 实际计划前按关键字识别不支持的语句并给出原因（MySQL CALL / DDL / SHOW、MSSQL SET / USE / EXEC 与实际计划 DDL、SQLite PRAGMA / DDL、已是 EXPLAIN 等）
 84. 结果网格列工具与选中行导出：网格顶部新增「列 x/y」菜单可隐藏 / 恢复任意列（编辑模式下禁用，至少保留一列），隐藏与宽度按列名在刷新 / 重跑后保留；「自适应列宽」按钮与表头右键「自适应此列宽」按表头与前 200 行内容计算宽度（50–520 px）；结果块导出菜单新增「导出选中行」，仅导出包含选中单元格的整行（CSV / JSON / INSERT SQL / Excel）
-85. 临时表 / 表变量补全：`craftdb-sql` 解析脚本内 `CREATE TABLE #t (...)`、`CREATE TEMP / TEMPORARY TABLE [IF NOT EXISTS] t (...)`、`SELECT ... INTO #t FROM ...` 与 `DECLARE @t [AS] TABLE (...)`，支持列类型与括号长度、跳过约束、`SELECT INTO` 用输出列推断；`#t.` / `@t.` / 别名限定可补全列，`FROM` 后列出「临时表」/「表变量」候选，表变量插入保持 `@t` 不加引号；标识符扫描支持 `#` / `@` 前缀
+85. 临时表 / 表变量补全：`dbcraft-sql` 解析脚本内 `CREATE TABLE #t (...)`、`CREATE TEMP / TEMPORARY TABLE [IF NOT EXISTS] t (...)`、`SELECT ... INTO #t FROM ...` 与 `DECLARE @t [AS] TABLE (...)`，支持列类型与括号长度、跳过约束、`SELECT INTO` 用输出列推断；`#t.` / `@t.` / 别名限定可补全列，`FROM` 后列出「临时表」/「表变量」候选，表变量插入保持 `@t` 不加引号；标识符扫描支持 `#` / `@` 前缀
 86. 草稿自动保存 / 崩溃恢复：打开的非空查询标签在编辑器版本、脏标记、标题或路径变化并静默 500ms 后写入数据目录 `drafts.json`（不保存表数据页）；启动时按原连接 ID（连接已被删除则回退首个连接）、标题、文件路径恢复标签，文件标签保留未保存星号；存储层新增 `DraftStore` / `QueryDraft` 与兼容旧格式的 serde 默认值
 87. 计划 SVG 导出与更完整的节点计数器：计划窗口新增「导出 SVG…」，按树层级排布节点框、绘制曲线连线并转义节点文本；MSSQL Showplan 解析 `EstimateCPU` / `EstimateIO`，实际计划计数器补充 `ActualRowsRead`、`ActualCPUms`、`ActualLogicalReads`、`ActualPhysicalReads`，并兼容 `ActualElapsedms` 作为耗时字段
 88. 例程管理：连接菜单 / MySQL 库分组菜单新增「新建存储过程…」「新建函数…」，填写名称、参数、返回类型与过程体并预览 MySQL / MSSQL `CREATE PROCEDURE / FUNCTION`；例程右键新增「生成调用 SQL」（MySQL `CALL`、MSSQL `EXEC`，函数生成 `SELECT ... AS result`）与「删除…」二次确认（`DROP PROCEDURE / FUNCTION IF EXISTS`，执行后刷新对象树）；SQLite 明确提示不支持
@@ -129,7 +129,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 115. 发布与签名脚本：新增 `scripts/sign.ps1`（查找 signtool.exe，支持 PFX 或证书指纹，SHA256 时间戳签名并 verify）与 `scripts/release.ps1`（构建 release、按环境变量自动签名、输出大小与 SHA256）；未配置证书时给出警告并继续输出便携 exe
 116. 结果网格列固定：将 `egui-selectable-table` 仓库内分叉到 `vendor/egui-selectable-table` 并新增 `show_ui_with` / `frozen_columns` / `frozen_width`，左侧冻结窗格不参与横向滚动、隐藏其滚动条并与右侧滚动窗格同步垂直偏移；网格工具条新增「固定前 N 列」控件（0 到可见列数减一），冻结状态在重跑 / 隐藏列后保留，隐藏列后自动收紧；数据库表页与结果网格共用同一实现
 117. 真机复验与修复：MSSQL 的 `BEGIN / COMMIT / ROLLBACK TRANSACTION` 改走 `simple_query`，修复 `sp_executesql` 触发事务计数错误 266；系统对象开关开启时例程改为查询 `sys.all_objects` 以加载系统例程；Showplan 解析 `Object` 的表 / schema / 索引并附加到节点详情；MySQL 例程重命名与用户权限导出、MSSQL 事务 / EXEC 计划 / 元数据与系统对象 / 排序规则与扩展属性 DDL / Agent 作业与历史读取通过新增的 3 个 ignored 真机测试在 MSSQL 2016 与 MySQL 8.4.7 上验证
-118. SQL Server Agent 动作真机测试：新增需同时设置 `CRAFTDB_LIVE_AGENT=1` 的 ignored 测试，在 msdb 创建临时作业并验证 `sp_update_job` 启用 / 禁用后自动删除；启动按钮在测试服务器上因 SQLServerAgent 服务未运行返回预期错误并被跳过，清理确认无残留作业
+118. SQL Server Agent 动作真机测试：新增需同时设置 `DBCRAFT_LIVE_AGENT=1` 的 ignored 测试，在 msdb 创建临时作业并验证 `sp_update_job` 启用 / 禁用后自动删除；启动按钮在测试服务器上因 SQLServerAgent 服务未运行返回预期错误并被跳过，清理确认无残留作业
 119. 签名脚本回退：`scripts/sign.ps1` 未找到 `signtool.exe` 时改用 PowerShell `Set-AuthenticodeSignature`（支持 PFX 与证书存储指纹，仍做 SHA256 签名、时间戳与状态校验）；使用临时自签名证书验证 PFX / 指纹两条路径均完成签名并附带时间戳，未受信任根证书按预期被校验拒绝（测试后清理临时证书与签名产物）
 120. 开发环境迁移：Rust / Cargo 移至 `D:\Program Files\Rust` 并写入当前用户 `PATH`、`RUSTUP_HOME`，`CARGO_HOME` 仍指向项目 `.toolchain\cargo` 保留依赖缓存；MinGW 链接器加入当前用户 `PATH`；`.cargo/config.toml` 固定 GNU 目标，新终端可直接 `cargo run / test`，`scripts/env.ps1` 与 README 同步更新
 
@@ -190,39 +190,39 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 - `cargo test --workspace`：186 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
-  - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
+  - 连接、版本 / 当前用户 / 当前库查询、`dbcraft_test` 建库建表、参数化 INSERT / SELECT
   - 类型矩阵：`UNSIGNED BIGINT` 超 i64 保持文本、DECIMAL 保持文本、BLOB / VARBINARY、DATETIME(3)、TIME(6)、JSON、NULL 均正确
   - 取消：`SLEEP(15)` / `BENCHMARK` 在约 711 ms 返回（MySQL 被 KILL 后会返回一行而不是报错，应用层统一标记为已取消）
-  - 对象树读取当前默认库 `craftdb_test`，显示 `craftdb_probe` 及列；编辑器可取得表 / 列补全目录
+  - 对象树读取当前默认库 `dbcraft_test`，显示 `dbcraft_probe` 及列；编辑器可取得表 / 列补全目录
   - 表数据：反引号 UPDATE 首次 affected=1，原值过期 affected=0；两行批量事务第二行冲突时整体回滚；`INSERT INTO ... () VALUES ()` 正确生成自增行
-  - 多库对象树列出 `craftdb_test` / `fanr` / `iptv` 等非系统库；打开 `craftdb_test.craftdb_probe` 时 SQL 和结果均为带库限定查询
+  - 多库对象树列出 `dbcraft_test` / `fanr` / `iptv` 等非系统库；打开 `dbcraft_test.dbcraft_probe` 时 SQL 和结果均为带库限定查询
   - 开启「显示系统数据库」后对象树出现 `information_schema` / `mysql` / `performance_schema` / `sys`（`system-objects.png`）
-  - 索引 / 外键元数据查询在真机成功执行，对象树加载 `craftdb_probe` 的 PRIMARY 索引
-  - `EXPLAIN FORMAT=JSON` 对 `WHERE id = 4` 生成 2 个节点：query_block（cost 1.00）与 table craftdb_probe（access const、key PRIMARY）
-  - 数据库导出：`craftdb_test` 生成 3 个表、1 行 `craftdb_probe` 数据与视图脚本；改库名后在临时库恢复，表数 / 视图数 / 行数一致，随后删除临时库
-  - 例程 / 触发器导出：创建 `craftdb_fn_double`、`craftdb_proc_noop` 与 `craftdb_trg_auto` 后导出，脚本含 `DELIMITER ;;` 且无 `DEFINER`；恢复后函数 / 存储过程 2 个、触发器 1 个、数据行数与源库一致
-  - 索引 SQL：`CREATE UNIQUE INDEX ... ON \`craftdb_test\`.\`craftdb_idx_probe\`` 与 `DROP INDEX ... ON ...` 真机执行成功，`information_schema.STATISTICS` 计数 1 → 0
-  - 列 SQL：`ALTER TABLE ... ADD COLUMN` / `DROP COLUMN` 在 `craftdb_test.new_table` 执行成功，`information_schema.COLUMNS` 计数 1 → 0
+  - 索引 / 外键元数据查询在真机成功执行，对象树加载 `dbcraft_probe` 的 PRIMARY 索引
+  - `EXPLAIN FORMAT=JSON` 对 `WHERE id = 4` 生成 2 个节点：query_block（cost 1.00）与 table dbcraft_probe（access const、key PRIMARY）
+  - 数据库导出：`dbcraft_test` 生成 3 个表、1 行 `dbcraft_probe` 数据与视图脚本；改库名后在临时库恢复，表数 / 视图数 / 行数一致，随后删除临时库
+  - 例程 / 触发器导出：创建 `dbcraft_fn_double`、`dbcraft_proc_noop` 与 `dbcraft_trg_auto` 后导出，脚本含 `DELIMITER ;;` 且无 `DEFINER`；恢复后函数 / 存储过程 2 个、触发器 1 个、数据行数与源库一致
+  - 索引 SQL：`CREATE UNIQUE INDEX ... ON \`dbcraft_test\`.\`dbcraft_idx_probe\`` 与 `DROP INDEX ... ON ...` 真机执行成功，`information_schema.STATISTICS` 计数 1 → 0
+  - 列 SQL：`ALTER TABLE ... ADD COLUMN` / `DROP COLUMN` 在 `dbcraft_test.new_table` 执行成功，`information_schema.COLUMNS` 计数 1 → 0
   - 重命名列：`ALTER TABLE ... RENAME COLUMN` 在临时表执行成功，`information_schema.COLUMNS` 中出现新列名
   - 修改列类型：`MODIFY COLUMN v BIGINT NOT NULL DEFAULT 0` 执行成功，`COLUMN_TYPE` 为 `bigint`
   - 外键：临时父子表上 `ADD CONSTRAINT ... FOREIGN KEY ... ON DELETE CASCADE` 与 `DROP FOREIGN KEY` 执行成功，`information_schema.TABLE_CONSTRAINTS` 计数 1 → 0
-  - 表注释：`ALTER TABLE craftdb_auto COMMENT = 'probe comment'` 后 `TABLE_COMMENT` 读取正确，随后清空
-  - 事件导出：创建 `craftdb_ev_probe` 后导出，生成 `DELIMITER ;;` 包裹的 `CREATE EVENT`，无 `DEFINER`，事件体完整
-  - 触发器：在 `craftdb_auto` 创建 `trg_craftdb_probe` 后对象树显示「触发器 (1) · AFTER INSERT」（`mysql-triggers-tree.png`）；`SHOW CREATE TRIGGER` 窗口显示完整定义（`mysql-trigger.png`）
+  - 表注释：`ALTER TABLE dbcraft_auto COMMENT = 'probe comment'` 后 `TABLE_COMMENT` 读取正确，随后清空
+  - 事件导出：创建 `dbcraft_ev_probe` 后导出，生成 `DELIMITER ;;` 包裹的 `CREATE EVENT`，无 `DEFINER`，事件体完整
+  - 触发器：在 `dbcraft_auto` 创建 `trg_dbcraft_probe` 后对象树显示「触发器 (1) · AFTER INSERT」（`mysql-triggers-tree.png`）；`SHOW CREATE TRIGGER` 窗口显示完整定义（`mysql-trigger.png`）
   - 导出模式：仅数据导出只含 `USE` 与 `INSERT`；仅结构导出含 `CREATE DATABASE / TABLE / VIEW / TRIGGER` 且无 `INSERT`（`mysql-data.sql` / `mysql-schema.sql`）
-  - CHECK 约束：`craftdb_probe` 添加 `chk_craftdb_probe CHECK (name <> '')` 后对象树显示「CHECK 约束 (1)」及表达式（`mysql-checks-tree.png`）；新建窗口可预览名称与表达式（`mysql-check-dialog.png`）
-  - 新建视图：创建 `v_craftdb_probe` 后对象树出现视图节点，「查看 SQL」通过 `SHOW CREATE VIEW` 显示定义（`mysql-view-ddl.png`）；新建视图窗口含名称、定义与预览（`mysql-create-view-dialog.png`）
-  - 新建触发器：按对话框生成的 `CREATE TRIGGER ... BEFORE UPDATE ... FOR EACH ROW` 创建 `trg_craftdb_new`，对象树「触发器 (2)」显示 BEFORE UPDATE / AFTER INSERT（`mysql-trigger-new-tree.png`）；新建触发器窗口含时机 / 事件下拉与触发器体（`mysql-trigger-dialog.png`）
+  - CHECK 约束：`dbcraft_probe` 添加 `chk_dbcraft_probe CHECK (name <> '')` 后对象树显示「CHECK 约束 (1)」及表达式（`mysql-checks-tree.png`）；新建窗口可预览名称与表达式（`mysql-check-dialog.png`）
+  - 新建视图：创建 `v_dbcraft_probe` 后对象树出现视图节点，「查看 SQL」通过 `SHOW CREATE VIEW` 显示定义（`mysql-view-ddl.png`）；新建视图窗口含名称、定义与预览（`mysql-create-view-dialog.png`）
+  - 新建触发器：按对话框生成的 `CREATE TRIGGER ... BEFORE UPDATE ... FOR EACH ROW` 创建 `trg_dbcraft_new`，对象树「触发器 (2)」显示 BEFORE UPDATE / AFTER INSERT（`mysql-trigger-new-tree.png`）；新建触发器窗口含时机 / 事件下拉与触发器体（`mysql-trigger-dialog.png`）
   - 例程：`fanr` 库对象树显示「存储过程 (1) · usp_aaa」，`SHOW CREATE PROCEDURE \`fanr\`.\`usp_aaa\`` 返回 6 列且第 3 列为定义（`routines-mysql.png` / `routine-def-mysql.png`）
   - MSSQL `sys.objects` 例程查询在 `fanr` 库执行成功（当前库没有例程，定义查看待有例程的库验收）
   - 重命名表 / 清空表：SQLite 内存库执行 `ALTER TABLE ... RENAME TO` 与 `DELETE FROM`，数据保留与清空结果均正确
-  - MSSQL 多库：连接 `fanr` 后对象树同时显示 `fanr` 与 `craftdb_test`；跨库打开 `craftdb_test.dbo.craftdb_auto` 生成 `SELECT * FROM [craftdb_test].[dbo].[craftdb_auto]` 并返回结果（`mssql-multidb.png` / `mssql-crossdb-table.png`）
-  - MSSQL `USE` 同步：执行 `USE craftdb_test; SELECT DB_NAME()` 后状态栏显示「当前库已切换为 craftdb_test」，对象树刷新（`mssql-use-sync.png`）
+  - MSSQL 多库：连接 `fanr` 后对象树同时显示 `fanr` 与 `dbcraft_test`；跨库打开 `dbcraft_test.dbo.dbcraft_auto` 生成 `SELECT * FROM [dbcraft_test].[dbo].[dbcraft_auto]` 并返回结果（`mssql-multidb.png` / `mssql-crossdb-table.png`）
+  - MSSQL `USE` 同步：执行 `USE dbcraft_test; SELECT DB_NAME()` 后状态栏显示「当前库已切换为 dbcraft_test」，对象树刷新（`mssql-use-sync.png`）
   - MSSQL 命名实例：连接表单、配置结构与 SQL Browser 解析已接入；当前环境没有命名实例服务器，待真机验收
   - 密码持久化：`secrets` 单测验证 DPAPI 加解密往返；连接配置导出测试确认不包含 `encrypted_password`；`server_config_from_profile` 单测覆盖 MySQL / MSSQL 的主机、端口、实例与默认用户
   - 补全：单测覆盖 FROM / JOIN 表限定列、别名、方括号限定名与无 FROM 时回退全部列；片段单测覆盖三种方言的常用模板与各自 upsert 语法
   - 对象搜索：MySQL 真机按 `usp` 找到 `fanr.usp_aaa` 存储过程并显示「查看定义」，按 `trg` 找到两个触发器（`object-search-routines.png` / `object-search-triggers.png`）
-  - 编辑视图：MySQL `craftdb_test.v_craftdb_probe` 读取 `SHOW CREATE VIEW`，解析出 SELECT 体并预览 `CREATE OR REPLACE VIEW`（`mysql-edit-view.png`）；SQLite 内存库验证事务内 DROP + CREATE 后定义更新
+  - 编辑视图：MySQL `dbcraft_test.v_dbcraft_probe` 读取 `SHOW CREATE VIEW`，解析出 SELECT 体并预览 `CREATE OR REPLACE VIEW`（`mysql-edit-view.png`）；SQLite 内存库验证事务内 DROP + CREATE 后定义更新
   - 多行粘贴 / 撤销：网格单测覆盖 Excel CRLF TSV 解析、2×2 矩形粘贴、主键列跳过、粘贴后撤销 / 重做，以及连续输入合并为一步撤销；应用 smoke 启动通过
   - 实际计划：单测覆盖 MySQL `EXPLAIN ANALYZE` 缩进文本的 4 节点 / 3 连线解析，以及 MSSQL `RunTimeCountersPerThread` 的 actual rows / time 附加；当前没有运行中的 MySQL / MSSQL 实例，引擎端实际执行待下一轮真机复验
   - 流式导出：单测覆盖 SQLite / MySQL 按对象过滤（排除表后结构与数据都不出现、视图仍按选择导出）以及取消后返回「导出已取消」；SQLite 恢复测试仍覆盖表、索引、触发器、视图与生成列
@@ -262,22 +262,22 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - DDL：`aaa_rename` 生成 CREATE TABLE，`v_aaa` 通过 OBJECT_DEFINITION 返回 CREATE VIEW 文本
   - 索引 / 外键元数据查询在真机成功执行，对象树加载 `fanr` 的索引信息
   - Showplan：`SELECT * FROM dbo.aaa_rename WHERE id = 4` 返回 1 个 Table Scan 节点（估算 1 行、子树代价 0.0032864）
-  - 自动新建表：在 `craftdb_test` 创建 `new_table`，对象树刷新并自动打开 `craftdb_test.new_table` 数据页
+  - 自动新建表：在 `dbcraft_test` 创建 `new_table`，对象树刷新并自动打开 `dbcraft_test.new_table` 数据页
   - 自动新建表：在 `fanr` 的 `dbo` 创建 `new_table`，带 `INT IDENTITY(1,1)` 与主键，自动打开表数据页
   - 数据库导出：`fanr` 生成 5 个表、`test` 2537 行、`aaa_rename` 4 行、1 个视图的脚本；恢复到临时库后表数 / 行数 / 视图数一致，随后删除临时库
   - 计算列导出：`computed_probe` 的 DDL 为 `[b] AS ([a]*(2)) PERSISTED`，数据 INSERT 不含 `b`，恢复后 identity 值与计算值正确
   - 例程 / 触发器导出：创建函数、存储过程与 `AFTER INSERT` 触发器后导出，脚本按函数 → 存储过程 → 触发器排列；恢复后 3 个模块与表数据均一致
-  - 索引 SQL：`CREATE UNIQUE INDEX [idx_name] ON [dbo].[craftdb_idx_probe]` 与 `DROP INDEX IF EXISTS ... ON ...` 在 SQL Server 2016 执行成功，`sys.indexes` 计数 1 → 0
-  - 列 SQL：`ALTER TABLE [dbo].[craftdb_col_probe] ADD [probe_col]` / `DROP COLUMN` 执行成功，`INFORMATION_SCHEMA.COLUMNS` 计数 1 → 0
-  - 重命名列：`EXEC sp_rename N'[dbo].[craftdb_rename_probe].[old_name]', N'new_name', N'COLUMN'` 执行成功，新列名存在
+  - 索引 SQL：`CREATE UNIQUE INDEX [idx_name] ON [dbo].[dbcraft_idx_probe]` 与 `DROP INDEX IF EXISTS ... ON ...` 在 SQL Server 2016 执行成功，`sys.indexes` 计数 1 → 0
+  - 列 SQL：`ALTER TABLE [dbo].[dbcraft_col_probe] ADD [probe_col]` / `DROP COLUMN` 执行成功，`INFORMATION_SCHEMA.COLUMNS` 计数 1 → 0
+  - 重命名列：`EXEC sp_rename N'[dbo].[dbcraft_rename_probe].[old_name]', N'new_name', N'COLUMN'` 执行成功，新列名存在
   - 修改列类型：`ALTER TABLE ... ALTER COLUMN [v] BIGINT NOT NULL` 执行成功，`DATA_TYPE` 为 `bigint`
   - 外键：临时父子表上 `ADD CONSTRAINT [fk_parent] FOREIGN KEY ... ON DELETE CASCADE` 与 `DROP CONSTRAINT` 执行成功，`sys.foreign_keys` 计数 1 → 0
   - 表注释：`sp_addextendedproperty` / `sp_updateextendedproperty` 写入 `MS_Description`，`sys.extended_properties` 读取为 `probe comment`
-  - 触发器：在 `dbo.craftdb_auto` 创建 `trg_craftdb_probe` 后对象树显示「触发器 (1) · AFTER INSERT」（`mssql-triggers-tree.png`）；定义窗口通过 `OBJECT_DEFINITION` 显示 `CREATE TRIGGER`（`mssql-trigger.png`）
-  - CHECK 约束：`dbo.craftdb_auto` 添加 `CK_craftdb_probe CHECK (note IS NULL OR note <> '')` 后对象树显示「CHECK 约束 (1)」及定义（`mssql-checks-tree.png`）
-  - 新建视图：`CREATE OR ALTER VIEW dbo.v_craftdb_probe` 成功，对象树出现视图节点，`OBJECT_DEFINITION` 返回 `CREATE VIEW` 文本（`mssql-view-ddl2.png`）
-  - 新建触发器：按对话框模板生成 `CREATE TRIGGER [dbo].[trg_craftdb_new] ... AS BEGIN ... END` 并创建成功，对象树「触发器 (2)」显示 AFTER DELETE / AFTER INSERT（`mssql-trigger-new-tree.png`）
-  - 导出模式：仅结构导出含 `CREATE TABLE`、`CONSTRAINT [CK_craftdb_probe] CHECK (...)`、视图与触发器且无 `INSERT`；仅数据导出不含结构（`mssql-schema.sql` / `mssql-data.sql`）
+  - 触发器：在 `dbo.dbcraft_auto` 创建 `trg_dbcraft_probe` 后对象树显示「触发器 (1) · AFTER INSERT」（`mssql-triggers-tree.png`）；定义窗口通过 `OBJECT_DEFINITION` 显示 `CREATE TRIGGER`（`mssql-trigger.png`）
+  - CHECK 约束：`dbo.dbcraft_auto` 添加 `CK_dbcraft_probe CHECK (note IS NULL OR note <> '')` 后对象树显示「CHECK 约束 (1)」及定义（`mssql-checks-tree.png`）
+  - 新建视图：`CREATE OR ALTER VIEW dbo.v_dbcraft_probe` 成功，对象树出现视图节点，`OBJECT_DEFINITION` 返回 `CREATE VIEW` 文本（`mssql-view-ddl2.png`）
+  - 新建触发器：按对话框模板生成 `CREATE TRIGGER [dbo].[trg_dbcraft_new] ... AS BEGIN ... END` 并创建成功，对象树「触发器 (2)」显示 AFTER DELETE / AFTER INSERT（`mssql-trigger-new-tree.png`）
+  - 导出模式：仅结构导出含 `CREATE TABLE`、`CONSTRAINT [CK_dbcraft_probe] CHECK (...)`、视图与触发器且无 `INSERT`；仅数据导出不含结构（`mssql-schema.sql` / `mssql-data.sql`）
 - 实际截图验证（`artifacts/`，已 gitignore）：
   - 主界面、查询结果、多语句纵向堆叠、格式化
   - 连接分组：`本地 (1)` / `生产 (2)` 折叠分组，未分组连接排在最后（`groups.png`）
@@ -342,6 +342,6 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 约束
 
-- 项目没有 git remote；所有提交只在本地 `D:\Code\craftdb`。
+- 项目没有 git remote；所有提交只在本地 `D:\Code\dbcraft-rust`。
 - 工具链全部在项目 `.toolchain`，不写 C 盘。
 - egui 系依赖统一 0.37；升级时一起升。

@@ -1,0 +1,13 @@
+[package]
+name = "dbcraft-export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CSV, JSON and SQL export for DBCraft result sets"
+
+[dependencies]
+dbcraft-core.workspace = true
+rust_xlsxwriter.workspace = true
+serde_json.workspace = true

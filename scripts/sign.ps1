@@ -1,16 +1,16 @@
 ﻿param(
     [Parameter(Position = 0)]
     [string]$Exe = "",
-    [string]$Pfx = $env:CRAFTDB_SIGN_PFX,
-    [string]$Password = $env:CRAFTDB_SIGN_PASSWORD,
-    [string]$Thumbprint = $env:CRAFTDB_SIGN_THUMBPRINT,
-    [string]$TimestampUrl = $env:CRAFTDB_SIGN_TIMESTAMP_URL
+    [string]$Pfx = $env:DBCRAFT_SIGN_PFX,
+    [string]$Password = $env:DBCRAFT_SIGN_PASSWORD,
+    [string]$Thumbprint = $env:DBCRAFT_SIGN_THUMBPRINT,
+    [string]$TimestampUrl = $env:DBCRAFT_SIGN_TIMESTAMP_URL
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 if (-not $Exe) {
-    $Exe = Join-Path $ProjectRoot "target\x86_64-pc-windows-gnu\release\craftdb.exe"
+    $Exe = Join-Path $ProjectRoot "target\x86_64-pc-windows-gnu\release\dbcraft.exe"
 }
 if (-not (Test-Path -LiteralPath $Exe)) {
     throw "找不到要签名的 exe：$Exe"
@@ -52,7 +52,7 @@ if ($signTool) {
     } elseif ($Thumbprint) {
         $signArgs += @("/sha1", ($Thumbprint -replace '\s', ''))
     } else {
-        throw "请设置 CRAFTDB_SIGN_PFX（PFX 路径）或 CRAFTDB_SIGN_THUMBPRINT（证书指纹）"
+        throw "请设置 DBCRAFT_SIGN_PFX（PFX 路径）或 DBCRAFT_SIGN_THUMBPRINT（证书指纹）"
     }
     $signArgs += $resolvedExe
 
@@ -83,7 +83,7 @@ if ($signTool) {
             throw "证书存储中找不到指纹为 $normalized 的证书"
         }
     } else {
-        throw "请设置 CRAFTDB_SIGN_PFX（PFX 路径）或 CRAFTDB_SIGN_THUMBPRINT（证书指纹）"
+        throw "请设置 DBCRAFT_SIGN_PFX（PFX 路径）或 DBCRAFT_SIGN_THUMBPRINT（证书指纹）"
     }
 
     Write-Warning "未找到 signtool.exe，改用 PowerShell Set-AuthenticodeSignature 签名。"

@@ -1,4 +1,4 @@
-# CraftDB
+# DBCraft
 
 用 Rust 重写的轻量级 Windows 桌面数据库客户端，目标是替代 `D:\Code\dbcraft`（Electron/TypeScript）。
 
@@ -107,12 +107,12 @@
 
 ```text
 crates/
-├─ craftdb-app/      # 正式应用：连接、对象树、标签、编辑器、结果网格、表数据
-├─ craftdb-core/     # 会话 trait、值模型、SQLite / MySQL / MSSQL 实现
-├─ craftdb-sql/      # 分句、掩码、安全校验、补全内核
-├─ craftdb-storage/  # 便携连接配置、设置与查询历史
-├─ craftdb-export/   # CSV / JSON / INSERT 导出
-└─ craftdb-spike/    # 控件与执行计划的技术验证程序
+├─ dbcraft-app/      # 正式应用：连接、对象树、标签、编辑器、结果网格、表数据
+├─ dbcraft-core/     # 会话 trait、值模型、SQLite / MySQL / MSSQL 实现
+├─ dbcraft-sql/      # 分句、掩码、安全校验、补全内核
+├─ dbcraft-storage/  # 便携连接配置、设置与查询历史
+├─ dbcraft-export/   # CSV / JSON / INSERT 导出
+└─ dbcraft-spike/    # 控件与执行计划的技术验证程序
 vendor/
 └─ egui-selectable-table/  # 结果表格控件分叉（支持冻结列）
 ```
@@ -129,7 +129,7 @@ vendor/
 在新终端中可以直接运行（`scripts\env.ps1` 会为当前会话补齐同样的环境）：
 
 ```powershell
-cargo run -p craftdb-app
+cargo run -p dbcraft-app
 cargo test --workspace
 ```
 
@@ -137,39 +137,39 @@ cargo test --workspace
 
 ```powershell
 .\scripts\cargo.ps1 test
-.\scripts\cargo.ps1 build --release -p craftdb-app
+.\scripts\cargo.ps1 build --release -p dbcraft-app
 .\scripts\app.ps1
 .\scripts\spike.ps1
 ```
 
-设置 `CRAFTDB_MSSQL_*` / `CRAFTDB_MYSQL_*` 环境变量后，可运行会真正连接服务器的 ignored 真机测试（会创建并清理临时表 / 例程）：
+设置 `DBCRAFT_MSSQL_*` / `DBCRAFT_MYSQL_*` 环境变量后，可运行会真正连接服务器的 ignored 真机测试（会创建并清理临时表 / 例程）：
 
 ```powershell
-.\scripts\cargo.ps1 test -p craftdb-app live_ --% -- --ignored --nocapture --test-threads=1
+.\scripts\cargo.ps1 test -p dbcraft-app live_ --% -- --ignored --nocapture --test-threads=1
 ```
 
-Agent 动作测试会临时创建 / 删除 msdb 作业，需额外设置 `CRAFTDB_LIVE_AGENT=1` 才会执行。
+Agent 动作测试会临时创建 / 删除 msdb 作业，需额外设置 `DBCRAFT_LIVE_AGENT=1` 才会执行。
 
 `scripts/env.ps1` 会设置 `RUSTUP_HOME`、`CARGO_HOME`、`CARGO_TARGET_DIR`、`CC`、`PATH`，并选择 GNU 目标。直接运行 `cargo` 前需要先 dot-source 它。
 
 ## 便携打包
 
 ```powershell
-.\scripts\cargo.ps1 build --release -p craftdb-app
+.\scripts\cargo.ps1 build --release -p dbcraft-app
 ```
 
-产物：`target/x86_64-pc-windows-gnu/release/craftdb.exe`
+产物：`target/x86_64-pc-windows-gnu/release/dbcraft.exe`
 
 也可以使用发布脚本一次完成构建、可选签名与 SHA256 输出：
 
 ```powershell
 .\scripts\release.ps1
 # 使用 PFX 证书签名
-$env:CRAFTDB_SIGN_PFX = "C:\certs\craftdb.pfx"
-$env:CRAFTDB_SIGN_PASSWORD = "..."
+$env:DBCRAFT_SIGN_PFX = "C:\certs\dbcraft.pfx"
+$env:DBCRAFT_SIGN_PASSWORD = "..."
 .\scripts\release.ps1
 # 或使用证书存储中的指纹
-$env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
+$env:DBCRAFT_SIGN_THUMBPRINT = "ABCDEF..."
 .\scripts\release.ps1
 ```
 
@@ -201,7 +201,7 @@ $env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
 
 ## 数据目录
 
-默认是 exe 同目录的 `data/`；目录不可写时回退到 `%LOCALAPPDATA%\CraftDB`：
+默认是 exe 同目录的 `data/`；目录不可写时回退到 `%LOCALAPPDATA%\DBCraft`：
 
 - `connections.json`：连接配置（保存的密码为当前 Windows 用户的 DPAPI 密文）
 - `settings.json`：界面与查询设置
@@ -209,67 +209,67 @@ $env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
 - `drafts.json`：自动保存的查询标签草稿
 - `demo.db`：首次启动生成的演示数据库
 
-开发时 exe 在 `target/x86_64-pc-windows-gnu/release/`，数据目录就在它旁边。可用 `CRAFTDB_DATA_DIR` 覆盖。
+开发时 exe 在 `target/x86_64-pc-windows-gnu/release/`，数据目录就在它旁边。可用 `DBCRAFT_DATA_DIR` 覆盖。
 
 ## 调试开关
 
 仅用于开发与自动截图：
 
-- `CRAFTDB_SCREENSHOT=<png>`：在第 40 帧截图
-- `CRAFTDB_SMOKE=1`：第 70 帧自动退出
-- `CRAFTDB_AUTO_RUN=1`：第 8 帧执行当前标签
-- `CRAFTDB_SQL=<sql>`：覆盖新标签的默认 SQL
-- `CRAFTDB_OPEN_MYSQL=1`：用 `CRAFTDB_MYSQL_*` 环境变量创建并打开 MySQL 标签
-- `CRAFTDB_OPEN_MYSQL_TABLE=<table>`：启动时打开 MySQL 表数据页（需配合 `CRAFTDB_OPEN_MYSQL=1`）
-- `CRAFTDB_SHOW_MYSQL_DDL=<table>`：启动时打开 MySQL 表的 `SHOW CREATE` 窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
-- `CRAFTDB_SHOW_MYSQL_DIALOG=1`：启动时打开 MySQL 连接窗口
-- `CRAFTDB_SHOW_MYSQL_INDEX=<table>`：启动时打开 MySQL 表的新建索引窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
-- `CRAFTDB_SHOW_MYSQL_TRIGGER=<table>|<trigger>`：启动时打开 MySQL 触发器定义窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
-- `CRAFTDB_SHOW_MYSQL_CHECK=<table>`：启动时打开 MySQL 表的新建 CHECK 约束窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
-- `CRAFTDB_SHOW_MYSQL_TRIGGER_DIALOG=<table>`：启动时打开 MySQL 表的新建触发器窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
-- `CRAFTDB_SHOW_MYSQL_CREATE_VIEW=1`：启动时打开 MySQL 的新建视图窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
-- `CRAFTDB_SHOW_MYSQL_EDIT_VIEW=<view>`：启动时打开 MySQL 视图定义编辑窗口（需配合 `CRAFTDB_OPEN_MYSQL=1`）
-- `CRAFTDB_OPEN_MSSQL=1`：用 `CRAFTDB_MSSQL_*` 环境变量创建并打开 MSSQL 标签
-- `CRAFTDB_MSSQL_INSTANCE=<name>`：配合 `CRAFTDB_OPEN_MSSQL=1` 使用 SQL Server 命名实例
-- `CRAFTDB_OPEN_MSSQL_TABLE=<table>`：启动时打开 MSSQL 表数据页（需配合 `CRAFTDB_OPEN_MSSQL=1`）
-- `CRAFTDB_SHOW_MSSQL_DDL=<table>`：启动时打开 MSSQL 表 / 视图 DDL 窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
-- `CRAFTDB_SHOW_MSSQL_DIALOG=1`：启动时打开 MSSQL 连接窗口
-- `CRAFTDB_SHOW_MSSQL_INDEX=<table>`：启动时打开 MSSQL 表的新建索引窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
-- `CRAFTDB_SHOW_MSSQL_TRIGGER=<table>|<trigger>`：启动时打开 MSSQL 触发器定义窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
-- `CRAFTDB_SHOW_MSSQL_CHECK=<table>`：启动时打开 MSSQL 表的新建 CHECK 约束窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
-- `CRAFTDB_SHOW_MSSQL_TRIGGER_DIALOG=<table>`：启动时打开 MSSQL 表的新建触发器窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
-- `CRAFTDB_SHOW_MSSQL_CREATE_VIEW=1`：启动时打开 MSSQL 的新建视图窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
-- `CRAFTDB_SHOW_MSSQL_EDIT_VIEW=<view>`：启动时打开 MSSQL 视图定义编辑窗口（需配合 `CRAFTDB_OPEN_MSSQL=1`）
-- `CRAFTDB_SHOW_INDEX=<table>`：启动时打开 SQLite 表的新建索引窗口
-- `CRAFTDB_SHOW_ADD_COLUMN=<table>` / `CRAFTDB_SHOW_DROP_COLUMN=<table>` / `CRAFTDB_SHOW_RENAME_COLUMN=<table>` / `CRAFTDB_SHOW_MODIFY_COLUMN=<table>`：启动时打开 SQLite 表的添加 / 删除 / 重命名 / 修改列类型窗口
-- `CRAFTDB_SHOW_REBUILD=<table>`：启动时打开 SQLite 表的重建表窗口
-- `CRAFTDB_SHOW_FOREIGN_KEY=<table>`：启动时打开 SQLite 表的新建外键窗口
-- `CRAFTDB_SHOW_TABLE_COMMENT=<table>`：启动时打开 SQLite 表的注释窗口
-- `CRAFTDB_SHOW_CHECK=<table>`：启动时打开 SQLite 表的新建 CHECK 约束窗口
-- `CRAFTDB_SHOW_TRIGGER_DIALOG=<table>`：启动时打开 SQLite 表的新建触发器窗口
-- `CRAFTDB_SHOW_CREATE_VIEW=1`：启动时打开 SQLite 的新建视图窗口
-- `CRAFTDB_EXPAND_TABLES=1`：对象树默认展开所有表（用于截图检查列 / 索引 / 外键 / 触发器）
-- `CRAFTDB_EXPAND_ROUTINES=1`：对象树默认展开存储过程 / 函数（用于截图检查例程）
-- `CRAFTDB_OPEN_SQL=<path>`：启动时打开 SQL 文件
-- `CRAFTDB_CURSOR=<line>:<col>`：启动时设置编辑器光标（0 基）
-- `CRAFTDB_AUTO_RUN_CURRENT=1`：第 8 帧执行选区 / 光标所在语句
-- `CRAFTDB_OPEN_TABLE=<table>`：启动时打开表数据页
-- `CRAFTDB_AUTO_EDIT=1`：表数据页自动进入编辑模式
-- `CRAFTDB_TABLE_SORT=<col>[,<col>:desc]`：表数据页启动时设置服务端排序
-- `CRAFTDB_TABLE_FILTER=<col>:<op>:<value>[,...]`：表数据页启动时设置列筛选
-- `CRAFTDB_SHOW_FILTER=1`：启动时打开筛选条件窗口
-- `CRAFTDB_SHOW_CREATE_TABLE=1`：启动时打开新建表窗口
-- `CRAFTDB_AUTO_CREATE_TABLE=1`：第 20 帧用当前新建表草稿执行创建
-- `CRAFTDB_AUTO_CELL=1`：第 20 帧打开第一个结果的首个单元格查看器
-- `CRAFTDB_FROZEN_COLUMNS=<n>`：启动时把结果网格的前 n 列设为冻结列（用于截图检查）
-- `CRAFTDB_SHOW_SETTINGS=1` / `CRAFTDB_SHOW_HISTORY=1`：启动时打开对应窗口
-- `CRAFTDB_SHOW_SEARCH=1`：启动时打开对象搜索窗口
-- `CRAFTDB_SEARCH=<text>`：设置对象搜索的初始关键词
-- `CRAFTDB_SHOW_SYSTEM=1`：启动时临时开启「显示系统数据库」
-- `CRAFTDB_CANCEL_FRAME=<n>`：第 n 帧取消当前查询
-- `CRAFTDB_AUTO_EXPORT_SQL=<path>`：第 12 帧把当前连接导出到指定 SQL 文件（用于导出冒烟测试）
-- `CRAFTDB_EXPORT_MODE=schema|data|both`：配合自动导出选择仅结构 / 仅数据 / 结构 + 数据（默认 both）
-- `CRAFTDB_SHOW_EXPORT=1` / `CRAFTDB_SHOW_MYSQL_EXPORT=1` / `CRAFTDB_SHOW_MSSQL_EXPORT=1`：启动时打开导出内容窗口
+- `DBCRAFT_SCREENSHOT=<png>`：在第 40 帧截图
+- `DBCRAFT_SMOKE=1`：第 70 帧自动退出
+- `DBCRAFT_AUTO_RUN=1`：第 8 帧执行当前标签
+- `DBCRAFT_SQL=<sql>`：覆盖新标签的默认 SQL
+- `DBCRAFT_OPEN_MYSQL=1`：用 `DBCRAFT_MYSQL_*` 环境变量创建并打开 MySQL 标签
+- `DBCRAFT_OPEN_MYSQL_TABLE=<table>`：启动时打开 MySQL 表数据页（需配合 `DBCRAFT_OPEN_MYSQL=1`）
+- `DBCRAFT_SHOW_MYSQL_DDL=<table>`：启动时打开 MySQL 表的 `SHOW CREATE` 窗口（需配合 `DBCRAFT_OPEN_MYSQL=1`）
+- `DBCRAFT_SHOW_MYSQL_DIALOG=1`：启动时打开 MySQL 连接窗口
+- `DBCRAFT_SHOW_MYSQL_INDEX=<table>`：启动时打开 MySQL 表的新建索引窗口（需配合 `DBCRAFT_OPEN_MYSQL=1`）
+- `DBCRAFT_SHOW_MYSQL_TRIGGER=<table>|<trigger>`：启动时打开 MySQL 触发器定义窗口（需配合 `DBCRAFT_OPEN_MYSQL=1`）
+- `DBCRAFT_SHOW_MYSQL_CHECK=<table>`：启动时打开 MySQL 表的新建 CHECK 约束窗口（需配合 `DBCRAFT_OPEN_MYSQL=1`）
+- `DBCRAFT_SHOW_MYSQL_TRIGGER_DIALOG=<table>`：启动时打开 MySQL 表的新建触发器窗口（需配合 `DBCRAFT_OPEN_MYSQL=1`）
+- `DBCRAFT_SHOW_MYSQL_CREATE_VIEW=1`：启动时打开 MySQL 的新建视图窗口（需配合 `DBCRAFT_OPEN_MYSQL=1`）
+- `DBCRAFT_SHOW_MYSQL_EDIT_VIEW=<view>`：启动时打开 MySQL 视图定义编辑窗口（需配合 `DBCRAFT_OPEN_MYSQL=1`）
+- `DBCRAFT_OPEN_MSSQL=1`：用 `DBCRAFT_MSSQL_*` 环境变量创建并打开 MSSQL 标签
+- `DBCRAFT_MSSQL_INSTANCE=<name>`：配合 `DBCRAFT_OPEN_MSSQL=1` 使用 SQL Server 命名实例
+- `DBCRAFT_OPEN_MSSQL_TABLE=<table>`：启动时打开 MSSQL 表数据页（需配合 `DBCRAFT_OPEN_MSSQL=1`）
+- `DBCRAFT_SHOW_MSSQL_DDL=<table>`：启动时打开 MSSQL 表 / 视图 DDL 窗口（需配合 `DBCRAFT_OPEN_MSSQL=1`）
+- `DBCRAFT_SHOW_MSSQL_DIALOG=1`：启动时打开 MSSQL 连接窗口
+- `DBCRAFT_SHOW_MSSQL_INDEX=<table>`：启动时打开 MSSQL 表的新建索引窗口（需配合 `DBCRAFT_OPEN_MSSQL=1`）
+- `DBCRAFT_SHOW_MSSQL_TRIGGER=<table>|<trigger>`：启动时打开 MSSQL 触发器定义窗口（需配合 `DBCRAFT_OPEN_MSSQL=1`）
+- `DBCRAFT_SHOW_MSSQL_CHECK=<table>`：启动时打开 MSSQL 表的新建 CHECK 约束窗口（需配合 `DBCRAFT_OPEN_MSSQL=1`）
+- `DBCRAFT_SHOW_MSSQL_TRIGGER_DIALOG=<table>`：启动时打开 MSSQL 表的新建触发器窗口（需配合 `DBCRAFT_OPEN_MSSQL=1`）
+- `DBCRAFT_SHOW_MSSQL_CREATE_VIEW=1`：启动时打开 MSSQL 的新建视图窗口（需配合 `DBCRAFT_OPEN_MSSQL=1`）
+- `DBCRAFT_SHOW_MSSQL_EDIT_VIEW=<view>`：启动时打开 MSSQL 视图定义编辑窗口（需配合 `DBCRAFT_OPEN_MSSQL=1`）
+- `DBCRAFT_SHOW_INDEX=<table>`：启动时打开 SQLite 表的新建索引窗口
+- `DBCRAFT_SHOW_ADD_COLUMN=<table>` / `DBCRAFT_SHOW_DROP_COLUMN=<table>` / `DBCRAFT_SHOW_RENAME_COLUMN=<table>` / `DBCRAFT_SHOW_MODIFY_COLUMN=<table>`：启动时打开 SQLite 表的添加 / 删除 / 重命名 / 修改列类型窗口
+- `DBCRAFT_SHOW_REBUILD=<table>`：启动时打开 SQLite 表的重建表窗口
+- `DBCRAFT_SHOW_FOREIGN_KEY=<table>`：启动时打开 SQLite 表的新建外键窗口
+- `DBCRAFT_SHOW_TABLE_COMMENT=<table>`：启动时打开 SQLite 表的注释窗口
+- `DBCRAFT_SHOW_CHECK=<table>`：启动时打开 SQLite 表的新建 CHECK 约束窗口
+- `DBCRAFT_SHOW_TRIGGER_DIALOG=<table>`：启动时打开 SQLite 表的新建触发器窗口
+- `DBCRAFT_SHOW_CREATE_VIEW=1`：启动时打开 SQLite 的新建视图窗口
+- `DBCRAFT_EXPAND_TABLES=1`：对象树默认展开所有表（用于截图检查列 / 索引 / 外键 / 触发器）
+- `DBCRAFT_EXPAND_ROUTINES=1`：对象树默认展开存储过程 / 函数（用于截图检查例程）
+- `DBCRAFT_OPEN_SQL=<path>`：启动时打开 SQL 文件
+- `DBCRAFT_CURSOR=<line>:<col>`：启动时设置编辑器光标（0 基）
+- `DBCRAFT_AUTO_RUN_CURRENT=1`：第 8 帧执行选区 / 光标所在语句
+- `DBCRAFT_OPEN_TABLE=<table>`：启动时打开表数据页
+- `DBCRAFT_AUTO_EDIT=1`：表数据页自动进入编辑模式
+- `DBCRAFT_TABLE_SORT=<col>[,<col>:desc]`：表数据页启动时设置服务端排序
+- `DBCRAFT_TABLE_FILTER=<col>:<op>:<value>[,...]`：表数据页启动时设置列筛选
+- `DBCRAFT_SHOW_FILTER=1`：启动时打开筛选条件窗口
+- `DBCRAFT_SHOW_CREATE_TABLE=1`：启动时打开新建表窗口
+- `DBCRAFT_AUTO_CREATE_TABLE=1`：第 20 帧用当前新建表草稿执行创建
+- `DBCRAFT_AUTO_CELL=1`：第 20 帧打开第一个结果的首个单元格查看器
+- `DBCRAFT_FROZEN_COLUMNS=<n>`：启动时把结果网格的前 n 列设为冻结列（用于截图检查）
+- `DBCRAFT_SHOW_SETTINGS=1` / `DBCRAFT_SHOW_HISTORY=1`：启动时打开对应窗口
+- `DBCRAFT_SHOW_SEARCH=1`：启动时打开对象搜索窗口
+- `DBCRAFT_SEARCH=<text>`：设置对象搜索的初始关键词
+- `DBCRAFT_SHOW_SYSTEM=1`：启动时临时开启「显示系统数据库」
+- `DBCRAFT_CANCEL_FRAME=<n>`：第 n 帧取消当前查询
+- `DBCRAFT_AUTO_EXPORT_SQL=<path>`：第 12 帧把当前连接导出到指定 SQL 文件（用于导出冒烟测试）
+- `DBCRAFT_EXPORT_MODE=schema|data|both`：配合自动导出选择仅结构 / 仅数据 / 结构 + 数据（默认 both）
+- `DBCRAFT_SHOW_EXPORT=1` / `DBCRAFT_SHOW_MYSQL_EXPORT=1` / `DBCRAFT_SHOW_MSSQL_EXPORT=1`：启动时打开导出内容窗口
 
 ## Spike 结果
 
