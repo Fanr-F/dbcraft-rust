@@ -147,11 +147,14 @@ struct QueryTab {
     statement_total: usize,
     last_run_ms: f64,
     table: Option<TableData>,
-    plan: Option<PlanView>,
+    plans: Vec<PlanView>,
+    plan_labels: Vec<String>,
+    plan_selected: usize,
     plan_error: Option<String>,
     plan_actual: bool,
-    /// Snapshot of the last successful plan in this tab, for comparison.
-    previous_plan: Option<PlanSnapshot>,
+    /// Snapshots of the last successful plan per statement index, for
+    /// comparison.
+    previous_plans: Vec<Option<PlanSnapshot>>,
     /// True while a manual `BEGIN TRANSACTION` is open on this MSSQL tab.
     in_transaction: bool,
     /// Remaining `{{cursor}}` stops from the last expanded snippet, as
@@ -1769,10 +1772,12 @@ impl CraftDbApp {
             statement_total: 0,
             last_run_ms: 0.0,
             table: None,
-            plan: None,
+            plans: Vec::new(),
+            plan_labels: Vec::new(),
+            plan_selected: 0,
             plan_error: None,
             plan_actual: false,
-            previous_plan: None,
+            previous_plans: Vec::new(),
             in_transaction: false,
             snippet_jumps: Vec::new(),
             snippet_text_len: 0,
@@ -5432,80 +5437,76 @@ impl CraftDbApp {
             tab.kind,
             ConnectionKind::Sqlite | ConnectionKind::Mysql | ConnectionKind::Mssql
         ) {
-            tab.plan = None;
+            tab.plans.clear();
+            tab.plan_labels.clear();
+            tab.plan_selected = 0;
             tab.plan_error = Some("执行计划目前支持 SQLite / MySQL / MSSQL".into());
             return;
         }
         let sql = tab.editor.text();
         let statements = split_statements(&sql, tab.dialect);
-        let Some(statement) = statements.first() else {
-            tab.plan = None;
+        if statements.is_empty() {
+            tab.plans.clear();
+            tab.plan_labels.clear();
+            tab.plan_selected = 0;
             tab.plan_error = Some("没有可分析的语句".into());
-            return;
-        };
-        if let Some(reason) = plan_unsupported_reason(tab.kind, statement, false) {
-            tab.plan = None;
-            tab.plan_error = Some(reason);
             tab.plan_actual = false;
             return;
         }
-
-        let plan = if tab.kind == ConnectionKind::Mssql {
-            let on = tab.session.execute("SET SHOWPLAN_XML ON", 10);
-            if let Err(error) = on {
-                Err(error.to_string())
+        let multiple = statements.len() > 1;
+        let mut plans = Vec::new();
+        let mut labels = Vec::new();
+        let mut errors = Vec::new();
+        for (statement_index, statement) in statements.iter().enumerate() {
+            let label = if multiple {
+                format!(
+                    "{}. {}",
+                    statement_index + 1,
+                    sql_preview(statement, 60)
+                )
             } else {
-                let result = tab.session.query_params(statement, &[], 5_000);
-                let _ = tab.session.execute("SET SHOWPLAN_XML OFF", 10);
-                match result {
-                    Ok(result) => result
-                        .rows
-                        .first()
-                        .and_then(|row| row.first())
-                        .map(|value| value.display())
-                        .ok_or_else(|| "Showplan 没有返回 XML".to_string())
-                        .and_then(|xml| PlanView::from_mssql_showplan_xml(&xml)),
-                    Err(error) => Err(error.to_string()),
-                }
-            }
-        } else {
-            let explain = match tab.kind {
-                ConnectionKind::Mysql => format!("EXPLAIN FORMAT=JSON {statement}"),
-                _ => format!("EXPLAIN QUERY PLAN {statement}"),
+                "1".to_string()
             };
-            match tab.session.execute(&explain, 5_000) {
-                Ok(result) => {
-                    if tab.kind == ConnectionKind::Mysql {
-                        result
-                            .rows
-                            .first()
-                            .and_then(|row| row.first())
-                            .map(|value| value.display())
-                            .ok_or_else(|| "EXPLAIN 没有返回 JSON".to_string())
-                            .and_then(|json| PlanView::from_mysql_json(&json))
-                    } else {
-                        Ok(PlanView::from_rows(&result.rows))
+            if let Some(reason) = plan_unsupported_reason(tab.kind, statement, false) {
+                errors.push(if multiple {
+                    format!("第 {} 条：{reason}", statement_index + 1)
+                } else {
+                    reason
+                });
+                continue;
+            }
+            match explain_statement(tab.session.as_ref(), tab.kind, statement) {
+                Ok(mut plan) => {
+                    let comparison = tab
+                        .previous_plans
+                        .get(statement_index)
+                        .and_then(|previous| previous.as_ref())
+                        .map(|previous| plan.compare(previous));
+                    let snapshot = plan.snapshot();
+                    if tab.previous_plans.len() <= statement_index {
+                        tab.previous_plans.resize(statement_index + 1, None);
                     }
+                    tab.previous_plans[statement_index] = Some(snapshot);
+                    plan.set_comparison(comparison);
+                    plans.push(plan);
+                    labels.push(label);
                 }
-                Err(error) => Err(error.to_string()),
-            }
-        };
-
-        match plan {
-            Ok(mut plan) => {
-                let comparison = tab.previous_plan.as_ref().map(|previous| plan.compare(previous));
-                tab.previous_plan = Some(plan.snapshot());
-                plan.set_comparison(comparison);
-                tab.plan = Some(plan);
-                tab.plan_error = None;
-                tab.plan_actual = false;
-            }
-            Err(error) => {
-                tab.plan = None;
-                tab.plan_error = Some(error);
-                tab.plan_actual = false;
+                Err(error) => errors.push(if multiple {
+                    format!("第 {} 条：{error}", statement_index + 1)
+                } else {
+                    error
+                }),
             }
         }
+        tab.plan_actual = false;
+        tab.plan_selected = 0;
+        tab.plans = plans;
+        tab.plan_labels = labels;
+        tab.plan_error = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("\n"))
+        };
     }
 
     /// Runs the statement for real and builds a plan from the engine's
@@ -5518,7 +5519,9 @@ impl CraftDbApp {
             return;
         }
         if !matches!(tab.kind, ConnectionKind::Mysql | ConnectionKind::Mssql) {
-            tab.plan = None;
+            tab.plans.clear();
+            tab.plan_labels.clear();
+            tab.plan_selected = 0;
             tab.plan_error = Some("实际执行计划目前支持 MySQL / MSSQL".into());
             tab.plan_actual = false;
             return;
@@ -5526,13 +5529,17 @@ impl CraftDbApp {
         let sql = tab.editor.text();
         let statements = split_statements(&sql, tab.dialect);
         let Some(statement) = statements.first() else {
-            tab.plan = None;
+            tab.plans.clear();
+            tab.plan_labels.clear();
+            tab.plan_selected = 0;
             tab.plan_error = Some("没有可分析的语句".into());
             tab.plan_actual = false;
             return;
         };
         if let Some(reason) = plan_unsupported_reason(tab.kind, statement, true) {
-            tab.plan = None;
+            tab.plans.clear();
+            tab.plan_labels.clear();
+            tab.plan_selected = 0;
             tab.plan_error = Some(reason);
             tab.plan_actual = false;
             return;
@@ -5551,15 +5558,27 @@ impl CraftDbApp {
 
         match plan {
             Ok(mut plan) => {
-                let comparison = tab.previous_plan.as_ref().map(|previous| plan.compare(previous));
-                tab.previous_plan = Some(plan.snapshot());
+                let comparison = tab
+                    .previous_plans
+                    .first()
+                    .and_then(|previous| previous.as_ref())
+                    .map(|previous| plan.compare(previous));
+                let snapshot = plan.snapshot();
+                if tab.previous_plans.is_empty() {
+                    tab.previous_plans.push(None);
+                }
+                tab.previous_plans[0] = Some(snapshot);
                 plan.set_comparison(comparison);
-                tab.plan = Some(plan);
+                tab.plans = vec![plan];
+                tab.plan_labels = vec![format!("1. {}", sql_preview(statement, 60))];
+                tab.plan_selected = 0;
                 tab.plan_error = None;
                 tab.plan_actual = true;
             }
             Err(error) => {
-                tab.plan = None;
+                tab.plans.clear();
+                tab.plan_labels.clear();
+                tab.plan_selected = 0;
                 tab.plan_error = Some(format!("实际计划失败：{error}"));
                 tab.plan_actual = true;
             }
@@ -7108,6 +7127,29 @@ impl CraftDbApp {
                 let Some(tab) = self.tabs.get_mut(index) else {
                     return;
                 };
+                if tab.plans.len() > 1 {
+                    ui.horizontal(|ui| {
+                        ui.label("语句");
+                        let selected_label = tab
+                            .plan_labels
+                            .get(tab.plan_selected)
+                            .cloned()
+                            .unwrap_or_else(|| "?".into());
+                        egui::ComboBox::from_id_salt(("plan-statement", tab.id))
+                            .selected_text(selected_label)
+                            .width(520.0)
+                            .show_ui(ui, |ui| {
+                                for (index, label) in tab.plan_labels.iter().enumerate() {
+                                    ui.selectable_value(
+                                        &mut tab.plan_selected,
+                                        index,
+                                        label,
+                                    );
+                                }
+                            });
+                    });
+                    ui.separator();
+                }
                 if tab.plan_actual {
                     ui.weak("该计划来自实际执行，已包含真实行数 / 时间");
                     ui.separator();
@@ -7115,7 +7157,7 @@ impl CraftDbApp {
                 if let Some(error) = &tab.plan_error {
                     ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
                 }
-                if let Some(plan) = tab.plan.as_mut() {
+                if let Some(plan) = tab.plans.get_mut(tab.plan_selected) {
                     plan.show(ui);
                 } else if tab.plan_error.is_none() {
                     ui.weak("点击工具栏「执行计划」生成估计计划，或「实际计划」真正执行后生成实际计划");
@@ -11340,6 +11382,52 @@ fn leading_statement_keyword(sql: &str) -> String {
     .to_ascii_uppercase()
 }
 
+/// Generates an estimated plan for one statement using the engine's EXPLAIN
+/// facility.
+fn explain_statement(
+    session: &dyn Session,
+    kind: ConnectionKind,
+    statement: &str,
+) -> Result<PlanView, String> {
+    if kind == ConnectionKind::Mssql {
+        if let Err(error) = session.execute("SET SHOWPLAN_XML ON", 10) {
+            return Err(error.to_string());
+        }
+        let result = session.query_params(statement, &[], 5_000);
+        let _ = session.execute("SET SHOWPLAN_XML OFF", 10);
+        return match result {
+            Ok(result) => result
+                .rows
+                .first()
+                .and_then(|row| row.first())
+                .map(|value| value.display())
+                .ok_or_else(|| "Showplan 没有返回 XML".to_string())
+                .and_then(|xml| PlanView::from_mssql_showplan_xml(&xml)),
+            Err(error) => Err(error.to_string()),
+        };
+    }
+    let explain = match kind {
+        ConnectionKind::Mysql => format!("EXPLAIN FORMAT=JSON {statement}"),
+        _ => format!("EXPLAIN QUERY PLAN {statement}"),
+    };
+    match session.execute(&explain, 5_000) {
+        Ok(result) => {
+            if kind == ConnectionKind::Mysql {
+                result
+                    .rows
+                    .first()
+                    .and_then(|row| row.first())
+                    .map(|value| value.display())
+                    .ok_or_else(|| "EXPLAIN 没有返回 JSON".to_string())
+                    .and_then(|json| PlanView::from_mysql_json(&json))
+            } else {
+                Ok(PlanView::from_rows(&result.rows))
+            }
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Explains why a statement cannot be analysed, instead of letting the engine
 /// return a generic syntax error. `actual` selects the "actual plan" path,
 /// which truly executes the statement on MySQL / MSSQL.
@@ -13952,6 +14040,32 @@ mod app_tests {
             )
             .unwrap();
         assert_eq!(created.rows[0][0].display(), "1");
+    }
+
+    #[test]
+    fn explains_each_sqlite_statement_independently() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\
+                     CREATE INDEX idx_users_name ON users(name);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let first = explain_statement(
+            &session,
+            ConnectionKind::Sqlite,
+            "SELECT * FROM users WHERE id = 1",
+        )
+        .unwrap();
+        let second = explain_statement(&session, ConnectionKind::Sqlite, "SELECT 1")
+            .unwrap();
+        let first_svg = first.to_svg();
+        let second_svg = second.to_svg();
+        assert!(first_svg.contains("users"));
+        assert!(!second_svg.contains("users"));
     }
 
     #[test]
