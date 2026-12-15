@@ -658,6 +658,36 @@ pub fn write_mssql_database(
         reporter.check()?;
         reporter.object("触发器");
         write_mssql_definitions(session, "'TR'", out, selection, ExportSection::Trigger)?;
+        reporter.check()?;
+        reporter.object("同义词");
+        if let Ok(result) = session.execute(
+            "SELECT s.name, sc.name, s.base_object_name \
+             FROM sys.synonyms s \
+             JOIN sys.schemas sc ON sc.schema_id = s.schema_id \
+             ORDER BY sc.name, s.name",
+            10_000,
+        ) {
+            for row in result.rows {
+                let Some(name) = row.first().map(DbValue::display) else {
+                    continue;
+                };
+                let Some(schema) = row.get(1).map(DbValue::display) else {
+                    continue;
+                };
+                let Some(base) = row.get(2).map(DbValue::display) else {
+                    continue;
+                };
+                if name.trim().is_empty() || base.trim().is_empty() {
+                    continue;
+                }
+                let sql = format!(
+                    "CREATE SYNONYM {} FOR {};",
+                    mssql_qualified(Some(&schema), &name),
+                    base.trim()
+                );
+                write_mssql_statement(out, &sql)?;
+            }
+        }
     }
     Ok(())
 }
@@ -941,9 +971,9 @@ fn write_mssql_table_data(
     Ok(())
 }
 
-fn mssql_index_ddl(table: &TableMeta, index: &IndexMeta) -> String {
-    format!(
-        "CREATE {}INDEX {} ON {} ({});",
+pub(crate) fn mssql_index_ddl(table: &TableMeta, index: &IndexMeta) -> String {
+    let mut sql = format!(
+        "CREATE {}INDEX {} ON {} ({})",
         if index.unique { "UNIQUE " } else { "" },
         quote_mssql(&index.name),
         mssql_qualified(table.schema.as_deref(), &table.name),
@@ -953,10 +983,30 @@ fn mssql_index_ddl(table: &TableMeta, index: &IndexMeta) -> String {
             .map(|column| quote_mssql(column))
             .collect::<Vec<_>>()
             .join(", ")
-    )
+    );
+    if !index.included.is_empty() {
+        sql.push_str(" INCLUDE (");
+        sql.push_str(
+            &index
+                .included
+                .iter()
+                .map(|column| quote_mssql(column))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        sql.push(')');
+    }
+    if let Some(filter) = &index.filter
+        && !filter.trim().is_empty()
+    {
+        sql.push_str(" WHERE ");
+        sql.push_str(filter.trim());
+    }
+    sql.push(';');
+    sql
 }
 
-fn mssql_foreign_key_ddl(table: &TableMeta, foreign_key: &ForeignKeyMeta) -> String {
+pub(crate) fn mssql_foreign_key_ddl(table: &TableMeta, foreign_key: &ForeignKeyMeta) -> String {
     let referenced = match foreign_key.referenced_table.split_once('.') {
         Some((schema, name)) => mssql_qualified(Some(schema), name),
         None => mssql_qualified(None, &foreign_key.referenced_table),
@@ -1347,6 +1397,15 @@ mod tests {
                         ),
                     ]],
                 )
+            } else if sql.contains("FROM sys.synonyms") {
+                result(
+                    &["name", "schema_name", "base_object_name"],
+                    vec![vec![
+                        DbValue::Text("users_alias".into()),
+                        DbValue::Text("dbo".into()),
+                        DbValue::Text("[other].[dbo].[users]".into()),
+                    ]],
+                )
             } else {
                 QueryResult::empty()
             };
@@ -1418,6 +1477,8 @@ mod tests {
                     primary: true,
                     droppable: false,
                     columns: vec!["id".into()],
+                    included: Vec::new(),
+                    filter: None,
                 },
                 crate::metadata::IndexMeta {
                     name: "idx_name".into(),
@@ -1425,6 +1486,8 @@ mod tests {
                     primary: false,
                     droppable: true,
                     columns: vec!["name".into()],
+                    included: vec!["id".into()],
+                    filter: Some("([name] IS NOT NULL)".into()),
                 },
             ],
             foreign_keys: vec![ForeignKeyMeta {
@@ -1590,8 +1653,11 @@ mod tests {
         assert!(sql.contains("SET IDENTITY_INSERT [dbo].[users] ON;"));
         assert!(sql.contains("INSERT INTO [dbo].[users] ([id], [name]) VALUES (1, 'a');"));
         assert!(sql.contains("SET IDENTITY_INSERT [dbo].[users] OFF;"));
-        assert!(sql.contains("CREATE INDEX [idx_name] ON [dbo].[users] ([name]);"));
+        assert!(sql.contains(
+            "CREATE INDEX [idx_name] ON [dbo].[users] ([name]) INCLUDE ([id]) WHERE ([name] IS NOT NULL);"
+        ));
         assert!(!sql.contains("CREATE INDEX [PK_users]"));
+        assert!(sql.contains("CREATE SYNONYM [dbo].[users_alias] FOR [other].[dbo].[users];"));
         assert!(
             sql.contains(
                 "ALTER TABLE [dbo].[users] ADD CONSTRAINT [fk_role] FOREIGN KEY ([name]) \

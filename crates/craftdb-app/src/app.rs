@@ -5914,10 +5914,37 @@ impl CraftDbApp {
             } else if let Some(table_meta) =
                 metadata.find_table(table.database.as_deref(), table.schema.as_deref(), &table.name)
             {
+                let mut trigger_ddls = Vec::new();
+                if !table_meta.triggers.is_empty()
+                    && let Some(ServerConfig::Mssql(config)) =
+                        self.server_configs.get(&connection_id).cloned()
+                    && let Ok(session) = MssqlSession::connect(config)
+                {
+                    for trigger in &table_meta.triggers {
+                        let object = quote_qualified_table(
+                            profile.kind,
+                            table.database.as_deref(),
+                            table_meta.schema.as_deref(),
+                            &trigger.name,
+                        );
+                        if let Ok(result) = session.execute_params(
+                            "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
+                            &[DbValue::Text(object)],
+                        ) && let Some(ddl) = result
+                            .rows
+                            .first()
+                            .and_then(|row| row.first())
+                            .map(DbValue::display)
+                            .filter(|ddl| !ddl.trim().is_empty())
+                        {
+                            trigger_ddls.push(ddl);
+                        }
+                    }
+                }
                 self.ddl_view = Some(DdlView {
                     title: table.label(),
-                    source: "结构来自 INFORMATION_SCHEMA".into(),
-                    sql: mssql_create_table_ddl(table_meta),
+                    source: "结构来自 INFORMATION_SCHEMA / sys 元数据".into(),
+                    sql: mssql_table_view_ddl(table_meta, &trigger_ddls),
                 });
             } else {
                 self.status = "没有找到表的列信息".into();
@@ -11938,6 +11965,33 @@ fn create_trigger_sql(
     }
 }
 
+/// Full MSSQL table script for「查看 SQL」: CREATE TABLE plus non-primary
+/// indexes (including included columns / filters), foreign keys and trigger
+/// definitions fetched with `OBJECT_DEFINITION`.
+fn mssql_table_view_ddl(table: &TableMeta, trigger_ddls: &[String]) -> String {
+    let mut sql = mssql_create_table_ddl(table);
+    for index in table.indexes.iter().filter(|index| !index.primary) {
+        sql.push_str("\n\n");
+        sql.push_str(&crate::db_export::mssql_index_ddl(table, index));
+    }
+    for foreign_key in &table.foreign_keys {
+        sql.push_str("\n\n");
+        sql.push_str(&crate::db_export::mssql_foreign_key_ddl(table, foreign_key));
+    }
+    for ddl in trigger_ddls {
+        let ddl = ddl.trim();
+        if ddl.is_empty() {
+            continue;
+        }
+        sql.push_str("\n\n");
+        sql.push_str(ddl);
+        if !ddl.ends_with(';') {
+            sql.push(';');
+        }
+    }
+    sql
+}
+
 fn routine_call_sql(kind: ConnectionKind, routine: &RoutineRef) -> Result<String, String> {
     if kind == ConnectionKind::Sqlite {
         return Err("SQLite 不支持存储过程或函数".into());
@@ -13520,6 +13574,75 @@ mod app_tests {
         );
         draft.name = " ".into();
         assert!(create_routine_sql(ConnectionKind::Mysql, &draft).is_err());
+    }
+
+    #[test]
+    fn builds_full_mssql_table_view_ddl() {
+        let table = TableMeta {
+            database: Some("fanr".into()),
+            schema: Some("dbo".into()),
+            name: "users".into(),
+            comment: None,
+            columns: vec![ColumnMeta {
+                name: "id".into(),
+                data_type: "int".into(),
+                primary_key: true,
+                not_null: true,
+                auto_increment: false,
+                default_value: None,
+                computed: None,
+                persisted: false,
+            }],
+            indexes: vec![
+                crate::metadata::IndexMeta {
+                    name: "PK_users".into(),
+                    unique: true,
+                    primary: true,
+                    droppable: false,
+                    columns: vec!["id".into()],
+                    included: Vec::new(),
+                    filter: None,
+                },
+                crate::metadata::IndexMeta {
+                    name: "IX_users_active".into(),
+                    unique: false,
+                    primary: false,
+                    droppable: true,
+                    columns: vec!["id".into()],
+                    included: vec!["name".into()],
+                    filter: Some("([active]=(1))".into()),
+                },
+            ],
+            foreign_keys: vec![crate::metadata::ForeignKeyMeta {
+                name: "FK_users_role".into(),
+                columns: vec!["id".into()],
+                referenced_table: "dbo.roles".into(),
+                referenced_columns: vec!["id".into()],
+                on_delete: "CASCADE".into(),
+                on_update: "NO_ACTION".into(),
+            }],
+            check_constraints: Vec::new(),
+            triggers: vec![crate::metadata::TriggerMeta {
+                name: "trg_users".into(),
+                timing: "AFTER".into(),
+                events: "INSERT".into(),
+            }],
+        };
+        let ddl = mssql_table_view_ddl(
+            &table,
+            &["CREATE TRIGGER [dbo].[trg_users] ON [dbo].[users] AFTER INSERT AS SELECT 1".into()],
+        );
+        assert!(ddl.contains("CREATE TABLE [dbo].[users]"));
+        assert!(ddl.contains(
+            "CREATE INDEX [IX_users_active] ON [dbo].[users] ([id]) INCLUDE ([name]) WHERE ([active]=(1));"
+        ));
+        assert!(!ddl.contains("CREATE INDEX [PK_users]"));
+        assert!(ddl.contains(
+            "ALTER TABLE [dbo].[users] ADD CONSTRAINT [FK_users_role] FOREIGN KEY ([id]) REFERENCES [dbo].[roles] ([id]) ON DELETE CASCADE;"
+        ));
+        assert!(ddl.contains(
+            "CREATE TRIGGER [dbo].[trg_users] ON [dbo].[users] AFTER INSERT AS SELECT 1;"
+        ));
     }
 
     #[test]

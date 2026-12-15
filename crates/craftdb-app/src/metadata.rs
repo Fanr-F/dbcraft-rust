@@ -68,6 +68,10 @@ pub struct IndexMeta {
     /// Primary-key and constraint-backed indexes cannot be dropped directly.
     pub droppable: bool,
     pub columns: Vec<String>,
+    /// MSSQL `INCLUDE (...)` columns.
+    pub included: Vec<String>,
+    /// MSSQL filtered-index predicate (`WHERE ...`).
+    pub filter: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -440,6 +444,8 @@ impl Metadata {
                             primary,
                             droppable: !primary,
                             columns: vec![column],
+                            included: Vec::new(),
+                            filter: None,
                         });
                     }
                 }
@@ -929,7 +935,7 @@ impl Metadata {
 
         match session.execute(
             "SELECT s.name, t.name, i.name, i.is_unique, c.name, i.is_primary_key, \
-                    i.is_unique_constraint \
+                    i.is_unique_constraint, ic.is_included_column, i.filter_definition \
              FROM sys.tables t \
              JOIN sys.schemas s ON s.schema_id = t.schema_id \
              JOIN sys.indexes i ON i.object_id = t.object_id \
@@ -937,8 +943,9 @@ impl Metadata {
                ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
              JOIN sys.columns c \
                ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
-             WHERE i.name IS NOT NULL AND ic.is_included_column = 0 \
-             ORDER BY s.name, t.name, i.name, ic.key_ordinal",
+             WHERE i.name IS NOT NULL \
+             ORDER BY s.name, t.name, i.name, ic.is_included_column, ic.key_ordinal, \
+                      ic.index_column_id",
             1_000_000,
         ) {
             Ok(result) => {
@@ -958,20 +965,41 @@ impl Metadata {
                         matches!(row.get(5), Some(DbValue::Integer(value)) if *value != 0);
                     let unique_constraint =
                         matches!(row.get(6), Some(DbValue::Integer(value)) if *value != 0);
+                    let included =
+                        matches!(row.get(7), Some(DbValue::Integer(value)) if *value != 0);
+                    let filter = row
+                        .get(8)
+                        .map(DbValue::display)
+                        .filter(|value| !value.trim().is_empty());
                     let column = column.display();
                     let list = indexes.entry((schema.clone(), table.clone())).or_default();
                     if let Some(last) = list
                         .last_mut()
                         .filter(|item| item.name.as_str() == index.as_str())
                     {
-                        last.columns.push(column);
+                        if included {
+                            last.included.push(column);
+                        } else {
+                            last.columns.push(column);
+                        }
+                        if last.filter.is_none() {
+                            last.filter = filter;
+                        }
                     } else {
+                        let columns = if included {
+                            Vec::new()
+                        } else {
+                            vec![column.clone()]
+                        };
+                        let included_columns = if included { vec![column] } else { Vec::new() };
                         list.push(IndexMeta {
                             name: index.clone(),
                             unique,
                             primary,
                             droppable: !primary && !unique_constraint,
-                            columns: vec![column],
+                            columns,
+                            included: included_columns,
+                            filter,
                         });
                     }
                 }
@@ -1417,6 +1445,8 @@ fn load_sqlite_indexes(session: &SqliteSession, table: &str) -> Vec<IndexMeta> {
             primary: false,
             droppable: true,
             columns: load_sqlite_index_columns(session, name),
+            included: Vec::new(),
+            filter: None,
         });
     }
     indexes.sort_by(|left, right| left.name.cmp(&right.name));

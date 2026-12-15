@@ -77,7 +77,7 @@
 | 列属性编辑 | 🟡 | 已有添加 / 删除 / 重命名 / 修改类型；不能修改默认值、注释、列顺序 | P2 |
 | 对象搜索 | ✅ | 跨连接搜索名称，结果可直接查询 / 打开表数据 / 查看 SQL 或例程 / 触发器定义；搜索框自动聚焦，↑ / ↓ 选择、Enter 打开、双击打开；可勾选「搜索定义正文」，后台线程按连接查询 SQLite `sqlite_schema`、MySQL `information_schema`、MSSQL `sys.sql_modules / sys.triggers`，结果附带命中片段 | P1 |
 | 对象树交互 | 🟡 | 侧栏可拖动调整宽度；但不按连接记忆展开状态，也没有旧版的单击 / 双击分工与双击恢复默认宽度 | P2 |
-| MSSQL 表 DDL 完整性 | 🟡 | 「查看 SQL」仍由 `INFORMATION_SCHEMA` 生成简化 DDL，不含索引、外键、触发器 | P2 |
+| MSSQL 表 DDL 完整性 | ✅ | 「查看 SQL」输出由 `INFORMATION_SCHEMA` / `sys` 元数据生成：`CREATE TABLE`（IDENTITY、默认值、计算列、主键、CHECK）、非主键索引（含 `INCLUDE` / 筛选条件）、外键 `ALTER TABLE`，并通过 `OBJECT_DEFINITION` 追加触发器定义 | P2 |
 
 ## 4. 结果网格与表数据
 
@@ -114,8 +114,8 @@
 | 按对象选择导出 | ✅ | 导出窗口按表 / 视图 / 例程 / 触发器分组勾选，支持全选 / 全不选；SQLite 额外从 `sqlite_schema` 读取触发器名称；选定数据库时生效，连接级「导出所有库」保持全量 | P1 |
 | 数据导出格式 | ❌ | 数据库导出只生成 SQL；不能像旧版那样把数据导成 CSV / JSON / Excel，也不能「按一条 SQL 导出」 | P2 |
 | MySQL 用户与权限 | ❌ | 导出不含 `CREATE USER` / `GRANT` | P2 |
-| MSSQL 高级对象 | ❌ | 不导出同义词、包含列索引、筛选索引 | P2 |
-| MSSQL 完整 DDL | 🟡 | 建表 DDL 由元数据拼装，视图 / 例程用 `OBJECT_DEFINITION`；表 DDL 仍缺部分细节 | P2 |
+| MSSQL 高级对象 | ✅ | 索引元数据读取 `sys.index_columns.is_included_column` 与 `sys.indexes.filter_definition`；导出生成 `CREATE INDEX ... INCLUDE (...) WHERE ...`，并读取 `sys.synonyms` 生成 `CREATE SYNONYM ... FOR ...` | P2 |
+| MSSQL 完整 DDL | 🟡 | 建表 DDL 由元数据拼装，包含计算列、IDENTITY、CHECK、索引（含 `INCLUDE` / 筛选条件）与外键；视图 / 例程用 `OBJECT_DEFINITION`；仍未覆盖列排序规则、扩展属性等细节 | P2 |
 
 ## 7. 事务与安全
 
