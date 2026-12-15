@@ -77,6 +77,7 @@ pub struct CraftDbApp {
     rename_column_dialog: Option<RenameColumnDraft>,
     modify_column_dialog: Option<ModifyColumnDraft>,
     column_attr_dialog: Option<ColumnAttrDraft>,
+    agent_window: Option<AgentWindowState>,
     rename_table_dialog: Option<RenameTableDraft>,
     rebuild_table_dialog: Option<RebuildTableDraft>,
     pending_rebuild: Option<RebuildTableDraft>,
@@ -249,6 +250,23 @@ struct ColumnAttrDraft {
     /// the name of the column to place this column after.
     position: String,
     other_columns: Vec<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct AgentJob {
+    name: String,
+    enabled: bool,
+    description: String,
+}
+
+struct AgentWindowState {
+    connection_id: u64,
+    jobs: Vec<AgentJob>,
+    selected: Option<usize>,
+    history_for: Option<String>,
+    history: Vec<String>,
+    message: Option<String>,
     error: Option<String>,
 }
 
@@ -483,6 +501,7 @@ enum TreeAction {
     DropTrigger(u64, TableRef, String),
     CreateTrigger(u64, TableRef),
     ShowRoutine(u64, RoutineRef),
+    ShowAgent(u64),
     RenameTable(u64, TableRef),
     RebuildTable(u64, TableRef),
     TruncateTable(u64, TableRef),
@@ -785,6 +804,7 @@ impl CraftDbApp {
             rename_column_dialog: None,
             modify_column_dialog: None,
             column_attr_dialog: None,
+            agent_window: None,
             rename_table_dialog: None,
             rebuild_table_dialog: None,
             pending_rebuild: None,
@@ -5082,6 +5102,9 @@ impl CraftDbApp {
             Some(TreeAction::ShowRoutine(id, routine)) => {
                 self.show_routine_sql(id, &routine);
             }
+            Some(TreeAction::ShowAgent(id)) => {
+                self.open_agent_window(id);
+            }
             Some(TreeAction::RenameTable(id, table)) => {
                 self.open_rename_table_dialog(id, table);
             }
@@ -6950,6 +6973,216 @@ impl CraftDbApp {
             Some(true) => self.execute_routine_drop(connection_id, routine),
             Some(false) => {}
             None => self.pending_routine_drop = Some((connection_id, routine)),
+        }
+    }
+
+    fn open_agent_window(&mut self, connection_id: u64) {
+        let (jobs, error) = match self.load_agent_jobs(connection_id) {
+            Ok(jobs) => (jobs, None),
+            Err(error) => (Vec::new(), Some(error)),
+        };
+        self.agent_window = Some(AgentWindowState {
+            connection_id,
+            selected: (!jobs.is_empty()).then_some(0),
+            jobs,
+            history_for: None,
+            history: Vec::new(),
+            message: None,
+            error,
+        });
+    }
+
+    fn connect_mssql_admin(&self, connection_id: u64) -> Result<MssqlSession, String> {
+        let Some(ServerConfig::Mssql(config)) = self.server_configs.get(&connection_id).cloned()
+        else {
+            return Err("该 MSSQL 连接缺少密码，请重新编辑连接".into());
+        };
+        MssqlSession::connect(config).map_err(|error| error.to_string())
+    }
+
+    fn load_agent_jobs(&self, connection_id: u64) -> Result<Vec<AgentJob>, String> {
+        let session = self.connect_mssql_admin(connection_id)?;
+        let result = session
+            .execute(mssql_agent_jobs_sql(), 10_000)
+            .map_err(|error| error.to_string())?;
+        Ok(parse_agent_jobs(&result))
+    }
+
+    fn load_agent_history(&self, connection_id: u64, job: &str) -> Result<Vec<String>, String> {
+        let session = self.connect_mssql_admin(connection_id)?;
+        let result = session
+            .execute(&mssql_agent_history_sql(job), 100)
+            .map_err(|error| error.to_string())?;
+        Ok(parse_agent_history(&result))
+    }
+
+    fn run_agent_action(
+        &self,
+        connection_id: u64,
+        action: AgentAction,
+        job: &str,
+    ) -> Result<(), String> {
+        let session = self.connect_mssql_admin(connection_id)?;
+        session
+            .execute(&mssql_agent_action_sql(action, job), 10)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    fn show_agent_window(&mut self, ctx: &egui::Context) {
+        let Some(mut state) = self.agent_window.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut pending: Option<(AgentAction, String)> = None;
+        let mut refresh = false;
+        let mut copy_script: Option<String> = None;
+        let mut load_history_for: Option<String> = None;
+
+        egui::Window::new("SQL Server Agent")
+            .open(&mut open)
+            .default_size([760.0, 520.0])
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("刷新").clicked() {
+                        refresh = true;
+                    }
+                    ui.weak("作业列表来自 msdb.dbo.sysjobs");
+                });
+                if let Some(error) = &state.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                if let Some(message) = &state.message {
+                    ui.weak(message);
+                }
+                ui.separator();
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.strong("作业");
+                        if state.jobs.is_empty() {
+                            ui.weak("没有作业或无法读取 msdb");
+                        }
+                        egui::ScrollArea::vertical()
+                            .max_height(380.0)
+                            .show(ui, |ui| {
+                                for (index, job) in state.jobs.iter().enumerate() {
+                                    let label = if job.enabled {
+                                        job.name.clone()
+                                    } else {
+                                        format!("{}（已禁用）", job.name)
+                                    };
+                                    if ui
+                                        .selectable_label(state.selected == Some(index), label)
+                                        .clicked()
+                                    {
+                                        state.selected = Some(index);
+                                    }
+                                }
+                            });
+                    });
+                    ui.separator();
+                    ui.vertical(|ui| {
+                        let Some(job) = state.selected.and_then(|index| state.jobs.get(index))
+                        else {
+                            ui.weak("请选择一个作业");
+                            return;
+                        };
+                        ui.strong(&job.name);
+                        ui.label(if job.enabled { "已启用" } else { "已禁用" });
+                        if !job.description.trim().is_empty() {
+                            ui.weak(job.description.trim());
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("启动").clicked() {
+                                pending = Some((AgentAction::Start, job.name.clone()));
+                            }
+                            if ui.button("停止").clicked() {
+                                pending = Some((AgentAction::Stop, job.name.clone()));
+                            }
+                            if !job.enabled && ui.button("启用").clicked() {
+                                pending = Some((AgentAction::Enable, job.name.clone()));
+                            }
+                            if job.enabled && ui.button("禁用").clicked() {
+                                pending = Some((AgentAction::Disable, job.name.clone()));
+                            }
+                            if ui.button("复制 sp_update_job 脚本").clicked() {
+                                copy_script = Some(mssql_agent_update_script(&job.name));
+                            }
+                        });
+                        ui.separator();
+                        ui.strong("最近历史");
+                        if state.history_for.as_deref() != Some(job.name.as_str()) {
+                            load_history_for = Some(job.name.clone());
+                        }
+                        if state.history.is_empty() {
+                            ui.weak("暂无历史记录");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(240.0)
+                                .show(ui, |ui| {
+                                    for line in &state.history {
+                                        ui.label(line);
+                                    }
+                                });
+                        }
+                    });
+                });
+            });
+
+        if let Some(script) = copy_script {
+            ctx.copy_text(script);
+            state.message = Some("已复制 sp_update_job 脚本".into());
+        }
+        if let Some((action, job)) = pending {
+            match self.run_agent_action(state.connection_id, action, &job) {
+                Ok(()) => {
+                    state.message = Some(format!("{}：{job}（已提交）", action.label()));
+                    state.error = None;
+                    refresh = true;
+                }
+                Err(error) => {
+                    state.error = Some(format!("{}失败：{error}", action.label()));
+                }
+            }
+        }
+        if refresh {
+            let selected_name = state
+                .selected
+                .and_then(|index| state.jobs.get(index))
+                .map(|job| job.name.clone());
+            match self.load_agent_jobs(state.connection_id) {
+                Ok(jobs) => {
+                    state.selected = selected_name
+                        .as_deref()
+                        .and_then(|name| jobs.iter().position(|job| job.name == name))
+                        .or((!jobs.is_empty()).then_some(0));
+                    state.jobs = jobs;
+                    state.history_for = None;
+                    state.history.clear();
+                    state.error = None;
+                }
+                Err(error) => {
+                    state.error = Some(error);
+                }
+            }
+        }
+        if let Some(job) = load_history_for
+            && state.history_for.as_deref() != Some(job.as_str())
+        {
+            match self.load_agent_history(state.connection_id, &job) {
+                Ok(lines) => {
+                    state.history = lines;
+                    state.history_for = Some(job);
+                }
+                Err(error) => {
+                    state.history.clear();
+                    state.history_for = Some(job);
+                    state.error = Some(format!("读取作业历史失败：{error}"));
+                }
+            }
+        }
+        if open {
+            self.agent_window = Some(state);
         }
     }
 
@@ -9739,6 +9972,7 @@ impl eframe::App for CraftDbApp {
         self.show_rebuild_table_window(ui.ctx());
         self.show_modify_column_window(ui.ctx());
         self.show_column_attr_window(ui.ctx());
+        self.show_agent_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
         self.show_export_window(ui.ctx());
@@ -11095,6 +11329,10 @@ fn show_connection_entry(
             && ui.button("连接设置…").clicked()
         {
             *action = Some(TreeAction::EditServer(profile.id));
+            ui.close();
+        }
+        if profile.kind == ConnectionKind::Mssql && ui.button("SQL Server Agent…").clicked() {
+            *action = Some(TreeAction::ShowAgent(profile.id));
             ui.close();
         }
         if ui.button("复制连接").clicked() {
@@ -13520,6 +13758,121 @@ fn completion_usage(history: &HistoryStore) -> BTreeMap<String, u64> {
     usage
 }
 
+#[derive(Clone, Copy)]
+enum AgentAction {
+    Start,
+    Stop,
+    Enable,
+    Disable,
+}
+
+impl AgentAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Start => "启动作业",
+            Self::Stop => "停止作业",
+            Self::Enable => "启用作业",
+            Self::Disable => "禁用作业",
+        }
+    }
+}
+
+fn mssql_agent_jobs_sql() -> &'static str {
+    "SELECT j.name, j.enabled, ISNULL(j.description, N'') \
+     FROM msdb.dbo.sysjobs j \
+     ORDER BY j.name"
+}
+
+fn mssql_agent_history_sql(job: &str) -> String {
+    format!(
+        "SELECT TOP (20) CONVERT(varchar(8), h.run_date), h.run_time, h.step_id, \
+                h.step_name, h.run_status, ISNULL(h.message, N'') \
+         FROM msdb.dbo.sysjobhistory h \
+         JOIN msdb.dbo.sysjobs j ON j.job_id = h.job_id \
+         WHERE j.name = N{} \
+         ORDER BY h.run_date DESC, h.run_time DESC, h.step_id DESC",
+        sql_string_literal(job)
+    )
+}
+
+fn mssql_agent_action_sql(action: AgentAction, job: &str) -> String {
+    let job = sql_string_literal(job);
+    match action {
+        AgentAction::Start => format!("EXEC msdb.dbo.sp_start_job @job_name = N{job};"),
+        AgentAction::Stop => format!("EXEC msdb.dbo.sp_stop_job @job_name = N{job};"),
+        AgentAction::Enable => {
+            format!("EXEC msdb.dbo.sp_update_job @job_name = N{job}, @enabled = 1;")
+        }
+        AgentAction::Disable => {
+            format!("EXEC msdb.dbo.sp_update_job @job_name = N{job}, @enabled = 0;")
+        }
+    }
+}
+
+fn mssql_agent_update_script(job: &str) -> String {
+    format!(
+        "{}\n{}",
+        mssql_agent_action_sql(AgentAction::Enable, job),
+        mssql_agent_action_sql(AgentAction::Disable, job)
+    )
+}
+
+fn parse_agent_jobs(result: &craftdb_core::QueryResult) -> Vec<AgentJob> {
+    result
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let name = row.first()?.display();
+            if name.trim().is_empty() {
+                return None;
+            }
+            let enabled = match row.get(1) {
+                Some(DbValue::Integer(value)) => *value != 0,
+                Some(DbValue::Text(value)) => {
+                    value == "1" || value.eq_ignore_ascii_case("true")
+                }
+                _ => false,
+            };
+            let description = row.get(2).map(DbValue::display).unwrap_or_default();
+            Some(AgentJob {
+                name,
+                enabled,
+                description,
+            })
+        })
+        .collect()
+}
+
+fn parse_agent_history(result: &craftdb_core::QueryResult) -> Vec<String> {
+    result
+        .rows
+        .iter()
+        .map(|row| {
+            let date = row.first().map(DbValue::display).unwrap_or_default();
+            let time = row.get(1).map(DbValue::display).unwrap_or_default();
+            let step_id = row.get(2).map(DbValue::display).unwrap_or_default();
+            let step_name = row.get(3).map(DbValue::display).unwrap_or_default();
+            let status_raw = row.get(4).map(DbValue::display).unwrap_or_default();
+            let status = match status_raw.as_str() {
+                "0" => "失败",
+                "1" => "成功",
+                "2" => "重试",
+                "3" => "已取消",
+                "4" => "执行中",
+                other => other,
+            };
+            let mut line = format!("{date} {time} · 步骤 {step_id} {step_name} · {status}");
+            let message = row.get(5).map(DbValue::display).unwrap_or_default();
+            let message = message.trim();
+            if !message.is_empty() {
+                line.push_str(" · ");
+                line.push_str(message);
+            }
+            line
+        })
+        .collect()
+}
+
 fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -14916,6 +15269,76 @@ mod app_tests {
                 .unwrap(),
             "ALTER TABLE `db`.`users` MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT;"
         );
+    }
+
+    #[test]
+    fn builds_and_parses_mssql_agent_jobs() {
+        assert!(mssql_agent_jobs_sql().contains("msdb.dbo.sysjobs"));
+        assert_eq!(
+            mssql_agent_action_sql(AgentAction::Start, "nightly's"),
+            "EXEC msdb.dbo.sp_start_job @job_name = N'nightly''s';"
+        );
+        assert_eq!(
+            mssql_agent_action_sql(AgentAction::Stop, "nightly"),
+            "EXEC msdb.dbo.sp_stop_job @job_name = N'nightly';"
+        );
+        assert_eq!(
+            mssql_agent_action_sql(AgentAction::Enable, "nightly"),
+            "EXEC msdb.dbo.sp_update_job @job_name = N'nightly', @enabled = 1;"
+        );
+        assert_eq!(
+            mssql_agent_action_sql(AgentAction::Disable, "nightly"),
+            "EXEC msdb.dbo.sp_update_job @job_name = N'nightly', @enabled = 0;"
+        );
+        assert!(mssql_agent_history_sql("nightly").contains("j.name = N'nightly'"));
+        let script = mssql_agent_update_script("nightly");
+        assert!(script.contains("@enabled = 1"));
+        assert!(script.contains("@enabled = 0"));
+
+        let result = craftdb_core::QueryResult {
+            columns: Vec::new(),
+            rows: vec![
+                vec![
+                    DbValue::Text("backup".into()),
+                    DbValue::Integer(1),
+                    DbValue::Text("每日备份".into()),
+                ],
+                vec![
+                    DbValue::Text("cleanup".into()),
+                    DbValue::Integer(0),
+                    DbValue::Text(String::new()),
+                ],
+            ],
+            affected_rows: None,
+            elapsed: Duration::ZERO,
+            truncated: false,
+        };
+        let jobs = parse_agent_jobs(&result);
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].name, "backup");
+        assert!(jobs[0].enabled);
+        assert_eq!(jobs[0].description, "每日备份");
+        assert!(!jobs[1].enabled);
+
+        let history = craftdb_core::QueryResult {
+            columns: Vec::new(),
+            rows: vec![vec![
+                DbValue::Text("20261214".into()),
+                DbValue::Integer(230000),
+                DbValue::Integer(0),
+                DbValue::Text("(作业结果)".into()),
+                DbValue::Integer(1),
+                DbValue::Text("完成".into()),
+            ]],
+            affected_rows: None,
+            elapsed: Duration::ZERO,
+            truncated: false,
+        };
+        let lines = parse_agent_history(&history);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("20261214 230000"));
+        assert!(lines[0].contains("成功"));
+        assert!(lines[0].contains("完成"));
     }
 
     #[test]
