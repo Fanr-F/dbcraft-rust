@@ -76,6 +76,7 @@ pub struct CraftDbApp {
     drop_column_dialog: Option<DropColumnDraft>,
     rename_column_dialog: Option<RenameColumnDraft>,
     modify_column_dialog: Option<ModifyColumnDraft>,
+    column_attr_dialog: Option<ColumnAttrDraft>,
     rename_table_dialog: Option<RenameTableDraft>,
     rebuild_table_dialog: Option<RebuildTableDraft>,
     pending_rebuild: Option<RebuildTableDraft>,
@@ -235,6 +236,19 @@ struct AddColumnDraft {
     data_type: String,
     not_null: bool,
     default_value: String,
+    error: Option<String>,
+}
+
+struct ColumnAttrDraft {
+    connection_id: u64,
+    table: TableRef,
+    column: ColumnMeta,
+    default_value: String,
+    comment: String,
+    /// MySQL column position: empty keeps the current order, `__first__` or
+    /// the name of the column to place this column after.
+    position: String,
+    other_columns: Vec<String>,
     error: Option<String>,
 }
 
@@ -453,6 +467,7 @@ enum TreeAction {
     DropColumn(u64, TableRef),
     RenameColumn(u64, TableRef),
     ModifyColumn(u64, TableRef),
+    EditColumn(u64, TableRef, ColumnMeta),
     AddForeignKey(u64, TableRef),
     EditForeignKey(u64, TableRef, crate::metadata::ForeignKeyMeta),
     DropForeignKey(u64, TableRef, String),
@@ -769,6 +784,7 @@ impl CraftDbApp {
             drop_column_dialog: None,
             rename_column_dialog: None,
             modify_column_dialog: None,
+            column_attr_dialog: None,
             rename_table_dialog: None,
             rebuild_table_dialog: None,
             pending_rebuild: None,
@@ -2813,6 +2829,204 @@ impl CraftDbApp {
         }
     }
 
+    fn open_column_attr_dialog(
+        &mut self,
+        connection_id: u64,
+        table: TableRef,
+        column: ColumnMeta,
+    ) {
+        let other_columns = self
+            .metadata
+            .get(&connection_id)
+            .and_then(|metadata| {
+                metadata.find_table(table.database.as_deref(), table.schema.as_deref(), &table.name)
+            })
+            .map(|table| {
+                table
+                    .columns
+                    .iter()
+                    .filter(|candidate| !candidate.name.eq_ignore_ascii_case(&column.name))
+                    .map(|candidate| candidate.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        self.column_attr_dialog = Some(ColumnAttrDraft {
+            connection_id,
+            table,
+            default_value: column.default_value.clone().unwrap_or_default(),
+            comment: column.comment.clone().unwrap_or_default(),
+            position: String::new(),
+            column,
+            other_columns,
+            error: None,
+        });
+    }
+
+    fn apply_column_attr(&mut self, mut draft: ColumnAttrDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let statements = match column_attr_sql(
+            profile.kind,
+            draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
+            &draft.table.name,
+            &draft.column,
+            &draft.default_value,
+            &draft.comment,
+            &draft.position,
+        ) {
+            Ok(statements) => statements,
+            Err(error) => {
+                draft.error = Some(error);
+                self.column_attr_dialog = Some(draft);
+                return;
+            }
+        };
+        let mut failure = None;
+        for statement in &statements {
+            if let Err(error) = self.run_admin_sql(draft.connection_id, statement) {
+                failure = Some(error);
+                break;
+            }
+        }
+        match failure {
+            None => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!(
+                    "已更新 {} 的列属性 {}",
+                    draft.table.label(),
+                    draft.column.name
+                );
+                self.column_attr_dialog = None;
+            }
+            Some(error) => {
+                draft.error = Some(error);
+                self.column_attr_dialog = Some(draft);
+            }
+        }
+    }
+
+    fn show_column_attr_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.column_attr_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut apply = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview = column_attr_sql(
+            kind,
+            draft.table.database.as_deref(),
+            draft.table.schema.as_deref(),
+            &draft.table.name,
+            &draft.column,
+            &draft.default_value,
+            &draft.comment,
+            &draft.position,
+        )
+        .ok()
+        .map(|statements| statements.join("\n\n"));
+        let position_label = if draft.position.is_empty() {
+            "不改变顺序".to_string()
+        } else if draft.position == "__first__" {
+            "移到第一位".to_string()
+        } else {
+            format!("移到 {} 之后", draft.position)
+        };
+
+        egui::Window::new(format!("列属性 · {}", draft.column.name))
+            .open(&mut open)
+            .default_width(560.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!(
+                    "表 {} · 类型 {}",
+                    draft.table.label(),
+                    draft.column.data_type
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("默认值");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.default_value)
+                            .desired_width(340.0)
+                            .hint_text("例如 0、'abc'；留空表示无默认值"),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("注释");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.comment)
+                            .desired_width(340.0)
+                            .hint_text("留空表示清除注释"),
+                    );
+                });
+                if kind == ConnectionKind::Mysql {
+                    let other_columns = draft.other_columns.clone();
+                    egui::ComboBox::from_label("列顺序")
+                        .selected_text(position_label)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut draft.position,
+                                String::new(),
+                                "不改变顺序",
+                            );
+                            ui.selectable_value(
+                                &mut draft.position,
+                                "__first__".to_string(),
+                                "移到第一位",
+                            );
+                            for column in other_columns {
+                                ui.selectable_value(
+                                    &mut draft.position,
+                                    column.clone(),
+                                    format!("移到 {column} 之后"),
+                                );
+                            }
+                        });
+                } else if kind == ConnectionKind::Sqlite {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 70),
+                        "SQLite 不支持直接修改列属性，请使用表右键「重建表…」编辑列定义。",
+                    );
+                } else {
+                    ui.weak("MSSQL 不支持调整列顺序；默认值与注释可直接修改。");
+                }
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(sql).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let enabled = kind != ConnectionKind::Sqlite;
+                    if ui.add_enabled(enabled, egui::Button::new("保存")).clicked() {
+                        apply = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if apply {
+            self.apply_column_attr(draft);
+        } else if open && !cancelled {
+            self.column_attr_dialog = Some(draft);
+        }
+    }
+
     fn open_foreign_key_dialog(&mut self, connection_id: u64, table: TableRef) {
         self.foreign_key_dialog = Some(ForeignKeyDraft {
             connection_id,
@@ -4817,6 +5031,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::ModifyColumn(id, table)) => {
                 self.open_modify_column_dialog(id, table);
+            }
+            Some(TreeAction::EditColumn(id, table, column)) => {
+                self.open_column_attr_dialog(id, table, column);
             }
             Some(TreeAction::AddForeignKey(id, table)) => {
                 self.open_foreign_key_dialog(id, table);
@@ -9521,6 +9738,7 @@ impl eframe::App for CraftDbApp {
         self.show_rename_table_window(ui.ctx());
         self.show_rebuild_table_window(ui.ctx());
         self.show_modify_column_window(ui.ctx());
+        self.show_column_attr_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
         self.show_export_window(ui.ctx());
@@ -10967,7 +11185,7 @@ fn show_table_group<'a, I>(
                     .default_open(std::env::var_os("CRAFTDB_EXPAND_TABLES").is_some())
                     .show(ui, |ui| {
                         for column in &table.columns {
-                            ui.horizontal(|ui| {
+                            let column_row = ui.horizontal(|ui| {
                                 if column.primary_key {
                                     ui.weak("PK");
                                 }
@@ -10976,7 +11194,22 @@ fn show_table_group<'a, I>(
                                 }
                                 ui.label(&column.name);
                                 ui.weak(&column.data_type);
+                                if let Some(comment) = &column.comment {
+                                    ui.weak(format!("· {comment}"));
+                                }
                             });
+                            if can_edit {
+                                column_row.response.context_menu(|ui| {
+                                    if ui.button("编辑列属性…").clicked() {
+                                        *action = Some(TreeAction::EditColumn(
+                                            connection_id,
+                                            table_ref.clone(),
+                                            column.clone(),
+                                        ));
+                                        ui.close();
+                                    }
+                                });
+                            }
                         }
                         if !table.indexes.is_empty() {
                             egui::CollapsingHeader::new(format!("索引 ({})", table.indexes.len()))
@@ -12404,6 +12637,139 @@ fn modify_column_sql(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn column_attr_sql(
+    kind: ConnectionKind,
+    database: Option<&str>,
+    schema: Option<&str>,
+    table: &str,
+    column: &ColumnMeta,
+    new_default: &str,
+    new_comment: &str,
+    position: &str,
+) -> Result<Vec<String>, String> {
+    if kind == ConnectionKind::Sqlite {
+        return Err("SQLite 不支持直接修改列属性，请使用表右键「重建表…」".into());
+    }
+    let old_default = column.default_value.as_deref().unwrap_or("").trim();
+    let new_default = new_default.trim();
+    let old_comment = column.comment.as_deref().unwrap_or("").trim();
+    let new_comment = new_comment.trim();
+    let default_changed = old_default != new_default;
+    let comment_changed = old_comment != new_comment;
+    let move_changed = kind == ConnectionKind::Mysql && !position.trim().is_empty();
+    if !default_changed && !comment_changed && !move_changed {
+        return Err("没有需要修改的列属性".into());
+    }
+    let qualified = quote_qualified_table(kind, database, schema, table);
+    let column_name = quote_identifier_for(kind, &column.name);
+    match kind {
+        ConnectionKind::Mysql => {
+            let mut sql = format!(
+                "ALTER TABLE {qualified} MODIFY COLUMN {column_name} {}",
+                column.data_type
+            );
+            sql.push_str(if column.not_null {
+                " NOT NULL"
+            } else {
+                " NULL"
+            });
+            if !new_default.is_empty() {
+                sql.push_str(&format!(" DEFAULT {new_default}"));
+            }
+            if column.auto_increment {
+                sql.push_str(" AUTO_INCREMENT");
+            }
+            if !new_comment.is_empty() || column.comment.is_some() {
+                sql.push_str(&format!(" COMMENT {}", sql_string_literal(new_comment)));
+            }
+            if move_changed {
+                let position = position.trim();
+                if position == "__first__" {
+                    sql.push_str(" FIRST");
+                } else {
+                    sql.push_str(&format!(
+                        " AFTER {}",
+                        quote_identifier_for(kind, position)
+                    ));
+                }
+            }
+            sql.push(';');
+            Ok(vec![sql])
+        }
+        ConnectionKind::Mssql => {
+            let schema_name = schema.filter(|value| !value.is_empty()).unwrap_or("dbo");
+            let object = format!(
+                "{}.{}",
+                quote_identifier_for(kind, schema_name),
+                quote_identifier_for(kind, table)
+            );
+            let object_literal = sql_string_literal(&object);
+            let column_literal = sql_string_literal(&column.name);
+            let mut statements = Vec::new();
+            if default_changed {
+                let drop_prefix = sql_string_literal(&format!(
+                    "ALTER TABLE {qualified} DROP CONSTRAINT "
+                ));
+                statements.push(format!(
+                    "DECLARE @craftdb_default sysname, @craftdb_sql nvarchar(max); \
+                     SELECT @craftdb_default = dc.name FROM sys.default_constraints dc \
+                     JOIN sys.columns c \
+                       ON c.object_id = dc.parent_object_id AND c.column_id = dc.parent_column_id \
+                     WHERE dc.parent_object_id = OBJECT_ID(N{object_literal}) \
+                       AND c.name = N{column_literal}; \
+                     IF @craftdb_default IS NOT NULL BEGIN \
+                       SET @craftdb_sql = {drop_prefix} + QUOTENAME(@craftdb_default); \
+                       EXEC(@craftdb_sql); \
+                     END;"
+                ));
+                if !new_default.is_empty() {
+                    statements.push(format!(
+                        "ALTER TABLE {qualified} ADD DEFAULT {new_default} FOR {column_name};"
+                    ));
+                }
+            }
+            if comment_changed {
+                let check = format!(
+                    "SELECT 1 FROM sys.extended_properties \
+                     WHERE major_id = OBJECT_ID(N{object_literal}) \
+                       AND minor_id = COLUMNPROPERTY(OBJECT_ID(N{object_literal}), \
+                                                     N{column_literal}, 'ColumnId') \
+                       AND name = N'MS_Description'"
+                );
+                let level0 = format!(
+                    "@level0type=N'SCHEMA', @level0name=N{}",
+                    sql_string_literal(schema_name)
+                );
+                let level1 = format!(
+                    "@level1type=N'TABLE', @level1name=N{}",
+                    sql_string_literal(table)
+                );
+                let level2 = format!(
+                    "@level2type=N'COLUMN', @level2name=N{column_literal}"
+                );
+                if new_comment.is_empty() {
+                    statements.push(format!(
+                        "IF EXISTS ({check}) EXEC sp_dropextendedproperty \
+                         @name=N'MS_Description', {level0}, {level1}, {level2};"
+                    ));
+                } else {
+                    let value = format!(
+                        "@name=N'MS_Description', @value=N{}, {level0}, {level1}, {level2}",
+                        sql_string_literal(new_comment)
+                    );
+                    statements.push(format!(
+                        "IF EXISTS ({check}) EXEC sp_updateextendedproperty {value}; \
+                         ELSE EXEC sp_addextendedproperty {value};"
+                    ));
+                }
+            }
+            Ok(statements)
+        }
+        ConnectionKind::Sqlite => unreachable!(),
+    }
+}
+
 struct ForeignKeySpec<'a> {
     name: &'a str,
     columns: &'a [String],
@@ -13770,6 +14136,7 @@ mod app_tests {
                     auto_increment: false,
                     default_value: None,
                     computed: None,
+                    comment: None,
                     persisted: false,
                 })
                 .collect(),
@@ -14291,6 +14658,7 @@ mod app_tests {
                 auto_increment: false,
                 default_value: None,
                 computed: None,
+                comment: None,
                 persisted: false,
             }],
             indexes: vec![
@@ -14511,6 +14879,7 @@ mod app_tests {
             auto_increment: false,
             default_value: Some("0".into()),
             computed: None,
+            comment: None,
             persisted: false,
         };
         assert_eq!(
@@ -14538,6 +14907,7 @@ mod app_tests {
             auto_increment: true,
             default_value: None,
             computed: None,
+            comment: None,
             persisted: false,
         };
         assert_eq!(
@@ -14545,6 +14915,139 @@ mod app_tests {
                 None, "users", &identity, "BIGINT")
                 .unwrap(),
             "ALTER TABLE `db`.`users` MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT;"
+        );
+    }
+
+    #[test]
+    fn builds_column_attribute_sql() {
+        let column = ColumnMeta {
+            name: "age".into(),
+            data_type: "INT".into(),
+            primary_key: false,
+            not_null: true,
+            auto_increment: false,
+            default_value: Some("0".into()),
+            computed: None,
+            comment: None,
+            persisted: false,
+        };
+        assert_eq!(
+            column_attr_sql(
+                ConnectionKind::Mysql,
+                Some("db"),
+                None,
+                "users",
+                &column,
+                "7",
+                "年龄",
+                "id",
+            )
+            .unwrap(),
+            vec![
+                "ALTER TABLE `db`.`users` MODIFY COLUMN `age` INT NOT NULL DEFAULT 7 COMMENT '年龄' AFTER `id`;"
+                    .to_string()
+            ]
+        );
+        assert_eq!(
+            column_attr_sql(
+                ConnectionKind::Mysql,
+                Some("db"),
+                None,
+                "users",
+                &column,
+                "",
+                "",
+                "__first__",
+            )
+            .unwrap(),
+            vec![
+                "ALTER TABLE `db`.`users` MODIFY COLUMN `age` INT NOT NULL FIRST;".to_string()
+            ]
+        );
+        assert!(
+            column_attr_sql(
+                ConnectionKind::Mysql,
+                Some("db"),
+                None,
+                "users",
+                &column,
+                "0",
+                "",
+                "",
+            )
+            .is_err()
+        );
+        assert!(
+            column_attr_sql(
+                ConnectionKind::Sqlite,
+                None,
+                None,
+                "users",
+                &column,
+                "7",
+                "x",
+                "",
+            )
+            .is_err()
+        );
+
+        let mssql_column = ColumnMeta {
+            name: "age".into(),
+            data_type: "int".into(),
+            primary_key: false,
+            not_null: true,
+            auto_increment: false,
+            default_value: Some("((0))".into()),
+            computed: None,
+            comment: Some("old".into()),
+            persisted: false,
+        };
+        let statements = column_attr_sql(
+            ConnectionKind::Mssql,
+            Some("db"),
+            Some("dbo"),
+            "users",
+            &mssql_column,
+            "(5)",
+            "new 'comment'",
+            "",
+        )
+        .unwrap();
+        assert_eq!(statements.len(), 3);
+        assert!(statements[0].contains("sys.default_constraints"));
+        assert!(statements[0].contains("DROP CONSTRAINT"));
+        assert_eq!(
+            statements[1],
+            "ALTER TABLE [db].[dbo].[users] ADD DEFAULT (5) FOR [age];"
+        );
+        assert!(statements[2].contains("sp_updateextendedproperty"));
+        assert!(statements[2].contains("sp_addextendedproperty"));
+        assert!(statements[2].contains("@value=N'new ''comment'''"));
+        let clear = column_attr_sql(
+            ConnectionKind::Mssql,
+            Some("db"),
+            Some("dbo"),
+            "users",
+            &mssql_column,
+            "((0))",
+            "",
+            "",
+        )
+        .unwrap();
+        assert_eq!(clear.len(), 1);
+        assert!(clear[0].contains("sp_dropextendedproperty"));
+        assert!(
+            column_attr_sql(
+                ConnectionKind::Mssql,
+                Some("db"),
+                Some("dbo"),
+                "users",
+                &mssql_column,
+                "((0))",
+                "old",
+                "",
+            )
+            .is_err()
         );
     }
 
@@ -14692,6 +15195,7 @@ mod app_tests {
                     auto_increment: true,
                     default_value: None,
                     computed: None,
+                    comment: None,
                     persisted: false,
                 },
                 ColumnMeta {
@@ -14702,6 +15206,7 @@ mod app_tests {
                     auto_increment: false,
                     default_value: Some("('')".into()),
                     computed: None,
+                    comment: None,
                     persisted: false,
                 },
             ],

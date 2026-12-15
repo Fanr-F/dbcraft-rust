@@ -111,6 +111,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 97. 执行计划节点属性与成本过滤：MSSQL Showplan 扫描器解析 `Predicate` 的 `ScalarString`、`SeekPredicates` 的 `ColumnReference` / `ScalarOperator` 与 `OutputList` 输出列并追加到节点详情；解析 `QueryPlan` 的 DOP / 编译信息、`MemoryGrantInfo`、`QueryTimeStats` 与 `WaitStats` 显示在「计划属性 / 等待」；计划窗口新增「代价 ≥」阈值，树 / 表格隐藏低代价节点、节点图变暗低代价节点
 98. 多语句估计计划：`explain_statement` 统一三种引擎的单条语句计划生成，`build_plan` 遍历脚本内全部语句分别生成计划并收集每条错误（单条语句保持原错误文案）；计划窗口多语句时显示「语句」下拉框切换，`previous_plans` 按语句下标保存快照以分别进行计划对比；实际计划仍只针对第一条语句
 99. 对象树展开状态与侧栏宽度记忆：设置新增 `collapsed_tree_nodes` 与 `sidebar_width`，连接、分组、数据库、schema 标题点击切换后记录 `-key` / `+key` 覆盖状态并在重启后恢复默认展开；接口宽度拖动结束时保存到 `settings.json`
+100. 列属性编辑：`ColumnMeta` 增加 `comment` 字段，MySQL 读取 `COLUMN_COMMENT`、MSSQL 读取列级 `MS_Description`，对象树列后显示注释；列右键「编辑列属性…」修改默认值、注释与 MySQL 位置（第一位 / 指定列之后），实时预览 SQL；MySQL 生成完整 `MODIFY COLUMN`，MSSQL 用动态 SQL 删除 / 重建默认约束并增删改扩展属性，SQLite 提示使用重建表
 
 ## 当前能力（第二批）
 
@@ -166,7 +167,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：182 个测试全部通过
+- `cargo test --workspace`：183 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -228,6 +229,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 计划节点属性：单测覆盖 Showplan 谓词 / Seek / 输出列提取，DOP、内存授予、编译信息、查询时间与等待统计解析，以及代价阈值隐藏 / 变暗判定
   - 多语句计划：单测在内存 SQLite 上分别解析两条语句得到包含表名与 `SELECT 1` 的独立计划；计划窗口下拉切换逻辑由 UI 代码直接渲染
   - 对象树状态：单测覆盖默认展开 / 默认折叠（数据库组）、点击后 `-key` / `+key` 状态翻转与恢复；设置结构测试覆盖旧配置缺省宽度 270 与空状态列表
+  - 列属性编辑：单测覆盖 MySQL `MODIFY COLUMN`（默认值 / 注释 / `FIRST` / `AFTER` / 清除默认值）、MSSQL 默认约束动态删除与重建、列注释扩展属性增删改与引号转义、无修改与 SQLite 报错
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等

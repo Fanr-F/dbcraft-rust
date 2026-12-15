@@ -143,6 +143,8 @@ pub struct ColumnMeta {
     pub not_null: bool,
     pub auto_increment: bool,
     pub default_value: Option<String>,
+    /// Column comment (`COLUMN_COMMENT` on MySQL, `MS_Description` on MSSQL).
+    pub comment: Option<String>,
     /// MSSQL computed column expression, when the column is computed.
     pub computed: Option<String>,
     pub persisted: bool,
@@ -338,7 +340,7 @@ impl Metadata {
         let columns = match session.execute(
             &format!(
                 "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, \
-                        COLUMN_KEY, COLUMN_DEFAULT, EXTRA \
+                        COLUMN_KEY, COLUMN_DEFAULT, EXTRA, COLUMN_COMMENT \
                  FROM information_schema.COLUMNS \
                  WHERE {} \
                  ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
@@ -377,6 +379,10 @@ impl Metadata {
                 row.get(7),
                 Some(DbValue::Text(value)) if value.eq_ignore_ascii_case("auto_increment")
             );
+            let comment = match row.get(8) {
+                Some(DbValue::Text(value)) if !value.trim().is_empty() => Some(value.clone()),
+                _ => None,
+            };
             columns_by_table
                 .entry((database.clone(), table.clone()))
                 .or_default()
@@ -388,6 +394,7 @@ impl Metadata {
                     auto_increment,
                     default_value,
                     computed: None,
+                    comment,
                     persisted: false,
                 });
         }
@@ -922,6 +929,7 @@ impl Metadata {
                     auto_increment,
                     default_value,
                     computed,
+                    comment: None,
                     persisted,
                 });
         }
@@ -1169,6 +1177,48 @@ impl Metadata {
                     table.name == *name && table.database.as_deref() == Some(schema.as_str())
                 }) {
                     table.comment = Some(comment);
+                }
+            }
+        }
+
+        if let Ok(result) = session.execute(
+            "SELECT s.name, t.name, c.name, CAST(ep.value AS NVARCHAR(MAX)) \
+             FROM sys.columns c \
+             JOIN sys.tables t ON t.object_id = c.object_id \
+             JOIN sys.schemas s ON s.schema_id = t.schema_id \
+             JOIN sys.extended_properties ep \
+               ON ep.major_id = c.object_id AND ep.minor_id = c.column_id \
+             WHERE ep.name = N'MS_Description'",
+            100_000,
+        ) {
+            for row in result.rows {
+                let (
+                    Some(DbValue::Text(schema)),
+                    Some(DbValue::Text(table_name)),
+                    Some(DbValue::Text(column_name)),
+                    comment,
+                ) = (row.first(), row.get(1), row.get(2), row.get(3))
+                else {
+                    continue;
+                };
+                let Some(comment) = comment.map(DbValue::display) else {
+                    continue;
+                };
+                if let Some(column) = metadata
+                    .tables
+                    .iter_mut()
+                    .find(|table| {
+                        table.name == *table_name
+                            && table.database.as_deref() == Some(schema.as_str())
+                    })
+                    .and_then(|table| {
+                        table
+                            .columns
+                            .iter_mut()
+                            .find(|column| column.name == *column_name)
+                    })
+                {
+                    column.comment = Some(comment);
                 }
             }
         }
@@ -1551,6 +1601,7 @@ fn load_columns(session: &SqliteSession, table: &str) -> Vec<ColumnMeta> {
                 auto_increment: false,
                 default_value,
                 computed: None,
+                comment: None,
                 persisted: false,
             })
         })

@@ -1457,6 +1457,7 @@ mod tests {
                     auto_increment: true,
                     default_value: None,
                     computed: None,
+                    comment: None,
                     persisted: false,
                 },
                 crate::metadata::ColumnMeta {
@@ -1467,6 +1468,7 @@ mod tests {
                     auto_increment: false,
                     default_value: None,
                     computed: None,
+                    comment: None,
                     persisted: false,
                 },
             ],
