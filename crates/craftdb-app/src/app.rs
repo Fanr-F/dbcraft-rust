@@ -50,6 +50,9 @@ pub struct CraftDbApp {
     draft_signature: Vec<(u64, u64, bool, bool, String, Option<PathBuf>)>,
     draft_dirty_since: Option<Instant>,
     sidebar_width_dirty: bool,
+    /// Bumped to give the resizable object panel a fresh egui id after a
+    /// double-click reset, discarding its stored width.
+    sidebar_epoch: u64,
     show_settings: bool,
     show_history: bool,
     confirm_clear_history: bool,
@@ -797,6 +800,7 @@ impl CraftDbApp {
             draft_signature: Vec::new(),
             draft_dirty_since: None,
             sidebar_width_dirty: false,
+            sidebar_epoch: 0,
             show_settings: std::env::var_os("CRAFTDB_SHOW_SETTINGS").is_some(),
             show_history: std::env::var_os("CRAFTDB_SHOW_HISTORY").is_some(),
             confirm_clear_history: false,
@@ -10451,19 +10455,42 @@ impl eframe::App for CraftDbApp {
             .min_size(260.0)
             .show(ui, |ui| self.show_results(ui));
 
-        let panel = egui::Panel::left("objects")
+        let panel = egui::Panel::left(("objects", self.sidebar_epoch))
             .resizable(true)
             .default_size(self.settings.sidebar_width.max(180) as f32)
             .min_size(180.0)
             .show(ui, |ui| self.show_object_tree(ui));
-        let width = panel.response.rect.width().round() as u32;
-        if width != self.settings.sidebar_width {
-            self.settings.sidebar_width = width;
-            self.sidebar_width_dirty = true;
-        }
-        if self.sidebar_width_dirty && !ui.ctx().egui_is_using_pointer() {
+        let panel_rect = panel.response.rect;
+        let reset_width = ui.ctx().input(|input| {
+            input
+                .pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+                && input
+                    .pointer
+                    .interact_pos()
+                    .or_else(|| input.pointer.latest_pos())
+                    .is_some_and(|pos| {
+                        (pos.x - panel_rect.right()).abs() <= 8.0
+                            && pos.y >= panel_rect.top()
+                            && pos.y <= panel_rect.bottom()
+                    })
+        });
+        if reset_width {
+            self.settings.sidebar_width = 270;
+            self.sidebar_epoch = self.sidebar_epoch.wrapping_add(1);
             self.sidebar_width_dirty = false;
             self.save_settings();
+            self.status = "已恢复对象树默认宽度".into();
+        } else {
+            let width = panel.response.rect.width().round() as u32;
+            if width != self.settings.sidebar_width {
+                self.settings.sidebar_width = width;
+                self.sidebar_width_dirty = true;
+            }
+            if self.sidebar_width_dirty && !ui.ctx().egui_is_using_pointer() {
+                self.sidebar_width_dirty = false;
+                self.save_settings();
+            }
         }
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -11991,10 +12018,23 @@ fn show_table_group<'a, I>(
                     schema: table.schema.clone(),
                     name: table.name.clone(),
                 };
-                let response = egui::CollapsingHeader::new(&table.name)
-                    .id_salt((connection_id, database, schema, label, &table.name))
-                    .default_open(std::env::var_os("CRAFTDB_EXPAND_TABLES").is_some())
-                    .show(ui, |ui| {
+                let table_id = ui.make_persistent_id((
+                    connection_id,
+                    database,
+                    schema,
+                    label,
+                    &table.name,
+                ));
+                let (_, label_response, _) =
+                    egui::collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        table_id,
+                        std::env::var_os("CRAFTDB_EXPAND_TABLES").is_some(),
+                    )
+                    .show_header(ui, |ui| {
+                        ui.add(egui::Label::new(&table.name).sense(egui::Sense::click()))
+                    })
+                    .body(|ui| {
                         for column in &table.columns {
                             let column_row = ui.horizontal(|ui| {
                                 if column.primary_key {
@@ -12197,7 +12237,8 @@ fn show_table_group<'a, I>(
                             });
                         }
                     });
-                response.header_response.context_menu(|ui| {
+                let response = label_response.inner;
+                response.clone().context_menu(|ui| {
                     if supports_table_page(kind) && ui.button("查看表数据").clicked() {
                         *action = Some(TreeAction::TableData(connection_id, table_ref.clone()));
                         ui.close();
@@ -12302,12 +12343,20 @@ fn show_table_group<'a, I>(
                         ui.close();
                     }
                 });
-                if response.header_response.double_clicked() {
-                    *action = if supports_table_page(kind) {
-                        Some(TreeAction::TableData(connection_id, table_ref.clone()))
+                if response.double_clicked() {
+                    *action = Some(if is_view {
+                        TreeAction::ShowDdl(connection_id, table_ref.clone())
+                    } else if supports_table_page(kind) {
+                        TreeAction::TableData(connection_id, table_ref.clone())
                     } else {
-                        Some(TreeAction::QueryTable(connection_id, table_ref.clone()))
-                    };
+                        TreeAction::QueryTable(connection_id, table_ref.clone())
+                    });
+                } else if response.clicked() {
+                    *action = Some(if is_view {
+                        TreeAction::ShowDdl(connection_id, table_ref.clone())
+                    } else {
+                        TreeAction::QueryTable(connection_id, table_ref.clone())
+                    });
                 }
             }
         });

@@ -122,6 +122,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 108. MSSQL 系统对象细分：关闭「显示系统数据库」时，MSSQL 对象查询排除 `sys` schema 的表 / 视图（`TABLE_SCHEMA <> 'sys'`）与例程（`o.is_ms_shipped = 0 AND s.name <> 'sys'`），加载后再从结果剔除 `sys` schema；开启开关时系统库与 `sys` 对象一并显示
 109. MSSQL 列排序规则与扩展属性 DDL：`ColumnMeta` 新增 `collation` 并读取 `COLLATION_NAME`，建表 DDL 输出 `COLLATE`；`mssql_extended_property_ddl` 将表 / 列 `MS_Description` 注释生成为 `EXEC sys.sp_addextendedproperty` 语句并加入「查看 SQL」与数据库导出
 110. 补全置顶：设置新增 `pinned_completions` 与「补全置顶」列表，可增删 / 编辑名称；`CompletionEngine` 新增 `set_pinned`，置顶候选（忽略大小写）排序优先于匹配分级、类型与词频，保存后对新标签的补全生效
+111. 对象树单击 / 双击分工与宽度重置：表 / 视图行使用 `CollapsingState` 自定义表头，展开箭头独立切换子对象；单击表名打开查询预览、单击视图名打开 `查看 SQL` 定义窗口、双击表名打开表数据；双击对象树侧栏分隔线恢复默认宽度 270 并把宽度写回设置
 
 ## 当前能力（第二批）
 
