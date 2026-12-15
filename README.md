@@ -165,7 +165,7 @@ $env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
 
 `scripts/sign.ps1` 会自动查找 Windows SDK 的 `signtool.exe`，执行 SHA256 签名 + 时间戳并校验签名；未配置证书时输出未签名提示与文件 SHA256。
 
-- 约 **16.0 MB** 单文件，无需安装、不写注册表
+- 约 **19.0 MB** 单文件（含内嵌中文字体子集），无需安装、不写注册表
 - 静态 CRT、LTO、strip、`panic=abort`
 - exe 图标与窗口图标已嵌入
 - 外部依赖只有 Windows 系统 DLL（UCRT、kernel32、user32、opengl32 等）
