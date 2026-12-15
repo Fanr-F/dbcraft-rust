@@ -68,6 +68,7 @@
   - 计划窗口支持搜索与「代价 ≥」阈值过滤（树 / 表格隐藏低代价节点，节点图变暗）
 - 结果网格：虚拟滚动、客户端排序、框选、Ctrl+C、列宽调整、长文本 hover
   - 顶部「列 x/y」菜单可隐藏 / 恢复列（编辑模式外），刷新后保留；「自适应列宽」、表头右键或双击列头边界按内容自动调宽
+  - 列工具条可设置「固定前 N 列」，冻结最左侧 N 个可见列；横向滚动其余列时冻结列保持可见，垂直滚动与右侧同步
   - 多语句结果按语句顺序纵向堆叠，每块独立导出，并支持只导出框选的单元格区域（按可见列，跳过隐藏列）
   - 双击单元格打开完整内容查看器：文本 / JSON 支持换行与复制，BLOB 显示 Hex + ASCII
 - 导出：CSV（带 BOM）、JSON、INSERT SQL（按当前数据库方言引用标识符和 BLOB）、XLSX（rust_xlsxwriter）；MySQL 连接菜单可单独导出用户与权限脚本（`CREATE USER` / `GRANT`）
@@ -93,7 +94,7 @@
 | --- | --- | --- | --- |
 | UI 框架 | egui + eframe | 0.37 | MIT/Apache |
 | SQL 编辑器 | egui-pop-editors | 0.24 | MIT/Apache |
-| 结果网格 | egui-selectable-table | 0.9 | MIT |
+| 结果网格 | egui-selectable-table（内置分叉，支持冻结列） | 0.9 | MIT |
 | 执行计划图（spike） | egui-snarl | 0.13 | MIT/Apache |
 | SQLite | rusqlite (bundled) | 0.44 | MIT |
 | MySQL / Percona | mysql | 28 | MIT/Apache |
@@ -242,6 +243,7 @@ $env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
 - `CRAFTDB_SHOW_CREATE_TABLE=1`：启动时打开新建表窗口
 - `CRAFTDB_AUTO_CREATE_TABLE=1`：第 20 帧用当前新建表草稿执行创建
 - `CRAFTDB_AUTO_CELL=1`：第 20 帧打开第一个结果的首个单元格查看器
+- `CRAFTDB_FROZEN_COLUMNS=<n>`：启动时把结果网格的前 n 列设为冻结列（用于截图检查）
 - `CRAFTDB_SHOW_SETTINGS=1` / `CRAFTDB_SHOW_HISTORY=1`：启动时打开对应窗口
 - `CRAFTDB_SHOW_SEARCH=1`：启动时打开对象搜索窗口
 - `CRAFTDB_SEARCH=<text>`：设置对象搜索的初始关键词
@@ -264,7 +266,7 @@ $env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
 - MySQL 已在 8.4.7 真机验证查询、取消、类型映射、多库对象树、表数据编辑、批量回滚和 `EXPLAIN FORMAT=JSON`
 - 补全已覆盖 FROM / JOIN 列作用域、别名、CTE / 派生表、临时表 / 表变量、跨库命名空间、MSSQL `sys.` / `DBCC`、通配符展开，并支持模糊匹配、历史词频排序与设置中的补全置顶；转到定义已支持表 / 视图 / 例程 / 列名（F12）
 - SQL 文件支持打开 / 保存 / 拖入，查询标签具备 500ms 防抖的草稿自动保存与启动恢复；最近文件的跨设备同步不做
-- 表数据尚未支持列固定；列隐藏 / 恢复、自适应列宽、框选区域导出与 SQLite 无主键表 rowid 编辑已支持
+- 列隐藏 / 恢复、列固定、自适应列宽、框选区域导出与 SQLite 无主键表 rowid 编辑均已支持
 - 执行计划支持 SQLite `EXPLAIN QUERY PLAN` / MySQL `EXPLAIN FORMAT=JSON` / MSSQL Showplan XML，估计计划按脚本内每条语句分别生成并可下拉切换；MySQL / MSSQL 另有实际计划（`EXPLAIN ANALYZE` / `SET STATISTICS XML ON`），需要二次确认并会真正执行语句（多语句脚本逐条执行并分别生成计划），SQLite 没有实际计划；计划窗口已有图 / 树 / 原始 / 表格视图、搜索与代价过滤、节点属性（谓词 / Seek / 输出列）、DOP / 内存 / 等待、缺失索引建议、计划对比与 SVG 导出，MSSQL `EXEC` 存储过程会展开内部各语句的计划（MySQL `CALL` 仍提示需打开过程定义分析内部 SQL）
 - 数据库导出支持「仅结构 / 仅数据 / 结构 + 数据」三种模式、按表 / 视图 / 例程 / 触发器勾选、逐表进度与取消；行数据按 500 行一批流式写入，单表内存占用有上限；MySQL 用户与权限可通过连接菜单单独导出
 - 数据库导出支持 SQL / 以及表 / 视图数据的 CSV / JSON / Excel 导出（CSV / JSON / Excel 多表时按表逐文件写入所选目录）；结果网格可对每条查询结果单独导出这些格式；MSSQL 导出已包含同义词、包含列索引与筛选索引；MSSQL「查看 SQL」与导出包含列排序规则（`COLLATE`）、索引、外键、触发器以及表 / 列注释扩展属性

@@ -844,8 +844,6 @@ dependencies = [
 [[package]]
 name = "egui-selectable-table"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eb36b7324fd3a4bf14c7bef1cb698edc0f20bee6a7775bd5ec0d53c0273e9ac7"
 dependencies = [
  "ahash",
  "egui",

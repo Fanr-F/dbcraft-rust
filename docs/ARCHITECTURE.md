@@ -33,7 +33,7 @@ craftdb-app (eframe / egui)
 - `craftdb-export`：CSV / JSON / INSERT SQL / XLSX
 - `craftdb-spike`：egui-pop-editors、egui-selectable-table、egui-snarl 三块控件的技术验证
 - 执行计划：SQLite `EXPLAIN QUERY PLAN`、MySQL `EXPLAIN FORMAT=JSON` 与 MSSQL Showplan XML 已接入正式应用，`craftdb-app/src/plan_view.rs` 用 snarl 渲染节点图
-- 结果区：多语句结果纵向堆叠，每块独立导出；每个结果块用独立 egui ID 隔离控件状态，双击单元格打开文本 / BLOB 查看器
+- 结果区：多语句结果纵向堆叠，每块独立导出；每个结果块用独立 egui ID 隔离控件状态，双击单元格打开文本 / BLOB 查看器；表格控件使用 `vendor/egui-selectable-table` 分叉版本，支持左侧冻结列与右侧横向滚动同步垂直滚动
 - 数据库导出：`craftdb-app/src/db_export.rs` 读取 `sqlite_schema` 生成可恢复 SQL；先建表、再写数据，最后建索引 / 触发器 / 视图，避免恢复时触发器重复写入；`table_xinfo` 用于跳过生成列
 - 新建表：`create_table_sql` 在内存里校验表名 / 列名 / 类型 / 复合主键 / 自增，并按方言生成 DDL（SQLite `AUTOINCREMENT`、MySQL `AUTO_INCREMENT`、MSSQL `IDENTITY(1,1)`）；确认后用独立会话执行，刷新元数据并打开对应库 / schema 的表数据页
 - 删除表 / 视图：确认弹窗后执行方言化、带库 / schema 的 `DROP TABLE/VIEW IF EXISTS`，刷新元数据，并按「连接 + 库 / schema + 名称」关闭对应表数据标签；不依赖当前查询标签的连接

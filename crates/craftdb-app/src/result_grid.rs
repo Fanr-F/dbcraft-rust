@@ -29,6 +29,8 @@ pub struct GridConfig {
     hidden: HashSet<usize>,
     /// User / auto-fit column widths keyed by config index.
     widths: HashMap<usize, f32>,
+    /// Number of leading visible columns frozen while scrolling horizontally.
+    frozen_columns: usize,
     column_action: Option<ColumnAction>,
 }
 
@@ -397,10 +399,12 @@ impl ResultGrid {
             pending_text: None,
             notice: None,
         });
+        let frozen_columns = self.table.config.frozen_columns;
         table.set_config(GridConfig {
             columns: columns.clone(),
             hidden,
             widths,
+            frozen_columns,
             edit,
             ..GridConfig::default()
         });
@@ -792,26 +796,55 @@ impl ResultGrid {
         }
 
         self.handle_edit_shortcuts(ui);
+        if self.table.config.frozen_columns == 0
+            && let Ok(value) = std::env::var("CRAFTDB_FROZEN_COLUMNS")
+            && let Ok(count) = value.parse::<usize>()
+        {
+            self.table.config.frozen_columns = count;
+        }
         self.show_column_bar(ui);
 
-        let widths: Vec<f32> = self
-            .visible_indices()
-            .into_iter()
-            .map(|index| {
-                self.table
-                    .config
-                    .widths
-                    .get(&index)
-                    .copied()
-                    .unwrap_or(DEFAULT_COLUMN_WIDTH)
+        let visible = self.visible_indices();
+        let max_frozen = visible.len().saturating_sub(1);
+        if self.table.config.frozen_columns > max_frozen {
+            self.table.config.frozen_columns = max_frozen;
+        }
+        let frozen = self.table.config.frozen_columns;
+        let widths: HashMap<usize, f32> = visible
+            .iter()
+            .map(|&index| {
+                (
+                    index,
+                    self.table
+                        .config
+                        .widths
+                        .get(&index)
+                        .copied()
+                        .unwrap_or(DEFAULT_COLUMN_WIDTH),
+                )
             })
             .collect();
-        self.table.show_ui(ui, |builder| {
+        let frozen_width = if frozen == 0 {
+            0.0
+        } else {
+            25.0 + visible[..frozen]
+                .iter()
+                .map(|index| widths.get(index).copied().unwrap_or(DEFAULT_COLUMN_WIDTH))
+                .sum::<f32>()
+        };
+        self.table.set_frozen_columns(frozen);
+        self.table.set_frozen_width(frozen_width);
+        self.table.show_ui_with(ui, |builder, columns| {
             let mut builder = builder
                 .striped(true)
                 .resizable(true)
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-            for width in widths {
+            for column in columns {
+                let index = column.0.saturating_sub(1);
+                let width = widths
+                    .get(&index)
+                    .copied()
+                    .unwrap_or(DEFAULT_COLUMN_WIDTH);
                 builder = builder.column(
                     TableColumn::initial(width)
                         .at_least(MIN_COLUMN_WIDTH)
@@ -870,6 +903,13 @@ impl ResultGrid {
             .collect();
         let hidden = self.table.config.hidden.clone();
         let locked = self.editing_locked();
+        let visible = total - hidden.len();
+        let mut frozen = self
+            .table
+            .config
+            .frozen_columns
+            .min(visible.saturating_sub(1));
+        let mut frozen_changed = false;
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
             ui.menu_button(
@@ -896,10 +936,28 @@ impl ResultGrid {
             if ui.small_button("自适应列宽").clicked() {
                 action = Some(ColumnAction::AutoFitAll);
             }
+            if visible > 1 {
+                ui.separator();
+                ui.label("固定前");
+                let response = ui
+                    .add(
+                        egui::DragValue::new(&mut frozen)
+                            .range(0..=visible.saturating_sub(1))
+                            .speed(1.0),
+                    )
+                    .on_hover_text("冻结最左侧的 N 个可见列，横向滚动时保持不动");
+                if response.changed() {
+                    frozen_changed = true;
+                }
+                ui.weak("列");
+            }
             if !hidden.is_empty() {
                 ui.weak(format!("已隐藏 {} 列", hidden.len()));
             }
         });
+        if frozen_changed {
+            self.table.config.frozen_columns = frozen;
+        }
         if let Some(action) = action {
             self.apply_column_action(ui, action);
         }
@@ -2193,6 +2251,29 @@ mod tests {
                 DbValue::Text("note-1".into()),
             ]])
         );
+    }
+
+    #[test]
+    fn frozen_column_count_survives_a_reload() {
+        let mut grid = editable_grid();
+        grid.table.config.frozen_columns = 1;
+        grid.set_result(&QueryResult {
+            columns: vec![
+                QueryColumn {
+                    name: "id".into(),
+                    declared_type: Some("INTEGER".into()),
+                },
+                QueryColumn {
+                    name: "name".into(),
+                    declared_type: Some("TEXT".into()),
+                },
+            ],
+            rows: vec![vec![DbValue::Integer(1), DbValue::Text("a".into())]],
+            affected_rows: None,
+            elapsed: std::time::Duration::ZERO,
+            truncated: false,
+        });
+        assert_eq!(grid.table.config.frozen_columns, 1);
     }
 
     #[test]

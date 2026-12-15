@@ -42,6 +42,9 @@ craftdb-export = { path = "crates/craftdb-export" }
 craftdb-sql = { path = "crates/craftdb-sql" }
 craftdb-storage = { path = "crates/craftdb-storage" }
 
+[patch.crates-io]
+egui-selectable-table = { path = "vendor/egui-selectable-table" }
+
 [profile.release]
 opt-level = 3
 lto = "fat"
