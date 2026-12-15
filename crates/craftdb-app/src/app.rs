@@ -89,6 +89,7 @@ pub struct CraftDbApp {
     view_dialog: Option<ViewDraft>,
     view_edit_dialog: Option<ViewEditDraft>,
     routine_dialog: Option<RoutineDraft>,
+    rename_routine_dialog: Option<RenameRoutineDraft>,
     pending_routine_drop: Option<(u64, RoutineRef)>,
     pending_trigger_drop: Option<PendingTriggerDrop>,
     trigger_dialog: Option<TriggerDraft>,
@@ -303,6 +304,15 @@ struct RenameTableDraft {
     error: Option<String>,
 }
 
+struct RenameRoutineDraft {
+    connection_id: u64,
+    routine: RoutineRef,
+    new_name: String,
+    /// Original `SHOW CREATE` definition for MySQL rename (drop + recreate).
+    definition: Option<String>,
+    error: Option<String>,
+}
+
 struct ForeignKeyDraft {
     connection_id: u64,
     table: TableRef,
@@ -496,6 +506,7 @@ enum TreeAction {
     EditView(u64, TableRef),
     CreateRoutine(u64, Option<String>, Option<String>, RoutineKind),
     CallRoutine(u64, RoutineRef),
+    RenameRoutine(u64, RoutineRef),
     DropRoutine(u64, RoutineRef),
     MoveToGroup(u64, Option<String>),
     ShowTrigger(u64, TableRef, String),
@@ -825,6 +836,7 @@ impl CraftDbApp {
             view_dialog: None,
             view_edit_dialog: None,
             routine_dialog: None,
+            rename_routine_dialog: None,
             pending_routine_drop: None,
             pending_trigger_drop: None,
             trigger_dialog: None,
@@ -5304,6 +5316,9 @@ impl CraftDbApp {
             Some(TreeAction::CallRoutine(id, routine)) => {
                 self.open_routine_call(id, &routine);
             }
+            Some(TreeAction::RenameRoutine(id, routine)) => {
+                self.open_rename_routine_dialog(id, routine);
+            }
             Some(TreeAction::DropRoutine(id, routine)) => {
                 self.pending_routine_drop = Some((id, routine));
             }
@@ -7053,6 +7068,214 @@ impl CraftDbApp {
             Err(error) => {
                 self.status = format!("删除{}失败：{error}", routine.kind.label());
             }
+        }
+    }
+
+    fn open_rename_routine_dialog(&mut self, connection_id: u64, routine: RoutineRef) {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        if profile.kind == ConnectionKind::Sqlite {
+            self.status = "SQLite 不支持存储过程或函数".into();
+            return;
+        }
+        let definition = if profile.kind == ConnectionKind::Mysql {
+            let Some(ServerConfig::Mysql(config)) =
+                self.server_configs.get(&connection_id).cloned()
+            else {
+                self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
+                return;
+            };
+            let sql = format!(
+                "SHOW CREATE {} {}",
+                routine.kind.sql_keyword(),
+                quote_qualified_table(
+                    profile.kind,
+                    routine.database.as_deref(),
+                    None,
+                    &routine.name
+                )
+            );
+            let result = MysqlSession::connect(config).and_then(|session| session.execute(&sql, 10));
+            match result {
+                Ok(result) => result
+                    .rows
+                    .first()
+                    .and_then(|row| row.get(2))
+                    .map(|value| value.display())
+                    .filter(|sql| !sql.trim().is_empty()),
+                Err(error) => {
+                    self.status = format!("读取{}定义失败：{error}", routine.kind.label());
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if profile.kind == ConnectionKind::Mysql && definition.is_none() {
+            self.status = format!("没有可用的{}定义", routine.kind.label());
+            return;
+        }
+        self.rename_routine_dialog = Some(RenameRoutineDraft {
+            connection_id,
+            new_name: routine.name.clone(),
+            routine,
+            definition,
+            error: None,
+        });
+    }
+
+    fn rename_routine(&mut self, mut draft: RenameRoutineDraft) {
+        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
+            return;
+        };
+        let new_name = draft.new_name.trim().to_string();
+        let preview = match rename_routine_sql(
+            profile.kind,
+            &draft.routine,
+            &new_name,
+            draft.definition.as_deref(),
+        ) {
+            Ok(sql) => sql,
+            Err(error) => {
+                draft.error = Some(error);
+                self.rename_routine_dialog = Some(draft);
+                return;
+            }
+        };
+        let result = match profile.kind {
+            ConnectionKind::Sqlite => unreachable!(),
+            ConnectionKind::Mysql => {
+                let Some(ServerConfig::Mysql(config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MySQL 连接缺少密码，请重新编辑连接".into());
+                    self.rename_routine_dialog = Some(draft);
+                    return;
+                };
+                let Some(definition) = draft.definition.as_deref() else {
+                    draft.error = Some("缺少例程定义，无法重命名".into());
+                    self.rename_routine_dialog = Some(draft);
+                    return;
+                };
+                let renamed = rename_mysql_routine_definition(
+                    definition,
+                    draft.routine.kind,
+                    &new_name,
+                );
+                let drop = drop_routine_sql(profile.kind, &draft.routine);
+                match (renamed, drop) {
+                    (Ok(renamed), Ok(drop)) => MysqlSession::connect(config).and_then(|session| {
+                        session.execute(&renamed, 10)?;
+                        session.execute(&drop, 10)
+                    }),
+                    (Err(error), _) | (_, Err(error)) => Err(craftdb_core::DbError::Other(error)),
+                }
+            }
+            ConnectionKind::Mssql => {
+                let Some(ServerConfig::Mssql(mut config)) =
+                    self.server_configs.get(&draft.connection_id).cloned()
+                else {
+                    draft.error = Some("该 MSSQL 连接缺少密码，请重新编辑连接".into());
+                    self.rename_routine_dialog = Some(draft);
+                    return;
+                };
+                if draft.routine.database.is_some() {
+                    config.database = draft.routine.database.clone();
+                }
+                MssqlSession::connect(config).and_then(|session| session.execute(&preview, 10))
+            }
+        };
+        match result {
+            Ok(_) => {
+                self.refresh_metadata(draft.connection_id);
+                self.status = format!(
+                    "已将{} {} 重命名为 {}",
+                    draft.routine.kind.label(),
+                    draft.routine.label(),
+                    new_name
+                );
+                self.rename_routine_dialog = None;
+            }
+            Err(error) => {
+                draft.error = Some(error.to_string());
+                self.rename_routine_dialog = Some(draft);
+            }
+        }
+    }
+
+    fn show_rename_routine_window(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.rename_routine_dialog.take() else {
+            return;
+        };
+        let mut open = true;
+        let mut rename = false;
+        let mut cancelled = false;
+        let kind = self
+            .connections
+            .get(draft.connection_id)
+            .map(|profile| profile.kind)
+            .unwrap_or(ConnectionKind::Sqlite);
+        let preview = rename_routine_sql(
+            kind,
+            &draft.routine,
+            draft.new_name.trim(),
+            draft.definition.as_deref(),
+        )
+        .ok();
+        let title = format!("重命名{}", draft.routine.kind.label());
+        let label = draft.routine.kind.label();
+        egui::Window::new(title)
+            .open(&mut open)
+            .default_width(560.0)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.weak(format!(
+                    "{} {}",
+                    label,
+                    draft.routine.label()
+                ));
+                ui.horizontal(|ui| {
+                    ui.label("新名称");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.new_name)
+                            .desired_width(300.0)
+                            .hint_text("new_routine_name"),
+                    );
+                });
+                if kind == ConnectionKind::Mysql {
+                    ui.weak("MySQL 没有重命名语句，将按原定义以新名称重建后再删除旧例程");
+                }
+                if let Some(sql) = &preview {
+                    ui.separator();
+                    ui.weak("SQL 预览");
+                    egui::ScrollArea::vertical()
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(sql).monospace())
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        });
+                }
+                if let Some(error) = &draft.error {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("重命名").clicked() {
+                        rename = true;
+                    }
+                    if ui.button("取消").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if rename {
+            self.rename_routine(draft);
+        } else if open && !cancelled {
+            self.rename_routine_dialog = Some(draft);
         }
     }
 
@@ -10268,6 +10491,7 @@ impl eframe::App for CraftDbApp {
         self.show_tab_rename_window(ui.ctx());
         self.show_view_window(ui.ctx());
         self.show_routine_window(ui.ctx());
+        self.show_rename_routine_window(ui.ctx());
         self.show_routine_drop_modal(ui.ctx());
         self.show_view_edit_window(ui.ctx());
         self.show_table_comment_window(ui.ctx());
@@ -12085,6 +12309,13 @@ fn show_routine_groups<'a, I>(
                             ));
                             ui.close();
                         }
+                        if ui.button("重命名…").clicked() {
+                            *action = Some(TreeAction::RenameRoutine(
+                                connection_id,
+                                routine_ref.clone(),
+                            ));
+                            ui.close();
+                        }
                         if ui.button("复制名称").clicked() {
                             ui.ctx().copy_text(routine.name.clone());
                             ui.close();
@@ -13491,6 +13722,157 @@ fn routine_call_sql(kind: ConnectionKind, routine: &RoutineRef) -> Result<String
         }
         (ConnectionKind::Sqlite, RoutineKind::Procedure) => unreachable!(),
     })
+}
+
+/// Builds the SQL preview for renaming a routine. MSSQL uses `sp_rename`;
+/// MySQL has no rename statement, so the original `SHOW CREATE` definition is
+/// re-targeted to the new name and executed before dropping the old routine.
+fn rename_routine_sql(
+    kind: ConnectionKind,
+    routine: &RoutineRef,
+    new_name: &str,
+    mysql_definition: Option<&str>,
+) -> Result<String, String> {
+    if kind == ConnectionKind::Sqlite {
+        return Err("SQLite 不支持存储过程或函数".into());
+    }
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err("新名称不能为空".into());
+    }
+    if new_name.eq_ignore_ascii_case(&routine.name) {
+        return Err("新名称与原名称相同".into());
+    }
+    match kind {
+        ConnectionKind::Mysql => {
+            let definition = mysql_definition
+                .ok_or_else(|| "缺少例程定义，无法生成重命名 SQL".to_string())?;
+            let renamed = rename_mysql_routine_definition(definition, routine.kind, new_name)?;
+            let drop = drop_routine_sql(kind, routine)?;
+            Ok(format!("{renamed};\n{drop}"))
+        }
+        ConnectionKind::Mssql => {
+            let object =
+                quote_qualified_table(kind, None, routine.schema.as_deref(), &routine.name);
+            Ok(format!(
+                "EXEC sp_rename N{}, N{}, N'OBJECT';",
+                sql_string_literal(&object),
+                sql_string_literal(new_name)
+            ))
+        }
+        ConnectionKind::Sqlite => unreachable!(),
+    }
+}
+
+/// Rewrites the routine identifier in a MySQL `SHOW CREATE` definition.
+fn rename_mysql_routine_definition(
+    definition: &str,
+    kind: RoutineKind,
+    new_name: &str,
+) -> Result<String, String> {
+    let source = definition.trim_end().trim_end_matches(';').trim_end();
+    let keyword = kind.sql_keyword();
+    let bytes = source.as_bytes();
+    let mut index = 0;
+    let mut keyword_end = None;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'`' | b'\'' | b'"' => {
+                let quote = bytes[index];
+                index += 1;
+                while index < bytes.len() {
+                    if bytes[index] == quote {
+                        if index + 1 < bytes.len() && bytes[index + 1] == quote {
+                            index += 2;
+                            continue;
+                        }
+                        index += 1;
+                        break;
+                    }
+                    index += 1;
+                }
+            }
+            _ => {
+                let rest = &bytes[index..];
+                let keyword_bytes = keyword.as_bytes();
+                if rest.len() >= keyword_bytes.len()
+                    && rest[..keyword_bytes.len()].eq_ignore_ascii_case(keyword_bytes)
+                    && (index == 0 || !is_mysql_word_byte(bytes[index - 1]))
+                    && (index + keyword_bytes.len() == bytes.len()
+                        || !is_mysql_word_byte(bytes[index + keyword_bytes.len()]))
+                {
+                    keyword_end = Some(index + keyword_bytes.len());
+                    break;
+                }
+                index += 1;
+            }
+        }
+    }
+    let mut pos = keyword_end
+        .ok_or_else(|| format!("定义中找不到 {} 关键字", kind.label()))?;
+    let mut token = parse_mysql_identifier(source, pos)
+        .ok_or_else(|| "定义中找不到例程名称".to_string())?;
+    pos = token.1;
+    loop {
+        let next = skip_ascii_whitespace(bytes, pos);
+        if next < bytes.len() && bytes[next] == b'.' {
+            let after_dot = skip_ascii_whitespace(bytes, next + 1);
+            let Some(next_token) = parse_mysql_identifier(source, after_dot) else {
+                break;
+            };
+            token = next_token;
+            pos = token.1;
+        } else {
+            break;
+        }
+    }
+    let escaped = new_name.replace('`', "``");
+    Ok(format!(
+        "{}`{}`{}",
+        &source[..token.0],
+        escaped,
+        &source[token.1..]
+    ))
+}
+
+fn is_mysql_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$' || byte >= 0x80
+}
+
+fn skip_ascii_whitespace(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+/// Returns the byte range of one (possibly backtick-quoted) identifier.
+fn parse_mysql_identifier(source: &str, start: usize) -> Option<(usize, usize)> {
+    let bytes = source.as_bytes();
+    let start = skip_ascii_whitespace(bytes, start);
+    if start >= bytes.len() {
+        return None;
+    }
+    if bytes[start] == b'`' {
+        let mut pos = start + 1;
+        while pos < bytes.len() {
+            if bytes[pos] == b'`' {
+                if pos + 1 < bytes.len() && bytes[pos + 1] == b'`' {
+                    pos += 2;
+                    continue;
+                }
+                return Some((start, pos + 1));
+            }
+            pos += 1;
+        }
+        None
+    } else {
+        let mut pos = start;
+        while pos < bytes.len() && is_mysql_word_byte(bytes[pos]) {
+            pos += 1;
+        }
+        (pos > start).then_some((start, pos))
+    }
 }
 
 fn drop_routine_sql(kind: ConnectionKind, routine: &RoutineRef) -> Result<String, String> {
@@ -15286,6 +15668,60 @@ mod app_tests {
         );
         draft.name = " ".into();
         assert!(create_routine_sql(ConnectionKind::Mysql, &draft).is_err());
+    }
+
+    #[test]
+    fn builds_routine_rename_sql() {
+        let mysql_procedure = RoutineRef {
+            database: Some("db".into()),
+            schema: None,
+            name: "refresh".into(),
+            kind: RoutineKind::Procedure,
+        };
+        let definition = "CREATE DEFINER=`root`@`%` PROCEDURE `db`.`refresh`(IN p_id INT)\nBEGIN\nSELECT p_id;\nEND";
+        assert_eq!(
+            rename_routine_sql(
+                ConnectionKind::Mysql,
+                &mysql_procedure,
+                "rebuild",
+                Some(definition)
+            )
+            .unwrap(),
+            "CREATE DEFINER=`root`@`%` PROCEDURE `db`.`rebuild`(IN p_id INT)\nBEGIN\nSELECT p_id;\nEND;\nDROP PROCEDURE IF EXISTS `db`.`refresh`;"
+        );
+        assert_eq!(
+            rename_mysql_routine_definition(definition, RoutineKind::Procedure, "rebuild")
+                .unwrap(),
+            "CREATE DEFINER=`root`@`%` PROCEDURE `db`.`rebuild`(IN p_id INT)\nBEGIN\nSELECT p_id;\nEND"
+        );
+        // The keyword inside the DEFINER user name must not be touched.
+        let tricky = "CREATE DEFINER=`function`@`%` FUNCTION `double`(x INT) RETURNS INT DETERMINISTIC RETURN x * 2";
+        assert_eq!(
+            rename_mysql_routine_definition(tricky, RoutineKind::Function, "triple").unwrap(),
+            "CREATE DEFINER=`function`@`%` FUNCTION `triple`(x INT) RETURNS INT DETERMINISTIC RETURN x * 2"
+        );
+        assert!(
+            rename_routine_sql(ConnectionKind::Mysql, &mysql_procedure, "rebuild", None).is_err()
+        );
+        let mssql_function = RoutineRef {
+            database: Some("fanr".into()),
+            schema: Some("dbo".into()),
+            name: "fn_double".into(),
+            kind: RoutineKind::Function,
+        };
+        assert_eq!(
+            rename_routine_sql(ConnectionKind::Mssql, &mssql_function, "fn_triple", None)
+                .unwrap(),
+            "EXEC sp_rename N'[dbo].[fn_double]', N'fn_triple', N'OBJECT';"
+        );
+        assert!(
+            rename_routine_sql(ConnectionKind::Mssql, &mssql_function, "FN_DOUBLE", None)
+                .is_err()
+        );
+        assert!(
+            rename_routine_sql(ConnectionKind::Mssql, &mssql_function, " ", None).is_err()
+        );
+        assert!(rename_routine_sql(ConnectionKind::Sqlite, &mssql_function, "x", None).is_err());
     }
 
     #[test]
