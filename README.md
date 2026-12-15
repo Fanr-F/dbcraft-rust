@@ -28,7 +28,7 @@
 - SQLite 重建表：表右键「重建表…」直接编辑 `CREATE TABLE` 括号内的列 / 约束定义，自动生成「建临时表 → 复制同名数据列 → 删除旧表 → 改名 → 重建索引 / 触发器」脚本，在单事务内执行；可借此修改列类型、编辑外键 / CHECK 或删除约束，失败整体回滚
 - 索引管理：表右键「新建索引…」填写名称、逗号分隔的列、唯一性和（MSSQL）`INCLUDE` 列 / 筛选条件，实时预览方言化 SQL；索引节点右键「编辑索引…」修改定义（先删旧索引再重建），「删除索引…」确认后删除；SQLite 只把 `CREATE INDEX` 创建的索引标记为可删除，MSSQL 主键 / 唯一约束索引不可直接删除
 - 列管理：表右键「添加列…」填写列名、类型、NOT NULL 和默认值，实时预览 `ALTER TABLE ... ADD COLUMN`；「删除列…」选择列并确认后执行 `DROP COLUMN`；「重命名列…」选择列、填写新名称并预览方言化 SQL（MSSQL 使用 `sp_rename`）；「修改列类型…」选择列和新类型，MySQL 保留 NOT NULL / 默认值 / AUTO_INCREMENT，MSSQL 使用 `ALTER COLUMN`，SQLite 提示使用「重建表…」向导；执行后刷新对象树并关闭该表的旧数据标签
-- 外键管理：表右键「新建外键…」填写名称、本地列、引用表 / 列和 ON DELETE / UPDATE 动作并预览 SQL；外键行右键「删除外键…」二次确认；MySQL 使用 `DROP FOREIGN KEY`，MSSQL 使用 `DROP CONSTRAINT`，SQLite 显示外键，编辑需使用「重建表…」向导
+- 外键管理：表右键「新建外键…」填写名称、本地列、引用表 / 列和 ON DELETE / UPDATE 动作并预览 SQL；外键行右键「编辑外键…」预填原定义，保存时先删旧外键再重建，「删除外键…」二次确认；MySQL 使用 `DROP FOREIGN KEY`，MSSQL 使用 `DROP CONSTRAINT`，SQLite 显示外键，编辑需使用「重建表…」向导
 - 表注释：MySQL 使用 `ALTER TABLE ... COMMENT`；MSSQL 通过 `MS_Description` 扩展属性增删改（`sp_addextendedproperty` / `sp_updateextendedproperty` / `sp_dropextendedproperty`）；留空即删除注释；SQLite 不支持
 - CHECK 约束：MySQL 读取 `TABLE_CONSTRAINTS` + `CHECK_CONSTRAINTS`，MSSQL 读取 `sys.check_constraints`；表右键「新建 CHECK 约束…」填写名称与表达式并预览 `ALTER TABLE ... ADD CONSTRAINT ... CHECK (...)`；约束行右键「删除 CHECK 约束…」，MySQL 使用 `DROP CHECK`、MSSQL 使用 `DROP CONSTRAINT`；SQLite 编辑 / 删除 CHECK 需使用「重建表…」向导
 - 触发器：表节点下按触发器分组显示名称、时机（BEFORE / AFTER / INSTEAD OF）与事件（INSERT / UPDATE / DELETE）；右键「查看定义」用 SQLite `sqlite_schema.sql`、MySQL `SHOW CREATE TRIGGER`、MSSQL `OBJECT_DEFINITION` 打开只读 SQL 窗口；「删除触发器…」二次确认后执行方言化 `DROP TRIGGER`（MySQL 按库、MSSQL 按 schema 限定）；表右键「新建触发器…」选择时机 / 事件并填写触发器体，实时预览 SQLite `BEGIN ... END`、MySQL `FOR EACH ROW`、MSSQL `AS BEGIN ... END` 模板

@@ -276,6 +276,8 @@ struct ForeignKeyDraft {
     referenced_columns: String,
     on_delete: String,
     on_update: String,
+    /// Set when editing an existing foreign key: the old constraint is dropped.
+    original_name: Option<String>,
     error: Option<String>,
 }
 
@@ -448,6 +450,7 @@ enum TreeAction {
     RenameColumn(u64, TableRef),
     ModifyColumn(u64, TableRef),
     AddForeignKey(u64, TableRef),
+    EditForeignKey(u64, TableRef, crate::metadata::ForeignKeyMeta),
     DropForeignKey(u64, TableRef, String),
     AddCheck(u64, TableRef),
     DropCheck(u64, TableRef, String),
@@ -2813,6 +2816,27 @@ impl CraftDbApp {
             referenced_columns: String::new(),
             on_delete: "NO ACTION".into(),
             on_update: "NO ACTION".into(),
+            original_name: None,
+            error: None,
+        });
+    }
+
+    fn open_foreign_key_edit_dialog(
+        &mut self,
+        connection_id: u64,
+        table: TableRef,
+        foreign_key: crate::metadata::ForeignKeyMeta,
+    ) {
+        self.foreign_key_dialog = Some(ForeignKeyDraft {
+            connection_id,
+            table,
+            name: foreign_key.name.clone(),
+            columns: foreign_key.columns.join(", "),
+            referenced_table: foreign_key.referenced_table.clone(),
+            referenced_columns: foreign_key.referenced_columns.join(", "),
+            on_delete: foreign_key.on_delete.replace('_', " "),
+            on_update: foreign_key.on_update.replace('_', " "),
+            original_name: Some(foreign_key.name),
             error: None,
         });
     }
@@ -2844,14 +2868,43 @@ impl CraftDbApp {
                 return;
             }
         };
-        match self.run_admin_sql(draft.connection_id, &sql) {
+        let mut statements = Vec::new();
+        if let Some(original) = &draft.original_name {
+            match drop_foreign_key_sql(
+                profile.kind,
+                draft.table.database.as_deref(),
+                draft.table.schema.as_deref(),
+                &draft.table.name,
+                original,
+            ) {
+                Ok(drop) => statements.push(drop),
+                Err(error) => {
+                    draft.error = Some(error);
+                    self.foreign_key_dialog = Some(draft);
+                    return;
+                }
+            }
+        }
+        statements.push(sql);
+        let mut result = Ok(());
+        for statement in &statements {
+            if let Err(error) = self.run_admin_sql(draft.connection_id, statement) {
+                result = Err(error);
+                break;
+            }
+        }
+        match result {
             Ok(()) => {
                 self.refresh_metadata(draft.connection_id);
-                self.status = format!(
-                    "已在 {} 创建外键 {}",
-                    draft.table.label(),
-                    draft.name.trim()
-                );
+                let name = draft.name.trim();
+                self.status = match &draft.original_name {
+                    Some(original) if !original.eq_ignore_ascii_case(name) => format!(
+                        "已将外键 {original} 重命名为 {name}（{}）",
+                        draft.table.label()
+                    ),
+                    Some(_) => format!("已更新外键 {name}（{}）", draft.table.label()),
+                    None => format!("已在 {} 创建外键 {name}", draft.table.label()),
+                };
                 self.foreign_key_dialog = None;
             }
             Err(error) => {
@@ -4739,6 +4792,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::AddForeignKey(id, table)) => {
                 self.open_foreign_key_dialog(id, table);
+            }
+            Some(TreeAction::EditForeignKey(id, table, foreign_key)) => {
+                self.open_foreign_key_edit_dialog(id, table, foreign_key);
             }
             Some(TreeAction::DropForeignKey(id, table, name)) => {
                 self.pending_foreign_key_drop = Some(PendingForeignKeyDrop {
@@ -7995,12 +8051,17 @@ impl CraftDbApp {
         )
         .ok();
 
-        egui::Window::new("新建外键")
+        let editing = draft.original_name.is_some();
+        let title = if editing { "编辑外键" } else { "新建外键" };
+        egui::Window::new(title)
             .open(&mut open)
             .default_width(560.0)
             .resizable(false)
             .show(ctx, |ui| {
                 ui.weak(format!("表 {}", draft.table.label()));
+                if let Some(original) = &draft.original_name {
+                    ui.weak(format!("原外键 {original}：保存时会删除旧外键后重建"));
+                }
                 ui.horizontal(|ui| {
                     ui.label("名称");
                     ui.add(
@@ -8080,7 +8141,8 @@ impl CraftDbApp {
                 ui.separator();
                 ui.horizontal(|ui| {
                     let enabled = kind != ConnectionKind::Sqlite;
-                    if ui.add_enabled(enabled, egui::Button::new("创建")).clicked() {
+                    let button = if editing { "保存" } else { "创建" };
+                    if ui.add_enabled(enabled, egui::Button::new(button)).clicked() {
                         create = true;
                     }
                     if ui.button("取消").clicked() {
@@ -10850,6 +10912,14 @@ fn show_table_group<'a, I>(
                                     });
                                     if can_edit && kind != ConnectionKind::Sqlite {
                                         row.response.context_menu(|ui| {
+                                            if ui.button("编辑外键…").clicked() {
+                                                *action = Some(TreeAction::EditForeignKey(
+                                                    connection_id,
+                                                    table_ref.clone(),
+                                                    foreign_key.clone(),
+                                                ));
+                                                ui.close();
+                                            }
                                             if ui.button("删除外键…").clicked() {
                                                 *action = Some(TreeAction::DropForeignKey(
                                                     connection_id,

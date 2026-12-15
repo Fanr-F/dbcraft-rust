@@ -107,6 +107,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 93. MSSQL 事务面板：查询标签工具栏为 MSSQL 增加「开始事务」按钮，开启后在当前标签的持久连接上执行 `BEGIN TRANSACTION` 并显示「事务中」及「提交」/「回滚」按钮（分别执行 `COMMIT / ROLLBACK TRANSACTION`）；查询运行中按钮禁用，状态与 `QueryTab::in_transaction` 同步
 94. MSSQL 数据库状态展示：`Metadata` 新增 `database_status`，加载 MSSQL 元数据时查询 `sys.databases` + `sys.database_mirroring` + 可用性组 DMV（失败回退到只含基础字段的查询），把镜像角色 / 状态、可用性组与同步状态、只读、非在线状态翻译为「主体，已同步」「可用性组 AG1，同步中」「只读」等标签并显示在对象树数据库标题后
 95. 索引编辑：`IndexDraft` 增加 `original_name` / `included` / `filter`，索引右键「编辑索引…」预填名称、列、唯一性与 MSSQL `INCLUDE` / 筛选条件并实时预览；保存时先执行方言化 `DROP INDEX` 再按新定义 `CREATE INDEX`（MSSQL 附加 `INCLUDE (...)` 与 `WHERE ...`），成功后刷新对象树并提示重命名 / 更新
+96. 外键编辑：`ForeignKeyDraft` 增加 `original_name`，外键右键「编辑外键…」预填名称、本地列、引用表 / 列与 ON DELETE / UPDATE（元数据中的下划线动作转为空格），保存时先执行方言化删除旧外键再执行 `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...`，成功后刷新对象树并提示重命名 / 更新
 
 ## 当前能力（第二批）
 
@@ -220,6 +221,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - MSSQL 事务面板：单测覆盖 `BEGIN / COMMIT / ROLLBACK TRANSACTION` 语句映射与按钮文案；实际事务行为依赖 MSSQL 连接，待在真机复验
   - MSSQL 数据库状态：元数据单测用假会话覆盖镜像「主体，已同步」与可用性组「可用性组 AG1，同步中」标签解析
   - 索引编辑：单测覆盖 MSSQL `INCLUDE` / `WHERE` 生成、MySQL 忽略这些选项，以及原有各方言索引 SQL 断言
+  - 外键编辑：复用既有各方言外键添加 / 删除 SQL 单测，编辑对话框与保存流程在应用层组合删除旧外键与新建外键
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等
