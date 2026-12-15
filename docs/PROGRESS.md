@@ -108,6 +108,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 94. MSSQL 数据库状态展示：`Metadata` 新增 `database_status`，加载 MSSQL 元数据时查询 `sys.databases` + `sys.database_mirroring` + 可用性组 DMV（失败回退到只含基础字段的查询），把镜像角色 / 状态、可用性组与同步状态、只读、非在线状态翻译为「主体，已同步」「可用性组 AG1，同步中」「只读」等标签并显示在对象树数据库标题后
 95. 索引编辑：`IndexDraft` 增加 `original_name` / `included` / `filter`，索引右键「编辑索引…」预填名称、列、唯一性与 MSSQL `INCLUDE` / 筛选条件并实时预览；保存时先执行方言化 `DROP INDEX` 再按新定义 `CREATE INDEX`（MSSQL 附加 `INCLUDE (...)` 与 `WHERE ...`），成功后刷新对象树并提示重命名 / 更新
 96. 外键编辑：`ForeignKeyDraft` 增加 `original_name`，外键右键「编辑外键…」预填名称、本地列、引用表 / 列与 ON DELETE / UPDATE（元数据中的下划线动作转为空格），保存时先执行方言化删除旧外键再执行 `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY ...`，成功后刷新对象树并提示重命名 / 更新
+97. 执行计划节点属性与成本过滤：MSSQL Showplan 扫描器解析 `Predicate` 的 `ScalarString`、`SeekPredicates` 的 `ColumnReference` / `ScalarOperator` 与 `OutputList` 输出列并追加到节点详情；解析 `QueryPlan` 的 DOP / 编译信息、`MemoryGrantInfo`、`QueryTimeStats` 与 `WaitStats` 显示在「计划属性 / 等待」；计划窗口新增「代价 ≥」阈值，树 / 表格隐藏低代价节点、节点图变暗低代价节点
 
 ## 当前能力（第二批）
 
@@ -163,7 +164,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：178 个测试全部通过
+- `cargo test --workspace`：180 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -222,6 +223,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - MSSQL 数据库状态：元数据单测用假会话覆盖镜像「主体，已同步」与可用性组「可用性组 AG1，同步中」标签解析
   - 索引编辑：单测覆盖 MSSQL `INCLUDE` / `WHERE` 生成、MySQL 忽略这些选项，以及原有各方言索引 SQL 断言
   - 外键编辑：复用既有各方言外键添加 / 删除 SQL 单测，编辑对话框与保存流程在应用层组合删除旧外键与新建外键
+  - 计划节点属性：单测覆盖 Showplan 谓词 / Seek / 输出列提取，DOP、内存授予、编译信息、查询时间与等待统计解析，以及代价阈值隐藏 / 变暗判定
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等

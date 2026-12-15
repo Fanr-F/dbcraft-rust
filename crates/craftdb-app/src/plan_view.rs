@@ -16,8 +16,10 @@ enum PlanMode {
 struct PlanNode {
     id: i64,
     detail: String,
+    cost: Option<f64>,
     share: Option<f64>,
     matched: bool,
+    dimmed: bool,
     selected: bool,
 }
 
@@ -156,6 +158,12 @@ pub struct PlanView {
     notice: Option<String>,
     missing_indexes: Vec<MissingIndex>,
     comparison: Option<PlanComparison>,
+    /// Plan-level attributes collected from Showplan (DOP, memory grant,
+    /// compile / query time, wait stats).
+    info: Vec<String>,
+    /// Hides nodes whose cost is below this threshold in tree / table views
+    /// and dims them in the graph.
+    min_cost: f64,
 }
 
 /// Lightweight copy of a plan used to diff the next plan against it.
@@ -286,6 +294,14 @@ impl PlanView {
         let mut defs = Vec::new();
         let mut stack: Vec<i64> = Vec::new();
         let mut next_id = 1;
+        let mut info = Vec::new();
+        let mut predicate_target: Option<i64> = None;
+        let mut predicate_captured = false;
+        let mut seek_target: Option<i64> = None;
+        let mut seek_columns: Vec<String> = Vec::new();
+        let mut seek_expressions: Vec<String> = Vec::new();
+        let mut output_target: Option<i64> = None;
+        let mut output_columns: Vec<String> = Vec::new();
         let mut pos = 0;
         while let Some(offset) = xml[pos..].find('<') {
             let start = pos + offset;
@@ -294,52 +310,213 @@ impl PlanView {
             };
             let end = start + end_offset;
             let tag = &xml[start + 1..end];
-            if tag.starts_with("/RelOp") {
-                stack.pop();
-            } else if tag.starts_with("RelOp")
-                && tag[5..]
-                    .chars()
-                    .next()
-                    .is_none_or(|next| next.is_whitespace() || next == '/')
+            let name = xml_tag_name(tag);
+            let closing = tag.starts_with('/');
+            if !closing && name == "QueryPlan" {
+                if let Some(dop) = xml_attr(tag, "DegreeOfParallelism") {
+                    info.push(format!("DOP: {dop}"));
+                }
+                if let Some(reason) = xml_attr(tag, "NonParallelPlanReason") {
+                    info.push(format!("non-parallel: {reason}"));
+                }
+                let mut compile = Vec::new();
+                if let Some(time) = xml_attr(tag, "CompileTime") {
+                    compile.push(format!("compile {time} ms"));
+                }
+                if let Some(cpu) = xml_attr(tag, "CompileCPU") {
+                    compile.push(format!("compile cpu {cpu} ms"));
+                }
+                if let Some(memory) = xml_attr(tag, "CompileMemory") {
+                    compile.push(format!("compile memory {memory} KB"));
+                }
+                if !compile.is_empty() {
+                    info.push(compile.join(" · "));
+                }
+            } else if !closing && name == "MemoryGrantInfo" {
+                let mut parts = Vec::new();
+                for (attribute, label) in [
+                    ("GrantedMemory", "granted"),
+                    ("SerialRequiredMemory", "required"),
+                    ("SerialDesiredMemory", "desired"),
+                    ("MaxUsedMemory", "max used"),
+                ] {
+                    if let Some(value) = xml_attr(tag, attribute) {
+                        parts.push(format!("{label} {value} KB"));
+                    }
+                }
+                if !parts.is_empty() {
+                    info.push(format!("memory: {}", parts.join(" · ")));
+                }
+            } else if !closing && name == "QueryTimeStats" {
+                let mut parts = Vec::new();
+                if let Some(cpu) = xml_attr(tag, "CpuTime") {
+                    parts.push(format!("cpu {cpu} ms"));
+                }
+                if let Some(elapsed) = xml_attr(tag, "ElapsedTime") {
+                    parts.push(format!("elapsed {elapsed} ms"));
+                }
+                if !parts.is_empty() {
+                    info.push(parts.join(" · "));
+                }
+            } else if !closing
+                && name == "Wait"
+                && let Some(wait_type) = xml_attr(tag, "WaitType")
             {
-                let id = next_id;
-                next_id += 1;
-                let parent = stack.last().copied().unwrap_or(0);
-                defs.push(PlanDef::new(id, parent, mssql_relop_detail(tag)));
-                if !tag.trim_end().ends_with('/') {
-                    stack.push(id);
+                let mut line = format!("wait: {wait_type}");
+                if let Some(ms) = xml_attr(tag, "WaitTimeMs") {
+                    line.push_str(&format!(" {ms} ms"));
                 }
-            } else if tag.starts_with("RunTimeCountersPerThread")
-                && let Some(id) = stack.last()
-                && let Some(def) = defs.iter_mut().find(|def| def.id == *id)
-            {
-                let mut actual = Vec::new();
-                if let Some(rows) = xml_attr(tag, "ActualRows") {
-                    actual.push(format!("actual rows: {rows}"));
+                if let Some(count) = xml_attr(tag, "WaitCount") {
+                    line.push_str(&format!(" ×{count}"));
                 }
-                if let Some(rows) = xml_attr(tag, "ActualRowsRead") {
-                    actual.push(format!("rows read: {rows}"));
+                info.push(line);
+            } else if name == "RelOp" {
+                if closing {
+                    stack.pop();
+                } else {
+                    let self_closing = tag.trim_end().ends_with('/');
+                    let id = next_id;
+                    next_id += 1;
+                    let parent = stack.last().copied().unwrap_or(0);
+                    defs.push(PlanDef::new(id, parent, mssql_relop_detail(tag)));
+                    if !self_closing {
+                        stack.push(id);
+                    }
                 }
-                if let Some(time) = xml_attr(tag, "ActualTotalTime")
-                    .or_else(|| xml_attr(tag, "ActualElapsedms"))
-                {
-                    actual.push(format!("actual time: {time} ms"));
+            } else if name == "RunTimeCountersPerThread" && !closing {
+                let Some(id) = stack.last() else {
+                    pos = end + 1;
+                    continue;
+                };
+                if let Some(def) = defs.iter_mut().find(|def| def.id == *id) {
+                    let mut actual = Vec::new();
+                    if let Some(rows) = xml_attr(tag, "ActualRows") {
+                        actual.push(format!("actual rows: {rows}"));
+                    }
+                    if let Some(rows) = xml_attr(tag, "ActualRowsRead") {
+                        actual.push(format!("rows read: {rows}"));
+                    }
+                    if let Some(time) = xml_attr(tag, "ActualTotalTime")
+                        .or_else(|| xml_attr(tag, "ActualElapsedms"))
+                    {
+                        actual.push(format!("actual time: {time} ms"));
+                    }
+                    if let Some(cpu) = xml_attr(tag, "ActualCPUms") {
+                        actual.push(format!("cpu: {cpu} ms"));
+                    }
+                    if let Some(executions) = xml_attr(tag, "ActualExecutions") {
+                        actual.push(format!("executions: {executions}"));
+                    }
+                    if let Some(reads) = xml_attr(tag, "ActualLogicalReads") {
+                        actual.push(format!("logical reads: {reads}"));
+                    }
+                    if let Some(reads) = xml_attr(tag, "ActualPhysicalReads") {
+                        actual.push(format!("physical reads: {reads}"));
+                    }
+                    if !actual.is_empty() {
+                        def.detail.push('\n');
+                        def.detail.push_str(&actual.join(" · "));
+                    }
                 }
-                if let Some(cpu) = xml_attr(tag, "ActualCPUms") {
-                    actual.push(format!("cpu: {cpu} ms"));
+            } else if name == "Predicate" {
+                if closing {
+                    predicate_target = None;
+                    predicate_captured = false;
+                } else {
+                    predicate_target = if tag.trim_end().ends_with('/') {
+                        None
+                    } else {
+                        stack.last().copied()
+                    };
+                    predicate_captured = false;
                 }
-                if let Some(executions) = xml_attr(tag, "ActualExecutions") {
-                    actual.push(format!("executions: {executions}"));
+            } else if !closing && name == "ScalarOperator" {
+                if let Some(value) = xml_attr(tag, "ScalarString") {
+                    if let Some(id) = predicate_target.filter(|_| !predicate_captured) {
+                        if let Some(def) = defs.iter_mut().find(|def| def.id == id) {
+                            def.detail.push_str("\npredicate: ");
+                            def.detail.push_str(&value);
+                        }
+                        predicate_captured = true;
+                    } else if seek_target.is_some() {
+                        seek_expressions.push(value);
+                    }
                 }
-                if let Some(reads) = xml_attr(tag, "ActualLogicalReads") {
-                    actual.push(format!("logical reads: {reads}"));
+            } else if name == "SeekPredicates" {
+                if closing {
+                    if let Some(id) = seek_target.take()
+                        && let Some(def) = defs.iter_mut().find(|def| def.id == id)
+                    {
+                        let count = seek_columns.len().max(seek_expressions.len());
+                        let mut parts = Vec::new();
+                        for index in 0..count {
+                            let column = seek_columns.get(index).cloned().unwrap_or_default();
+                            let expression =
+                                seek_expressions.get(index).cloned().unwrap_or_default();
+                            if column.is_empty() && expression.is_empty() {
+                                continue;
+                            }
+                            if expression.is_empty() {
+                                parts.push(column);
+                            } else if column.is_empty() {
+                                parts.push(expression);
+                            } else {
+                                parts.push(format!("{column} = {expression}"));
+                            }
+                        }
+                        if !parts.is_empty() {
+                            def.detail.push_str("\nseek: ");
+                            def.detail.push_str(&parts.join(" AND "));
+                        }
+                    }
+                    seek_columns.clear();
+                    seek_expressions.clear();
+                } else {
+                    seek_target = if tag.trim_end().ends_with('/') {
+                        None
+                    } else {
+                        stack.last().copied()
+                    };
+                    seek_columns.clear();
+                    seek_expressions.clear();
                 }
-                if let Some(reads) = xml_attr(tag, "ActualPhysicalReads") {
-                    actual.push(format!("physical reads: {reads}"));
+            } else if name == "OutputList" {
+                if closing {
+                    if let Some(id) = output_target.take()
+                        && let Some(def) = defs.iter_mut().find(|def| def.id == id)
+                        && !output_columns.is_empty()
+                    {
+                        let shown = output_columns
+                            .iter()
+                            .take(12)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let suffix = if output_columns.len() > 12 { " …" } else { "" };
+                        def.detail.push_str("\noutput: ");
+                        def.detail.push_str(&shown);
+                        def.detail.push_str(suffix);
+                    }
+                    output_columns.clear();
+                } else {
+                    output_target = if tag.trim_end().ends_with('/') {
+                        None
+                    } else {
+                        stack.last().copied()
+                    };
+                    output_columns.clear();
                 }
-                if !actual.is_empty() {
-                    def.detail.push('\n');
-                    def.detail.push_str(&actual.join(" · "));
+            } else if !closing && name == "ColumnReference" {
+                let current = stack.last().copied();
+                if let Some(column) = xml_attr(tag, "Column") {
+                    if seek_target.is_some_and(|target| current == Some(target))
+                        && !seek_columns.contains(&column)
+                    {
+                        seek_columns.push(column.clone());
+                    }
+                    if output_target.is_some_and(|target| current == Some(target)) {
+                        output_columns.push(column);
+                    }
                 }
             }
             pos = end + 1;
@@ -349,6 +526,7 @@ impl PlanView {
         }
         let mut view = Self::from_defs(defs, xml.to_string());
         view.missing_indexes = parse_missing_indexes(xml);
+        view.info = info;
         Ok(view)
     }
 
@@ -403,6 +581,8 @@ impl PlanView {
             notice: None,
             missing_indexes: Vec::new(),
             comparison: None,
+            info: Vec::new(),
+            min_cost: 0.0,
         }
     }
 
@@ -486,6 +666,19 @@ impl PlanView {
                 self.apply_search();
             }
             ui.separator();
+            ui.label("代价 ≥");
+            if ui
+                .add(
+                    egui::DragValue::new(&mut self.min_cost)
+                        .speed(0.01)
+                        .range(0.0..=1.0e12)
+                        .max_decimals(4),
+                )
+                .changed()
+            {
+                self.apply_search();
+            }
+            ui.separator();
             ui.weak(format!("{} 个节点", self.node_count));
             if !self.search.is_empty() {
                 let matched = self.snarl.nodes().filter(|node| node.matched).count();
@@ -531,6 +724,22 @@ impl PlanView {
         });
         if let Some(comparison) = &self.comparison {
             show_comparison_section(ui, comparison);
+        }
+        if !self.info.is_empty() {
+            egui::CollapsingHeader::new("计划属性 / 等待")
+                .id_salt("plan-info")
+                .default_open(true)
+                .show(ui, |ui| {
+                    for line in &self.info {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(line).monospace().size(12.0),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    }
+                });
         }
         if !self.missing_indexes.is_empty() {
             let mut copy: Option<String> = None;
@@ -640,11 +849,8 @@ impl PlanView {
                                 ui.strong("占比");
                                 ui.strong("详情");
                                 ui.end_row();
-                                let needle = self.search.to_lowercase();
                                 for def in &self.defs {
-                                    if !needle.is_empty()
-                                        && !def.detail.to_lowercase().contains(&needle)
-                                    {
+                                    if !self.def_matches(def) {
                                         continue;
                                     }
                                     let label = ui.selectable_label(
@@ -795,8 +1001,11 @@ impl PlanView {
 
     fn apply_search(&mut self) {
         let needle = self.search.to_lowercase();
+        let threshold = self.min_cost;
         for node in self.snarl.nodes_mut() {
             node.matched = !needle.is_empty() && node.detail.to_lowercase().contains(&needle);
+            node.dimmed = threshold > 0.0
+                && node.cost.is_none_or(|cost| cost < threshold);
         }
     }
 
@@ -839,7 +1048,7 @@ impl PlanView {
     }
 
     fn tree_visible(&self, id: i64) -> bool {
-        if self.search.is_empty() {
+        if self.search.is_empty() && self.min_cost <= 0.0 {
             return true;
         }
         self.def_matches_id(id)
@@ -850,7 +1059,11 @@ impl PlanView {
     }
 
     fn def_matches(&self, def: &PlanDef) -> bool {
-        self.search.is_empty() || def.detail.to_lowercase().contains(&self.search.to_lowercase())
+        let search_ok = self.search.is_empty()
+            || def.detail.to_lowercase().contains(&self.search.to_lowercase());
+        let cost_ok = self.min_cost <= 0.0
+            || def.cost.is_some_and(|cost| cost >= self.min_cost);
+        search_ok && cost_ok
     }
 
     fn def_matches_id(&self, id: i64) -> bool {
@@ -1354,8 +1567,10 @@ fn insert_subtree(
     let node = PlanNode {
         id: def.id,
         detail: def.detail.clone(),
+        cost: def.cost,
         share,
         matched: false,
+        dimmed: false,
         selected: false,
     };
     let id = snarl.insert_node(egui::pos2(center_x - 140.0, center_y), node);
@@ -1439,9 +1654,15 @@ impl SnarlViewer<PlanNode> for PlanViewer {
         ui: &mut egui::Ui,
         snarl: &mut Snarl<PlanNode>,
     ) {
-        let (detail, share, matched, selected) = {
+        let (detail, share, matched, dimmed, selected) = {
             let node = &snarl[node_id];
-            (node.detail.clone(), node.share, node.matched, node.selected)
+            (
+                node.detail.clone(),
+                node.share,
+                node.matched,
+                node.dimmed,
+                node.selected,
+            )
         };
         ui.set_min_width(250.0);
         let detail = match share {
@@ -1451,6 +1672,8 @@ impl SnarlViewer<PlanNode> for PlanViewer {
         let mut text = egui::RichText::new(&detail).size(12.0);
         if matched {
             text = text.color(egui::Color32::from_rgb(120, 200, 255));
+        } else if dimmed {
+            text = text.weak();
         }
         if selected {
             text = text.strong();
@@ -1626,6 +1849,105 @@ mod tests {
 
         after.set_comparison(Some(comparison));
         assert!(after.comparison.is_some());
+    }
+
+    #[test]
+    fn filters_nodes_by_cost_threshold() {
+        let rows = vec![
+            vec![
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN users (cost=1.50)".into()),
+            ],
+            vec![
+                DbValue::Integer(2),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Text("SEARCH orders USING INDEX (cost=0.05)".into()),
+            ],
+        ];
+        let mut view = PlanView::from_rows(&rows);
+        view.min_cost = 0.5;
+        view.apply_search();
+        assert!(view.def_matches(&view.defs[0]));
+        assert!(!view.def_matches(&view.defs[1]));
+        assert!(!view.tree_visible(2));
+        assert_eq!(view.snarl.nodes().filter(|node| node.dimmed).count(), 1);
+        assert!(view.def_matches_id(1));
+        view.min_cost = 0.0;
+        view.apply_search();
+        assert!(view.tree_visible(2));
+        assert_eq!(view.snarl.nodes().filter(|node| node.dimmed).count(), 0);
+    }
+
+    #[test]
+    fn parses_mssql_predicates_seeks_output_and_plan_info() {
+        let xml = r#"<?xml version="1.0"?>
+        <ShowPlanXML xmlns="http://schemas.microsoft.com/sqlserver/2004/07/showplan">
+          <BatchSequence><Batch><Statements><StmtSimple><QueryPlan DegreeOfParallelism="4"
+              CompileTime="7" CompileCPU="5" CompileMemory="128">
+            <MemoryGrantInfo SerialRequiredMemory="512" SerialDesiredMemory="1024"
+                             GrantedMemory="2048" MaxUsedMemory="1536" />
+            <QueryTimeStats CpuTime="3" ElapsedTime="8" />
+            <RelOp NodeId="0" PhysicalOp="Clustered Index Seek"
+                   LogicalOp="Clustered Index Seek" EstimateRows="1"
+                   EstimatedTotalSubtreeCost="0.01">
+              <OutputList>
+                <ColumnReference Column="[id]" />
+                <ColumnReference Column="[name]" />
+              </OutputList>
+              <SeekPredicates>
+                <SeekPredicateNew>
+                  <SeekKeys>
+                    <Prefix ScanType="EQ">
+                      <RangeColumns>
+                        <ColumnReference Column="[id]" />
+                      </RangeColumns>
+                      <RangeExpressions>
+                        <ScalarOperator ScalarString="(4)" />
+                      </RangeExpressions>
+                    </Prefix>
+                  </SeekKeys>
+                </SeekPredicateNew>
+              </SeekPredicates>
+              <Predicate>
+                <ScalarOperator ScalarString="[status]=('active')">
+                  <Identifier>status</Identifier>
+                </ScalarOperator>
+              </Predicate>
+            </RelOp>
+            <WaitStats>
+              <Wait WaitType="SOS_SCHEDULER_YIELD" WaitTimeMs="12" WaitCount="3" />
+            </WaitStats>
+          </QueryPlan></StmtSimple></Statements></Batch></BatchSequence>
+        </ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        let detail = &view.snarl.nodes().next().unwrap().detail;
+        assert!(detail.contains("predicate: [status]=('active')"));
+        assert!(detail.contains("seek: [id] = (4)"));
+        assert!(detail.contains("output: [id], [name]"));
+        assert!(view.info.iter().any(|line| line == "DOP: 4"));
+        assert!(
+            view.info
+                .iter()
+                .any(|line| line.contains("memory: granted 2048 KB"))
+        );
+        assert!(
+            view.info
+                .iter()
+                .any(|line| line.contains("compile 7 ms"))
+        );
+        assert!(
+            view.info
+                .iter()
+                .any(|line| line.contains("cpu 3 ms · elapsed 8 ms"))
+        );
+        assert!(
+            view.info
+                .iter()
+                .any(|line| line.contains("wait: SOS_SCHEDULER_YIELD 12 ms ×3"))
+        );
     }
 
     #[test]
