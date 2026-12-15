@@ -118,6 +118,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 104. 导出选中区域：结果网格新增 `selected_cells` / `selected_cell_count`，按框选单元格实际所在列与可见列顺序截取数据并跳过隐藏列；结果块导出菜单改为「导出选中区域」，CSV / JSON / INSERT SQL / Excel 只写出框选区域内的行列
 105. 例程重命名：例程右键新增「重命名…」，实时预览 SQL；MSSQL 用 `sp_rename` 并切换到例程所在库，MySQL 打开窗口时读取 `SHOW CREATE` 定义、重写定义头中的例程名，执行时先创建新名称例程再删除旧例程（创建失败不会丢失原例程），成功后刷新对象树
 106. 多语句实际计划：实际计划确认弹窗列出脚本内全部将真正执行的语句（最多预览 5 条），逐条调用引擎 `actual_plan` 生成计划并按语句分别保存、对比上次快照，单条不支持或失败时继续其余语句并把错误汇总显示在计划窗口
+107. MSSQL `EXEC` 存储过程计划展开：`Session` 新增 `estimated_plans` / `actual_plans`，MSSQL 通过 `simple_query` 收集 `SHOWPLAN_XML` / `STATISTICS XML` 全部结果集中的 Showplan XML 文档；估计与实际计划把 `EXEC` / `EXECUTE` 存储过程内部语句的多个 Showplan 合并解析为多个根节点，不再直接拒绝 `EXEC`；MySQL `CALL` 仍提示需分析过程内 SQL
 
 ## 当前能力（第二批）
 

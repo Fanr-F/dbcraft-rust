@@ -12510,19 +12510,11 @@ fn explain_statement(
     statement: &str,
 ) -> Result<PlanView, String> {
     if kind == ConnectionKind::Mssql {
-        if let Err(error) = session.execute("SET SHOWPLAN_XML ON", 10) {
-            return Err(error.to_string());
-        }
-        let result = session.query_params(statement, &[], 5_000);
-        let _ = session.execute("SET SHOWPLAN_XML OFF", 10);
-        return match result {
-            Ok(result) => result
-                .rows
-                .first()
-                .and_then(|row| row.first())
-                .map(|value| value.display())
-                .ok_or_else(|| "Showplan 没有返回 XML".to_string())
-                .and_then(|xml| PlanView::from_mssql_showplan_xml(&xml)),
+        return match session.estimated_plans(statement) {
+            Ok(plans) => {
+                let xml = plans.join("\n");
+                PlanView::from_mssql_showplan_xml(&xml)
+            }
             Err(error) => Err(error.to_string()),
         };
     }
@@ -12590,12 +12582,6 @@ fn plan_unsupported_reason(
                 return Some(format!(
                     "MSSQL 的执行计划不支持 {keyword}：请分析查询或 DML 语句"
                 ));
-            }
-            if ["EXEC", "EXECUTE"].contains(&keyword.as_str()) {
-                return Some(
-                    "MSSQL 不会展开 EXEC 存储过程内所有语句的计划；请打开过程定义，分析其中的 SQL"
-                        .into(),
-                );
             }
             if actual && ["CREATE", "ALTER", "DROP", "TRUNCATE"].contains(&keyword.as_str()) {
                 return Some(format!(
@@ -14698,6 +14684,15 @@ mod app_tests {
             true
         )
         .is_some_and(|reason| reason.contains("实际计划")));
+        // MSSQL expands EXEC stored procedure plans; MySQL CALL stays unsupported.
+        assert_eq!(
+            plan_unsupported_reason(ConnectionKind::Mssql, "EXEC dbo.usp_run 1", false),
+            None
+        );
+        assert_eq!(
+            plan_unsupported_reason(ConnectionKind::Mssql, "EXECUTE dbo.usp_run", true),
+            None
+        );
         assert_eq!(
             plan_unsupported_reason(ConnectionKind::Sqlite, "-- note\nWITH x AS (SELECT 1) SELECT * FROM x", false),
             None

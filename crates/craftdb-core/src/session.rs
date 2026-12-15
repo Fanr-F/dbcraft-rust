@@ -154,6 +154,23 @@ pub trait Session: Send + Sync {
         ))
     }
 
+    /// Returns every Showplan XML document produced for `sql` by the engine's
+    /// estimated-plan facility. Engines that do not expose plan documents
+    /// return an error. A stored procedure call may yield several documents,
+    /// one per inner statement.
+    fn estimated_plans(&self, sql: &str) -> Result<Vec<String>, DbError> {
+        let _ = sql;
+        Err(DbError::Other(
+            "this session does not support estimated plan documents".into(),
+        ))
+    }
+
+    /// Returns every actual-plan document produced for `sql`. The default
+    /// wraps single-document `actual_plan` implementations.
+    fn actual_plans(&self, sql: &str) -> Result<Vec<String>, DbError> {
+        Ok(vec![self.actual_plan(sql)?])
+    }
+
     /// Executes several parameterized statements as one unit.
     ///
     /// The default implementation is sequential and not atomic; drivers that

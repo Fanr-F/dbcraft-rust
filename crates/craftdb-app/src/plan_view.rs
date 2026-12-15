@@ -1731,6 +1731,28 @@ mod tests {
     }
 
     #[test]
+    fn parses_multiple_showplan_documents_from_a_procedure() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements><StmtSimple><QueryPlan>
+          <RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                 EstimateRows="2" EstimatedTotalSubtreeCost="0.01" />
+        </QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>
+        <ShowPlanXML><BatchSequence><Batch><Statements><StmtSimple><QueryPlan>
+          <RelOp NodeId="0" PhysicalOp="Table Insert" LogicalOp="Insert"
+                 EstimateRows="1" EstimatedTotalSubtreeCost="0.02" />
+        </QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        let details: Vec<String> = view
+            .snarl
+            .nodes()
+            .map(|node| node.detail.clone())
+            .collect();
+        assert_eq!(details.len(), 2);
+        assert!(details.iter().any(|detail| detail.contains("Clustered Index Scan")));
+        assert!(details.iter().any(|detail| detail.contains("Table Insert")));
+        assert_eq!(view.roots.len(), 2);
+    }
+
+    #[test]
     fn missing_index_without_key_columns_is_ignored() {
         let xml = r#"<ShowPlanXML><MissingIndexes>
             <MissingIndexGroup Impact="10">

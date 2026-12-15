@@ -129,6 +129,53 @@ impl MssqlSession {
             truncated: false,
         })
     }
+
+    /// Runs `sql` with either estimated (`SHOWPLAN_XML`) or actual
+    /// (`STATISTICS XML`) plan capture and returns every Showplan XML document
+    /// from all result sets. Executing a stored procedure this way yields one
+    /// document per inner statement.
+    fn plan_documents(&self, sql: &str, estimated: bool) -> Result<Vec<String>, DbError> {
+        let (on, off) = if estimated {
+            ("SET SHOWPLAN_XML ON", "SET SHOWPLAN_XML OFF")
+        } else {
+            ("SET STATISTICS XML ON", "SET STATISTICS XML OFF")
+        };
+        let mut client = self.lock()?;
+        mssql_control(&self.runtime, &mut client, on)?;
+        let result = self.runtime.block_on(async {
+            let mut stream = client.simple_query(sql).await.map_err(mssql_error)?;
+            let mut plans = Vec::new();
+            while let Some(item) = stream.next().await {
+                let QueryItem::Row(row) = item.map_err(mssql_error)? else {
+                    continue;
+                };
+                for value in row.into_iter() {
+                    let text = match value {
+                        ColumnData::Xml(Some(value)) => Some(value.to_string()),
+                        ColumnData::String(Some(value)) => Some(value.into_owned()),
+                        _ => None,
+                    };
+                    if let Some(text) = text
+                        && text.contains("ShowPlanXML")
+                    {
+                        plans.push(text);
+                    }
+                }
+            }
+            Ok::<Vec<String>, DbError>(plans)
+        });
+        let off_result = mssql_control(&self.runtime, &mut client, off);
+        let plans = result?;
+        off_result?;
+        if plans.is_empty() {
+            return Err(DbError::Other(if estimated {
+                "SET SHOWPLAN_XML 没有返回 Showplan".into()
+            } else {
+                "SET STATISTICS XML 没有返回 Showplan".into()
+            }));
+        }
+        Ok(plans)
+    }
 }
 
 impl Session for MssqlSession {
@@ -200,34 +247,15 @@ impl Session for MssqlSession {
     }
 
     fn actual_plan(&self, sql: &str) -> Result<String, DbError> {
-        let mut client = self.lock()?;
-        mssql_control(&self.runtime, &mut client, "SET STATISTICS XML ON")?;
-        let result = self.runtime.block_on(async {
-            let mut stream = client.simple_query(sql).await.map_err(mssql_error)?;
-            let mut plan = None;
-            while let Some(item) = stream.next().await {
-                let QueryItem::Row(row) = item.map_err(mssql_error)? else {
-                    continue;
-                };
-                for value in row.into_iter() {
-                    let text = match value {
-                        ColumnData::Xml(Some(value)) => Some(value.to_string()),
-                        ColumnData::String(Some(value)) => Some(value.into_owned()),
-                        _ => None,
-                    };
-                    if let Some(text) = text
-                        && text.contains("ShowPlanXML")
-                    {
-                        plan = Some(text);
-                    }
-                }
-            }
-            Ok::<Option<String>, DbError>(plan)
-        });
-        let off = mssql_control(&self.runtime, &mut client, "SET STATISTICS XML OFF");
-        let plan = result?;
-        off?;
-        plan.ok_or_else(|| DbError::Other("SET STATISTICS XML 没有返回 Showplan".into()))
+        Ok(self.plan_documents(sql, false)?.join("\n"))
+    }
+
+    fn estimated_plans(&self, sql: &str) -> Result<Vec<String>, DbError> {
+        self.plan_documents(sql, true)
+    }
+
+    fn actual_plans(&self, sql: &str) -> Result<Vec<String>, DbError> {
+        self.plan_documents(sql, false)
     }
 
     fn execute_params_batch(&self, statements: &[ParamStatement]) -> Result<u64, DbError> {
