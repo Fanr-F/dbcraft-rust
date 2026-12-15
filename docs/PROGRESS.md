@@ -102,6 +102,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 88. 例程管理：连接菜单 / MySQL 库分组菜单新增「新建存储过程…」「新建函数…」，填写名称、参数、返回类型与过程体并预览 MySQL / MSSQL `CREATE PROCEDURE / FUNCTION`；例程右键新增「生成调用 SQL」（MySQL `CALL`、MSSQL `EXEC`，函数生成 `SELECT ... AS result`）与「删除…」二次确认（`DROP PROCEDURE / FUNCTION IF EXISTS`，执行后刷新对象树）；SQLite 明确提示不支持
 89. MSSQL 索引高级属性、同义词导出与完整表 DDL：`IndexMeta` 增加 `included` / `filter`，MSSQL 元数据查询读取 `is_included_column` 与 `filter_definition`，导出与「查看 SQL」生成 `INCLUDE (...)` / `WHERE ...`；数据库导出追加 `sys.synonyms` 的 `CREATE SYNONYM ... FOR ...`；MSSQL 表「查看 SQL」组合 `CREATE TABLE`、非主键索引、外键并通过 `OBJECT_DEFINITION` 追加触发器定义
 90. 计划对比：`PlanView` 提供 `snapshot` / `compare` / `set_comparison`，每个查询标签保存上一次成功计划的快照；再次生成计划或实际计划时计划窗口顶部显示「与上次计划对比」区块，列出总代价变化、新增 / 删除节点与节点代价变化，结构一致时显示「与上次计划一致」
+91. 无主键 SQLite 表 rowid 编辑：打开 SQLite 表时若没有主键，依次探测 `rowid` / `_rowid_` / `oid`（跳过已被同名列占用的名称并验证可查询），表数据 SQL 变为 `SELECT *, <rowid>`，网格通过 `hide_column` 自动隐藏该列并用它作为乐观锁主键与删除键；工具栏提示「无主键：使用隐藏的 rowid 定位行」；重建表后主键出现时清除 rowid 标记
 
 ## 当前能力（第二批）
 
@@ -157,7 +158,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：172 个测试全部通过
+- `cargo test --workspace`：174 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -210,6 +211,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 例程管理：单测覆盖 MySQL / MSSQL 过程与函数的调用 SQL、删除 SQL、新建 DDL（含参数、返回类型、SQLite 拒绝与空名称校验）
   - MSSQL 高级对象：导出单测覆盖索引 `INCLUDE` / `WHERE` 与 `CREATE SYNONYM`；应用单测覆盖「查看 SQL」组合建表、索引、外键与触发器定义
   - 计划对比：单测覆盖相同计划判定、总代价变化、新增 / 删除节点（忽略 `(cost=...)` 后缀按操作匹配）与节点代价变化
+  - 无主键 rowid 编辑：单测覆盖 `SELECT *, rowid` 查询生成、隐藏 rowid 列后网格数据仍完整，以及内存 SQLite 表通过 rowid 更新指定行且不影响其他行
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等

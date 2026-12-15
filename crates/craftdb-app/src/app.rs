@@ -480,6 +480,10 @@ struct TableData {
     sort: Vec<SortSpec>,
     columns: Vec<ColumnMeta>,
     pk_columns: Vec<String>,
+    /// SQLite pseudo-column used as the row key for tables without a primary
+    /// key (`rowid`, `_rowid_` or `oid`). It is selected with `*` and hidden in
+    /// the grid.
+    rowid: Option<String>,
     editing: bool,
 }
 
@@ -1774,6 +1778,11 @@ impl CraftDbApp {
             self.status = format!("{} 表数据页尚未接入", kind.label());
             return;
         }
+        let target = self
+            .connections
+            .get(connection_id)
+            .map(|profile| profile.target.clone())
+            .unwrap_or_default();
         let Some(index) = self.create_tab(connection_id) else {
             return;
         };
@@ -1783,11 +1792,18 @@ impl CraftDbApp {
             .and_then(|metadata| metadata.find_table(table.database.as_deref(), table.schema.as_deref(), &table.name))
             .map(|metadata| metadata.columns.clone())
             .unwrap_or_default();
-        let pk_columns = columns
+        let mut pk_columns = columns
             .iter()
             .filter(|column| column.primary_key)
             .map(|column| column.name.clone())
             .collect::<Vec<_>>();
+        let mut rowid = None;
+        if kind == ConnectionKind::Sqlite && pk_columns.is_empty() {
+            rowid = sqlite_rowid_column(&target, &table, &columns);
+            if let Some(column) = &rowid {
+                pk_columns.push(column.clone());
+            }
+        }
 
         let page_size = 200;
         let sort = sort_from_env();
@@ -1807,6 +1823,7 @@ impl CraftDbApp {
                 sort,
                 columns,
                 pk_columns,
+                rowid,
                 editing: std::env::var_os("CRAFTDB_AUTO_EDIT").is_some(),
             });
         }
@@ -1828,7 +1845,7 @@ impl CraftDbApp {
             schema: table.schema.clone(),
             name: table.table.clone(),
         };
-        let (sql, params) = table_sql(
+        let (sql, params) = table_sql_with_rowid(
             table.kind,
             &table_ref,
             table.page,
@@ -1836,6 +1853,7 @@ impl CraftDbApp {
             &table.filter,
             &table.filters,
             &table.sort,
+            table.rowid.as_deref(),
         );
         let _ = tab.editor.set_text(None, &sql, "table");
         self.begin_run_with_params(index, sql, params);
@@ -2524,6 +2542,13 @@ impl CraftDbApp {
                             .filter(|column| column.primary_key)
                             .map(|column| column.name.clone())
                             .collect();
+                        if table.pk_columns.is_empty() {
+                            if let Some(rowid) = &table.rowid {
+                                table.pk_columns.push(rowid.clone());
+                            }
+                        } else {
+                            table.rowid = None;
+                        }
                     }
                     self.run_table_query(index);
                 }
@@ -4006,6 +4031,9 @@ impl CraftDbApp {
                             grid.set_result(&result);
                             grid.set_statement(tab.current_sql.clone());
                             if let Some(table) = &tab.table {
+                                if let Some(rowid) = &table.rowid {
+                                    grid.hide_column(rowid);
+                                }
                                 grid.set_server_sort(&table.sort);
                             }
                             tab.results.push(grid);
@@ -4978,7 +5006,9 @@ impl CraftDbApp {
                         {
                             ui.weak(notice);
                         }
-                        if !table.pk_columns.is_empty() {
+                        if let Some(rowid) = &table.rowid {
+                            ui.weak(format!("无主键：使用隐藏的 {rowid} 定位行"));
+                        } else if !table.pk_columns.is_empty() {
                             ui.weak(format!("主键：{}", table.pk_columns.join(", ")));
                         }
                         if ui.button("新增行").clicked() {
@@ -11124,6 +11154,32 @@ fn format_sql(sql: &str) -> String {
     sqlformat::format(sql, &sqlformat::QueryParams::None, &options)
 }
 
+fn sqlite_rowid_column(target: &str, table: &TableRef, columns: &[ColumnMeta]) -> Option<String> {
+    let session = SqliteSession::open(target).ok()?;
+    let qualified = quote_qualified_table(
+        ConnectionKind::Sqlite,
+        table.database.as_deref(),
+        None,
+        &table.name,
+    );
+    for candidate in ["rowid", "_rowid_", "oid"] {
+        if columns
+            .iter()
+            .any(|column| column.name.eq_ignore_ascii_case(candidate))
+        {
+            continue;
+        }
+        if session
+            .execute(&format!("SELECT {candidate} FROM {qualified} LIMIT 0"), 1)
+            .is_ok()
+        {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 fn table_sql(
     kind: ConnectionKind,
     table: &TableRef,
@@ -11132,6 +11188,29 @@ fn table_sql(
     raw_filter: &str,
     filters: &[ColumnFilter],
     sort: &[SortSpec],
+) -> (String, Vec<DbValue>) {
+    table_sql_with_rowid(
+        kind,
+        table,
+        page,
+        page_size,
+        raw_filter,
+        filters,
+        sort,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn table_sql_with_rowid(
+    kind: ConnectionKind,
+    table: &TableRef,
+    page: usize,
+    page_size: usize,
+    raw_filter: &str,
+    filters: &[ColumnFilter],
+    sort: &[SortSpec],
+    rowid: Option<&str>,
 ) -> (String, Vec<DbValue>) {
     let mut conditions = Vec::new();
     let mut params = Vec::new();
@@ -11155,10 +11234,13 @@ fn table_sql(
         conditions.push(filter.op.sql(&column));
     }
 
-    let mut sql = format!(
-        "SELECT *\nFROM {}\n",
-        quote_table_ref(kind, table)
-    );
+    let mut sql = match rowid {
+        Some(column) => format!(
+            "SELECT *, {column}\nFROM {}\n",
+            quote_table_ref(kind, table)
+        ),
+        None => format!("SELECT *\nFROM {}\n", quote_table_ref(kind, table)),
+    };
     if !conditions.is_empty() {
         sql.push_str("WHERE ");
         sql.push_str(&conditions.join(" AND "));
@@ -14028,6 +14110,38 @@ mod app_tests {
         assert!(ddl.contains("[name] nvarchar(100) NOT NULL DEFAULT ('')"));
         assert!(ddl.contains("PRIMARY KEY ([id])"));
         assert!(ddl.contains("CONSTRAINT [CK_users_name] CHECK ([name]<>'')"));
+    }
+
+    #[test]
+    fn selects_rowid_for_sqlite_tables_without_primary_key() {
+        let table = TableRef {
+            database: None,
+            schema: None,
+            name: "notes".into(),
+        };
+        let (sql, params) = table_sql_with_rowid(
+            ConnectionKind::Sqlite,
+            &table,
+            0,
+            50,
+            "",
+            &[],
+            &[],
+            Some("rowid"),
+        );
+        assert!(params.is_empty());
+        assert!(sql.starts_with("SELECT *, rowid\nFROM \"notes\"\n"));
+        let plain = table_sql_with_rowid(
+            ConnectionKind::Sqlite,
+            &table,
+            0,
+            50,
+            "",
+            &[],
+            &[],
+            None,
+        );
+        assert!(plain.0.starts_with("SELECT *\nFROM \"notes\"\n"));
     }
 
     #[test]

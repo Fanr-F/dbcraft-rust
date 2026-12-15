@@ -777,6 +777,24 @@ impl ResultGrid {
             .is_some_and(|edit| edit.editing)
     }
 
+    pub fn hide_column(&mut self, name: &str) {
+        let Some(index) = self
+            .table
+            .config
+            .columns
+            .iter()
+            .position(|column| column.name.eq_ignore_ascii_case(name))
+        else {
+            return;
+        };
+        let visible = self.table.config.columns.len().saturating_sub(self.table.config.hidden.len());
+        if visible <= 1 || self.table.config.hidden.contains(&index) {
+            return;
+        }
+        self.table.config.hidden.insert(index);
+        self.rebuild_visible_columns();
+    }
+
     /// Slim toolbar above the grid: hide / show columns and fit widths.
     fn show_column_bar(&mut self, ui: &mut egui::Ui) {
         let total = self.table.config.columns.len();
@@ -2031,6 +2049,57 @@ mod tests {
         let edit = grid.table.config.edit.as_ref().unwrap();
         assert_eq!(edit.buffers[&0][2], "edited");
         assert!(edit.dirty.contains(&(0, 2)));
+    }
+
+    #[test]
+    fn edits_sqlite_rows_by_rowid_without_primary_key() {
+        use craftdb_core::{Session, SqliteSession};
+
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute("CREATE TABLE notes (title TEXT, body TEXT)", 100)
+            .unwrap();
+        session
+            .execute("INSERT INTO notes VALUES ('a', 'old1'), ('b', 'old2')", 100)
+            .unwrap();
+        let result = session.execute("SELECT *, rowid FROM notes", 100).unwrap();
+        assert_eq!(result.columns.last().unwrap().name, "rowid");
+
+        let mut grid = ResultGrid::default();
+        grid.set_editable(
+            "notes".into(),
+            vec!["rowid".into()],
+            ConnectionKind::Sqlite,
+            None,
+            None,
+        );
+        grid.set_editing(true);
+        grid.set_result(&result);
+        grid.hide_column("rowid");
+        assert!(grid.table.config.hidden.contains(&2));
+        assert_eq!(grid.rows()[0].len(), 3);
+
+        let edit = grid.table.config.edit.as_mut().unwrap();
+        edit.buffers
+            .entry(0)
+            .or_insert_with(|| vec!["0".into(), "a".into(), "old1".into(), "1".into()])[1] =
+            "a2".into();
+        edit.dirty.insert((0, 1));
+
+        let requests = grid.drain_edits();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].sql().contains("\"rowid\" = ?"));
+        for request in &requests {
+            session
+                .execute_params(&request.sql(), &request.params())
+                .unwrap();
+        }
+        let rows = session
+            .execute("SELECT title, body FROM notes ORDER BY rowid", 100)
+            .unwrap();
+        assert_eq!(rows.rows[0][0], DbValue::Text("a2".into()));
+        assert_eq!(rows.rows[1][0], DbValue::Text("b".into()));
+        assert_eq!(rows.rows[1][1], DbValue::Text("old2".into()));
     }
 
     #[test]
