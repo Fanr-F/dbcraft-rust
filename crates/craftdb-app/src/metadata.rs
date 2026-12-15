@@ -749,7 +749,7 @@ impl Metadata {
                 );
                 continue;
             }
-            let mut current = Self::load_mssql_current(session);
+            let mut current = Self::load_mssql_current(session, include_system);
             if metadata.current_database.as_deref() == Some(database.as_str()) {
                 metadata.current_schema = current.current_database.clone();
             }
@@ -777,7 +777,7 @@ impl Metadata {
         metadata
     }
 
-    fn load_mssql_current(session: &dyn Session) -> Self {
+    fn load_mssql_current(session: &dyn Session, include_system: bool) -> Self {
         let mut metadata = Self {
             current_database: session
                 .execute("SELECT SCHEMA_NAME()", 1)
@@ -790,12 +790,18 @@ impl Metadata {
                 }),
             ..Self::default()
         };
-
+        let schema_filter = if include_system {
+            ""
+        } else {
+            "AND TABLE_SCHEMA <> 'sys' "
+        };
         let objects = match session.execute(
-            "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
-             FROM INFORMATION_SCHEMA.TABLES \
-             WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
-             ORDER BY TABLE_SCHEMA, TABLE_NAME",
+            &format!(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
+                 FROM INFORMATION_SCHEMA.TABLES \
+                 WHERE TABLE_TYPE IN ('BASE TABLE', 'VIEW') \
+                 {schema_filter}ORDER BY TABLE_SCHEMA, TABLE_NAME"
+            ),
             1_000_000,
         ) {
             Ok(result) => result,
@@ -1286,12 +1292,19 @@ impl Metadata {
             }
         }
 
+        let routine_filter = if include_system {
+            ""
+        } else {
+            "AND o.is_ms_shipped = 0 AND s.name <> 'sys' "
+        };
         match session.execute(
-            "SELECT s.name, o.name, o.type \
-             FROM sys.objects o \
-             JOIN sys.schemas s ON s.schema_id = o.schema_id \
-             WHERE o.type IN ('P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT') \
-             ORDER BY s.name, o.type, o.name",
+            &format!(
+                "SELECT s.name, o.name, o.type \
+                 FROM sys.objects o \
+                 JOIN sys.schemas s ON s.schema_id = o.schema_id \
+                 WHERE o.type IN ('P', 'PC', 'FN', 'IF', 'TF', 'FS', 'FT') \
+                 {routine_filter}ORDER BY s.name, o.type, o.name"
+            ),
             1_000_000,
         ) {
             Ok(result) => {
@@ -1320,6 +1333,13 @@ impl Metadata {
             }
         }
 
+        if !include_system {
+            metadata.tables.retain(|table| table.database.as_deref() != Some("sys"));
+            metadata.views.retain(|view| view.database.as_deref() != Some("sys"));
+            metadata
+                .routines
+                .retain(|routine| routine.database.as_deref() != Some("sys"));
+        }
         metadata
     }
 
@@ -2044,6 +2064,11 @@ mod tests {
                         DbValue::Text("users".into()),
                         DbValue::Text("BASE TABLE".into()),
                     ],
+                    vec![
+                        DbValue::Text("sys".into()),
+                        DbValue::Text("dm_exec_requests".into()),
+                        DbValue::Text("VIEW".into()),
+                    ],
                 ]
             } else if sql.starts_with("SELECT k.TABLE_SCHEMA, k.TABLE_NAME, k.COLUMN_NAME") {
                 vec![vec![
@@ -2154,6 +2179,11 @@ mod tests {
                         DbValue::Text("fn_double".into()),
                         DbValue::Text("FN".into()),
                     ],
+                    vec![
+                        DbValue::Text("sys".into()),
+                        DbValue::Text("sp_sys_internal".into()),
+                        DbValue::Text("P".into()),
+                    ],
                 ]
             } else {
                 Vec::new()
@@ -2230,6 +2260,36 @@ mod tests {
         assert!(metadata.find_routine(Some("fanr"), Some("dbo"), "fn_double").is_some());
         assert_eq!(metadata.views[0].name, "active_users");
         assert_eq!(metadata.catalog().tables.len(), 4);
+        assert!(
+            metadata
+                .views
+                .iter()
+                .all(|view| view.schema.as_deref() != Some("sys"))
+        );
+        assert!(
+            metadata
+                .routines
+                .iter()
+                .all(|routine| routine.schema.as_deref() != Some("sys"))
+        );
+    }
+
+    #[test]
+    fn mssql_system_schema_objects_follow_the_system_toggle() {
+        let metadata = Metadata::load_mssql(&FakeMssql, true);
+        assert!(
+            metadata
+                .views
+                .iter()
+                .any(|view| view.schema.as_deref() == Some("sys"))
+        );
+        assert!(
+            metadata
+                .routines
+                .iter()
+                .any(|routine| routine.schema.as_deref() == Some("sys"))
+        );
+        assert!(metadata.databases.iter().any(|database| database == "fanr"));
     }
 
     #[test]

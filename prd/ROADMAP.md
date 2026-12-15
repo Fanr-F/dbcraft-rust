@@ -25,7 +25,7 @@
 
 | 模块 | 主要缺口 |
 |---|---|
-| 连接与数据库支持 | MSSQL 系统对象细分、Agent 真机验收 |
+| 连接与数据库支持 | Agent 真机验收 |
 | SQL 编辑器与补全 | 候选排序、MSSQL 系统对象细节 |
 | 对象树与对象管理 | 对象树单击 / 双击行为、MSSQL 列顺序 |
 | 结果网格与表数据 | 列固定、选区按单元格导出 |
@@ -45,7 +45,7 @@
 | 语句超时 | ✅ | 设置窗口可配置查询超时秒数（0 为不限）；`QueryJob` 看门狗到点后设置取消标志并调用 `Session::interrupt`（MySQL `KILL QUERY`、MSSQL `KILL`、SQLite interrupt），状态栏显示「查询超时（已取消）」 | P2 |
 | MSSQL 数据库状态展示 | ✅ | 读取 `sys.databases`、`sys.database_mirroring` 与可用性组 DMV（失败时回退基础查询），在对象树数据库标题显示如「主体，已同步」「可用性组 AG1，同步中」「只读」等状态；离线或无访问权限的库不进入对象树、不会被展开 | P2 |
 | SQL Server Agent | ✅ | MSSQL 连接菜单「SQL Server Agent…」打开作业窗口：读取 `msdb.dbo.sysjobs` 列表（名称 / 启用状态 / 描述），选中作业显示描述与最近 20 条 `sysjobhistory` 记录，提供「启动 / 停止 / 启用 / 禁用」按钮（`sp_start_job` / `sp_stop_job` / `sp_update_job`）与可复制的 `sp_update_job` 启用 / 禁用脚本；当前没有运行中的 MSSQL Agent 环境，查询与操作 SQL 由单测覆盖，待真机验收 | P2 |
-| MSSQL 系统对象开关 | 🟡 | 已与 MySQL 共用「显示系统数据库（MySQL / MSSQL）」开关；还没有按 schema 进一步过滤 `sys` 系统对象 | P2 |
+| MSSQL 系统对象开关 | ✅ | 与 MySQL 共用「显示系统数据库（MySQL / MSSQL）」开关；关闭时除排除系统库外，MSSQL 查询表 / 视图与例程时额外过滤 `sys` schema 与 `is_ms_shipped = 1` 对象并在结果中再次剔除 `sys` schema 对象，开启后系统库与 `sys` 对象一并显示 | P2 |
 | MariaDB | ⏸ | 明确暂缓，本轮不实现 | — |
 
 > Percona 与 MySQL 共用实现，不需要单独迁移；只要 MySQL 路径可用即可。
