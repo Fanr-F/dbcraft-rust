@@ -129,6 +129,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 115. 发布与签名脚本：新增 `scripts/sign.ps1`（查找 signtool.exe，支持 PFX 或证书指纹，SHA256 时间戳签名并 verify）与 `scripts/release.ps1`（构建 release、按环境变量自动签名、输出大小与 SHA256）；未配置证书时给出警告并继续输出便携 exe
 116. 结果网格列固定：将 `egui-selectable-table` 仓库内分叉到 `vendor/egui-selectable-table` 并新增 `show_ui_with` / `frozen_columns` / `frozen_width`，左侧冻结窗格不参与横向滚动、隐藏其滚动条并与右侧滚动窗格同步垂直偏移；网格工具条新增「固定前 N 列」控件（0 到可见列数减一），冻结状态在重跑 / 隐藏列后保留，隐藏列后自动收紧；数据库表页与结果网格共用同一实现
 117. 真机复验与修复：MSSQL 的 `BEGIN / COMMIT / ROLLBACK TRANSACTION` 改走 `simple_query`，修复 `sp_executesql` 触发事务计数错误 266；系统对象开关开启时例程改为查询 `sys.all_objects` 以加载系统例程；Showplan 解析 `Object` 的表 / schema / 索引并附加到节点详情；MySQL 例程重命名与用户权限导出、MSSQL 事务 / EXEC 计划 / 元数据与系统对象 / 排序规则与扩展属性 DDL / Agent 作业与历史读取通过新增的 3 个 ignored 真机测试在 MSSQL 2016 与 MySQL 8.4.7 上验证
+118. SQL Server Agent 动作真机测试：新增需同时设置 `CRAFTDB_LIVE_AGENT=1` 的 ignored 测试，在 msdb 创建临时作业并验证 `sp_update_job` 启用 / 禁用后自动删除；启动按钮在测试服务器上因 SQLServerAgent 服务未运行返回预期错误并被跳过，清理确认无残留作业
 
 ## 当前能力（第二批）
 

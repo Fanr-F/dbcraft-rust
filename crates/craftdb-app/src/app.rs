@@ -17589,4 +17589,114 @@ mod app_tests {
         assert!(text.contains("GRANT "));
         assert!(text.contains("FLUSH PRIVILEGES;"));
     }
+
+    #[test]
+    #[ignore = "requires CRAFTDB_MSSQL_* and CRAFTDB_LIVE_AGENT=1 (creates and deletes a temp msdb job)"]
+    fn live_mssql_agent_actions() {
+        if live_env("CRAFTDB_LIVE_AGENT").as_deref() != Some("1") {
+            return;
+        }
+        let Some(session) = live_mssql_session() else {
+            return;
+        };
+        const JOB: &str = "craftdb_verify_agent_job";
+        let job_sql = format!("N{}", sql_string_literal(JOB));
+        let cleanup = |session: &MssqlSession| {
+            let _ = session.execute(
+                &format!(
+                    "IF EXISTS (SELECT 1 FROM msdb.dbo.sysjobs WHERE name = {job_sql}) \
+                     EXEC msdb.dbo.sp_delete_job @job_name = {job_sql}, \
+                          @delete_unused_schedule = 1"
+                ),
+                10,
+            );
+        };
+        cleanup(&session);
+        session
+            .execute(
+                &format!(
+                    "EXEC msdb.dbo.sp_add_job @job_name = {job_sql}, @enabled = 0, \
+                     @description = N'CraftDB temporary verification job'"
+                ),
+                10,
+            )
+            .unwrap();
+        session
+            .execute(
+                &format!(
+                    "EXEC msdb.dbo.sp_add_jobstep @job_name = {job_sql}, @step_id = 1, \
+                     @step_name = N'wait', @subsystem = N'TSQL', \
+                     @command = N'WAITFOR DELAY ''00:00:20''', @database_name = N'master'"
+                ),
+                10,
+            )
+            .unwrap();
+        let server = session
+            .execute(
+                "SELECT CAST(SERVERPROPERTY('ServerName') AS nvarchar(128))",
+                10,
+            )
+            .unwrap()
+            .rows
+            .first()
+            .and_then(|row| row.first())
+            .map(DbValue::display)
+            .expect("server name");
+        session
+            .execute(
+                &format!(
+                    "EXEC msdb.dbo.sp_add_jobserver @job_name = {job_sql}, \
+                     @server_name = N{}",
+                    sql_string_literal(&server)
+                ),
+                10,
+            )
+            .unwrap();
+        let enabled = |session: &MssqlSession| -> bool {
+            let result = session
+                .execute(
+                    &format!(
+                        "SELECT enabled FROM msdb.dbo.sysjobs WHERE name = {job_sql}"
+                    ),
+                    10,
+                )
+                .unwrap();
+            matches!(result.rows.first().and_then(|row| row.first()), Some(DbValue::Integer(1)))
+        };
+        session
+            .execute(&mssql_agent_action_sql(AgentAction::Enable, JOB), 10)
+            .unwrap();
+        assert!(enabled(&session));
+        session
+            .execute(&mssql_agent_action_sql(AgentAction::Disable, JOB), 10)
+            .unwrap();
+        assert!(!enabled(&session));
+        session
+            .execute(&mssql_agent_action_sql(AgentAction::Enable, JOB), 10)
+            .unwrap();
+        assert!(enabled(&session));
+
+        match session.execute(&mssql_agent_action_sql(AgentAction::Start, JOB), 10) {
+            Ok(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                let stop = session.execute(&mssql_agent_action_sql(AgentAction::Stop, JOB), 10);
+                let _ = stop;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(error) => {
+                println!("SQL Server Agent start skipped: {error}");
+            }
+        }
+        cleanup(&session);
+        let remaining = session
+            .execute(
+                &format!("SELECT COUNT(*) FROM msdb.dbo.sysjobs WHERE name = {job_sql}"),
+                10,
+            )
+            .unwrap();
+        assert_eq!(
+            remaining.rows.first().and_then(|row| row.first()).map(DbValue::display).as_deref(),
+            Some("0")
+        );
+    }
 }

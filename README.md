@@ -140,6 +140,8 @@ vendor/
 .\scripts\cargo.ps1 test -p craftdb-app live_ --% -- --ignored --nocapture --test-threads=1
 ```
 
+Agent 动作测试会临时创建 / 删除 msdb 作业，需额外设置 `CRAFTDB_LIVE_AGENT=1` 才会执行。
+
 `scripts/env.ps1` 会设置 `RUSTUP_HOME`、`CARGO_HOME`、`CARGO_TARGET_DIR`、`CC`、`PATH`，并选择 GNU 目标。直接运行 `cargo` 前需要先 dot-source 它。
 
 ## 便携打包
@@ -272,7 +274,7 @@ $env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
 - MariaDB 暂缓适配；MySQL 已支持多库对象树、表数据编辑、SHOW CREATE 和 EXPLAIN JSON；MSSQL 已支持命名实例、多库对象树、`USE` 同步、表数据编辑、DDL 查看和 Showplan；命名实例仍需在有实例的服务器上做最终验收
 - 保存的密码由 Windows DPAPI 按当前用户加密；换 Windows 用户或换机器后无法解密，需要重新输入
 - MySQL 已在 8.4.7 真机验证查询、取消、类型映射、多库对象树、表数据编辑、批量回滚、`EXPLAIN FORMAT=JSON`、例程重命名与用户权限导出
-- MSSQL 已在 2016 真机验证事务面板（`@@TRANCOUNT`）、`EXEC` 估计 / 实际计划、系统对象开关、列排序规则与扩展属性 DDL、Agent 作业 / 历史读取；Agent 启停 / 启禁用按钮未对系统作业实际执行
+- MSSQL 已在 2016 真机验证事务面板（`@@TRANCOUNT`）、`EXEC` 估计 / 实际计划、系统对象开关、列排序规则与扩展属性 DDL、Agent 作业 / 历史读取及临时作业启用 / 禁用；启动按钮因测试服务器 SQLServerAgent 未运行跳过，停止按钮未实测
 - 补全已覆盖 FROM / JOIN 列作用域、别名、CTE / 派生表、临时表 / 表变量、跨库命名空间、MSSQL `sys.` / `DBCC`、通配符展开，并支持模糊匹配、历史词频排序与设置中的补全置顶；转到定义已支持表 / 视图 / 例程 / 列名（F12）
 - SQL 文件支持打开 / 保存 / 拖入，查询标签具备 500ms 防抖的草稿自动保存与启动恢复；最近文件的跨设备同步不做
 - 列隐藏 / 恢复、列固定、自适应列宽、框选区域导出与 SQLite 无主键表 rowid 编辑均已支持
