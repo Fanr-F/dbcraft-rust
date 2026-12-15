@@ -27,7 +27,7 @@ use crate::metadata::{
     quote_identifier,
 };
 use crate::paths;
-use crate::plan_view::PlanView;
+use crate::plan_view::{PlanSnapshot, PlanView};
 use crate::query::{QueryEvent, QueryJob};
 use crate::result_grid::{ResultGrid, SortSpec};
 use crate::sql_assist::SqlAssist;
@@ -150,6 +150,8 @@ struct QueryTab {
     plan: Option<PlanView>,
     plan_error: Option<String>,
     plan_actual: bool,
+    /// Snapshot of the last successful plan in this tab, for comparison.
+    previous_plan: Option<PlanSnapshot>,
     /// Remaining `{{cursor}}` stops from the last expanded snippet, as
     /// absolute character offsets.
     snippet_jumps: Vec<usize>,
@@ -1730,6 +1732,7 @@ impl CraftDbApp {
             plan: None,
             plan_error: None,
             plan_actual: false,
+            previous_plan: None,
             snippet_jumps: Vec::new(),
             snippet_text_len: 0,
         });
@@ -5245,7 +5248,10 @@ impl CraftDbApp {
         };
 
         match plan {
-            Ok(plan) => {
+            Ok(mut plan) => {
+                let comparison = tab.previous_plan.as_ref().map(|previous| plan.compare(previous));
+                tab.previous_plan = Some(plan.snapshot());
+                plan.set_comparison(comparison);
                 tab.plan = Some(plan);
                 tab.plan_error = None;
                 tab.plan_actual = false;
@@ -5300,7 +5306,10 @@ impl CraftDbApp {
             });
 
         match plan {
-            Ok(plan) => {
+            Ok(mut plan) => {
+                let comparison = tab.previous_plan.as_ref().map(|previous| plan.compare(previous));
+                tab.previous_plan = Some(plan.snapshot());
+                plan.set_comparison(comparison);
                 tab.plan = Some(plan);
                 tab.plan_error = None;
                 tab.plan_actual = true;

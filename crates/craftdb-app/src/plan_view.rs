@@ -155,6 +155,43 @@ pub struct PlanView {
     selected: Option<i64>,
     notice: Option<String>,
     missing_indexes: Vec<MissingIndex>,
+    comparison: Option<PlanComparison>,
+}
+
+/// Lightweight copy of a plan used to diff the next plan against it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanSnapshot {
+    nodes: Vec<SnapshotNode>,
+    total_cost: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SnapshotNode {
+    key: String,
+    title: String,
+    cost: Option<f64>,
+}
+
+/// Difference between the current plan and the previous plan for the same tab.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlanComparison {
+    pub previous_total: Option<f64>,
+    pub current_total: Option<f64>,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub cost_changes: Vec<(String, f64, f64)>,
+}
+
+impl PlanComparison {
+    pub fn is_unchanged(&self) -> bool {
+        self.added.is_empty()
+            && self.removed.is_empty()
+            && self.cost_changes.is_empty()
+            && match (self.previous_total, self.current_total) {
+                (Some(previous), Some(current)) => (previous - current).abs() < 1e-9,
+                _ => true,
+            }
+    }
 }
 
 impl PlanView {
@@ -365,7 +402,65 @@ impl PlanView {
             selected: None,
             notice: None,
             missing_indexes: Vec::new(),
+            comparison: None,
         }
+    }
+
+    pub fn snapshot(&self) -> PlanSnapshot {
+        PlanSnapshot {
+            nodes: self
+                .defs
+                .iter()
+                .map(|def| SnapshotNode {
+                    key: node_key(&def.detail),
+                    title: plan_title(&def.detail, 60),
+                    cost: def.cost,
+                })
+                .collect(),
+            total_cost: self.total_cost,
+        }
+    }
+
+    pub fn compare(&self, previous: &PlanSnapshot) -> PlanComparison {
+        let current = self.snapshot();
+        let mut matched = vec![false; previous.nodes.len()];
+        let mut added = Vec::new();
+        let mut cost_changes = Vec::new();
+        for node in &current.nodes {
+            if let Some((index, previous_node)) = previous
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(index, candidate)| !matched[*index] && candidate.key == node.key)
+            {
+                matched[index] = true;
+                if let (Some(before), Some(after)) = (previous_node.cost, node.cost)
+                    && (before - after).abs() > 1e-9
+                {
+                    cost_changes.push((node.title.clone(), before, after));
+                }
+            } else {
+                added.push(node.title.clone());
+            }
+        }
+        let removed = previous
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !matched[*index])
+            .map(|(_, node)| node.title.clone())
+            .collect();
+        PlanComparison {
+            previous_total: previous.total_cost,
+            current_total: current.total_cost,
+            added,
+            removed,
+            cost_changes,
+        }
+    }
+
+    pub fn set_comparison(&mut self, comparison: Option<PlanComparison>) {
+        self.comparison = comparison;
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
@@ -434,6 +529,9 @@ impl PlanView {
                 ui.weak(notice);
             }
         });
+        if let Some(comparison) = &self.comparison {
+            show_comparison_section(ui, comparison);
+        }
         if !self.missing_indexes.is_empty() {
             let mut copy: Option<String> = None;
             egui::CollapsingHeader::new(format!(
@@ -832,6 +930,61 @@ fn place_svg_node(
     positions.insert(id, (center - NODE_WIDTH / 2.0, top));
     *max_bottom = max_bottom.max(top + NODE_HEIGHT);
     center
+}
+
+fn show_comparison_section(ui: &mut egui::Ui, comparison: &PlanComparison) {
+    egui::CollapsingHeader::new("与上次计划对比")
+        .id_salt("plan-comparison")
+        .default_open(true)
+        .show(ui, |ui| {
+            if comparison.is_unchanged() {
+                ui.weak("与上次计划一致");
+                return;
+            }
+            if comparison.previous_total != comparison.current_total {
+                ui.label(format!(
+                    "总代价：{} → {}",
+                    format_cost_option(comparison.previous_total),
+                    format_cost_option(comparison.current_total)
+                ));
+            }
+            for title in &comparison.added {
+                ui.colored_label(
+                    egui::Color32::from_rgb(120, 200, 140),
+                    format!("+ {title}"),
+                );
+            }
+            for title in &comparison.removed {
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 120, 120),
+                    format!("- {title}"),
+                );
+            }
+            for (title, before, after) in &comparison.cost_changes {
+                let arrow = if after > before { "↑" } else { "↓" };
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 170, 70),
+                    format!("{title}：{before:.4} → {after:.4} {arrow}"),
+                );
+            }
+        });
+}
+
+fn format_cost_option(cost: Option<f64>) -> String {
+    cost.map(|cost| format!("{cost:.4}"))
+        .unwrap_or_else(|| "-".into())
+}
+
+/// Node identity for plan comparison: the operation line without the appended
+/// stats / actual-counter lines or `(cost=...)` suffix.
+fn node_key(detail: &str) -> String {
+    let line = detail.lines().next().unwrap_or("").trim();
+    let lower = line.to_lowercase();
+    let operation = match lower.find("(cost") {
+        Some(position) => line[..position].trim_end(),
+        None => line,
+    };
+    operation.to_lowercase()
 }
 
 fn one_line(detail: &str) -> String {
@@ -1423,6 +1576,56 @@ mod tests {
         assert!(detail.contains("cpu: 2 ms"));
         assert!(detail.contains("logical reads: 12"));
         assert!(detail.contains("physical reads: 3"));
+    }
+
+    #[test]
+    fn compares_a_plan_with_the_previous_snapshot() {
+        let before = PlanView::from_rows(&[
+            vec![
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN users (cost=1.0)".into()),
+            ],
+            vec![
+                DbValue::Integer(2),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Text("SEARCH old_idx (cost=0.2)".into()),
+            ],
+        ]);
+        let snapshot = before.snapshot();
+        assert!(before.compare(&snapshot).is_unchanged());
+
+        let mut after = PlanView::from_rows(&[
+            vec![
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN users (cost=1.5)".into()),
+            ],
+            vec![
+                DbValue::Integer(2),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Text("SEARCH new_idx (cost=0.1)".into()),
+            ],
+        ]);
+        let comparison = after.compare(&snapshot);
+        assert_eq!(comparison.previous_total, Some(1.0));
+        assert_eq!(comparison.current_total, Some(1.5));
+        assert_eq!(comparison.added, vec!["SEARCH new_idx (cost=0.1)".to_string()]);
+        assert_eq!(
+            comparison.removed,
+            vec!["SEARCH old_idx (cost=0.2)".to_string()]
+        );
+        assert_eq!(
+            comparison.cost_changes,
+            vec![("SCAN users (cost=1.5)".to_string(), 1.0, 1.5)]
+        );
+
+        after.set_comparison(Some(comparison));
+        assert!(after.comparison.is_some());
     }
 
     #[test]
