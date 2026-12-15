@@ -165,7 +165,7 @@ $env:CRAFTDB_SIGN_THUMBPRINT = "ABCDEF..."
 .\scripts\release.ps1
 ```
 
-`scripts/sign.ps1` 会自动查找 Windows SDK 的 `signtool.exe`，执行 SHA256 签名 + 时间戳并校验签名；未配置证书时输出未签名提示与文件 SHA256。
+`scripts/sign.ps1` 会自动查找 Windows SDK 的 `signtool.exe`，执行 SHA256 签名 + 时间戳并校验签名；如果系统未安装 Windows SDK，则回退到 PowerShell `Set-AuthenticodeSignature`（同样支持 PFX 与证书指纹，并校验签名状态）。未配置证书时输出未签名提示与文件 SHA256。签名与时间戳流程已用临时自签名证书验证，未受信任根证书会被正确拦截；正式发布仍需使用受信任的代码签名证书。
 
 - 约 **19.0 MB** 单文件（含内嵌中文字体子集），无需安装、不写注册表
 - 静态 CRT、LTO、strip、`panic=abort`

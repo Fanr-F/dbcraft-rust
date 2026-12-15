@@ -4,7 +4,7 @@
 
 未完成功能与优先级见 [`prd/ROADMAP.md`](../prd/ROADMAP.md)。
 
-当前阶段：**P2**（P0 / P1 已全部完成，P2 功能项已全部完成；仅剩使用自有证书实际签名与可选的 Agent 动作按钮实测）。已完成计划窗口多视图 / 搜索与代价阈值 / 对比 / SVG / 缺失索引 / 多语句估计与实际计划 / MSSQL `EXEC` 计划展开 / 节点属性与 DOP / 内存 / 等待；网格列隐藏 / 列固定（冻结窗格）、自适应宽度（含双击列头边界）、框选区域导出、SQLite 无主键 rowid 编辑；草稿恢复、临时表补全、模糊匹配与补全置顶；索引 / 外键 / 列属性编辑、例程新建 / 重命名 / 删除 / 调用、MSSQL 事务面板 / 状态标签 / 系统对象细分 / 高级对象 / 列排序规则与扩展属性 DDL / Agent、MySQL 用户权限与 CSV / JSON / Excel 数据导出；对象树展开状态、侧栏宽度记忆与重置、单击 / 双击分工；内嵌 Noto Sans SC 中文字体子集、基于清单的自动更新与 `scripts/release.ps1` / `scripts/sign.ps1`。已在 MSSQL 2016 与 MySQL 8.4.7 真机复验事务面板、`EXEC` 计划、元数据 / 系统对象、DDL、Agent 读取、例程重命名与用户权限导出。
+当前阶段：**P2**（P0 / P1 已全部完成，P2 功能项已全部完成；仅剩使用自有证书实际签名与可选的 Agent 动作按钮实测；签名脚本已用临时自签名证书验证签名与时间戳流程）。已完成计划窗口多视图 / 搜索与代价阈值 / 对比 / SVG / 缺失索引 / 多语句估计与实际计划 / MSSQL `EXEC` 计划展开 / 节点属性与 DOP / 内存 / 等待；网格列隐藏 / 列固定（冻结窗格）、自适应宽度（含双击列头边界）、框选区域导出、SQLite 无主键 rowid 编辑；草稿恢复、临时表补全、模糊匹配与补全置顶；索引 / 外键 / 列属性编辑、例程新建 / 重命名 / 删除 / 调用、MSSQL 事务面板 / 状态标签 / 系统对象细分 / 高级对象 / 列排序规则与扩展属性 DDL / Agent、MySQL 用户权限与 CSV / JSON / Excel 数据导出；对象树展开状态、侧栏宽度记忆与重置、单击 / 双击分工；内嵌 Noto Sans SC 中文字体子集、基于清单的自动更新与 `scripts/release.ps1` / `scripts/sign.ps1`。已在 MSSQL 2016 与 MySQL 8.4.7 真机复验事务面板、`EXEC` 计划、元数据 / 系统对象、DDL、Agent 读取、例程重命名与用户权限导出。
 
 ## 当前状态
 
@@ -130,6 +130,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 116. 结果网格列固定：将 `egui-selectable-table` 仓库内分叉到 `vendor/egui-selectable-table` 并新增 `show_ui_with` / `frozen_columns` / `frozen_width`，左侧冻结窗格不参与横向滚动、隐藏其滚动条并与右侧滚动窗格同步垂直偏移；网格工具条新增「固定前 N 列」控件（0 到可见列数减一），冻结状态在重跑 / 隐藏列后保留，隐藏列后自动收紧；数据库表页与结果网格共用同一实现
 117. 真机复验与修复：MSSQL 的 `BEGIN / COMMIT / ROLLBACK TRANSACTION` 改走 `simple_query`，修复 `sp_executesql` 触发事务计数错误 266；系统对象开关开启时例程改为查询 `sys.all_objects` 以加载系统例程；Showplan 解析 `Object` 的表 / schema / 索引并附加到节点详情；MySQL 例程重命名与用户权限导出、MSSQL 事务 / EXEC 计划 / 元数据与系统对象 / 排序规则与扩展属性 DDL / Agent 作业与历史读取通过新增的 3 个 ignored 真机测试在 MSSQL 2016 与 MySQL 8.4.7 上验证
 118. SQL Server Agent 动作真机测试：新增需同时设置 `CRAFTDB_LIVE_AGENT=1` 的 ignored 测试，在 msdb 创建临时作业并验证 `sp_update_job` 启用 / 禁用后自动删除；启动按钮在测试服务器上因 SQLServerAgent 服务未运行返回预期错误并被跳过，清理确认无残留作业
+119. 签名脚本回退：`scripts/sign.ps1` 未找到 `signtool.exe` 时改用 PowerShell `Set-AuthenticodeSignature`（支持 PFX 与证书存储指纹，仍做 SHA256 签名、时间戳与状态校验）；使用临时自签名证书验证 PFX / 指纹两条路径均完成签名并附带时间戳，未受信任根证书按预期被校验拒绝（测试后清理临时证书与签名产物）
 
 ## 当前能力（第二批）
 
