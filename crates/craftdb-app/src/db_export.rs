@@ -343,6 +343,67 @@ pub fn write_sqlite_database(
 /// left out of the data statements because MySQL refuses to insert into them.
 /// Routines, triggers and events follow the data, and compound bodies are
 /// wrapped in `DELIMITER ;;` so their internal semicolons survive.
+/// Writes `CREATE USER` / `GRANT` statements for the accounts visible in
+/// `mysql.user`, skipping MySQL's internal system accounts.
+pub fn write_mysql_users(session: &dyn Session, out: &mut dyn Write) -> Result<(), String> {
+    let result = session
+        .execute(
+            "SELECT User, Host FROM mysql.user \
+             WHERE User NOT IN ('mysql.sys', 'mysql.session', 'mysql.infoschema', \
+                                'debian-sys-maint') \
+             ORDER BY User, Host",
+            100_000,
+        )
+        .map_err(|error| error.to_string())?;
+    writeln!(out, "-- MySQL users and privileges").map_err(io_error)?;
+    writeln!(out).map_err(io_error)?;
+    for row in result.rows {
+        let Some(user) = row.first().map(DbValue::display) else {
+            continue;
+        };
+        let Some(host) = row.get(1).map(DbValue::display) else {
+            continue;
+        };
+        if user.is_empty() || host.is_empty() {
+            continue;
+        }
+        let account = format!(
+            "'{}'@'{}'",
+            user.replace('\\', "\\\\").replace('\'', "''"),
+            host.replace('\\', "\\\\").replace('\'', "''")
+        );
+        let create = session
+            .execute(&format!("SHOW CREATE USER {account}"), 10)
+            .map_err(|error| error.to_string())?;
+        for statement in create
+            .rows
+            .iter()
+            .filter_map(|row| row.first().map(DbValue::display))
+        {
+            let statement = statement.trim().trim_end_matches(';');
+            if !statement.is_empty() {
+                writeln!(out, "{statement};").map_err(io_error)?;
+            }
+        }
+        let grants = session
+            .execute(&format!("SHOW GRANTS FOR {account}"), 1000)
+            .map_err(|error| error.to_string())?;
+        for grant in grants
+            .rows
+            .iter()
+            .filter_map(|row| row.first().map(DbValue::display))
+        {
+            let grant = grant.trim().trim_end_matches(';');
+            if !grant.is_empty() {
+                writeln!(out, "{grant};").map_err(io_error)?;
+            }
+        }
+        writeln!(out).map_err(io_error)?;
+    }
+    writeln!(out, "FLUSH PRIVILEGES;").map_err(io_error)?;
+    Ok(())
+}
+
 pub fn write_mysql_database(
     session: &dyn Session,
     database: Option<&str>,
@@ -1192,6 +1253,38 @@ mod tests {
                         vec![DbValue::Text("other".into())],
                     ],
                 )
+            } else if sql.starts_with("SELECT User, Host FROM mysql.user") {
+                result(
+                    &["User", "Host"],
+                    vec![
+                        vec![DbValue::Text("app".into()), DbValue::Text("%".into())],
+                        vec![
+                            DbValue::Text("root".into()),
+                            DbValue::Text("localhost".into()),
+                        ],
+                    ],
+                )
+            } else if sql.starts_with("SHOW CREATE USER") {
+                let account = sql.trim_start_matches("SHOW CREATE USER ").trim();
+                result(
+                    &["CREATE USER for app"],
+                    vec![vec![DbValue::Text(format!(
+                        "CREATE USER {account} IDENTIFIED BY 'secret'"
+                    ))]],
+                )
+            } else if sql.starts_with("SHOW GRANTS FOR") {
+                let account = sql.trim_start_matches("SHOW GRANTS FOR ").trim();
+                result(
+                    &["Grants for app"],
+                    vec![
+                        vec![DbValue::Text(format!(
+                            "GRANT USAGE ON *.* TO {account}"
+                        ))],
+                        vec![DbValue::Text(format!(
+                            "GRANT SELECT ON `craftdb_test`.* TO {account}"
+                        ))],
+                    ],
+                )
             } else if sql.starts_with("SHOW CREATE DATABASE") {
                 result(
                     &["Database", "Create Database"],
@@ -1534,6 +1627,18 @@ mod tests {
         let stripped = strip_definer(sql);
         assert!(!stripped.contains("DEFINER="));
         assert!(stripped.contains("SQL SECURITY DEFINER VIEW `v`"));
+    }
+
+    #[test]
+    fn exports_mysql_users_and_grants() {
+        let mut bytes = Vec::new();
+        write_mysql_users(&FakeMysql, &mut bytes).unwrap();
+        let sql = String::from_utf8(bytes).unwrap();
+        assert!(sql.contains("-- MySQL users and privileges"));
+        assert!(sql.contains("CREATE USER 'app'@'%' IDENTIFIED BY 'secret';"));
+        assert!(sql.contains("GRANT SELECT ON `craftdb_test`.* TO 'app'@'%';"));
+        assert!(sql.contains("CREATE USER 'root'@'localhost'"));
+        assert!(sql.contains("FLUSH PRIVILEGES;"));
     }
 
     #[test]

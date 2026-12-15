@@ -477,6 +477,7 @@ enum TreeAction {
     TableData(u64, TableRef),
     ShowDdl(u64, TableRef),
     ExportDatabase(u64, Option<String>),
+    ExportMysqlUsers(u64),
     CreateTable(u64),
     CreateIndex(u64, TableRef),
     EditIndex(u64, TableRef, crate::metadata::IndexMeta),
@@ -4577,6 +4578,39 @@ impl CraftDbApp {
         }
     }
 
+    fn export_mysql_users(&mut self, connection_id: u64) {
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        if profile.kind != ConnectionKind::Mysql {
+            self.status = "用户与权限导出仅支持 MySQL".into();
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name("mysql_users.sql")
+            .add_filter("SQL", &["sql"])
+            .set_title("导出 MySQL 用户与权限")
+            .save_file()
+        else {
+            return;
+        };
+        let Some(ServerConfig::Mysql(config)) = self.server_configs.get(&connection_id).cloned()
+        else {
+            self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
+            return;
+        };
+        let outcome: Result<(), String> = (|| {
+            let session = MysqlSession::connect(config).map_err(|error| error.to_string())?;
+            let mut bytes = Vec::new();
+            crate::db_export::write_mysql_users(&session, &mut bytes)?;
+            std::fs::write(&path, bytes).map_err(|error| error.to_string())
+        })();
+        match outcome {
+            Ok(()) => self.status = format!("已导出 MySQL 用户与权限到 {}", path.display()),
+            Err(error) => self.status = format!("导出用户与权限失败：{error}"),
+        }
+    }
+
     fn open_export_dialog(&mut self, connection_id: u64, database: Option<String>) {
         if self.export_job.is_some() {
             self.status = "已有导出任务在进行".into();
@@ -5023,6 +5057,9 @@ impl CraftDbApp {
             }
             Some(TreeAction::ExportDatabase(id, database)) => {
                 self.open_export_dialog(id, database);
+            }
+            Some(TreeAction::ExportMysqlUsers(id)) => {
+                self.export_mysql_users(id);
             }
             Some(TreeAction::CreateTable(id)) => {
                 self.open_create_table_dialog(id);
@@ -11314,6 +11351,10 @@ fn show_connection_entry(
         }
         if ui.button("导出数据库 SQL…").clicked() {
             *action = Some(TreeAction::ExportDatabase(profile.id, None));
+            ui.close();
+        }
+        if profile.kind == ConnectionKind::Mysql && ui.button("导出用户与权限…").clicked() {
+            *action = Some(TreeAction::ExportMysqlUsers(profile.id));
             ui.close();
         }
         ui.separator();
