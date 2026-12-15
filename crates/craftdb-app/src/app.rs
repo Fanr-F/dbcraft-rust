@@ -152,6 +152,8 @@ struct QueryTab {
     plan_actual: bool,
     /// Snapshot of the last successful plan in this tab, for comparison.
     previous_plan: Option<PlanSnapshot>,
+    /// True while a manual `BEGIN TRANSACTION` is open on this MSSQL tab.
+    in_transaction: bool,
     /// Remaining `{{cursor}}` stops from the last expanded snippet, as
     /// absolute character offsets.
     snippet_jumps: Vec<usize>,
@@ -628,6 +630,31 @@ struct NewColumn {
     autoincrement: bool,
     not_null: bool,
     default_value: String,
+}
+
+#[derive(Clone, Copy)]
+enum MssqlTxAction {
+    Begin,
+    Commit,
+    Rollback,
+}
+
+impl MssqlTxAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Begin => "开始事务",
+            Self::Commit => "提交事务",
+            Self::Rollback => "回滚事务",
+        }
+    }
+}
+
+fn mssql_tx_sql(action: MssqlTxAction) -> &'static str {
+    match action {
+        MssqlTxAction::Begin => "BEGIN TRANSACTION",
+        MssqlTxAction::Commit => "COMMIT TRANSACTION",
+        MssqlTxAction::Rollback => "ROLLBACK TRANSACTION",
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1738,6 +1765,7 @@ impl CraftDbApp {
             plan_error: None,
             plan_actual: false,
             previous_plan: None,
+            in_transaction: false,
             snippet_jumps: Vec::new(),
             snippet_text_len: 0,
         });
@@ -4839,6 +4867,7 @@ impl CraftDbApp {
         let mut delete_rows = false;
         let mut run_current = false;
         let mut goto_definition = false;
+        let mut tx_action: Option<MssqlTxAction> = None;
         {
             let tab = &mut self.tabs[index];
             let running = tab.job.is_some();
@@ -5081,6 +5110,32 @@ impl CraftDbApp {
                 if ui.button("历史").clicked() {
                     open_history = true;
                 }
+                if tab.kind == ConnectionKind::Mssql {
+                    ui.separator();
+                    if tab.in_transaction {
+                        ui.colored_label(egui::Color32::from_rgb(230, 170, 70), "事务中");
+                        if ui
+                            .add_enabled(!running, egui::Button::new("提交"))
+                            .on_hover_text("COMMIT TRANSACTION")
+                            .clicked()
+                        {
+                            tx_action = Some(MssqlTxAction::Commit);
+                        }
+                        if ui
+                            .add_enabled(!running, egui::Button::new("回滚"))
+                            .on_hover_text("ROLLBACK TRANSACTION")
+                            .clicked()
+                        {
+                            tx_action = Some(MssqlTxAction::Rollback);
+                        }
+                    } else if ui
+                        .add_enabled(!running, egui::Button::new("开始事务"))
+                        .on_hover_text("在当前标签的 MSSQL 连接上执行 BEGIN TRANSACTION")
+                        .clicked()
+                    {
+                        tx_action = Some(MssqlTxAction::Begin);
+                    }
+                }
                 ui.separator();
                 ui.weak(&tab.connection_name);
                 ui.separator();
@@ -5190,6 +5245,11 @@ impl CraftDbApp {
         if goto_definition && self.tabs[index].job.is_none() {
             self.goto_definition(index);
         }
+        if let Some(action) = tx_action
+            && self.tabs[index].job.is_none()
+        {
+            self.run_mssql_tx_action(index, action);
+        }
         if open_insert {
             self.open_insert_dialog(index);
         }
@@ -5208,6 +5268,32 @@ impl CraftDbApp {
         }
         if open_history {
             self.show_history = true;
+        }
+    }
+
+    fn run_mssql_tx_action(&mut self, index: usize, action: MssqlTxAction) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.kind != ConnectionKind::Mssql || tab.job.is_some() {
+            return;
+        }
+        let session = tab.session.clone();
+        match session.execute(mssql_tx_sql(action), 1) {
+            Ok(_) => {
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.in_transaction = matches!(action, MssqlTxAction::Begin);
+                }
+                self.status = match action {
+                    MssqlTxAction::Begin => "已开始事务",
+                    MssqlTxAction::Commit => "事务已提交",
+                    MssqlTxAction::Rollback => "事务已回滚",
+                }
+                .into();
+            }
+            Err(error) => {
+                self.status = format!("{}失败：{error}", action.label());
+            }
         }
     }
 
@@ -13614,6 +13700,18 @@ mod app_tests {
             )
             .unwrap();
         assert_eq!(created.rows[0][0].display(), "1");
+    }
+
+    #[test]
+    fn mssql_transaction_actions_map_to_batches() {
+        assert_eq!(mssql_tx_sql(MssqlTxAction::Begin), "BEGIN TRANSACTION");
+        assert_eq!(mssql_tx_sql(MssqlTxAction::Commit), "COMMIT TRANSACTION");
+        assert_eq!(
+            mssql_tx_sql(MssqlTxAction::Rollback),
+            "ROLLBACK TRANSACTION"
+        );
+        assert_eq!(MssqlTxAction::Begin.label(), "开始事务");
+        assert_eq!(MssqlTxAction::Rollback.label(), "回滚事务");
     }
 
     #[test]
