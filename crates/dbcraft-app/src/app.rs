@@ -15,9 +15,13 @@ use dbcraft_storage::{
     HistoryStore, QueryDraft, ThemeMode,
 };
 use eframe::egui;
+use egui_pop_core::icon::Icon;
+use egui_pop_core::theme::Tokens;
 use egui_pop_editors::buffer::Pos;
+use egui_pop_editors::highlight::Kind;
 use egui_pop_editors::history::EditKind;
 use egui_pop_editors::selection::Selection;
+use egui_pop_editors::tokens::EditorTokens;
 use egui_pop_editors::{CodeEditor, EditorState};
 
 use crate::db_export::ExportMode;
@@ -61,6 +65,15 @@ pub struct DbCraftApp {
     object_search: String,
     object_search_selected: usize,
     focus_object_search: bool,
+    object_search_kinds: [bool; 5],
+    object_search_collapsed: [bool; 5],
+    object_search_previews: HashMap<String, Result<String, String>>,
+    object_search_preview_target: Option<String>,
+    object_search_scope: ObjectSearchScope,
+    object_search_database: Option<String>,
+    object_search_ignore_case: bool,
+    object_search_include_system: bool,
+    object_search_limit: usize,
     search_definitions: bool,
     definition_search_job: Option<DefinitionSearchJob>,
     definition_search_due: Option<(String, Instant)>,
@@ -773,19 +786,78 @@ struct ObjectMatch {
     label: String,
     detail: String,
     target: SearchTarget,
+    name_matched: bool,
+    definition_matched: bool,
+}
+
+/// The object kinds the search groups results by, in the reference
+/// project's display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectSearchKind {
+    Procedure,
+    Function,
+    View,
+    Trigger,
+    Table,
+}
+
+impl ObjectSearchKind {
+    const ALL: [Self; 5] = [
+        Self::Procedure,
+        Self::Function,
+        Self::View,
+        Self::Trigger,
+        Self::Table,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Procedure => 0,
+            Self::Function => 1,
+            Self::View => 2,
+            Self::Trigger => 3,
+            Self::Table => 4,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Procedure => "存储过程",
+            Self::Function => "函数",
+            Self::View => "视图",
+            Self::Trigger => "触发器",
+            Self::Table => "表",
+        }
+    }
+
+    fn of(item: &ObjectMatch) -> Self {
+        match &item.target {
+            SearchTarget::Table(_) => Self::Table,
+            SearchTarget::View(_) => Self::View,
+            SearchTarget::Routine(routine) => match routine.kind {
+                RoutineKind::Procedure => Self::Procedure,
+                RoutineKind::Function => Self::Function,
+            },
+            SearchTarget::Trigger(_, _) => Self::Trigger,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectSearchScope {
+    SingleDatabase,
+    AllDatabases,
 }
 
 struct DefinitionSearchJob {
     receiver: std::sync::mpsc::Receiver<Vec<ObjectMatch>>,
-    query: String,
+    context: String,
 }
 
 enum SearchAction {
-    Query(u64, TableRef),
     TableData(u64, TableRef),
-    Ddl(u64, TableRef),
-    Routine(u64, RoutineRef),
-    Trigger(u64, TableRef, String),
+    GenerateCall(u64, RoutineRef),
+    OpenDefinition(u64, ObjectMatch),
 }
 
 impl DbCraftApp {
@@ -822,7 +894,16 @@ impl DbCraftApp {
             object_search: std::env::var("DBCRAFT_SEARCH").unwrap_or_default(),
             object_search_selected: 0,
             focus_object_search: false,
-            search_definitions: false,
+            object_search_kinds: [true, true, true, true, false],
+            object_search_collapsed: [false; 5],
+            object_search_previews: HashMap::new(),
+            object_search_preview_target: None,
+            object_search_scope: ObjectSearchScope::SingleDatabase,
+            object_search_database: None,
+            object_search_ignore_case: true,
+            object_search_include_system: false,
+            object_search_limit: 200,
+            search_definitions: true,
             definition_search_job: None,
             definition_search_due: None,
             definition_matches: Vec::new(),
@@ -907,7 +988,6 @@ impl DbCraftApp {
             auto_update_checked: false,
         };
 
-        fonts::install_cjk_font(&cc.egui_ctx);
         app.apply_theme();
         app.ensure_demo_connection();
         app.load_saved_passwords();
@@ -1303,22 +1383,19 @@ impl DbCraftApp {
     }
 
     fn apply_theme(&mut self) {
-        match self.settings.theme {
-            ThemeMode::Light => {
-                self.dark = false;
-                fonts::apply_theme(&self.ctx, false);
-            }
-            ThemeMode::Dark => {
-                self.dark = true;
-                fonts::apply_theme(&self.ctx, true);
-            }
+        let preference = match self.settings.theme {
+            ThemeMode::Light => egui::ThemePreference::Light,
+            ThemeMode::Dark => egui::ThemePreference::Dark,
+            ThemeMode::System => egui::ThemePreference::System,
+        };
+        self.dark = match self.settings.theme {
+            ThemeMode::Light => false,
+            ThemeMode::Dark => true,
             ThemeMode::System => {
-                let dark =
-                    self.ctx.system_theme().unwrap_or(egui::Theme::Dark) == egui::Theme::Dark;
-                self.dark = dark;
-                fonts::apply_theme(&self.ctx, dark);
+                self.ctx.system_theme().unwrap_or(egui::Theme::Dark) == egui::Theme::Dark
             }
-        }
+        };
+        fonts::apply_theme(&self.ctx, preference);
     }
 
     fn save_settings(&self) {
@@ -4017,6 +4094,13 @@ impl DbCraftApp {
     }
 
     fn refresh_metadata(&mut self, id: u64) {
+        self.refresh_metadata_with_system(id, self.settings.show_system_objects);
+    }
+
+    /// Reloads one connection's metadata, choosing whether system databases
+    /// and objects are included. The object search window can ask for them
+    /// independently of the object tree's "显示系统对象" setting.
+    fn refresh_metadata_with_system(&mut self, id: u64, include_system: bool) {
         let Some(profile) = self.connections.get(id) else {
             return;
         };
@@ -4038,7 +4122,7 @@ impl DbCraftApp {
                     Ok(session) => {
                         self.metadata.insert(
                             id,
-                            Metadata::load_mysql(&session, self.settings.show_system_objects),
+                            Metadata::load_mysql(&session, include_system),
                         );
                         self.status = format!("已刷新 {name}");
                     }
@@ -4055,7 +4139,7 @@ impl DbCraftApp {
                     Ok(session) => {
                         self.metadata.insert(
                             id,
-                            Metadata::load_mssql(&session, self.settings.show_system_objects),
+                            Metadata::load_mssql(&session, include_system),
                         );
                         self.status = format!("已刷新 {name}");
                     }
@@ -5412,27 +5496,36 @@ impl DbCraftApp {
         let mut action = None;
 
         ui.horizontal(|ui| {
-            ui.heading("连接");
-            ui.menu_button("打开…", |ui| {
-                if ui.button("SQLite 数据库…").clicked() {
-                    action = Some(TreeAction::OpenFile);
-                    ui.close();
-                }
-                if ui.button("MySQL 连接…").clicked() {
-                    action = Some(TreeAction::OpenServer(ConnectionKind::Mysql));
-                    ui.close();
-                }
-                if ui.button("MSSQL 连接…").clicked() {
-                    action = Some(TreeAction::OpenServer(ConnectionKind::Mssql));
-                    ui.close();
-                }
+            let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
+            ui.label(
+                egui::RichText::new("连接")
+                    .strong()
+                    .size(15.0)
+                    .color(tokens.text.strong),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.menu_button("＋ 打开…", |ui| {
+                    if ui.button("SQLite 数据库…").clicked() {
+                        action = Some(TreeAction::OpenFile);
+                        ui.close();
+                    }
+                    if ui.button("MySQL 连接…").clicked() {
+                        action = Some(TreeAction::OpenServer(ConnectionKind::Mysql));
+                        ui.close();
+                    }
+                    if ui.button("MSSQL 连接…").clicked() {
+                        action = Some(TreeAction::OpenServer(ConnectionKind::Mssql));
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text("新建连接 / 打开数据库");
             });
         });
         ui.horizontal(|ui| {
-            ui.label("搜索");
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.connection_search)
-                    .hint_text("连接名称、地址或分组")
+                    .hint_text("搜索连接名称、地址或分组")
                     .desired_width(f32::INFINITY),
             );
             if response.has_focus()
@@ -5444,6 +5537,16 @@ impl DbCraftApp {
                 self.connection_search.clear();
             }
         });
+        let mut show_system_objects = self.settings.show_system_objects;
+        if ui
+            .checkbox(&mut show_system_objects, "显示系统对象")
+            .on_hover_text("显示 MySQL / MSSQL 的系统数据库与 sys 对象")
+            .changed()
+        {
+            self.settings.show_system_objects = show_system_objects;
+            self.save_settings();
+            self.refresh_all_metadata();
+        }
         ui.separator();
 
         let needle = self.connection_search.trim().to_lowercase();
@@ -5693,9 +5796,44 @@ impl DbCraftApp {
                 .id_salt("query-tabs")
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
+                        let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
                         for (index, tab) in self.tabs.iter().enumerate() {
                             let selected = self.active_tab == Some(index);
-                            let response = ui.selectable_label(selected, tab_title(tab));
+                            let dialect_color = match tab.kind {
+                                ConnectionKind::Sqlite => {
+                                    if self.dark {
+                                        egui::Color32::from_rgb(56, 189, 248)
+                                    } else {
+                                        egui::Color32::from_rgb(2, 132, 199)
+                                    }
+                                }
+                                ConnectionKind::Mysql => {
+                                    if self.dark {
+                                        egui::Color32::from_rgb(251, 191, 36)
+                                    } else {
+                                        egui::Color32::from_rgb(180, 83, 9)
+                                    }
+                                }
+                                ConnectionKind::Mssql => {
+                                    if self.dark {
+                                        egui::Color32::from_rgb(192, 132, 252)
+                                    } else {
+                                        egui::Color32::from_rgb(126, 34, 206)
+                                    }
+                                }
+                            };
+                            ui.label(
+                                egui::RichText::new("●")
+                                    .size(9.0)
+                                    .color(dialect_color),
+                            );
+                            let text = egui::RichText::new(tab_title(tab)).color(if selected {
+                                tokens.text.strong
+                            } else {
+                                tokens.text.muted
+                            });
+                            let response = ui
+                                .add(egui::Button::new(text).selected(selected).corner_radius(6));
                             if response.clicked() {
                                 activate = Some(index);
                             }
@@ -5710,7 +5848,15 @@ impl DbCraftApp {
                             }
                             ui.add_space(2.0);
                         }
-                        if ui.button("+ 新查询").clicked() {
+                        let new_query_button = egui::Button::new(
+                            egui::RichText::new("+ 新查询")
+                                .strong()
+                                .color(egui::Color32::from_rgb(248, 250, 252)),
+                        )
+                        .fill(egui::Color32::from_rgb(2, 132, 199))
+                        .stroke(egui::Stroke::NONE)
+                        .corner_radius(6);
+                        if ui.add(new_query_button).clicked() {
                             new_tab = true;
                         }
                     });
@@ -5998,14 +6144,27 @@ impl DbCraftApp {
             }
 
             ui.horizontal(|ui| {
-                if ui
-                    .button(if running {
-                        "取消 (F5)"
-                    } else {
-                        "执行 (F5)"
-                    })
-                    .clicked()
-                {
+                let run_label = if running { "取消 (F5)" } else { "执行 (F5)" };
+                let (run_fill, run_stroke) = if running {
+                    (
+                        egui::Color32::from_rgb(185, 28, 28),
+                        egui::Color32::from_rgb(248, 113, 113),
+                    )
+                } else {
+                    (
+                        egui::Color32::from_rgb(13, 148, 136),
+                        egui::Color32::from_rgb(45, 212, 191),
+                    )
+                };
+                let run_button = egui::Button::new(
+                    egui::RichText::new(run_label)
+                        .strong()
+                        .color(egui::Color32::from_rgb(240, 253, 250)),
+                )
+                .fill(run_fill)
+                .stroke(egui::Stroke::new(1.0, run_stroke))
+                .corner_radius(6);
+                if ui.add(run_button).clicked() {
                     toggle_run = true;
                 }
                 if ui
@@ -6612,8 +6771,15 @@ impl DbCraftApp {
 
     fn show_status(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
+            let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
             if let Some(index) = self.active_tab {
                 if let Some(tab) = self.tabs.get(index) {
+                    let dot_color = if tab.job.is_some() {
+                        tokens.accent.default
+                    } else {
+                        tokens.status.success
+                    };
+                    ui.label(egui::RichText::new("●").size(9.0).color(dot_color));
                     ui.label(&tab.connection_name);
                     ui.separator();
                     ui.label(&tab.summary);
@@ -6866,6 +7032,24 @@ impl DbCraftApp {
         }
     }
 
+    /// Top-bar refresh action: reconnects/refreshes every connection's
+    /// object tree and reloads the active table page when there is one.
+    fn refresh_all_objects(&mut self) {
+        let profiles = self.connections.list().to_vec();
+        for profile in &profiles {
+            self.refresh_metadata(profile.id);
+        }
+        if let Some(index) = self.active_tab
+            && self
+                .tabs
+                .get(index)
+                .is_some_and(|tab| tab.table.is_some() && tab.job.is_none())
+        {
+            self.run_table_query(index);
+        }
+        self.status = "已刷新全部连接与对象树".into();
+    }
+
     fn show_history_window(&mut self, ctx: &egui::Context) {
         if !self.show_history {
             return;
@@ -7002,12 +7186,15 @@ impl DbCraftApp {
                     && view.schema.as_deref() == table.schema.as_deref()
             });
             if is_view {
-                let Some(ServerConfig::Mssql(config)) =
+                let Some(ServerConfig::Mssql(mut config)) =
                     self.server_configs.get(&connection_id).cloned()
                 else {
                     self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
                     return;
                 };
+                if let Some(database) = table.database.as_ref() {
+                    config.database = Some(database.clone());
+                }
                 let object = quote_table_ref(profile.kind, table);
                 let ddl = match MssqlSession::connect(config) {
                     Ok(session) => session.execute_params(
@@ -7037,28 +7224,32 @@ impl DbCraftApp {
             {
                 let mut trigger_ddls = Vec::new();
                 if !table_meta.triggers.is_empty()
-                    && let Some(ServerConfig::Mssql(config)) =
+                    && let Some(ServerConfig::Mssql(mut config)) =
                         self.server_configs.get(&connection_id).cloned()
-                    && let Ok(session) = MssqlSession::connect(config)
                 {
-                    for trigger in &table_meta.triggers {
-                        let object = quote_qualified_table(
-                            profile.kind,
-                            table.database.as_deref(),
-                            table_meta.schema.as_deref(),
-                            &trigger.name,
-                        );
-                        if let Ok(result) = session.execute_params(
-                            "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
-                            &[DbValue::Text(object)],
-                        ) && let Some(ddl) = result
-                            .rows
-                            .first()
-                            .and_then(|row| row.first())
-                            .map(DbValue::display)
-                            .filter(|ddl| !ddl.trim().is_empty())
-                        {
-                            trigger_ddls.push(ddl);
+                    if let Some(database) = table.database.as_ref() {
+                        config.database = Some(database.clone());
+                    }
+                    if let Ok(session) = MssqlSession::connect(config) {
+                        for trigger in &table_meta.triggers {
+                            let object = quote_qualified_table(
+                                profile.kind,
+                                None,
+                                table_meta.schema.as_deref(),
+                                &trigger.name,
+                            );
+                            if let Ok(result) = session.execute_params(
+                                "SELECT OBJECT_DEFINITION(OBJECT_ID(?)) AS ddl",
+                                &[DbValue::Text(object)],
+                            ) && let Some(ddl) = result
+                                .rows
+                                .first()
+                                .and_then(|row| row.first())
+                                .map(DbValue::display)
+                                .filter(|ddl| !ddl.trim().is_empty())
+                            {
+                                trigger_ddls.push(ddl);
+                            }
                         }
                     }
                 }
@@ -7188,15 +7379,18 @@ impl DbCraftApp {
                 }
             }
             ConnectionKind::Mssql => {
-                let Some(ServerConfig::Mssql(config)) =
+                let Some(ServerConfig::Mssql(mut config)) =
                     self.server_configs.get(&connection_id).cloned()
                 else {
                     self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
                     return;
                 };
+                if let Some(database) = table.database.as_ref() {
+                    config.database = Some(database.clone());
+                }
                 let object = quote_qualified_table(
                     profile.kind,
-                    table.database.as_deref(),
+                    None,
                     table.schema.as_deref(),
                     trigger,
                 );
@@ -7266,15 +7460,18 @@ impl DbCraftApp {
                 }
             }
             ConnectionKind::Mssql => {
-                let Some(ServerConfig::Mssql(config)) =
+                let Some(ServerConfig::Mssql(mut config)) =
                     self.server_configs.get(&connection_id).cloned()
                 else {
                     self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
                     return;
                 };
+                if let Some(database) = routine.database.as_ref() {
+                    config.database = Some(database.clone());
+                }
                 let object = quote_qualified_table(
                     profile.kind,
-                    routine.database.as_deref(),
+                    None,
                     routine.schema.as_deref(),
                     &routine.name,
                 );
@@ -8013,110 +8210,212 @@ impl DbCraftApp {
         if !self.show_object_search {
             return;
         }
+        let Some(connection) = self.object_search_profile() else {
+            let mut empty_open = self.show_object_search;
+            let tokens = Tokens::of(ctx);
+            let global_style = ctx.global_style();
+            let window_frame = egui::Frame::window(&global_style)
+                .fill(tokens.surface.canvas)
+                .inner_margin(egui::Margin::same(0));
+            egui::Window::new("对象搜索")
+                .open(&mut empty_open)
+                .default_size([520.0, 180.0])
+                .resizable(false)
+                .collapsible(false)
+                .frame(window_frame)
+                .show(ctx, |ui| {
+                    ui.add_space(18.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new("请先打开一个数据库连接")
+                                .color(tokens.text.default),
+                        );
+                    });
+                });
+            self.show_object_search = empty_open;
+            return;
+        };
+        let metadata = self.metadata.get(&connection.id).cloned().unwrap_or_default();
+        let visible_databases = object_search_visible_databases(&connection, &metadata);
+        let mut scope = self.object_search_scope;
+        let mut selected_database = self.object_search_database.clone();
+        let mut effective_database = object_search_effective_database(
+            scope,
+            selected_database.as_deref(),
+            &visible_databases,
+            metadata.current_database.as_deref(),
+        );
+        let mut ignore_case = self.object_search_ignore_case;
+        let mut include_system = self.object_search_include_system;
+        let mut limit = self.object_search_limit;
+        let mut context_changed = false;
+        let mut include_system_changed = false;
+
         let mut open = self.show_object_search;
         let mut query = self.object_search.clone();
         let mut action: Option<SearchAction> = None;
-        let needle = query.to_lowercase();
+        let mut copy_text: Option<String> = None;
+        let mut force_search = false;
+        let mut definitions_changed = false;
+        let mut preview_target = self.object_search_preview_target.clone();
+        let mut kinds = self.object_search_kinds;
+        let mut collapsed = self.object_search_collapsed;
+        let query_trim = query.trim().to_string();
         let mut search_definitions = self.search_definitions;
-        self.poll_definition_search();
+        let context_key = object_search_context_key(
+            &connection,
+            scope,
+            effective_database.as_deref(),
+            &query_trim,
+            ignore_case,
+            include_system,
+        );
+        self.poll_definition_search(&context_key);
         if search_definitions {
-            self.schedule_definition_search();
+            self.schedule_definition_search(&context_key);
         } else {
             self.definition_matches.clear();
             self.definition_search_due = None;
         }
+        let defining = self
+            .definition_search_job
+            .as_ref()
+            .is_some_and(|job| job.context == context_key);
 
         let mut matches = Vec::new();
-        for profile in self.connections.list() {
-            let Some(metadata) = self.metadata.get(&profile.id) else {
-                continue;
+        for table in &metadata.tables {
+            let table_ref = TableRef {
+                database: table.database.clone(),
+                schema: table.schema.clone(),
+                name: table.name.clone(),
             };
-            for table in &metadata.tables {
-                let table_ref = TableRef {
-                    database: table.database.clone(),
-                    schema: table.schema.clone(),
-                    name: table.name.clone(),
-                };
-                let label = table_ref.label();
-                let detail = format!("表 · {} 列", table.columns.len());
-                push_object_match(
+            let label = table_ref.label();
+            let detail = format!("表 · {} 列", table.columns.len());
+            push_object_match_with(
+                &mut matches,
+                &connection,
+                &query_trim,
+                ignore_case,
+                label,
+                detail,
+                SearchTarget::Table(table_ref),
+            );
+        }
+        for view in &metadata.views {
+            let table_ref = TableRef {
+                database: view.database.clone(),
+                schema: view.schema.clone(),
+                name: view.name.clone(),
+            };
+            let label = table_ref.label();
+            let detail = format!("视图 · {} 列", view.columns.len());
+            push_object_match_with(
+                &mut matches,
+                &connection,
+                &query_trim,
+                ignore_case,
+                label,
+                detail,
+                SearchTarget::View(table_ref),
+            );
+        }
+        for routine in &metadata.routines {
+            let routine_ref = RoutineRef {
+                database: routine.database.clone(),
+                schema: routine.schema.clone(),
+                name: routine.name.clone(),
+                kind: routine.kind,
+            };
+            let label = routine_ref.label();
+            let detail = routine.kind.label().to_string();
+            push_object_match_with(
+                &mut matches,
+                &connection,
+                &query_trim,
+                ignore_case,
+                label,
+                detail,
+                SearchTarget::Routine(routine_ref),
+            );
+        }
+        for table in metadata.tables.iter().chain(metadata.views.iter()) {
+            let table_ref = TableRef {
+                database: table.database.clone(),
+                schema: table.schema.clone(),
+                name: table.name.clone(),
+            };
+            for trigger in &table.triggers {
+                let label = format!("{}.{}", table_ref.label(), trigger.name);
+                let detail = format!("触发器 · {} {}", trigger.timing, trigger.events);
+                push_object_match_with(
                     &mut matches,
-                    profile,
-                    &needle,
+                    &connection,
+                    &query_trim,
+                    ignore_case,
                     label,
                     detail,
-                    SearchTarget::Table(table_ref),
+                    SearchTarget::Trigger(table_ref.clone(), trigger.name.clone()),
                 );
-            }
-            for view in &metadata.views {
-                let table_ref = TableRef {
-                    database: view.database.clone(),
-                    schema: view.schema.clone(),
-                    name: view.name.clone(),
-                };
-                let label = table_ref.label();
-                let detail = format!("视图 · {} 列", view.columns.len());
-                push_object_match(
-                    &mut matches,
-                    profile,
-                    &needle,
-                    label,
-                    detail,
-                    SearchTarget::View(table_ref),
-                );
-            }
-            for routine in &metadata.routines {
-                let routine_ref = RoutineRef {
-                    database: routine.database.clone(),
-                    schema: routine.schema.clone(),
-                    name: routine.name.clone(),
-                    kind: routine.kind,
-                };
-                let label = routine_ref.label();
-                let detail = routine.kind.label().to_string();
-                push_object_match(
-                    &mut matches,
-                    profile,
-                    &needle,
-                    label,
-                    detail,
-                    SearchTarget::Routine(routine_ref),
-                );
-            }
-            for table in metadata.tables.iter().chain(metadata.views.iter()) {
-                let table_ref = TableRef {
-                    database: table.database.clone(),
-                    schema: table.schema.clone(),
-                    name: table.name.clone(),
-                };
-                for trigger in &table.triggers {
-                    let label = format!("{}.{}", table_ref.label(), trigger.name);
-                    let detail = format!(
-                        "触发器 · {} {}",
-                        trigger.timing,
-                        trigger.events
-                    );
-                    push_object_match(
-                        &mut matches,
-                        profile,
-                        &needle,
-                        label,
-                        detail,
-                        SearchTarget::Trigger(table_ref.clone(), trigger.name.clone()),
-                    );
-                }
             }
         }
         if search_definitions {
-            matches.extend(self.definition_matches.iter().cloned());
+            for definition in self.definition_matches.iter().cloned() {
+                if definition.connection_id != connection.id {
+                    continue;
+                }
+                let key = search_target_key(definition.connection_id, &definition.target);
+                if let Some(existing) = matches
+                    .iter_mut()
+                    .find(|item| search_target_key(item.connection_id, &item.target) == key)
+                {
+                    existing.definition_matched = true;
+                } else {
+                    matches.push(definition);
+                }
+            }
         }
+        matches.retain(|item| {
+            if item.connection_id != connection.id {
+                return false;
+            }
+            if !kinds[ObjectSearchKind::of(item).index()] {
+                return false;
+            }
+            match scope {
+                ObjectSearchScope::SingleDatabase => effective_database.as_deref().is_some_and(
+                    |database| {
+                        object_match_database_name(item, connection.kind) == database
+                    },
+                ),
+                ObjectSearchScope::AllDatabases => {
+                    include_system || !object_match_is_system(item, connection.kind)
+                }
+            }
+        });
         matches.sort_by(|left, right| {
-            left.connection_name
-                .to_lowercase()
-                .cmp(&right.connection_name.to_lowercase())
+            ObjectSearchKind::of(left)
+                .index()
+                .cmp(&ObjectSearchKind::of(right).index())
+                .then_with(|| {
+                    object_match_rank(left, &query_trim, ignore_case)
+                        .cmp(&object_match_rank(right, &query_trim, ignore_case))
+                })
+                .then_with(|| {
+                    object_match_database_name(left, connection.kind)
+                        .to_lowercase()
+                        .cmp(&object_match_database_name(right, connection.kind).to_lowercase())
+                })
+                .then_with(|| {
+                    object_match_schema(left)
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .cmp(&object_match_schema(right).unwrap_or("").to_lowercase())
+                })
                 .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
         });
-        matches.truncate(300);
+        let total_matches = matches.len();
+        let truncated = total_matches > limit;
+        matches.truncate(limit);
 
         let search_id = egui::Id::unique("object-search-input");
         if self.focus_object_search {
@@ -8125,7 +8424,8 @@ impl DbCraftApp {
         }
         let mut selected = self.object_search_selected.min(matches.len().saturating_sub(1));
         let mut activate = false;
-        if ctx.memory(|memory| memory.has_focus(search_id)) && !matches.is_empty() {
+        let input_focused = ctx.memory(|memory| memory.has_focus(search_id));
+        if input_focused && !matches.is_empty() {
             let (down, up, enter) = ctx.input_mut(|input| {
                 (
                     input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
@@ -8133,172 +8433,1220 @@ impl DbCraftApp {
                     input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
                 )
             });
-            if down {
-                selected = (selected + 1).min(matches.len() - 1);
-            }
-            if up {
-                selected = selected.saturating_sub(1);
+            if down || up {
+                let current = matches.iter().position(|item| {
+                    Some(object_search_item_key(item).as_str()) == preview_target.as_deref()
+                });
+                selected = match current {
+                    Some(current) if down => (current + 1).min(matches.len() - 1),
+                    Some(current) => current.saturating_sub(1),
+                    None if down => 0,
+                    None => matches.len() - 1,
+                };
+                preview_target = Some(object_search_item_key(&matches[selected]));
             }
             activate = enter;
         }
+        if preview_target.is_none()
+            && !input_focused
+            && !query.trim().is_empty()
+            && let Some(item) = matches.get(selected)
+        {
+            preview_target = Some(object_search_item_key(item));
+        }
+        if let Some(item) = matches.get(selected) {
+            let key = object_search_item_key(item);
+            if preview_target.as_deref() == Some(key.as_str())
+                && !matches!(item.target, SearchTarget::Table(_))
+            {
+                self.ensure_object_preview(item, &key);
+            }
+        }
+
+        let tokens = Tokens::of(ctx);
+        let faint = faint_color(self.dark);
+        let connection_name = connection.name.clone();
+        let connection_kind = connection.kind;
+        let has_procedural = !matches!(connection.kind, ConnectionKind::Sqlite);
+        let scope_hint = if visible_databases.len() > 1 {
+            format!("可访问 {} 个库", visible_databases.len())
+        } else {
+            "单库连接".to_string()
+        };
+        let previews = &self.object_search_previews;
+        let editor_tokens = EditorTokens::of(ctx);
+        let global_style = ctx.global_style();
+        let window_frame = egui::Frame::window(&global_style)
+            .fill(tokens.surface.canvas)
+            .inner_margin(egui::Margin::same(0));
 
         egui::Window::new("对象搜索")
             .open(&mut open)
-            .default_size([720.0, 480.0])
+            .default_size([1120.0, 720.0])
+            .min_size([820.0, 520.0])
+            .resizable(true)
+            .collapsible(false)
+            .frame(window_frame)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("搜索");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut query)
-                            .id(search_id)
-                            .hint_text("名称、限定名或对象类型")
-                            .desired_width(360.0),
-                    );
-                    ui.weak(format!("{} 个匹配", matches.len()));
-                    if ui.checkbox(&mut search_definitions, "搜索定义正文").changed() {
-                        self.definition_search_due = None;
-                        self.definition_matches.clear();
-                    }
-                    if !matches.is_empty() {
-                        ui.weak("↑ ↓ 选择 · Enter 打开 · 双击打开");
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if matches.is_empty() {
-                        ui.weak("没有匹配的表、视图、例程或触发器");
-                    }
-                    for (index, item) in matches.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.weak(&item.connection_name);
-                            let label = ui.selectable_label(index == selected, &item.label);
-                            if label.clicked() {
-                                selected = index;
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                ui.style_mut().visuals.extreme_bg_color = tokens.surface.overlay;
+                ui.style_mut().visuals.widgets.inactive.bg_stroke =
+                    egui::Stroke::new(1.0, tokens.border.strong);
+                ui.style_mut().visuals.widgets.hovered.bg_stroke =
+                    egui::Stroke::new(1.0, tokens.accent.default);
+                ui.style_mut().visuals.widgets.active.bg_stroke =
+                    egui::Stroke::new(1.0, tokens.accent.default);
+
+                egui::Frame::new()
+                    .fill(tokens.surface.panel)
+                    .inner_margin(egui::Margin::symmetric(12, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            let (icon_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(16.0, 16.0),
+                                egui::Sense::hover(),
+                            );
+                            Icon::Search.paint(ui.painter(), icon_rect, tokens.text.default);
+                            ui.label(
+                                egui::RichText::new("对象搜索")
+                                    .strong()
+                                    .color(tokens.text.default),
+                            );
+                            ui.label(
+                                egui::RichText::new(&connection_name)
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("范围")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            let all_label = if connection_kind == ConnectionKind::Sqlite {
+                                "所有附加库"
+                            } else {
+                                "所有可见库"
+                            };
+                            let mut scope_choice = scope;
+                            egui::ComboBox::from_id_salt("object-search-scope")
+                                .selected_text(
+                                    egui::RichText::new(match scope {
+                                        ObjectSearchScope::SingleDatabase => "单个数据库",
+                                        ObjectSearchScope::AllDatabases => all_label,
+                                    })
+                                    .size(11.0),
+                                )
+                                .width(108.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut scope_choice,
+                                        ObjectSearchScope::SingleDatabase,
+                                        "单个数据库",
+                                    );
+                                    ui.selectable_value(
+                                        &mut scope_choice,
+                                        ObjectSearchScope::AllDatabases,
+                                        all_label,
+                                    );
+                                });
+                            if scope_choice != scope {
+                                scope = scope_choice;
+                                if scope == ObjectSearchScope::AllDatabases {
+                                    selected_database = None;
+                                    effective_database = None;
+                                }
+                                context_changed = true;
                             }
-                            if label.double_clicked() {
-                                selected = index;
-                                activate = true;
+                            if scope == ObjectSearchScope::SingleDatabase {
+                                ui.label(
+                                    egui::RichText::new("数据库")
+                                        .size(11.0)
+                                        .color(tokens.text.muted),
+                                );
+                                let database_label = effective_database
+                                    .clone()
+                                    .unwrap_or_else(|| "未选择数据库".to_string());
+                                let mut chosen_database = None;
+                                egui::ComboBox::from_id_salt("object-search-database")
+                                    .selected_text(
+                                        egui::RichText::new(database_label).size(11.0),
+                                    )
+                                    .width(132.0)
+                                    .show_ui(ui, |ui| {
+                                        if visible_databases.is_empty() {
+                                            ui.weak("未选择数据库");
+                                        }
+                                        for database in &visible_databases {
+                                            let selected = effective_database.as_deref()
+                                                == Some(database.as_str());
+                                            if ui
+                                                .selectable_label(selected, database)
+                                                .clicked()
+                                            {
+                                                chosen_database = Some(database.clone());
+                                            }
+                                        }
+                                    });
+                                if let Some(database) = chosen_database {
+                                    selected_database = Some(database.clone());
+                                    effective_database = Some(database);
+                                    context_changed = true;
+                                }
                             }
-                            ui.weak(&item.detail);
-                            match &item.target {
-                                SearchTarget::Table(table) => {
-                                    if ui.small_button("查询").clicked() {
-                                        action = Some(SearchAction::Query(
-                                            item.connection_id,
-                                            table.clone(),
-                                        ));
-                                    }
-                                    if supports_table_page(item.connection_kind)
-                                        && ui.small_button("表数据").clicked()
-                                    {
-                                        action = Some(SearchAction::TableData(
-                                            item.connection_id,
-                                            table.clone(),
-                                        ));
-                                    }
-                                    if supports_ddl(item.connection_kind)
-                                        && ui.small_button("查看 SQL").clicked()
-                                    {
-                                        action = Some(SearchAction::Ddl(
-                                            item.connection_id,
-                                            table.clone(),
-                                        ));
-                                    }
-                                }
-                                SearchTarget::View(view) => {
-                                    if ui.small_button("查询").clicked() {
-                                        action = Some(SearchAction::Query(
-                                            item.connection_id,
-                                            view.clone(),
-                                        ));
-                                    }
-                                    if supports_ddl(item.connection_kind)
-                                        && ui.small_button("查看定义").clicked()
-                                    {
-                                        action = Some(SearchAction::Ddl(
-                                            item.connection_id,
-                                            view.clone(),
-                                        ));
-                                    }
-                                }
-                                SearchTarget::Routine(routine) => {
-                                    if ui.small_button("查看定义").clicked() {
-                                        action = Some(SearchAction::Routine(
-                                            item.connection_id,
-                                            routine.clone(),
-                                        ));
-                                    }
-                                }
-                                SearchTarget::Trigger(table, trigger) => {
-                                    if ui.small_button("查看定义").clicked() {
-                                        action = Some(SearchAction::Trigger(
-                                            item.connection_id,
-                                            table.clone(),
-                                            trigger.clone(),
-                                        ));
-                                    }
-                                }
+                            if ui
+                                .checkbox(
+                                    &mut ignore_case,
+                                    egui::RichText::new("忽略大小写")
+                                        .size(11.0)
+                                        .color(tokens.text.muted),
+                                )
+                                .changed()
+                            {
+                                context_changed = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut include_system,
+                                    egui::RichText::new("包含系统对象")
+                                        .size(11.0)
+                                        .color(tokens.text.muted),
+                                )
+                                .changed()
+                            {
+                                context_changed = true;
+                                include_system_changed = true;
                             }
                         });
-                    }
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let button_width = 72.0;
+                            let edit_width =
+                                (ui.available_width() - button_width - 8.0).max(160.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut query)
+                                    .id(search_id)
+                                    .hint_text(
+                                        "输入对象名、表名、字段名或 SQL 片段（至少 2 个字符）",
+                                    )
+                                    .desired_width(edit_width)
+                                    .margin(egui::Margin::symmetric(10, 5))
+                                    .align(egui::Align2::LEFT_CENTER),
+                            );
+                            if search_button(
+                                ui,
+                                "搜索",
+                                SearchButtonStyle::Primary,
+                                Some(Icon::Search),
+                                true,
+                                &tokens,
+                            )
+                            .clicked()
+                            {
+                                force_search = true;
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for kind in ObjectSearchKind::ALL {
+                                let index = kind.index();
+                                let supported = !matches!(
+                                    kind,
+                                    ObjectSearchKind::Procedure | ObjectSearchKind::Function
+                                ) || has_procedural;
+                                let active = kinds[index];
+                                if search_chip(ui, kind.label(), active, supported, &tokens)
+                                    .clicked()
+                                {
+                                    kinds[index] = !active;
+                                }
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("匹配")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            let mut match_defs = search_definitions;
+                            egui::ComboBox::from_id_salt("object-search-match-mode")
+                                .selected_text(
+                                    egui::RichText::new(if match_defs {
+                                        "名称 + 定义"
+                                    } else {
+                                        "仅名称"
+                                    })
+                                    .size(11.0),
+                                )
+                                .width(112.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut match_defs, true, "名称 + 定义");
+                                    ui.selectable_value(&mut match_defs, false, "仅名称");
+                                });
+                            if match_defs != search_definitions {
+                                search_definitions = match_defs;
+                                definitions_changed = true;
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("上限")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            let mut limit_choice = limit;
+                            egui::ComboBox::from_id_salt("object-search-limit")
+                                .selected_text(egui::RichText::new(limit.to_string()).size(11.0))
+                                .width(64.0)
+                                .show_ui(ui, |ui| {
+                                    for option in [100usize, 200, 500, 1000] {
+                                        ui.selectable_value(
+                                            &mut limit_choice,
+                                            option,
+                                            option.to_string(),
+                                        );
+                                    }
+                                });
+                            limit = limit_choice;
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(&scope_hint)
+                                            .size(10.0)
+                                            .color(faint),
+                                    );
+                                },
+                            );
+                        });
+                    });
+
+                let (divider, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(divider, 0.0, tokens.border.default);
+
+                let body_height = ui.available_height().max(220.0);
+                let total_width = ui.available_width();
+                let left_width =
+                    (total_width * 0.42).clamp(300.0, (total_width - 281.0).max(300.0));
+                let right_width = (total_width - left_width - 1.0).max(200.0);
+
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_width, body_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(left_width, body_height));
+                            egui::Frame::new()
+                                .fill(tokens.surface.raised)
+                                .inner_margin(egui::Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let heading = if query.trim().is_empty() {
+                                            "搜索结果".to_string()
+                                        } else if search_definitions && defining {
+                                            "正在搜索定义…".to_string()
+                                        } else if matches.is_empty() {
+                                            "没有结果".to_string()
+                                        } else {
+                                            format!(
+                                                "结果 {} 条{}",
+                                                matches.len(),
+                                                if truncated { "+" } else { "" }
+                                            )
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(heading)
+                                                .size(11.0)
+                                                .color(tokens.text.muted),
+                                        );
+                                    });
+                                });
+                            let (head_line, _) = ui.allocate_exact_size(
+                                egui::vec2(left_width, 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(head_line, 0.0, tokens.border.default);
+                            if truncated {
+                                egui::Frame::new()
+                                    .fill(mix_color(
+                                        tokens.surface.canvas,
+                                        tokens.status.warning,
+                                        0.10,
+                                    ))
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "结果已达到上限 {limit} 条，请补充关键字或缩小范围。"
+                                            ))
+                                            .size(11.0)
+                                            .color(tokens.status.warning),
+                                        );
+                                    });
+                                let (warning_line, _) = ui.allocate_exact_size(
+                                    egui::vec2(left_width, 1.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter()
+                                    .rect_filled(warning_line, 0.0, tokens.border.default);
+                            }
+                            let list_height = ui.available_height().max(100.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("object-search-results")
+                                .max_height(list_height)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                                    let row_width = ui.available_width().max(120.0);
+                                    ui.set_width(row_width);
+                                    if query.trim().is_empty() {
+                                        search_empty_state(
+                                            ui,
+                                            "按名称或定义搜索当前连接中的数据库对象。",
+                                            "定义搜索可以按表名、字段名或业务关键字定位存储过程、函数、视图和触发器。",
+                                            &tokens,
+                                        );
+                                    } else if scope == ObjectSearchScope::SingleDatabase
+                                        && effective_database.is_none()
+                                    {
+                                        search_empty_state(
+                                            ui,
+                                            "请选择数据库。",
+                                            "当前连接没有可搜索的数据库，或元数据尚未加载。",
+                                            &tokens,
+                                        );
+                                    } else if matches.is_empty() {
+                                        if search_definitions && defining {
+                                            ui.add_space(36.0);
+                                            ui.vertical_centered(|ui| {
+                                                ui.spinner();
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    egui::RichText::new("正在读取数据字典…")
+                                                        .size(11.0)
+                                                        .color(tokens.text.muted),
+                                                );
+                                            });
+                                        } else {
+                                            search_empty_state(
+                                                ui,
+                                                "未找到匹配对象。",
+                                                "可以尝试：打开「名称 + 定义」、勾选更多对象类型或缩短关键字。",
+                                                &tokens,
+                                            );
+                                        }
+                                    } else {
+                                        for kind in ObjectSearchKind::ALL {
+                                            let group: Vec<usize> = matches
+                                                .iter()
+                                                .enumerate()
+                                                .filter(|(_, item)| ObjectSearchKind::of(item) == kind)
+                                                .map(|(index, _)| index)
+                                                .collect();
+                                            if group.is_empty() {
+                                                continue;
+                                            }
+                                            let is_collapsed = collapsed[kind.index()];
+                                            let (head_rect, head_response) = ui
+                                                .allocate_exact_size(
+                                                    egui::vec2(row_width, 22.0),
+                                                    egui::Sense::click(),
+                                                );
+                                            let head_hovered = head_response.hovered();
+                                            let painter = ui.painter();
+                                            painter.rect_filled(
+                                                head_rect,
+                                                0.0,
+                                                tokens.surface.raised,
+                                            );
+                                            let chevron_rect = egui::Rect::from_min_size(
+                                                egui::pos2(
+                                                    head_rect.left() + 8.0,
+                                                    head_rect.center().y - 5.0,
+                                                ),
+                                                egui::vec2(10.0, 10.0),
+                                            );
+                                            let chevron = if is_collapsed {
+                                                Icon::ChevronRight
+                                            } else {
+                                                Icon::ChevronDown
+                                            };
+                                            chevron.paint(
+                                                painter,
+                                                chevron_rect,
+                                                if head_hovered {
+                                                    tokens.text.default
+                                                } else {
+                                                    tokens.text.muted
+                                                },
+                                            );
+                                            let head_color = if head_hovered {
+                                                tokens.text.default
+                                            } else {
+                                                tokens.text.muted
+                                            };
+                                            let label_font = egui::FontId::new(
+                                                10.0,
+                                                egui::FontFamily::Proportional,
+                                            );
+                                            let label_width = painter
+                                                .layout_no_wrap(
+                                                    kind.label().to_string(),
+                                                    label_font.clone(),
+                                                    head_color,
+                                                )
+                                                .size()
+                                                .x;
+                                            painter.text(
+                                                egui::pos2(
+                                                    head_rect.left() + 22.0,
+                                                    head_rect.center().y,
+                                                ),
+                                                egui::Align2::LEFT_CENTER,
+                                                kind.label(),
+                                                label_font,
+                                                head_color,
+                                            );
+                                            painter.text(
+                                                egui::pos2(
+                                                    head_rect.left() + 22.0 + label_width + 6.0,
+                                                    head_rect.center().y,
+                                                ),
+                                                egui::Align2::LEFT_CENTER,
+                                                group.len().to_string(),
+                                                egui::FontId::new(
+                                                    10.0,
+                                                    egui::FontFamily::Proportional,
+                                                ),
+                                                faint,
+                                            );
+                                            if head_response
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                collapsed[kind.index()] = !is_collapsed;
+                                            }
+                                            if is_collapsed {
+                                                continue;
+                                            }
+                                            for index in group {
+                                                let item = &matches[index];
+                                                let item_key = object_search_item_key(item);
+                                                let is_selected = index == selected
+                                                    && preview_target.as_deref()
+                                                        == Some(item_key.as_str());
+                                                let (rect, response) = ui.allocate_exact_size(
+                                                    egui::vec2(row_width, 46.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                let hovered = response.hovered();
+                                                let background = if is_selected {
+                                                    mix_color(
+                                                        tokens.surface.canvas,
+                                                        tokens.accent.default,
+                                                        0.10,
+                                                    )
+                                                } else if hovered {
+                                                    tokens.surface.raised
+                                                } else {
+                                                    egui::Color32::TRANSPARENT
+                                                };
+                                                let painter = ui.painter();
+                                                if background.a() > 0 {
+                                                    painter.rect_filled(
+                                                        rect,
+                                                        0.0,
+                                                        background,
+                                                    );
+                                                }
+                                                if is_selected {
+                                                    painter.rect_filled(
+                                                        egui::Rect::from_min_size(
+                                                            rect.min,
+                                                            egui::vec2(2.0, rect.height()),
+                                                        ),
+                                                        0.0,
+                                                        tokens.accent.default,
+                                                    );
+                                                }
+                                                let icon_rect = egui::Rect::from_min_size(
+                                                    egui::pos2(
+                                                        rect.left() + 10.0,
+                                                        rect.top() + 8.0,
+                                                    ),
+                                                    egui::vec2(14.0, 14.0),
+                                                );
+                                                paint_object_kind_icon(
+                                                    painter,
+                                                    kind,
+                                                    icon_rect,
+                                                    tokens.accent.default,
+                                                );
+                                                let badge_font = egui::FontId::new(
+                                                    9.5,
+                                                    egui::FontFamily::Proportional,
+                                                );
+                                                let mut badges: Vec<(
+                                                    String,
+                                                    egui::Color32,
+                                                    egui::Color32,
+                                                )> = Vec::new();
+                                                let item_database =
+                                                    object_match_database_name(item, connection_kind);
+                                                if scope == ObjectSearchScope::AllDatabases
+                                                    && !item_database.is_empty()
+                                                    && !item.label.starts_with(&format!(
+                                                        "{item_database}."
+                                                    ))
+                                                {
+                                                    badges.push((
+                                                        item_database.to_string(),
+                                                        tokens.text.muted,
+                                                        tokens.border.strong,
+                                                    ));
+                                                }
+                                                if item.name_matched {
+                                                    badges.push((
+                                                        "名称".into(),
+                                                        tokens.accent.default,
+                                                        tokens.accent.default,
+                                                    ));
+                                                }
+                                                if item.definition_matched {
+                                                    badges.push((
+                                                        "定义".into(),
+                                                        tokens.accent.default,
+                                                        tokens.accent.default,
+                                                    ));
+                                                }
+                                                let badges_width: f32 = badges
+                                                    .iter()
+                                                    .map(|(text, _, _)| {
+                                                        painter
+                                                            .layout_no_wrap(
+                                                                text.clone(),
+                                                                badge_font.clone(),
+                                                                tokens.text.default,
+                                                            )
+                                                            .size()
+                                                            .x
+                                                            + 14.0
+                                                    })
+                                                    .sum();
+                                                let name_max = (rect.width()
+                                                    - 40.0
+                                                    - badges_width)
+                                                    .max(48.0);
+                                                let name_font = egui::FontId::new(
+                                                    12.0,
+                                                    egui::FontFamily::Monospace,
+                                                );
+                                                let name_width = paint_elided(
+                                                    painter,
+                                                    egui::pos2(
+                                                        rect.left() + 30.0,
+                                                        rect.top() + 6.0,
+                                                    ),
+                                                    &item.label,
+                                                    name_font,
+                                                    tokens.text.default,
+                                                    name_max,
+                                                );
+                                                let mut badge_x =
+                                                    rect.left() + 30.0 + name_width + 5.0;
+                                                for (text, color, border) in badges {
+                                                    badge_x += paint_badge(
+                                                        painter,
+                                                        badge_x,
+                                                        rect.top() + 14.0,
+                                                        &text,
+                                                        color,
+                                                        border,
+                                                        &badge_font,
+                                                    );
+                                                }
+                                                let detail_font = egui::FontId::new(
+                                                    10.0,
+                                                    egui::FontFamily::Proportional,
+                                                );
+                                                let detail_max = (rect.width() - 40.0).max(40.0);
+                                                paint_elided(
+                                                    painter,
+                                                    egui::pos2(
+                                                        rect.left() + 30.0,
+                                                        rect.top() + 25.0,
+                                                    ),
+                                                    &item.detail,
+                                                    detail_font,
+                                                    tokens.text.muted,
+                                                    detail_max,
+                                                );
+                                                let response = response.on_hover_cursor(
+                                                    egui::CursorIcon::PointingHand,
+                                                );
+                                                if response.clicked() {
+                                                    selected = index;
+                                                    preview_target = Some(item_key.clone());
+                                                    ui.ctx().request_repaint();
+                                                }
+                                                if response.double_clicked() {
+                                                    selected = index;
+                                                    preview_target = Some(item_key.clone());
+                                                    activate = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                    let (separator, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, body_height), egui::Sense::hover());
+                    ui.painter().rect_filled(separator, 0.0, tokens.border.default);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(right_width, body_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_min_size(egui::vec2(right_width, body_height));
+                            let selected_item = matches.get(selected).cloned();
+                            let Some(item) = selected_item else {
+                                preview_empty_state(
+                                    ui,
+                                    ui.available_rect_before_wrap(),
+                                    "选择一个结果查看定义。",
+                                    "单击结果预览定义，双击或 Enter 打开定义。",
+                                    &tokens,
+                                );
+                                return;
+                            };
+                            let kind = ObjectSearchKind::of(&item);
+                            let key = object_search_item_key(&item);
+                            let is_preview_target =
+                                preview_target.as_deref() == Some(key.as_str());
+                            let preview = if is_preview_target {
+                                previews.get(&key)
+                            } else {
+                                None
+                            };
+                            egui::Frame::new()
+                                .fill(tokens.surface.panel)
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            let actions_width = match kind {
+                                                ObjectSearchKind::Table => 160.0,
+                                                ObjectSearchKind::View => 360.0,
+                                                ObjectSearchKind::Trigger => 270.0,
+                                                ObjectSearchKind::Procedure
+                                                | ObjectSearchKind::Function => 360.0,
+                                            };
+                                            ui.set_max_width(
+                                                (right_width - actions_width).max(120.0),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&item.label)
+                                                        .monospace()
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(tokens.text.default),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.add_space(2.0);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} · {}",
+                                                    kind.label(),
+                                                    item.connection_name
+                                                ))
+                                                .size(10.0)
+                                                .color(tokens.text.muted),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                let has_ddl =
+                                                    matches!(preview, Some(Ok(_)));
+                                                match &item.target {
+                                                    SearchTarget::Table(table) => {
+                                                        if search_button(
+                                                            ui,
+                                                            "复制限定名",
+                                                            SearchButtonStyle::Mini,
+                                                            Some(Icon::Copy),
+                                                            true,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            copy_text =
+                                                                Some(item.label.clone());
+                                                        }
+                                                        if search_button(
+                                                            ui,
+                                                            "查看数据",
+                                                            SearchButtonStyle::MiniPrimary,
+                                                            None,
+                                                            supports_table_page(
+                                                                item.connection_kind,
+                                                            ),
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action =
+                                                                Some(SearchAction::TableData(
+                                                                    item.connection_id,
+                                                                    table.clone(),
+                                                                ));
+                                                        }
+                                                    }
+                                                    SearchTarget::View(table) => {
+                                                        if search_button(
+                                                            ui,
+                                                            "复制限定名",
+                                                            SearchButtonStyle::Mini,
+                                                            Some(Icon::Copy),
+                                                            true,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            copy_text =
+                                                                Some(item.label.clone());
+                                                        }
+                                                        if search_button(
+                                                            ui,
+                                                            "复制 DDL",
+                                                            SearchButtonStyle::Mini,
+                                                            Some(Icon::Copy),
+                                                            has_ddl,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                            && let Some(Ok(sql)) = preview
+                                                        {
+                                                            copy_text = Some(sql.clone());
+                                                        }
+                                                        if search_button(
+                                                            ui,
+                                                            "在编辑器中打开",
+                                                            SearchButtonStyle::MiniPrimary,
+                                                            None,
+                                                            has_ddl,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action = Some(
+                                                                SearchAction::OpenDefinition(
+                                                                    item.connection_id,
+                                                                    item.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                        if search_button(
+                                                            ui,
+                                                            "查看数据",
+                                                            SearchButtonStyle::Mini,
+                                                            None,
+                                                            supports_table_page(
+                                                                item.connection_kind,
+                                                            ),
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action =
+                                                                Some(SearchAction::TableData(
+                                                                    item.connection_id,
+                                                                    table.clone(),
+                                                                ));
+                                                        }
+                                                    }
+                                                    SearchTarget::Routine(routine) => {
+                                                        if search_button(
+                                                            ui,
+                                                            "复制限定名",
+                                                            SearchButtonStyle::Mini,
+                                                            Some(Icon::Copy),
+                                                            true,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            copy_text =
+                                                                Some(item.label.clone());
+                                                        }
+                                                        if search_button(
+                                                            ui,
+                                                            "复制 DDL",
+                                                            SearchButtonStyle::Mini,
+                                                            Some(Icon::Copy),
+                                                            has_ddl,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                            && let Some(Ok(sql)) = preview
+                                                        {
+                                                            copy_text = Some(sql.clone());
+                                                        }
+                                                        if search_button(
+                                                            ui,
+                                                            "在编辑器中打开",
+                                                            SearchButtonStyle::MiniPrimary,
+                                                            None,
+                                                            has_ddl,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action = Some(
+                                                                SearchAction::OpenDefinition(
+                                                                    item.connection_id,
+                                                                    item.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                        if search_button(
+                                                            ui,
+                                                            "生成调用 SQL",
+                                                            SearchButtonStyle::Mini,
+                                                            None,
+                                                            true,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action =
+                                                                Some(SearchAction::GenerateCall(
+                                                                    item.connection_id,
+                                                                    routine.clone(),
+                                                                ));
+                                                        }
+                                                    }
+                                                    SearchTarget::Trigger(_, _) => {
+                                                        if search_button(
+                                                            ui,
+                                                            "复制限定名",
+                                                            SearchButtonStyle::Mini,
+                                                            Some(Icon::Copy),
+                                                            true,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            copy_text =
+                                                                Some(item.label.clone());
+                                                        }
+                                                        if search_button(
+                                                            ui,
+                                                            "复制 DDL",
+                                                            SearchButtonStyle::Mini,
+                                                            Some(Icon::Copy),
+                                                            has_ddl,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                            && let Some(Ok(sql)) = preview
+                                                        {
+                                                            copy_text = Some(sql.clone());
+                                                        }
+                                                        if search_button(
+                                                            ui,
+                                                            "在编辑器中打开",
+                                                            SearchButtonStyle::MiniPrimary,
+                                                            None,
+                                                            has_ddl,
+                                                            &tokens,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            action = Some(
+                                                                SearchAction::OpenDefinition(
+                                                                    item.connection_id,
+                                                                    item.clone(),
+                                                                ),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            let (preview_line, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 1.0),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter()
+                                .rect_filled(preview_line, 0.0, tokens.border.default);
+                            let area = ui.available_rect_before_wrap();
+                            if matches!(item.target, SearchTarget::Table(_)) {
+                                preview_empty_state(
+                                    ui,
+                                    area,
+                                    "表没有 SQL 定义。",
+                                    "可查看数据，或在对象树/编辑器中查看表结构。",
+                                    &tokens,
+                                );
+                            } else if !is_preview_target {
+                                preview_empty_state(
+                                    ui,
+                                    area,
+                                    "选择一个结果查看定义。",
+                                    "单击结果预览定义，双击或 Enter 打开定义。",
+                                    &tokens,
+                                );
+                            } else {
+                                match preview {
+                                    None => {
+                                        ui.ctx().request_repaint();
+                                        preview_loading_state(ui, area, &tokens);
+                                    }
+                                    Some(Ok(sql)) => {
+                                        preview_code_state(
+                                            ui,
+                                            area,
+                                            sql,
+                                            &tokens,
+                                            &editor_tokens,
+                                        );
+                                    }
+                                    Some(Err(message)) => {
+                                        preview_error_state(ui, area, message, &tokens);
+                                    }
+                                }
+                            }
+                            let _ = ui.allocate_rect(area, egui::Sense::hover());
+                        },
+                    );
                 });
             });
 
+        if let Some(text) = copy_text {
+            ctx.copy_text(text);
+        }
         self.show_object_search = open;
         self.object_search = query;
+        if context_changed {
+            selected = 0;
+            preview_target = None;
+            self.definition_search_due = None;
+            self.definition_matches.clear();
+        }
         self.object_search_selected = selected;
+        self.object_search_kinds = kinds;
+        self.object_search_collapsed = collapsed;
+        self.object_search_preview_target = preview_target;
+        self.object_search_scope = scope;
+        self.object_search_database = selected_database;
+        self.object_search_ignore_case = ignore_case;
+        self.object_search_include_system = include_system;
+        self.object_search_limit = limit;
         self.search_definitions = search_definitions;
+        if definitions_changed {
+            self.definition_search_due = None;
+            self.definition_matches.clear();
+        }
+        if include_system_changed {
+            let include = include_system || self.settings.show_system_objects;
+            self.refresh_metadata_with_system(connection.id, include);
+        }
+        if force_search {
+            self.object_search_previews.clear();
+            if search_definitions {
+                self.definition_search_job = None;
+                self.definition_matches.clear();
+                if let Some(key) = self.object_search_context_key() {
+                    self.definition_search_due = Some((key, Instant::now()));
+                }
+            }
+        }
         if action.is_none()
             && activate
             && let Some(item) = matches.get(selected)
         {
             action = Some(match &item.target {
-                SearchTarget::Table(table) | SearchTarget::View(table) => {
-                    SearchAction::Query(item.connection_id, table.clone())
+                SearchTarget::Table(table) => {
+                    SearchAction::TableData(item.connection_id, table.clone())
                 }
-                SearchTarget::Routine(routine) => {
-                    SearchAction::Routine(item.connection_id, routine.clone())
-                }
-                SearchTarget::Trigger(table, trigger) => {
-                    SearchAction::Trigger(item.connection_id, table.clone(), trigger.clone())
+                SearchTarget::View(_)
+                | SearchTarget::Routine(_)
+                | SearchTarget::Trigger(_, _) => {
+                    SearchAction::OpenDefinition(item.connection_id, item.clone())
                 }
             });
         }
+        let mut performed = false;
         match action {
-            Some(SearchAction::Query(connection_id, table)) => {
-                let kind = self
-                    .connections
-                    .get(connection_id)
-                    .map(|profile| profile.kind)
-                    .unwrap_or(ConnectionKind::Sqlite);
-                let sql = select_preview_sql(kind, &table);
-                self.create_tab_with_sql(connection_id, sql, true);
-            }
             Some(SearchAction::TableData(connection_id, table)) => {
                 self.open_table(connection_id, table);
+                performed = true;
             }
-            Some(SearchAction::Ddl(connection_id, table)) => {
-                self.show_ddl(connection_id, &table);
+            Some(SearchAction::GenerateCall(connection_id, routine)) => {
+                let Some(profile) = self.connections.get(connection_id).cloned() else {
+                    return;
+                };
+                let identifier = |name: &str| quote_identifier_for(profile.kind, name);
+                let target = match profile.kind {
+                    ConnectionKind::Mssql => match routine.schema.as_deref() {
+                        Some(schema) if !schema.is_empty() => {
+                            format!("{}.{}", identifier(schema), identifier(&routine.name))
+                        }
+                        _ => identifier(&routine.name),
+                    },
+                    ConnectionKind::Mysql => match routine.database.as_deref() {
+                        Some(database) if !database.is_empty() => {
+                            format!("{}.{}", identifier(database), identifier(&routine.name))
+                        }
+                        _ => identifier(&routine.name),
+                    },
+                    ConnectionKind::Sqlite => return,
+                };
+                let sql = match routine.kind {
+                    RoutineKind::Procedure if profile.kind == ConnectionKind::Mssql => {
+                        format!("EXEC {target};")
+                    }
+                    RoutineKind::Procedure => format!("CALL {target}();"),
+                    RoutineKind::Function => format!("SELECT {target}();"),
+                };
+                if let Some(index) = self.create_tab_with_sql(connection_id, sql, false) {
+                    if let Some(tab) = self.tabs.get_mut(index) {
+                        tab.title = format!("调用 · {}", routine.name);
+                    }
+                    performed = true;
+                }
             }
-            Some(SearchAction::Routine(connection_id, routine)) => {
-                self.show_routine_sql(connection_id, &routine);
-            }
-            Some(SearchAction::Trigger(connection_id, table, trigger)) => {
-                self.show_trigger_sql(connection_id, &table, &trigger);
+            Some(SearchAction::OpenDefinition(connection_id, item)) => {
+                match self.object_search_definition(&item) {
+                    Ok(sql) => {
+                        if let Some(index) =
+                            self.create_tab_with_sql(connection_id, sql, false)
+                        {
+                            if let Some(tab) = self.tabs.get_mut(index) {
+                                tab.title =
+                                    format!("定义 · {}", object_match_object_name(&item));
+                            }
+                            performed = true;
+                        }
+                    }
+                    Err(message) => {
+                        self.status = message;
+                    }
+                }
             }
             None => {}
         }
+        if performed {
+            self.show_object_search = false;
+        }
     }
 
-    fn poll_definition_search(&mut self) {
+    fn object_search_definition(&mut self, item: &ObjectMatch) -> Result<String, String> {
+        if matches!(item.target, SearchTarget::Table(_)) {
+            return Err("表没有 SQL 定义。".to_string());
+        }
+        let key = object_search_item_key(item);
+        self.ensure_object_preview(item, &key);
+        self.object_search_previews
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| Err("无法读取对象定义。".to_string()))
+    }
+
+    /// Loads the SQL definition shown in the object search preview pane,
+    /// caching one result per object. The existing definition actions fill
+    /// `ddl_view`, so their output is captured here and any open DDL window
+    /// or status message is restored afterwards.
+    fn ensure_object_preview(&mut self, item: &ObjectMatch, key: &str) {
+        if matches!(item.target, SearchTarget::Table(_))
+            || self.object_search_previews.contains_key(key)
+        {
+            return;
+        }
+        let saved_ddl = self.ddl_view.take();
+        let old_status = self.status.clone();
+        match &item.target {
+            SearchTarget::View(table) => self.show_ddl(item.connection_id, table),
+            SearchTarget::Routine(routine) => {
+                self.show_routine_sql(item.connection_id, routine)
+            }
+            SearchTarget::Trigger(table, trigger) => {
+                self.show_trigger_sql(item.connection_id, table, trigger)
+            }
+            SearchTarget::Table(_) => {}
+        }
+        let new_status = self.status.clone();
+        let result = if let Some(view) = self.ddl_view.take() {
+            let sql = view.sql.trim().to_string();
+            if sql.is_empty() || sql.eq_ignore_ascii_case("NULL") {
+                Err("该对象没有可用的 SQL 定义。".to_string())
+            } else {
+                Ok(view.sql)
+            }
+        } else if new_status != old_status && !new_status.is_empty() {
+            Err(new_status)
+        } else {
+            Err("无法读取对象定义。".to_string())
+        };
+        self.ddl_view = saved_ddl;
+        self.status = old_status;
+        self.object_search_previews.insert(key.to_string(), result);
+    }
+
+    fn object_search_profile(&self) -> Option<ConnectionProfile> {
+        self.active_tab
+            .and_then(|index| self.tabs.get(index))
+            .and_then(|tab| self.connections.get(tab.connection_id))
+            .cloned()
+            .or_else(|| self.connections.list().first().cloned())
+    }
+
+    fn object_search_context_key(&self) -> Option<String> {
+        let profile = self.object_search_profile()?;
+        let metadata = self.metadata.get(&profile.id).cloned().unwrap_or_default();
+        let visible = object_search_visible_databases(&profile, &metadata);
+        let effective = object_search_effective_database(
+            self.object_search_scope,
+            self.object_search_database.as_deref(),
+            &visible,
+            metadata.current_database.as_deref(),
+        );
+        Some(object_search_context_key(
+            &profile,
+            self.object_search_scope,
+            effective.as_deref(),
+            self.object_search.trim(),
+            self.object_search_ignore_case,
+            self.object_search_include_system,
+        ))
+    }
+
+    fn poll_definition_search(&mut self, context: &str) {
         let Some(job) = &self.definition_search_job else {
             return;
         };
         match job.receiver.try_recv() {
             Ok(matches) => {
-                let query = job.query.clone();
+                let job_context = job.context.clone();
                 self.definition_search_job = None;
-                if query == self.object_search {
+                if job_context == context {
                     self.definition_matches = matches;
                 }
             }
@@ -8309,8 +9657,8 @@ impl DbCraftApp {
         }
     }
 
-    fn schedule_definition_search(&mut self) {
-        if self.object_search.chars().count() < 2 {
+    fn schedule_definition_search(&mut self, context: &str) {
+        if self.object_search.trim().chars().count() < 2 {
             self.definition_matches.clear();
             self.definition_search_due = None;
             return;
@@ -8320,49 +9668,73 @@ impl DbCraftApp {
         }
         let now = Instant::now();
         match &self.definition_search_due {
-            Some((query, at)) if query == &self.object_search => {
+            Some((due_context, at)) if due_context == context => {
                 if now >= *at {
                     self.definition_search_due = None;
-                    self.start_definition_search();
+                    self.start_definition_search(context);
                 }
             }
             Some(_) => {
                 self.definition_matches.clear();
                 self.definition_search_due =
-                    Some((self.object_search.clone(), now + Duration::from_millis(350)));
+                    Some((context.to_string(), now + Duration::from_millis(350)));
             }
             None => {
                 self.definition_search_due =
-                    Some((self.object_search.clone(), now + Duration::from_millis(350)));
+                    Some((context.to_string(), now + Duration::from_millis(350)));
             }
         }
     }
 
-    fn start_definition_search(&mut self) {
-        let needle = self.object_search.to_lowercase();
-        let connections: Vec<(ConnectionProfile, Option<ServerConfig>, Option<String>)> = self
-            .connections
-            .list()
-            .iter()
-            .map(|profile| {
-                (
-                    profile.clone(),
-                    self.server_configs.get(&profile.id).cloned(),
-                    self.metadata
-                        .get(&profile.id)
-                        .and_then(|metadata| metadata.current_database.clone())
-                        .or_else(|| profile.database.clone()),
-                )
-            })
-            .collect();
+    fn start_definition_search(&mut self, context: &str) {
+        let Some(profile) = self.object_search_profile() else {
+            return;
+        };
+        let metadata = self.metadata.get(&profile.id).cloned().unwrap_or_default();
+        let visible = object_search_visible_databases(&profile, &metadata);
+        let effective = object_search_effective_database(
+            self.object_search_scope,
+            self.object_search_database.as_deref(),
+            &visible,
+            metadata.current_database.as_deref(),
+        );
+        let databases: Vec<String> = match self.object_search_scope {
+            ObjectSearchScope::SingleDatabase => effective.into_iter().collect(),
+            ObjectSearchScope::AllDatabases => {
+                let mut list: Vec<String> = visible
+                    .iter()
+                    .filter(|database| {
+                        self.object_search_include_system
+                            || !is_system_database(profile.kind, database)
+                    })
+                    .cloned()
+                    .collect();
+                if let Some(current) = metadata.current_database.as_ref()
+                    && let Some(position) = list.iter().position(|database| database == current)
+                {
+                    let current = list.remove(position);
+                    list.insert(0, current);
+                }
+                list.truncate(100);
+                list
+            }
+        };
+        if databases.is_empty() {
+            self.definition_matches.clear();
+            return;
+        }
+        let needle = self.object_search.trim().to_string();
+        let ignore_case = self.object_search_ignore_case;
+        let config = self.server_configs.get(&profile.id).cloned();
+        let targets = vec![(profile.clone(), config, databases)];
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let matches = search_definition_text(&connections, &needle);
+            let matches = search_definition_text(&targets, &needle, ignore_case);
             let _ = sender.send(matches);
         });
         self.definition_search_job = Some(DefinitionSearchJob {
             receiver,
-            query: self.object_search.clone(),
+            context: context.to_string(),
         });
     }
 
@@ -10592,6 +11964,86 @@ impl DbCraftApp {
     }
 }
 
+/// Icon-only top-bar button styled after the reference project's
+/// `.icon-btn`: 28×28, transparent until hovered, muted icon turning to
+/// the text colour on hover.
+fn toolbar_icon_button(
+    ui: &mut egui::Ui,
+    tooltip: &str,
+    selected: bool,
+    paint: impl FnOnce(&egui::Painter, egui::Rect, egui::Color32),
+) -> egui::Response {
+    let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+    let hovered = response.hovered() || response.has_focus();
+    let color = if selected {
+        tokens.accent.default
+    } else if hovered {
+        tokens.text.default
+    } else {
+        tokens.text.muted
+    };
+    if selected {
+        ui.painter().rect_filled(rect, 7.0, tokens.accent.subtle);
+    } else if hovered {
+        ui.painter().rect_filled(rect, 7.0, tokens.surface.hover);
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect,
+            7.0,
+            egui::Stroke::new(1.0, tokens.focus_ring),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let icon_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+    paint(ui.painter(), icon_rect, color);
+    response.on_hover_text(tooltip)
+}
+
+/// Lucide `refresh-cw`-style icon: two circular arrows.
+fn paint_refresh_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    use std::f32::consts::PI;
+
+    let k = rect.width() / 24.0;
+    let at = |x: f32, y: f32| egui::pos2(rect.left() + x * k, rect.top() + y * k);
+    let stroke = egui::Stroke::new((rect.width() / 11.0).max(1.25), color);
+    let arc = |cx: f32, cy: f32, radius: f32, from: f32, to: f32| -> Vec<egui::Pos2> {
+        let steps = 12;
+        (0..=steps)
+            .map(|i| {
+                let angle = from + (to - from) * i as f32 / steps as f32;
+                at(cx + radius * angle.cos(), cy + radius * angle.sin())
+            })
+            .collect()
+    };
+    // Upper-left arc from (3, 12) to (12, 3), its short bend and arrow
+    // corner at (21, 8).
+    painter.add(egui::Shape::line(
+        arc(12.0, 12.0, 9.0, PI, PI * 1.5),
+        stroke,
+    ));
+    painter.add(egui::Shape::line(
+        arc(12.0, 12.75, 9.75, -PI / 2.0, (-46.1f32).to_radians()),
+        stroke,
+    ));
+    painter.line(vec![at(18.74, 5.74), at(21.0, 8.0)], stroke);
+    painter.line(vec![at(21.0, 3.0), at(21.0, 8.0), at(16.0, 8.0)], stroke);
+    // Lower-right arc from (21, 12) to (12, 21), its short bend and arrow
+    // corner at (3, 16).
+    painter.add(egui::Shape::line(
+        arc(12.0, 12.0, 9.0, 0.0, PI / 2.0),
+        stroke,
+    ));
+    painter.add(egui::Shape::line(
+        arc(12.0, 11.25, 9.75, PI / 2.0, (133.9f32).to_radians()),
+        stroke,
+    ));
+    painter.line(vec![at(5.26, 18.26), at(3.0, 16.0)], stroke);
+    painter.line(vec![at(8.0, 16.0), at(3.0, 16.0), at(3.0, 21.0)], stroke);
+}
+
 impl eframe::App for DbCraftApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs(ctx);
@@ -10614,7 +12066,7 @@ impl eframe::App for DbCraftApp {
             let dark = theme == egui::Theme::Dark;
             if dark != self.dark {
                 self.dark = dark;
-                fonts::apply_theme(ui.ctx(), dark);
+                fonts::apply_theme(ui.ctx(), egui::ThemePreference::System);
             }
         }
         if self.cancel_frame == Some(self.frame_count)
@@ -10642,6 +12094,7 @@ impl eframe::App for DbCraftApp {
         let mut new_query = false;
         let mut quit = false;
         let mut toggle_theme = false;
+        let mut refresh_all = false;
         let mut check_update = false;
 
         let (open_key, save_key, save_as_key, close_tab_key) = ui.ctx().input(|input| {
@@ -10668,8 +12121,37 @@ impl eframe::App for DbCraftApp {
         }
 
         let recent_sql = self.settings.recent_sql_files.clone();
-        egui::Panel::top("menu").show(ui, |ui| {
+        egui::Panel::top("menu")
+            .frame(
+                egui::Frame::new()
+                    .fill(egui_pop_core::theme::Tokens::of(ui.ctx()).surface.overlay)
+                    .inner_margin(egui::Margin::symmetric(10, 6)),
+            )
+            .show(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
+                let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
+                ui.label(
+                    egui::RichText::new("DBCraft")
+                        .strong()
+                        .size(16.0)
+                        .color(tokens.accent.default),
+                );
+                ui.add_space(4.0);
+                ui.menu_button("＋ 新建连接", |ui| {
+                    if ui.button("SQLite 数据库…").clicked() {
+                        open_file = true;
+                        ui.close();
+                    }
+                    if ui.button("MySQL 连接…").clicked() {
+                        open_mysql = true;
+                        ui.close();
+                    }
+                    if ui.button("MSSQL 连接…").clicked() {
+                        open_mssql = true;
+                        ui.close();
+                    }
+                });
+                ui.separator();
                 ui.menu_button("文件", |ui| {
                     if ui.button("打开 SQLite 数据库…").clicked() {
                         open_file = true;
@@ -10766,15 +12248,52 @@ impl eframe::App for DbCraftApp {
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .selectable_label(self.dark, if self.dark { "深色" } else { "浅色" })
-                        .clicked()
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    use egui_pop_core::icon::Icon;
+                    if toolbar_icon_button(ui, "设置", false, |p, rect, color| {
+                        Icon::Settings.paint(p, rect, color);
+                    })
+                    .clicked()
+                    {
+                        self.show_settings = true;
+                    }
+                    if toolbar_icon_button(ui, "查询历史 (Ctrl+E)", false, |p, rect, color| {
+                        Icon::History.paint(p, rect, color);
+                    })
+                    .clicked()
+                    {
+                        self.show_history = true;
+                    }
+                    if toolbar_icon_button(
+                        ui,
+                        "搜索数据库对象 (Ctrl+Shift+F)",
+                        false,
+                        |p, rect, color| {
+                            Icon::Search.paint(p, rect, color);
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.show_object_search = true;
+                        self.focus_object_search = true;
+                    }
+                    if toolbar_icon_button(ui, "刷新全部连接与对象树", false, paint_refresh_icon).clicked()
+                    {
+                        refresh_all = true;
+                    }
+                    if toolbar_icon_button(ui, "切换深色 / 浅色主题", false, |p, rect, color| {
+                        Icon::Theme.paint(p, rect, color);
+                    })
+                    .clicked()
                     {
                         toggle_theme = true;
                     }
                 });
             });
         });
+        if refresh_all {
+            self.refresh_all_objects();
+        }
         if check_update {
             self.start_update_check(true);
         }
@@ -11358,6 +12877,758 @@ fn cursor_char_offset(text: &str, line: usize, col: usize) -> usize {
     text.chars().count()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchButtonStyle {
+    Primary,
+    MiniPrimary,
+    Mini,
+}
+
+fn faint_color(dark: bool) -> egui::Color32 {
+    if dark {
+        egui::Color32::from_rgb(100, 116, 139)
+    } else {
+        egui::Color32::from_rgb(91, 103, 123)
+    }
+}
+
+fn mix_color(base: egui::Color32, overlay: egui::Color32, amount: f32) -> egui::Color32 {
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount.clamp(0.0, 1.0)).round() as u8;
+    egui::Color32::from_rgb(
+        mix(base.r(), overlay.r()),
+        mix(base.g(), overlay.g()),
+        mix(base.b(), overlay.b()),
+    )
+}
+
+fn search_target_key(connection_id: u64, target: &SearchTarget) -> String {
+    match target {
+        SearchTarget::Table(table) => format!(
+            "{connection_id}:table:{}:{}:{}",
+            table.database.as_deref().unwrap_or(""),
+            table.schema.as_deref().unwrap_or(""),
+            table.name
+        ),
+        SearchTarget::View(table) => format!(
+            "{connection_id}:view:{}:{}:{}",
+            table.database.as_deref().unwrap_or(""),
+            table.schema.as_deref().unwrap_or(""),
+            table.name
+        ),
+        SearchTarget::Routine(routine) => format!(
+            "{connection_id}:routine:{}:{}:{}:{}",
+            routine.kind.label(),
+            routine.database.as_deref().unwrap_or(""),
+            routine.schema.as_deref().unwrap_or(""),
+            routine.name
+        ),
+        SearchTarget::Trigger(table, trigger) => format!(
+            "{connection_id}:trigger:{}:{}:{}:{}",
+            table.database.as_deref().unwrap_or(""),
+            table.schema.as_deref().unwrap_or(""),
+            table.name,
+            trigger
+        ),
+    }
+}
+
+fn object_search_item_key(item: &ObjectMatch) -> String {
+    search_target_key(item.connection_id, &item.target)
+}
+
+fn paint_object_kind_icon(
+    painter: &egui::Painter,
+    kind: ObjectSearchKind,
+    rect: egui::Rect,
+    color: egui::Color32,
+) {
+    match kind {
+        ObjectSearchKind::View => Icon::Visible.paint(painter, rect, color),
+        ObjectSearchKind::Table => {
+            let stroke = egui::Stroke::new((rect.width() / 11.0).max(1.25), color);
+            let inner = rect.shrink(rect.width() * 0.06);
+            painter.rect_stroke(
+                inner,
+                1.5,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            let top = inner.top() + inner.height() * 0.34;
+            painter.line_segment(
+                [egui::pos2(inner.left(), top), egui::pos2(inner.right(), top)],
+                stroke,
+            );
+            let middle = inner.left() + inner.width() * 0.4;
+            painter.line_segment(
+                [egui::pos2(middle, top), egui::pos2(middle, inner.bottom())],
+                stroke,
+            );
+        }
+        ObjectSearchKind::Procedure
+        | ObjectSearchKind::Function
+        | ObjectSearchKind::Trigger => {
+            Icon::File.paint(painter, rect, color);
+        }
+    }
+}
+
+fn paint_elided(
+    painter: &egui::Painter,
+    pos: egui::Pos2,
+    text: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    max_width: f32,
+) -> f32 {
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    if full.size().x <= max_width {
+        let width = full.size().x;
+        painter.galley(pos, full, color);
+        return width;
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    loop {
+        let candidate: String = chars.iter().collect::<String>() + "…";
+        let galley = painter.layout_no_wrap(candidate, font.clone(), color);
+        let width = galley.size().x;
+        if width <= max_width || chars.is_empty() {
+            painter.galley(pos, galley, color);
+            return width.min(max_width);
+        }
+        chars.pop();
+    }
+}
+
+fn paint_badge(
+    painter: &egui::Painter,
+    x: f32,
+    center_y: f32,
+    text: &str,
+    color: egui::Color32,
+    border: egui::Color32,
+    font: &egui::FontId,
+) -> f32 {
+    let galley = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    let width = galley.size().x + 10.0;
+    let height = 15.0;
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(x, center_y - height / 2.0),
+        egui::vec2(width, height),
+    );
+    painter.rect_stroke(
+        rect,
+        7.5,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(x + 5.0, center_y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    width + 4.0
+}
+
+fn search_chip(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    tokens: &Tokens,
+) -> egui::Response {
+    let font = egui::FontId::new(11.0, egui::FontFamily::Proportional);
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), tokens.text.default)
+        .size()
+        .x
+        + 18.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, 24.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hovered = enabled && response.hovered();
+    let border = if !enabled {
+        tokens.border.default
+    } else if active || hovered {
+        tokens.accent.default
+    } else {
+        tokens.border.strong
+    };
+    let fill = if active && enabled {
+        egui::Color32::from_rgba_unmultiplied(
+            tokens.accent.default.r(),
+            tokens.accent.default.g(),
+            tokens.accent.default.b(),
+            46,
+        )
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    let text_color = if !enabled {
+        tokens.text.muted
+    } else if active || hovered {
+        tokens.text.default
+    } else {
+        tokens.text.muted
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 12.0, fill);
+    painter.rect_stroke(
+        rect,
+        12.0,
+        egui::Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        font,
+        text_color,
+    );
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn search_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    style: SearchButtonStyle,
+    icon: Option<Icon>,
+    enabled: bool,
+    tokens: &Tokens,
+) -> egui::Response {
+    let font_size = if style == SearchButtonStyle::Primary {
+        12.0
+    } else {
+        11.0
+    };
+    let height = if style == SearchButtonStyle::Primary {
+        28.0
+    } else {
+        22.0
+    };
+    let padding = if style == SearchButtonStyle::Primary {
+        10.0
+    } else {
+        6.0
+    };
+    let icon_side = if style == SearchButtonStyle::Primary {
+        13.0
+    } else {
+        12.0
+    };
+    let font = egui::FontId::new(font_size, egui::FontFamily::Proportional);
+    let text_color = if !enabled {
+        tokens.text.muted
+    } else if matches!(
+        style,
+        SearchButtonStyle::Primary | SearchButtonStyle::MiniPrimary
+    ) {
+        tokens.text.on_accent
+    } else {
+        tokens.text.default
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), text_color);
+    let content_width = galley.size().x + icon.map_or(0.0, |_| icon_side + 5.0);
+    let width = (content_width + padding * 2.0).max(height);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, height),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hovered = enabled && response.hovered();
+    let (fill, stroke, stroke_color) = match style {
+        SearchButtonStyle::Primary | SearchButtonStyle::MiniPrimary => {
+            if !enabled {
+                (tokens.border.default, false, egui::Color32::TRANSPARENT)
+            } else if hovered {
+                (
+                    mix_color(tokens.accent.active, tokens.accent.hover, 0.18),
+                    false,
+                    egui::Color32::TRANSPARENT,
+                )
+            } else {
+                (tokens.accent.active, false, egui::Color32::TRANSPARENT)
+            }
+        }
+        SearchButtonStyle::Mini => {
+            if !enabled {
+                (tokens.surface.panel, true, tokens.border.default)
+            } else if hovered {
+                (tokens.surface.hover, true, tokens.accent.default)
+            } else {
+                (tokens.border.default, true, tokens.border.strong)
+            }
+        }
+    };
+    let text_color = if hovered && style == SearchButtonStyle::Mini {
+        tokens.text.strong
+    } else {
+        text_color
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, fill);
+    if stroke {
+        painter.rect_stroke(
+            rect,
+            6.0,
+            egui::Stroke::new(1.0, stroke_color),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let mut x = rect.center().x - content_width / 2.0;
+    if let Some(icon) = icon {
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(x, rect.center().y - icon_side / 2.0),
+            egui::vec2(icon_side, icon_side),
+        );
+        icon.paint(painter, icon_rect, text_color);
+        x += icon_side + 5.0;
+    }
+    painter.text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        text_color,
+    );
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+fn search_empty_state(ui: &mut egui::Ui, title: &str, hint: &str, tokens: &Tokens) {
+    ui.add_space(42.0);
+    ui.vertical_centered(|ui| {
+        ui.label(egui::RichText::new(title).size(12.0).color(tokens.text.default));
+        ui.add_space(5.0);
+        ui.label(egui::RichText::new(hint).size(11.0).color(tokens.text.muted));
+    });
+}
+
+fn preview_empty_state(
+    ui: &mut egui::Ui,
+    area: egui::Rect,
+    title: &str,
+    hint: &str,
+    tokens: &Tokens,
+) {
+    let clip = ui.clip_rect().intersect(area);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(area)
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    child.set_clip_rect(clip);
+    child.add_space((area.height() * 0.28).max(24.0));
+    let (icon_rect, _) = child.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+    Icon::File.paint(child.painter(), icon_rect, tokens.text.muted);
+    child.add_space(6.0);
+    child.label(egui::RichText::new(title).color(tokens.text.default));
+    child.add_space(4.0);
+    child.label(egui::RichText::new(hint).size(11.0).color(tokens.text.muted));
+}
+
+fn preview_loading_state(ui: &mut egui::Ui, area: egui::Rect, tokens: &Tokens) {
+    let clip = ui.clip_rect().intersect(area);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(area)
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+    );
+    child.set_clip_rect(clip);
+    child.add_space((area.height() * 0.30).max(24.0));
+    child.spinner();
+    child.add_space(6.0);
+    child.label(egui::RichText::new("正在读取定义…").size(11.0).color(tokens.text.muted));
+}
+
+fn preview_code_state(
+    ui: &mut egui::Ui,
+    area: egui::Rect,
+    sql: &str,
+    tokens: &Tokens,
+    editor_tokens: &EditorTokens,
+) {
+    ui.painter().rect_filled(area, 0.0, tokens.surface.overlay);
+    let inner = area.shrink2(egui::vec2(14.0, 12.0));
+    if inner.width() <= 40.0 || inner.height() <= 20.0 {
+        return;
+    }
+    let clip = ui.clip_rect().intersect(area);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(clip);
+    let mut truncated = false;
+    let preview_text: String = if sql.chars().count() > 120_000 {
+        truncated = true;
+        sql.chars().take(120_000).collect()
+    } else {
+        sql.to_string()
+    };
+    if truncated {
+        child.label(
+            egui::RichText::new("定义较长，已截断预览；查看定义可查看完整内容。")
+                .size(11.0)
+                .color(tokens.status.warning),
+        );
+        child.add_space(6.0);
+    }
+    let mut font = egui::TextStyle::Monospace.resolve(child.style());
+    font.size = 12.0;
+    let wrap_width = (inner.width() - 18.0).max(120.0);
+    let job = sql_preview_job(&preview_text, font, editor_tokens, wrap_width);
+    let max_height = child.available_height().max(60.0);
+    egui::ScrollArea::vertical()
+        .id_salt("object-search-preview-code")
+        .max_height(max_height)
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(job).selectable(true));
+        });
+}
+
+fn preview_error_state(
+    ui: &mut egui::Ui,
+    area: egui::Rect,
+    message: &str,
+    tokens: &Tokens,
+) {
+    let inner = area.shrink2(egui::vec2(12.0, 12.0));
+    if inner.width() <= 40.0 || inner.height() <= 20.0 {
+        return;
+    }
+    let clip = ui.clip_rect().intersect(area);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(clip);
+    child.set_width(inner.width());
+    egui::Frame::new()
+        .fill(mix_color(tokens.surface.canvas, tokens.status.danger, 0.08))
+        .stroke(egui::Stroke::new(
+            1.0,
+            mix_color(tokens.border.default, tokens.status.danger, 0.45),
+        ))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::same(10))
+        .show(&mut child, |ui| {
+            ui.set_max_width((inner.width() - 22.0).max(80.0));
+            ui.label(egui::RichText::new(message).size(12.0).color(tokens.status.danger));
+        });
+}
+
+fn object_search_visible_databases(
+    connection: &ConnectionProfile,
+    metadata: &Metadata,
+) -> Vec<String> {
+    let mut databases = metadata.databases.clone();
+    if connection.kind == ConnectionKind::Sqlite && !databases.iter().any(|db| db == "main") {
+        databases.insert(0, "main".to_string());
+    }
+    if databases.is_empty() {
+        if let Some(current) = metadata.current_database.clone() {
+            databases.push(current);
+        } else if connection.kind != ConnectionKind::Sqlite
+            && let Some(database) = connection.database.clone()
+        {
+            databases.push(database);
+        }
+    }
+    databases
+}
+
+fn object_search_effective_database(
+    scope: ObjectSearchScope,
+    selected: Option<&str>,
+    visible: &[String],
+    current: Option<&str>,
+) -> Option<String> {
+    if scope != ObjectSearchScope::SingleDatabase {
+        return None;
+    }
+    if let Some(selected) = selected.filter(|value| !value.is_empty())
+        && visible.iter().any(|database| database == selected)
+    {
+        return Some(selected.to_string());
+    }
+    if let Some(current) = current.filter(|value| !value.is_empty())
+        && visible.iter().any(|database| database == current)
+    {
+        return Some(current.to_string());
+    }
+    visible.first().cloned()
+}
+
+fn object_search_context_key(
+    connection: &ConnectionProfile,
+    scope: ObjectSearchScope,
+    database: Option<&str>,
+    query: &str,
+    ignore_case: bool,
+    include_system: bool,
+) -> String {
+    format!(
+        "{}|{:?}|{}|{}|{}|{}",
+        connection.id,
+        scope,
+        database.unwrap_or(""),
+        query,
+        ignore_case,
+        include_system
+    )
+}
+
+fn object_match_database(item: &ObjectMatch) -> Option<&str> {
+    match &item.target {
+        SearchTarget::Table(table) | SearchTarget::View(table) => table.database.as_deref(),
+        SearchTarget::Routine(routine) => routine.database.as_deref(),
+        SearchTarget::Trigger(table, _) => table.database.as_deref(),
+    }
+}
+
+fn object_match_schema(item: &ObjectMatch) -> Option<&str> {
+    match &item.target {
+        SearchTarget::Table(table) | SearchTarget::View(table) => table.schema.as_deref(),
+        SearchTarget::Routine(routine) => routine.schema.as_deref(),
+        SearchTarget::Trigger(table, _) => table.schema.as_deref(),
+    }
+}
+
+fn object_match_object_name(item: &ObjectMatch) -> &str {
+    match &item.target {
+        SearchTarget::Table(table) | SearchTarget::View(table) => &table.name,
+        SearchTarget::Routine(routine) => &routine.name,
+        SearchTarget::Trigger(_, trigger) => trigger,
+    }
+}
+
+fn object_match_database_name(item: &ObjectMatch, kind: ConnectionKind) -> &str {
+    match object_match_database(item) {
+        Some(database) => database,
+        None if kind == ConnectionKind::Sqlite => "main",
+        None => "",
+    }
+}
+
+fn is_system_database(kind: ConnectionKind, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    match kind {
+        ConnectionKind::Sqlite => lower == "temp" || lower.starts_with("sqlite_"),
+        ConnectionKind::Mysql => matches!(
+            lower.as_str(),
+            "information_schema" | "mysql" | "performance_schema" | "sys"
+        ),
+        ConnectionKind::Mssql => {
+            matches!(lower.as_str(), "master" | "tempdb" | "model" | "msdb")
+        }
+    }
+}
+
+fn object_match_is_system(item: &ObjectMatch, kind: ConnectionKind) -> bool {
+    if let Some(database) = object_match_database(item)
+        && is_system_database(kind, database)
+    {
+        return true;
+    }
+    if let Some(schema) = object_match_schema(item) {
+        let lower = schema.to_ascii_lowercase();
+        if lower == "sys" || lower == "information_schema" {
+            return true;
+        }
+    }
+    if kind == ConnectionKind::Sqlite
+        && object_match_object_name(item)
+            .to_ascii_lowercase()
+            .starts_with("sqlite_")
+    {
+        return true;
+    }
+    false
+}
+
+fn object_match_rank(item: &ObjectMatch, needle: &str, ignore_case: bool) -> u8 {
+    if needle.is_empty() {
+        return 0;
+    }
+    if !item.name_matched {
+        return 4;
+    }
+    let name = object_match_object_name(item);
+    let (name, needle) = if ignore_case {
+        (name.to_lowercase(), needle.to_lowercase())
+    } else {
+        (name.to_string(), needle.to_string())
+    };
+    if name == needle {
+        0
+    } else if name.starts_with(&needle) {
+        1
+    } else if name.contains(&needle) {
+        2
+    } else {
+        3
+    }
+}
+
+fn is_sql_keyword(word: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "ADD", "AFTER", "ALL", "ALTER", "AND", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CALL",
+        "CASCADE", "CASE", "CHECK", "COLLATE", "COLUMN", "COMMIT", "CONSTRAINT", "CREATE",
+        "CROSS", "DECLARE", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END",
+        "EXEC", "EXECUTE", "EXISTS", "FOREIGN", "FROM", "FULL", "FUNCTION", "GO", "GROUP",
+        "HAVING", "IF", "IN", "INDEX", "INNER", "INSERT", "INTO", "IS", "JOIN", "KEY",
+        "LANGUAGE", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "OFFSET", "ON", "OR", "ORDER",
+        "OUTER", "OUTPUT", "PRIMARY", "PROCEDURE", "REFERENCES", "RETURN", "RETURNS", "RIGHT",
+        "ROLLBACK", "SELECT", "SET", "TABLE", "THEN", "TOP", "TRANSACTION", "TRIGGER", "UNION",
+        "UNIQUE", "UPDATE", "USE", "VALUES", "VIEW", "WHEN", "WHERE", "WHILE", "WITH",
+        "BIT", "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL", "NUMERIC",
+        "FLOAT", "REAL", "DATE", "DATETIME", "TIME", "TIMESTAMP", "VARCHAR", "NVARCHAR",
+        "CHAR", "NCHAR", "TEXT", "VARBINARY", "BINARY", "BOOLEAN", "BOOL", "JSON", "XML",
+    ];
+    let upper = word.to_ascii_uppercase();
+    KEYWORDS.contains(&upper.as_str())
+}
+
+fn sql_preview_job(
+    text: &str,
+    font: egui::FontId,
+    editor_tokens: &EditorTokens,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width.max(80.0);
+    let format = |kind: Kind, italics: bool| egui::TextFormat {
+        font_id: font.clone(),
+        color: editor_tokens.kind(kind),
+        line_height: Some(20.0),
+        italics,
+        ..Default::default()
+    };
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let start = index;
+        let rest = &text[index..];
+        let ch = rest.chars().next().unwrap();
+        let (kind, italics) = if rest.starts_with("--") {
+            index = text[index..]
+                .find('\n')
+                .map(|offset| index + offset)
+                .unwrap_or(bytes.len());
+            (Kind::Comment, true)
+        } else if rest.starts_with("/*") {
+            index = text[index + 2..]
+                .find("*/")
+                .map(|offset| index + 2 + offset + 2)
+                .unwrap_or(bytes.len());
+            (Kind::Comment, true)
+        } else if ch == '\'' || ch == '"' {
+            let quote = ch;
+            index += ch.len_utf8();
+            while index < bytes.len() {
+                let current = text[index..].chars().next().unwrap();
+                index += current.len_utf8();
+                if current == quote {
+                    if index < bytes.len() && text[index..].starts_with(quote) {
+                        index += quote.len_utf8();
+                    } else {
+                        break;
+                    }
+                } else if current == '\\' && quote == '\'' && index < bytes.len() {
+                    let escaped = text[index..].chars().next().unwrap();
+                    index += escaped.len_utf8();
+                }
+            }
+            (Kind::String, false)
+        } else if ch.is_alphabetic() || ch == '_' || ch == '@' || ch == '#' {
+            index += ch.len_utf8();
+            while index < bytes.len() {
+                let current = text[index..].chars().next().unwrap();
+                if current.is_alphanumeric()
+                    || current == '_'
+                    || current == '$'
+                    || current == '@'
+                    || current == '#'
+                {
+                    index += current.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let word = &text[start..index];
+            let mut look = index;
+            while look < bytes.len() && text[look..].starts_with(' ') {
+                look += 1;
+            }
+            let is_call = look < bytes.len() && text[look..].starts_with('(');
+            if is_sql_keyword(word) {
+                (Kind::Keyword, false)
+            } else if is_call {
+                (Kind::Function, false)
+            } else {
+                (Kind::Plain, false)
+            }
+        } else if ch.is_ascii_digit() {
+            index += ch.len_utf8();
+            while index < bytes.len() {
+                let current = text[index..].chars().next().unwrap();
+                if current.is_ascii_alphanumeric() || current == '.' || current == '_' {
+                    index += current.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            (Kind::Number, false)
+        } else if "()[],;.".contains(ch) {
+            index += ch.len_utf8();
+            (Kind::Punctuation, false)
+        } else if "+-*/%=<>!|&^~:".contains(ch) {
+            index += ch.len_utf8();
+            (Kind::Operator, false)
+        } else if ch.is_whitespace() {
+            index += ch.len_utf8();
+            while index < bytes.len() {
+                let current = text[index..].chars().next().unwrap();
+                if current.is_whitespace() {
+                    index += current.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            (Kind::Plain, false)
+        } else {
+            index += ch.len_utf8();
+            (Kind::Plain, false)
+        };
+        job.append(&text[start..index], 0.0, format(kind, italics));
+    }
+    job
+}
+
+
 fn tab_title(tab: &QueryTab) -> String {
     let mut title = tab
         .file_path
@@ -11468,16 +13739,18 @@ fn group_connections(
     groups
 }
 
-/// Searches object definition bodies on every loaded connection. Runs on a
-/// background thread because it opens one short-lived session per connection.
+/// Searches object definition bodies for the selected database(s) of one
+/// connection. Runs on a background thread because it opens a short-lived
+/// session and queries one database at a time.
 fn search_definition_text(
-    connections: &[(ConnectionProfile, Option<ServerConfig>, Option<String>)],
+    connections: &[(ConnectionProfile, Option<ServerConfig>, Vec<String>)],
     needle: &str,
+    ignore_case: bool,
 ) -> Vec<ObjectMatch> {
-    let pattern = format!("%{}%", needle.to_ascii_lowercase());
+    let pattern = format!("%{}%", needle.to_lowercase());
     let mut matches = Vec::new();
-    for (profile, config, database) in connections {
-        if matches.len() >= 200 {
+    for (profile, config, databases) in connections {
+        if matches.len() >= 1000 {
             break;
         }
         match profile.kind {
@@ -11502,6 +13775,9 @@ fn search_definition_text(
                     ) else {
                         continue;
                     };
+                    if !definition_contains(&sql, needle, ignore_case) {
+                        continue;
+                    }
                     let table = definition_text(&row, 2).unwrap_or_else(|| name.clone());
                     let (label, target) = match kind.as_str() {
                         "table" => (
@@ -11533,122 +13809,127 @@ fn search_definition_text(
                         ),
                         _ => continue,
                     };
-                    matches.push(definition_match(
-                        profile,
-                        label,
-                        &sql,
-                        needle,
-                        target,
-                    ));
+                    matches.push(definition_match(profile, label, &sql, needle, target));
                 }
             }
             ConnectionKind::Mysql => {
                 let Some(ServerConfig::Mysql(config)) = config else {
                     continue;
                 };
-                let Some(database) = database.clone().or_else(|| config.database.clone()) else {
-                    continue;
-                };
                 let Ok(session) = MysqlSession::connect(config.clone()) else {
                     continue;
                 };
-                let params = [
-                    DbValue::Text(database.clone()),
-                    DbValue::Text(pattern.clone()),
-                ];
-                if let Ok(result) = session.query_params(
-                    "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS \
-                     WHERE TABLE_SCHEMA = ? AND LOWER(VIEW_DEFINITION) LIKE ? LIMIT 50",
-                    &params,
-                    100,
-                ) {
-                    for row in result.rows {
-                        let (Some(schema), Some(name), Some(definition)) = (
-                            definition_text(&row, 0),
-                            definition_text(&row, 1),
-                            definition_text(&row, 2),
-                        ) else {
-                            continue;
-                        };
-                        matches.push(definition_match(
-                            profile,
-                            format!("{schema}.{name}"),
-                            &definition,
-                            needle,
-                            SearchTarget::View(TableRef {
-                                database: Some(schema),
-                                schema: None,
-                                name,
-                            }),
-                        ));
+                for database in databases {
+                    if matches.len() >= 1000 {
+                        break;
                     }
-                }
-                if let Ok(result) = session.query_params(
-                    "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION \
-                     FROM information_schema.ROUTINES \
-                     WHERE ROUTINE_SCHEMA = ? AND LOWER(ROUTINE_DEFINITION) LIKE ? LIMIT 50",
-                    &params,
-                    100,
-                ) {
-                    for row in result.rows {
-                        let (Some(schema), Some(name), Some(definition)) = (
-                            definition_text(&row, 0),
-                            definition_text(&row, 1),
-                            definition_text(&row, 3),
-                        ) else {
-                            continue;
-                        };
-                        let kind = if definition_text(&row, 2)
-                            .is_some_and(|kind| kind.eq_ignore_ascii_case("FUNCTION"))
-                        {
-                            RoutineKind::Function
-                        } else {
-                            RoutineKind::Procedure
-                        };
-                        matches.push(definition_match(
-                            profile,
-                            format!("{schema}.{name}"),
-                            &definition,
-                            needle,
-                            SearchTarget::Routine(RoutineRef {
-                                database: Some(schema),
-                                schema: None,
-                                name,
-                                kind,
-                            }),
-                        ));
-                    }
-                }
-                if let Ok(result) = session.query_params(
-                    "SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_STATEMENT \
-                     FROM information_schema.TRIGGERS \
-                     WHERE TRIGGER_SCHEMA = ? AND LOWER(ACTION_STATEMENT) LIKE ? LIMIT 50",
-                    &params,
-                    100,
-                ) {
-                    for row in result.rows {
-                        let (Some(schema), Some(name), Some(table), Some(definition)) = (
-                            definition_text(&row, 0),
-                            definition_text(&row, 1),
-                            definition_text(&row, 2),
-                            definition_text(&row, 3),
-                        ) else {
-                            continue;
-                        };
-                        matches.push(definition_match(
-                            profile,
-                            format!("{schema}.{table}.{name}"),
-                            &definition,
-                            needle,
-                            SearchTarget::Trigger(
-                                TableRef {
+                    let params = [
+                        DbValue::Text(database.clone()),
+                        DbValue::Text(pattern.clone()),
+                    ];
+                    if let Ok(result) = session.query_params(
+                        "SELECT TABLE_SCHEMA, TABLE_NAME, VIEW_DEFINITION FROM information_schema.VIEWS \
+                         WHERE TABLE_SCHEMA = ? AND LOWER(VIEW_DEFINITION) LIKE ? LIMIT 50",
+                        &params,
+                        100,
+                    ) {
+                        for row in result.rows {
+                            let (Some(schema), Some(name), Some(definition)) = (
+                                definition_text(&row, 0),
+                                definition_text(&row, 1),
+                                definition_text(&row, 2),
+                            ) else {
+                                continue;
+                            };
+                            if !definition_contains(&definition, needle, ignore_case) {
+                                continue;
+                            }
+                            matches.push(definition_match(
+                                profile,
+                                format!("{schema}.{name}"),
+                                &definition,
+                                needle,
+                                SearchTarget::View(TableRef {
                                     database: Some(schema),
                                     schema: None,
-                                    name: table,
-                                },
-                                name,
-                            ),
-                        ));
+                                    name,
+                                }),
+                            ));
+                        }
+                    }
+                    if let Ok(result) = session.query_params(
+                        "SELECT ROUTINE_SCHEMA, ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION \
+                         FROM information_schema.ROUTINES \
+                         WHERE ROUTINE_SCHEMA = ? AND LOWER(ROUTINE_DEFINITION) LIKE ? LIMIT 50",
+                        &params,
+                        100,
+                    ) {
+                        for row in result.rows {
+                            let (Some(schema), Some(name), Some(definition)) = (
+                                definition_text(&row, 0),
+                                definition_text(&row, 1),
+                                definition_text(&row, 3),
+                            ) else {
+                                continue;
+                            };
+                            if !definition_contains(&definition, needle, ignore_case) {
+                                continue;
+                            }
+                            let kind = if definition_text(&row, 2)
+                                .is_some_and(|kind| kind.eq_ignore_ascii_case("FUNCTION"))
+                            {
+                                RoutineKind::Function
+                            } else {
+                                RoutineKind::Procedure
+                            };
+                            matches.push(definition_match(
+                                profile,
+                                format!("{schema}.{name}"),
+                                &definition,
+                                needle,
+                                SearchTarget::Routine(RoutineRef {
+                                    database: Some(schema),
+                                    schema: None,
+                                    name,
+                                    kind,
+                                }),
+                            ));
+                        }
+                    }
+                    if let Ok(result) = session.query_params(
+                        "SELECT TRIGGER_SCHEMA, TRIGGER_NAME, EVENT_OBJECT_TABLE, ACTION_STATEMENT \
+                         FROM information_schema.TRIGGERS \
+                         WHERE TRIGGER_SCHEMA = ? AND LOWER(ACTION_STATEMENT) LIKE ? LIMIT 50",
+                        &params,
+                        100,
+                    ) {
+                        for row in result.rows {
+                            let (Some(schema), Some(name), Some(table), Some(definition)) = (
+                                definition_text(&row, 0),
+                                definition_text(&row, 1),
+                                definition_text(&row, 2),
+                                definition_text(&row, 3),
+                            ) else {
+                                continue;
+                            };
+                            if !definition_contains(&definition, needle, ignore_case) {
+                                continue;
+                            }
+                            matches.push(definition_match(
+                                profile,
+                                format!("{schema}.{table}.{name}"),
+                                &definition,
+                                needle,
+                                SearchTarget::Trigger(
+                                    TableRef {
+                                        database: Some(schema),
+                                        schema: None,
+                                        name: table,
+                                    },
+                                    name,
+                                ),
+                            ));
+                        }
                     }
                 }
             }
@@ -11656,101 +13937,120 @@ fn search_definition_text(
                 let Some(ServerConfig::Mssql(config)) = config else {
                     continue;
                 };
-                let Some(database) = database.clone().or_else(|| config.database.clone()) else {
-                    continue;
-                };
                 let Ok(session) = MssqlSession::connect(config.clone()) else {
                     continue;
                 };
-                if session
-                    .execute(
-                        &format!("USE {}", crate::metadata::quote_mssql(&database)),
-                        1,
-                    )
-                    .is_err()
-                {
-                    continue;
-                }
-                if let Ok(result) = session.execute_params(
-                    "SELECT OBJECT_SCHEMA_NAME(o.object_id), o.name, o.type, m.definition \
-                     FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id \
-                     WHERE o.is_ms_shipped = 0 AND o.type IN ('V','P','FN','IF','TF','FS','FT') \
-                       AND LOWER(m.definition) LIKE ?",
-                    &[DbValue::Text(pattern.clone())],
-                ) {
-                    for row in result.rows {
-                        let (Some(schema), Some(name), Some(kind), Some(definition)) = (
-                            definition_text(&row, 0),
-                            definition_text(&row, 1),
-                            definition_text(&row, 2),
-                            definition_text(&row, 3),
-                        ) else {
-                            continue;
-                        };
-                        let label = format!("{database}.{schema}.{name}");
-                        let target = match kind.to_ascii_uppercase().as_str() {
-                            "V" => SearchTarget::View(TableRef {
-                                database: Some(database.clone()),
-                                schema: Some(schema),
-                                name,
-                            }),
-                            "P" => SearchTarget::Routine(RoutineRef {
-                                database: Some(database.clone()),
-                                schema: Some(schema),
-                                name,
-                                kind: RoutineKind::Procedure,
-                            }),
-                            _ => SearchTarget::Routine(RoutineRef {
-                                database: Some(database.clone()),
-                                schema: Some(schema),
-                                name,
-                                kind: RoutineKind::Function,
-                            }),
-                        };
-                        matches.push(definition_match(
-                            profile,
-                            label,
-                            &definition,
-                            needle,
-                            target,
-                        ));
+                for database in databases {
+                    if matches.len() >= 1000 {
+                        break;
                     }
-                }
-                if let Ok(result) = session.execute_params(
-                    "SELECT OBJECT_SCHEMA_NAME(t.parent_id), OBJECT_NAME(t.parent_id), t.name, m.definition \
-                     FROM sys.triggers t JOIN sys.sql_modules m ON m.object_id = t.object_id \
-                     WHERE t.is_ms_shipped = 0 AND LOWER(m.definition) LIKE ?",
-                    &[DbValue::Text(pattern.clone())],
-                ) {
-                    for row in result.rows {
-                        let (Some(schema), Some(table), Some(name), Some(definition)) = (
-                            definition_text(&row, 0),
-                            definition_text(&row, 1),
-                            definition_text(&row, 2),
-                            definition_text(&row, 3),
-                        ) else {
-                            continue;
-                        };
-                        matches.push(definition_match(
-                            profile,
-                            format!("{database}.{schema}.{table}.{name}"),
-                            &definition,
-                            needle,
-                            SearchTarget::Trigger(
-                                TableRef {
+                    if session
+                        .execute(
+                            &format!("USE {}", crate::metadata::quote_mssql(database)),
+                            1,
+                        )
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    if let Ok(result) = session.execute_params(
+                        "SELECT OBJECT_SCHEMA_NAME(o.object_id), o.name, o.type, m.definition \
+                         FROM sys.sql_modules m JOIN sys.objects o ON o.object_id = m.object_id \
+                         WHERE o.is_ms_shipped = 0 AND o.type IN ('V','P','FN','IF','TF','FS','FT') \
+                           AND LOWER(m.definition) LIKE ?",
+                        &[DbValue::Text(pattern.clone())],
+                    ) {
+                        for row in result.rows {
+                            let (Some(schema), Some(name), Some(kind), Some(definition)) = (
+                                definition_text(&row, 0),
+                                definition_text(&row, 1),
+                                definition_text(&row, 2),
+                                definition_text(&row, 3),
+                            ) else {
+                                continue;
+                            };
+                            if !definition_contains(&definition, needle, ignore_case) {
+                                continue;
+                            }
+                            let label = format!("{database}.{schema}.{name}");
+                            let target = match kind.trim().to_ascii_uppercase().as_str() {
+                                "V" => SearchTarget::View(TableRef {
                                     database: Some(database.clone()),
                                     schema: Some(schema),
-                                    name: table,
-                                },
-                                name,
-                            ),
-                        ));
+                                    name,
+                                }),
+                                "P" => SearchTarget::Routine(RoutineRef {
+                                    database: Some(database.clone()),
+                                    schema: Some(schema),
+                                    name,
+                                    kind: RoutineKind::Procedure,
+                                }),
+                                _ => SearchTarget::Routine(RoutineRef {
+                                    database: Some(database.clone()),
+                                    schema: Some(schema),
+                                    name,
+                                    kind: RoutineKind::Function,
+                                }),
+                            };
+                            matches.push(definition_match(
+                                profile,
+                                label,
+                                &definition,
+                                needle,
+                                target,
+                            ));
+                        }
+                    }
+                    if let Ok(result) = session.execute_params(
+                        "SELECT OBJECT_SCHEMA_NAME(t.parent_id), OBJECT_NAME(t.parent_id), t.name, m.definition \
+                         FROM sys.triggers t JOIN sys.sql_modules m ON m.object_id = t.object_id \
+                         WHERE t.is_ms_shipped = 0 AND LOWER(m.definition) LIKE ?",
+                        &[DbValue::Text(pattern.clone())],
+                    ) {
+                        for row in result.rows {
+                            let (Some(schema), Some(table), Some(name), Some(definition)) = (
+                                definition_text(&row, 0),
+                                definition_text(&row, 1),
+                                definition_text(&row, 2),
+                                definition_text(&row, 3),
+                            ) else {
+                                continue;
+                            };
+                            if !definition_contains(&definition, needle, ignore_case) {
+                                continue;
+                            }
+                            matches.push(definition_match(
+                                profile,
+                                format!("{database}.{schema}.{table}.{name}"),
+                                &definition,
+                                needle,
+                                SearchTarget::Trigger(
+                                    TableRef {
+                                        database: Some(database.clone()),
+                                        schema: Some(schema),
+                                        name: table,
+                                    },
+                                    name,
+                                ),
+                            ));
+                        }
                     }
                 }
             }
         }
     }
     matches
+}
+
+fn definition_contains(text: &str, needle: &str, ignore_case: bool) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if ignore_case {
+        text.to_lowercase().contains(&needle.to_lowercase())
+    } else {
+        text.contains(needle)
+    }
 }
 
 fn definition_match(
@@ -11767,6 +14067,8 @@ fn definition_match(
         label,
         detail: format!("定义 · {}", definition_snippet(definition, needle)),
         target,
+        name_matched: false,
+        definition_matched: true,
     }
 }
 
@@ -11801,6 +14103,7 @@ fn definition_snippet(text: &str, needle: &str) -> String {
     snippet
 }
 
+#[cfg(test)]
 fn push_object_match(
     matches: &mut Vec<ObjectMatch>,
     profile: &ConnectionProfile,
@@ -11809,11 +14112,32 @@ fn push_object_match(
     detail: String,
     target: SearchTarget,
 ) {
-    if needle.is_empty()
-        || label.to_lowercase().contains(needle)
-        || detail.to_lowercase().contains(needle)
-        || profile.name.to_lowercase().contains(needle)
-        || profile.kind.label().to_lowercase().contains(needle)
+    push_object_match_with(matches, profile, needle, true, label, detail, target);
+}
+
+fn push_object_match_with(
+    matches: &mut Vec<ObjectMatch>,
+    profile: &ConnectionProfile,
+    needle: &str,
+    ignore_case: bool,
+    label: String,
+    detail: String,
+    target: SearchTarget,
+) {
+    let matches_text = |text: &str| {
+        if needle.is_empty() {
+            return true;
+        }
+        if ignore_case {
+            text.to_lowercase().contains(&needle.to_lowercase())
+        } else {
+            text.contains(needle)
+        }
+    };
+    if matches_text(&label)
+        || matches_text(&detail)
+        || matches_text(&profile.name)
+        || matches_text(profile.kind.label())
     {
         matches.push(ObjectMatch {
             connection_id: profile.id,
@@ -11822,6 +14146,8 @@ fn push_object_match(
             label,
             detail,
             target,
+            name_matched: true,
+            definition_matched: false,
         });
     }
 }
@@ -11896,6 +14222,7 @@ fn show_connection_entry(
     let header = format!("{}  ·  {}", profile.name, profile.kind.label());
     let connection_key = format!("connection:{}", profile.id);
     let connection_open = collapsing_is_open(collapsed_nodes, &connection_key, true);
+    let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
     let response = egui::CollapsingHeader::new(header)
         .id_salt(("connection", profile.id))
         .default_open(connection_open)
@@ -11907,7 +14234,7 @@ fn show_connection_entry(
             ));
             if profile.production {
                 ui.colored_label(
-                    egui::Color32::from_rgb(220, 150, 60),
+                    tokens.status.warning,
                     egui::RichText::new("生产连接").small(),
                 );
             }
@@ -11916,7 +14243,7 @@ fn show_connection_entry(
             match metadata {
                 Some(metadata) => {
                     if let Some(error) = &metadata.error {
-                        ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                        ui.colored_label(tokens.status.danger, error);
                     }
                     if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
                         && !metadata.databases.is_empty()
@@ -17166,7 +19493,11 @@ mod app_tests {
         }
         let mut connection = profile(7, "local", None);
         connection.target = path.to_string_lossy().to_string();
-        let matches = search_definition_text(&[(connection, None, None)], "needle");
+        let matches = search_definition_text(
+            &[(connection, None, vec!["main".to_string()])],
+            "needle",
+            true,
+        );
         assert!(matches.iter().any(|item| item.label == "needle_table"));
         assert!(matches.iter().any(|item| item.label == "needle_view"));
         assert!(matches.iter().all(|item| item.detail.starts_with("定义 · ")));

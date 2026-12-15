@@ -551,6 +551,7 @@ dependencies = [
  "dbcraft-storage",
  "eframe",
  "egui",
+ "egui-pop-core",
  "egui-pop-editors",
  "egui-selectable-table",
  "egui-snarl",

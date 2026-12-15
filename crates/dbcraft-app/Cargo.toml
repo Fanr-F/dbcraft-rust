@@ -19,6 +19,7 @@ dbcraft-storage.workspace = true
 eframe = { workspace = true, default-features = false, features = ["default_fonts", "glow", "clipboard", "links"] }
 egui.workspace = true
 egui_extras.workspace = true
+egui-pop-core.workspace = true
 egui-pop-editors.workspace = true
 egui-selectable-table.workspace = true
 egui-snarl.workspace = true
