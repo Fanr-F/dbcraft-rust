@@ -12,6 +12,7 @@ pub struct SqlAssist {
 }
 
 impl SqlAssist {
+    #[cfg(test)]
     pub fn new(catalog: Catalog) -> Self {
         Self::new_with_usage(catalog, BTreeMap::new())
     }
