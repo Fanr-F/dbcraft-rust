@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -57,6 +57,9 @@ pub struct CompletionEngine {
     /// Identifier usage counts (lower-case word -> count), used to rank
     /// candidates that share the same match tier and kind.
     usage: BTreeMap<String, u64>,
+    /// User-pinned completion labels (lower-case). Pinned matches sort before
+    /// every other candidate.
+    pinned: HashSet<String>,
 }
 
 impl CompletionEngine {
@@ -65,11 +68,20 @@ impl CompletionEngine {
             dialect,
             catalog: Catalog::default(),
             usage: BTreeMap::new(),
+            pinned: HashSet::new(),
         }
     }
 
     pub fn set_usage(&mut self, usage: BTreeMap<String, u64>) {
         self.usage = usage;
+    }
+
+    pub fn set_pinned(&mut self, pinned: Vec<String>) {
+        self.pinned = pinned
+            .into_iter()
+            .map(|label| label.trim().to_lowercase())
+            .filter(|label| !label.is_empty())
+            .collect();
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -149,10 +161,14 @@ impl CompletionEngine {
         }
 
         let usage = &self.usage;
+        let pinned = &self.pinned;
         let mut items: Vec<(u8, Completion)> = seen.into_values().collect();
         items.sort_by(|(left_tier, left), (right_tier, right)| {
-            left_tier
-                .cmp(right_tier)
+            let left_pinned = pinned.contains(&left.label.to_lowercase());
+            let right_pinned = pinned.contains(&right.label.to_lowercase());
+            right_pinned
+                .cmp(&left_pinned)
+                .then_with(|| left_tier.cmp(right_tier))
                 .then_with(|| left.kind.cmp(&right.kind))
                 .then_with(|| {
                     let left_usage = usage_of(usage, &left.label);
@@ -2227,6 +2243,9 @@ mod tests {
         engine.set_usage(usage);
         let ranked = engine.complete("SELECT * FROM ", 14);
         assert!(position(&ranked, "users") < position(&ranked, "orders"));
+        engine.set_pinned(vec!["orders".into()]);
+        let pinned = engine.complete("SELECT * FROM ", 14);
+        assert!(position(&pinned, "orders") < position(&pinned, "users"));
     }
 
     #[test]

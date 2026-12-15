@@ -1806,7 +1806,11 @@ impl CraftDbApp {
         let id = self.next_tab_id;
         let editor = EditorState::new(format!("query-{id}"), &sql)
             .language("sql")
-            .assist(Box::new(SqlAssist::new_with_usage(catalog, usage)));
+            .assist(Box::new(SqlAssist::new_with_usage(
+                catalog,
+                usage,
+                self.settings.pinned_completions.clone(),
+            )));
 
         let dialect = match profile.kind {
             ConnectionKind::Sqlite => Dialect::Sqlite,
@@ -6477,6 +6481,28 @@ impl CraftDbApp {
                 });
                 if let Some(message) = &snippet_message {
                     ui.weak(message);
+                }
+                ui.add_space(8.0);
+                ui.heading("补全置顶");
+                ui.weak("置顶名称在补全候选中始终排在最前（不区分大小写），保存后对新标签生效。");
+                let mut remove_pin = None;
+                for (index, label) in draft.pinned_completions.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(label)
+                                .desired_width(200.0)
+                                .hint_text("例如 users 或 count"),
+                        );
+                        if ui.small_button("删除").clicked() {
+                            remove_pin = Some(index);
+                        }
+                    });
+                }
+                if let Some(index) = remove_pin {
+                    draft.pinned_completions.remove(index);
+                }
+                if ui.button("添加置顶").clicked() {
+                    draft.pinned_completions.push(String::new());
                 }
                 ui.add_space(8.0);
                 ui.heading("对象树");

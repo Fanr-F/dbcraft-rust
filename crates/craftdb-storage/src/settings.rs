@@ -40,6 +40,9 @@ pub struct AppSettings {
     /// Remembered width of the object-tree side panel, in logical pixels.
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u32,
+    /// Completion labels pinned to the top by the user.
+    #[serde(default)]
+    pub pinned_completions: Vec<String>,
 }
 
 fn default_sidebar_width() -> u32 {
@@ -58,6 +61,7 @@ impl Default for AppSettings {
             query_timeout_secs: 0,
             collapsed_tree_nodes: Vec::new(),
             sidebar_width: default_sidebar_width(),
+            pinned_completions: Vec::new(),
         }
     }
 }
@@ -97,6 +101,7 @@ mod tests {
         assert_eq!(settings.query_timeout_secs, 0);
         assert!(settings.collapsed_tree_nodes.is_empty());
         assert_eq!(settings.sidebar_width, 270);
+        assert!(settings.pinned_completions.is_empty());
     }
 
     #[test]

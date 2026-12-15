@@ -14,13 +14,18 @@ pub struct SqlAssist {
 impl SqlAssist {
     #[cfg(test)]
     pub fn new(catalog: Catalog) -> Self {
-        Self::new_with_usage(catalog, BTreeMap::new())
+        Self::new_with_usage(catalog, BTreeMap::new(), Vec::new())
     }
 
-    pub fn new_with_usage(catalog: Catalog, usage: BTreeMap<String, u64>) -> Self {
+    pub fn new_with_usage(
+        catalog: Catalog,
+        usage: BTreeMap<String, u64>,
+        pinned: Vec<String>,
+    ) -> Self {
         let mut engine = CompletionEngine::new(Dialect::Sqlite);
         engine.set_catalog(catalog);
         engine.set_usage(usage);
+        engine.set_pinned(pinned);
         Self { engine }
     }
 }
