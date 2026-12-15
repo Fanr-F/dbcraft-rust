@@ -36,3 +36,7 @@ pub fn history_path(dir: &std::path::Path) -> PathBuf {
 pub fn connections_path(dir: &std::path::Path) -> PathBuf {
     dir.join("connections.json")
 }
+
+pub fn drafts_path(dir: &std::path::Path) -> PathBuf {
+    dir.join("drafts.json")
+}

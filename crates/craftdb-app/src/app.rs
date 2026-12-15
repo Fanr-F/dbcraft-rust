@@ -11,8 +11,8 @@ use craftdb_core::{
 use craftdb_export::{InsertDialect, to_csv, to_insert_sql_dialect, to_json, to_xlsx};
 use craftdb_sql::{Dialect, check_statement, split_statements, statement_at};
 use craftdb_storage::{
-    AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, CustomSnippet, HistoryStore,
-    ThemeMode,
+    AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, CustomSnippet, DraftStore,
+    HistoryStore, QueryDraft, ThemeMode,
 };
 use eframe::egui;
 use egui_pop_editors::buffer::Pos;
@@ -45,6 +45,10 @@ pub struct CraftDbApp {
     tabs: Vec<QueryTab>,
     active_tab: Option<usize>,
     next_tab_id: u64,
+    /// Last observed tab / editor versions; a change starts the autosave
+    /// debounce timer.
+    draft_signature: Vec<(u64, u64, bool, bool, String, Option<PathBuf>)>,
+    draft_dirty_since: Option<Instant>,
     show_settings: bool,
     show_history: bool,
     confirm_clear_history: bool,
@@ -673,6 +677,8 @@ impl CraftDbApp {
             tabs: Vec::new(),
             active_tab: None,
             next_tab_id: 0,
+            draft_signature: Vec::new(),
+            draft_dirty_since: None,
             show_settings: std::env::var_os("CRAFTDB_SHOW_SETTINGS").is_some(),
             show_history: std::env::var_os("CRAFTDB_SHOW_HISTORY").is_some(),
             confirm_clear_history: false,
@@ -988,7 +994,127 @@ impl CraftDbApp {
             tab.editor
                 .set_selection(Selection::caret(Pos::new(line, col)));
         }
+        if let Ok(drafts) = DraftStore::load(paths::drafts_path(&app.data_dir)) {
+            app.restore_drafts(drafts.drafts);
+        }
         app
+    }
+
+    /// Restores query tabs from `drafts.json` after a crash or restart.
+    fn restore_drafts(&mut self, drafts: Vec<QueryDraft>) {
+        let valid: Vec<QueryDraft> = drafts
+            .into_iter()
+            .filter(|draft| !draft.sql.trim().is_empty())
+            .collect();
+        if valid.is_empty() {
+            return;
+        }
+        if self.tabs.len() <= 1
+            && self.tabs.iter().all(|tab| {
+                tab.file_path.is_none()
+                    && tab.table.is_none()
+                    && tab.results.is_empty()
+                    && tab.job.is_none()
+            })
+        {
+            self.tabs.clear();
+            self.active_tab = None;
+        }
+        let fallback = self.connections.list().first().map(|profile| profile.id);
+        let mut restored = 0usize;
+        for draft in valid {
+            let connection_id = if self.connections.get(draft.connection_id).is_some() {
+                draft.connection_id
+            } else if let Some(fallback) = fallback {
+                fallback
+            } else {
+                continue;
+            };
+            let Some(index) = self.create_tab(connection_id) else {
+                continue;
+            };
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.editor.load(&draft.sql);
+                if draft.dirty {
+                    let _ = tab.editor.set_text(None, &draft.sql, "draft");
+                }
+                if !draft.title.trim().is_empty() {
+                    tab.title = draft.title;
+                }
+                tab.file_path = draft.file_path.map(PathBuf::from);
+                tab.summary = "已恢复草稿".into();
+            }
+            restored += 1;
+        }
+        if restored > 0 {
+            self.active_tab = Some(self.tabs.len() - 1);
+            self.status = format!("已恢复 {} 个草稿标签", restored);
+        }
+    }
+
+    fn collect_drafts(&self) -> DraftStore {
+        DraftStore {
+            drafts: self
+                .tabs
+                .iter()
+                .filter_map(|tab| {
+                    if tab.table.is_some() {
+                        return None;
+                    }
+                    let sql = tab.editor.text();
+                    if sql.trim().is_empty() {
+                        return None;
+                    }
+                    Some(QueryDraft {
+                        connection_id: tab.connection_id,
+                        title: tab.title.clone(),
+                        file_path: tab
+                            .file_path
+                            .as_ref()
+                            .map(|path| path.to_string_lossy().to_string()),
+                        sql,
+                        dirty: tab.file_path.is_some() && tab.editor.is_dirty(),
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    fn autosave_drafts(&mut self, ctx: &egui::Context) {
+        const DEBOUNCE: Duration = Duration::from_millis(500);
+        let signature: Vec<(u64, u64, bool, bool, String, Option<PathBuf>)> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                (
+                    tab.id,
+                    tab.editor.version(),
+                    tab.editor.is_dirty(),
+                    tab.table.is_some(),
+                    tab.title.clone(),
+                    tab.file_path.clone(),
+                )
+            })
+            .collect();
+        if signature != self.draft_signature {
+            self.draft_signature = signature;
+            self.draft_dirty_since = Some(Instant::now());
+            ctx.request_repaint_after(DEBOUNCE);
+            return;
+        }
+        let Some(since) = self.draft_dirty_since else {
+            return;
+        };
+        let elapsed = since.elapsed();
+        if elapsed < DEBOUNCE {
+            ctx.request_repaint_after(DEBOUNCE - elapsed);
+            return;
+        }
+        let store = self.collect_drafts();
+        if let Err(error) = store.save(paths::drafts_path(&self.data_dir)) {
+            self.status = format!("草稿保存失败：{error}");
+        }
+        self.draft_dirty_since = None;
     }
 
     fn ensure_demo_connection(&mut self) {
@@ -8862,6 +8988,9 @@ impl eframe::App for CraftDbApp {
 
         if self.smoke && self.frame_count >= 70 && self.export_job.is_none() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        if self.screenshot_path.is_none() {
+            self.autosave_drafts(ui.ctx());
         }
     }
 }

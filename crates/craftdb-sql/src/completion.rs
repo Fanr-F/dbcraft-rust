@@ -89,7 +89,7 @@ impl CompletionEngine {
         let prefix_lower = prefix.to_lowercase();
 
         let mut items = Vec::new();
-        let (virtual_tables, cte_names) = self.virtual_tables(sql);
+        let (virtual_tables, named_sources) = self.virtual_tables(sql);
 
         if let Some(qualifier) = qualifier {
             if let Some(table) = self.table_by_qualifier(&qualifier, sql, &virtual_tables) {
@@ -111,12 +111,12 @@ impl CompletionEngine {
                 matches!(context, Some("FROM" | "JOIN" | "INTO" | "UPDATE" | "TABLE"));
 
             if wants_tables {
-                self.push_tables(&mut items, &cte_names);
+                self.push_tables(&mut items, &named_sources);
             } else {
                 self.push_keywords(&mut items);
                 self.push_functions(&mut items);
                 self.push_types(&mut items);
-                self.push_tables(&mut items, &cte_names);
+                self.push_tables(&mut items, &named_sources);
                 let referenced = self.referenced_tables(sql, &virtual_tables);
                 self.push_columns(&mut items, &referenced);
                 self.push_snippets(&mut items);
@@ -144,22 +144,32 @@ impl CompletionEngine {
         items
     }
 
-    fn push_tables(&self, out: &mut Vec<Completion>, cte_names: &[String]) {
+    fn push_tables(&self, out: &mut Vec<Completion>, named_sources: &[(String, &'static str)]) {
         for table in &self.catalog.tables {
             out.push(Completion {
                 label: table_display_name(table),
-                insert: quote_identifier(&table.name, self.dialect),
+                insert: self.table_insert(&table.name),
                 detail: "table".into(),
                 kind: CompletionKind::Table,
             });
         }
-        for name in cte_names {
+        for (name, detail) in named_sources {
             out.push(Completion {
                 label: name.clone(),
-                insert: quote_identifier(name, self.dialect),
-                detail: "CTE".into(),
+                insert: self.table_insert(name),
+                detail: (*detail).into(),
                 kind: CompletionKind::Table,
             });
+        }
+    }
+
+    /// Table variables (`@t`) must stay unquoted; other names use the
+    /// dialect's identifier quoting when needed.
+    fn table_insert(&self, name: &str) -> String {
+        if name.starts_with('@') {
+            name.to_string()
+        } else {
+            quote_identifier(name, self.dialect)
         }
     }
 
@@ -389,13 +399,13 @@ impl CompletionEngine {
             .find(|table| table.name.eq_ignore_ascii_case(&alias))
     }
 
-    fn virtual_tables(&self, sql: &str) -> (Vec<TableInfo>, Vec<String>) {
+    fn virtual_tables(&self, sql: &str) -> (Vec<TableInfo>, Vec<(String, &'static str)>) {
         if !has_virtual_sources(sql, self.dialect) {
             return (Vec::new(), Vec::new());
         }
         let mut known = self.catalog.tables.clone();
         let mut virtuals = Vec::new();
-        let mut cte_names = Vec::new();
+        let mut named_sources = Vec::new();
         for cte in cte_definitions(sql, self.dialect) {
             let columns = if cte.columns.is_empty() {
                 self.infer_columns(&cte.body, &known)
@@ -415,7 +425,7 @@ impl CompletionEngine {
                 columns,
             };
             known.push(table.clone());
-            cte_names.push(cte.name.clone());
+            named_sources.push((cte.name.clone(), "CTE"));
             virtuals.push(table);
         }
         for (name, body) in derived_tables(sql, self.dialect) {
@@ -429,7 +439,226 @@ impl CompletionEngine {
             known.push(table.clone());
             virtuals.push(table);
         }
-        (virtuals, cte_names)
+        for table in self.temporary_tables(sql, &known) {
+            let detail = if table.name.starts_with('@') {
+                "表变量"
+            } else {
+                "临时表"
+            };
+            named_sources.push((table.name.clone(), detail));
+            known.push(table.clone());
+            virtuals.push(table);
+        }
+        (virtuals, named_sources)
+    }
+
+    /// Temporary tables (`CREATE TABLE #t`, `CREATE TEMP/TEMPORARY TABLE t`,
+    /// `SELECT ... INTO #t`) and MSSQL table variables
+    /// (`DECLARE @t TABLE (...)`) declared in the current script.
+    fn temporary_tables(&self, sql: &str, known: &[TableInfo]) -> Vec<TableInfo> {
+        let chars: Vec<char> = sql.chars().collect();
+        let mut tables = Vec::new();
+        let mut i = 0;
+        while i < chars.len() {
+            if let Some(next) = skip_quoted_or_comment(&chars, i, self.dialect) {
+                i = next;
+                continue;
+            }
+            if !is_word_start(chars[i]) {
+                i += 1;
+                continue;
+            }
+            let end = word_end(&chars, i);
+            let word: String = chars[i..end].iter().collect();
+            if word.eq_ignore_ascii_case("CREATE") {
+                if let Some((table, next)) = self.parse_create_temp(&chars, end, known) {
+                    if !table.columns.is_empty() {
+                        tables.push(table);
+                    }
+                    i = next;
+                    continue;
+                }
+            } else if word.eq_ignore_ascii_case("DECLARE") {
+                if let Some((table, next)) = self.parse_declare_table(&chars, end) {
+                    if !table.columns.is_empty() {
+                        tables.push(table);
+                    }
+                    i = next;
+                    continue;
+                }
+            } else if word.eq_ignore_ascii_case("SELECT")
+                && let Some((table, next)) = self.parse_select_into(&chars, i, known)
+            {
+                if !table.columns.is_empty() {
+                    tables.push(table);
+                }
+                i = next;
+                continue;
+            }
+            i = end;
+        }
+        tables
+    }
+
+    fn parse_create_temp(
+        &self,
+        chars: &[char],
+        start: usize,
+        _known: &[TableInfo],
+    ) -> Option<(TableInfo, usize)> {
+        let mut i = skip_space(chars, start, self.dialect);
+        let mut explicit_temp = false;
+        if let Some((word, end)) = read_word(chars, i, self.dialect)
+            && (word.eq_ignore_ascii_case("TEMP") || word.eq_ignore_ascii_case("TEMPORARY"))
+        {
+            explicit_temp = true;
+            i = skip_space(chars, end, self.dialect);
+        }
+        let (word, end) = read_word(chars, i, self.dialect)?;
+        if !word.eq_ignore_ascii_case("TABLE") {
+            return None;
+        }
+        i = skip_space(chars, end, self.dialect);
+        if let Some((word, end)) = read_word(chars, i, self.dialect)
+            && word.eq_ignore_ascii_case("IF")
+        {
+            let mut cursor = skip_space(chars, end, self.dialect);
+            if let Some((word, end)) = read_word(chars, cursor, self.dialect)
+                && word.eq_ignore_ascii_case("NOT")
+            {
+                cursor = skip_space(chars, end, self.dialect);
+                if let Some((word, end)) = read_word(chars, cursor, self.dialect)
+                    && word.eq_ignore_ascii_case("EXISTS")
+                {
+                    i = skip_space(chars, end, self.dialect);
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        let (name, end) = read_word(chars, i, self.dialect)?;
+        let is_temp_name = name.starts_with('#');
+        if !explicit_temp && !is_temp_name {
+            return None;
+        }
+        if !is_temp_name && self.dialect == Dialect::MsSql {
+            return None;
+        }
+        let open = skip_space(chars, end, self.dialect);
+        if chars.get(open) != Some(&'(') {
+            return None;
+        }
+        let close = matching_paren(chars, open, self.dialect)?;
+        let list: String = chars[open + 1..close].iter().collect();
+        Some((
+            TableInfo {
+                database: None,
+                schema: None,
+                name,
+                columns: temp_columns(&list, self.dialect),
+            },
+            close + 1,
+        ))
+    }
+
+    fn parse_declare_table(&self, chars: &[char], start: usize) -> Option<(TableInfo, usize)> {
+        let mut i = skip_space(chars, start, self.dialect);
+        let (name, end) = read_word(chars, i, self.dialect)?;
+        if !name.starts_with('@') {
+            return None;
+        }
+        i = skip_space(chars, end, self.dialect);
+        if let Some((word, end)) = read_word(chars, i, self.dialect)
+            && word.eq_ignore_ascii_case("AS")
+        {
+            i = skip_space(chars, end, self.dialect);
+        }
+        let (word, end) = read_word(chars, i, self.dialect)?;
+        if !word.eq_ignore_ascii_case("TABLE") {
+            return None;
+        }
+        let open = skip_space(chars, end, self.dialect);
+        if chars.get(open) != Some(&'(') {
+            return None;
+        }
+        let close = matching_paren(chars, open, self.dialect)?;
+        let list: String = chars[open + 1..close].iter().collect();
+        Some((
+            TableInfo {
+                database: None,
+                schema: None,
+                name,
+                columns: temp_columns(&list, self.dialect),
+            },
+            close + 1,
+        ))
+    }
+
+    fn parse_select_into(
+        &self,
+        chars: &[char],
+        select_start: usize,
+        known: &[TableInfo],
+    ) -> Option<(TableInfo, usize)> {
+        let mut depth = 0usize;
+        let mut i = select_start + 6;
+        while i < chars.len() {
+            if let Some(next) = skip_quoted_or_comment(chars, i, self.dialect) {
+                i = next;
+                continue;
+            }
+            match chars[i] {
+                '(' => {
+                    depth += 1;
+                    i += 1;
+                    continue;
+                }
+                ')' => {
+                    if depth == 0 {
+                        return None;
+                    }
+                    depth -= 1;
+                    i += 1;
+                    continue;
+                }
+                ';' if depth == 0 => return None,
+                _ => {}
+            }
+            if !is_word_start(chars[i]) {
+                i += 1;
+                continue;
+            }
+            let end = word_end(chars, i);
+            let word: String = chars[i..end].iter().collect();
+            if depth == 0 && word.eq_ignore_ascii_case("FROM") {
+                return None;
+            }
+            if depth == 0 && word.eq_ignore_ascii_case("INTO") {
+                let (name, name_end) = read_word(chars, end, self.dialect)?;
+                if !name.starts_with('#') {
+                    return None;
+                }
+                let statement_end = find_statement_end(chars, name_end, self.dialect);
+                let body: String = chars[select_start..i]
+                    .iter()
+                    .chain(chars[name_end..statement_end].iter())
+                    .collect();
+                let columns = self.infer_columns(&body, known);
+                return Some((
+                    TableInfo {
+                        database: None,
+                        schema: None,
+                        name,
+                        columns,
+                    },
+                    statement_end,
+                ));
+            }
+            i = end;
+        }
+        None
     }
 
     /// Infers the output columns of a subquery or CTE body.
@@ -612,8 +841,12 @@ fn mssql_sys_views() -> Vec<(&'static str, &'static [&'static str])> {
     ]
 }
 
-/// True when the statement contains a CTE or a parenthesized derived table.
+/// True when the statement contains a CTE, derived table, temporary table or
+/// table variable declaration.
 fn has_virtual_sources(sql: &str, dialect: Dialect) -> bool {
+    if sql.contains('#') || sql.contains('@') {
+        return true;
+    }
     let chars: Vec<char> = sql.chars().collect();
     if find_top_level_word_chars(&chars, "WITH", dialect, 0).is_some() {
         return true;
@@ -627,6 +860,12 @@ fn has_virtual_sources(sql: &str, dialect: Dialect) -> bool {
         if is_word_start(chars[i]) {
             let end = word_end(&chars, i);
             let word: String = chars[i..end].iter().collect();
+            if word.eq_ignore_ascii_case("TEMP")
+                || word.eq_ignore_ascii_case("TEMPORARY")
+                || word.eq_ignore_ascii_case("DECLARE")
+            {
+                return true;
+            }
             if word.eq_ignore_ascii_case("FROM") || word.eq_ignore_ascii_case("JOIN") {
                 let next = skip_space(&chars, end, dialect);
                 if chars.get(next) == Some(&'(') {
@@ -752,6 +991,95 @@ fn derived_tables(sql: &str, dialect: Dialect) -> Vec<(String, String)> {
         i = open + 1;
     }
     tables
+}
+
+fn find_statement_end(chars: &[char], start: usize, dialect: Dialect) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < chars.len() {
+        if let Some(next) = skip_quoted_or_comment(chars, i, dialect) {
+            i = next;
+            continue;
+        }
+        match chars[i] {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ';' if depth == 0 => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// Parses the parenthesized column list of a temporary table, table variable
+/// or `CREATE TABLE` definition. Constraints are skipped.
+fn temp_columns(list: &str, dialect: Dialect) -> Vec<ColumnInfo> {
+    let mut columns = Vec::new();
+    for segment in split_top_level(list, dialect) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = trimmed.chars().collect();
+        let start = skip_space(&chars, 0, dialect);
+        let end = word_end(&chars, start);
+        let first: String = chars[start..end].iter().collect();
+        if [
+            "CONSTRAINT",
+            "PRIMARY",
+            "UNIQUE",
+            "CHECK",
+            "FOREIGN",
+            "INDEX",
+            "KEY",
+            "PERIOD",
+        ]
+        .iter()
+        .any(|keyword| first.eq_ignore_ascii_case(keyword))
+        {
+            continue;
+        }
+        let Some((name, name_end)) = read_word(&chars, start, dialect) else {
+            continue;
+        };
+        let rest: String = chars[name_end..].iter().collect();
+        let data_type = temp_column_type(&rest, dialect);
+        if !name.is_empty() {
+            columns.push(ColumnInfo { name, data_type });
+        }
+    }
+    columns
+}
+
+fn temp_column_type(rest: &str, dialect: Dialect) -> String {
+    let chars: Vec<char> = rest.chars().collect();
+    let i = skip_space(&chars, 0, dialect);
+    let Some((data_type, end)) = read_word(&chars, i, dialect) else {
+        return String::new();
+    };
+    let mut result = data_type;
+    let mut after = skip_space(&chars, end, dialect);
+    if chars.get(after) == Some(&'(')
+        && let Some(close) = matching_paren(&chars, after, dialect)
+    {
+        result.push_str(&chars[after..=close].iter().collect::<String>());
+        after = skip_space(&chars, close + 1, dialect);
+    }
+    if let Some((next_word, next_end)) = read_word(&chars, after, dialect)
+        && (next_word.eq_ignore_ascii_case("PRECISION")
+            || next_word.eq_ignore_ascii_case("VARYING"))
+    {
+        result.push(' ');
+        result.push_str(&next_word);
+        let after_paren = skip_space(&chars, next_end, dialect);
+        if chars.get(after_paren) == Some(&'(')
+            && let Some(close) = matching_paren(&chars, after_paren, dialect)
+        {
+            result.push_str(&chars[after_paren..=close].iter().collect::<String>());
+        }
+    }
+    result
 }
 
 fn referenced_from<'a>(
@@ -1131,7 +1459,7 @@ fn matching_paren(chars: &[char], open: usize, dialect: Dialect) -> Option<usize
 }
 
 fn is_word_start(character: char) -> bool {
-    character.is_alphanumeric() || character == '_' || character == '$'
+    character.is_alphanumeric() || matches!(character, '_' | '$' | '#' | '@')
 }
 
 fn word_end(chars: &[char], start: usize) -> usize {
@@ -1228,11 +1556,9 @@ fn scan_tokens(sql: &str, dialect: Dialect) -> Vec<ScanToken> {
             tokens.push(ScanToken::Word(word));
             continue;
         }
-        if current.is_alphanumeric() || current == '_' || current == '$' {
+        if current.is_alphanumeric() || matches!(current, '_' | '$' | '#' | '@') {
             let start = i;
-            while i < chars.len()
-                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
-            {
+            while i < chars.len() && is_word_char(chars[i]) {
                 i += 1;
             }
             tokens.push(ScanToken::Word(chars[start..i].iter().collect()));
@@ -1333,7 +1659,7 @@ fn word_before(before: &str) -> (String, Option<String>) {
 }
 
 fn is_word_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
+    c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '@')
 }
 
 fn context_before(before: &str, dialect: Dialect) -> Option<&'static str> {
@@ -1355,7 +1681,9 @@ fn context_before(before: &str, dialect: Dialect) -> Option<&'static str> {
 fn alias_table(before: &str, alias: &str, dialect: Dialect) -> Option<String> {
     let masked = crate::mask::mask_sql(before, dialect);
     let tokens: Vec<&str> = masked
-        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
+        .split(|c: char| {
+            !(c.is_alphanumeric() || matches!(c, '_' | '.' | '#' | '@'))
+        })
         .filter(|token| !token.is_empty())
         .collect();
     for (index, token) in tokens.iter().enumerate() {
@@ -1957,6 +2285,93 @@ mod tests {
             .find(|item| item.label == "my_sel (snippet)")
             .unwrap();
         assert_eq!(snippet.insert, "SELECT ;");
+    }
+
+    #[test]
+    fn completes_columns_of_a_mssql_temp_table() {
+        let engine = CompletionEngine::new(Dialect::MsSql);
+        let sql = "CREATE TABLE #tmp (id INT, name NVARCHAR(50), PRIMARY KEY (id));\nSELECT * FROM #tmp WHERE ";
+        let items = engine.complete(sql, sql.len());
+        let names: Vec<&str> = items
+            .iter()
+            .filter(|item| item.kind == CompletionKind::Column)
+            .map(|item| item.label.as_str())
+            .collect();
+        assert!(names.contains(&"id"));
+        assert!(names.contains(&"name"));
+        assert!(items.iter().any(|item| item.detail == "#tmp · NVARCHAR(50)"));
+
+        let sql = "CREATE TABLE #tmp (id INT, name NVARCHAR(50));\nSELECT #tmp. FROM #tmp";
+        let cursor = sql.find("#tmp.").unwrap() + "#tmp.".len();
+        let items = engine.complete(sql, cursor);
+        assert!(items.iter().any(|item| item.label == "id" && item.detail == "INT"));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "name" && item.detail == "NVARCHAR(50)")
+        );
+
+        let sql = "CREATE TABLE #tmp (id INT);\nSELECT * FROM ";
+        let items = engine.complete(sql, sql.len());
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "#tmp"
+                    && item.detail == "临时表"
+                    && item.insert == "[#tmp]")
+        );
+    }
+
+    #[test]
+    fn completes_table_variable_columns_and_inserts_unquoted() {
+        let engine = CompletionEngine::new(Dialect::MsSql);
+        let sql = "DECLARE @t TABLE (id INT, total DECIMAL(10, 2));\nSELECT t. FROM @t t";
+        let cursor = sql.find("t.").unwrap() + 2;
+        let items = engine.complete(sql, cursor);
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "id" && item.detail == "INT")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "total" && item.detail == "DECIMAL(10, 2)")
+        );
+
+        let sql = "DECLARE @t AS TABLE (id INT);\nSELECT * FROM ";
+        let items = engine.complete(sql, sql.len());
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "@t" && item.detail == "表变量" && item.insert == "@t")
+        );
+    }
+
+    #[test]
+    fn infers_columns_of_select_into_temp_table() {
+        let engine = CompletionEngine::new(Dialect::MsSql);
+        let sql = "SELECT 1 AS a, 'x' AS b INTO #copy FROM users;\nSELECT #copy. FROM #copy";
+        let cursor = sql.find("#copy.").unwrap() + "#copy.".len();
+        let items = engine.complete(sql, cursor);
+        assert!(items.iter().any(|item| item.label == "a"));
+        assert!(items.iter().any(|item| item.label == "b"));
+    }
+
+    #[test]
+    fn completes_mysql_temporary_table() {
+        let mut engine = CompletionEngine::new(Dialect::MySql);
+        engine.set_catalog(Catalog::default());
+        let sql = "CREATE TEMPORARY TABLE IF NOT EXISTS tmp (id INT, label VARCHAR(20), UNIQUE KEY uk_label (label));\nSELECT tmp. FROM tmp";
+        let cursor = sql.find("tmp.").unwrap() + "tmp.".len();
+        let items = engine.complete(sql, cursor);
+        assert!(items.iter().any(|item| item.label == "id" && item.detail == "INT"));
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "label" && item.detail == "VARCHAR(20)")
+        );
+        assert!(!items.iter().any(|item| item.label == "UNIQUE"));
     }
 
     #[test]
