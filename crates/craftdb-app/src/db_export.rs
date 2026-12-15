@@ -4,7 +4,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use craftdb_core::{DbError, DbValue, Session};
-use craftdb_export::{InsertDialect, to_insert_sql, to_insert_sql_parts};
+use craftdb_export::{
+    InsertDialect, to_csv, to_insert_sql, to_insert_sql_parts, to_json, to_xlsx,
+};
+use craftdb_storage::ConnectionKind;
 
 use crate::metadata::{
     ForeignKeyMeta, IndexMeta, Metadata, TableMeta, mssql_create_table_ddl, mssql_qualified,
@@ -343,6 +346,117 @@ pub fn write_sqlite_database(
 /// left out of the data statements because MySQL refuses to insert into them.
 /// Routines, triggers and events follow the data, and compound bodies are
 /// wrapped in `DELIMITER ;;` so their internal semicolons survive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataExportFormat {
+    Csv,
+    Json,
+    Xlsx,
+}
+
+impl DataExportFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Json => "json",
+            Self::Xlsx => "xlsx",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Json => "JSON",
+            Self::Xlsx => "Excel",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DataExportTable {
+    pub database: Option<String>,
+    pub schema: Option<String>,
+    pub name: String,
+}
+
+/// Exports one or more tables / views as CSV, JSON or XLSX files.
+///
+/// With a single table `destination` is the output file; with several tables
+/// it is a directory and each table is written to `<name>.<ext>`.
+pub fn write_table_data_files(
+    session: &dyn Session,
+    kind: ConnectionKind,
+    tables: &[DataExportTable],
+    format: DataExportFormat,
+    destination: &std::path::Path,
+    reporter: &ExportReporter,
+) -> Result<(), String> {
+    if tables.is_empty() {
+        return Err("请选择至少一个表或视图".into());
+    }
+    let multiple = tables.len() > 1;
+    if multiple {
+        std::fs::create_dir_all(destination).map_err(io_error)?;
+    }
+    reporter.set_total(tables.len());
+    for table in tables {
+        reporter.check()?;
+        reporter.object(table.name.clone());
+        let qualified = data_export_ref(kind, table);
+        let sql = format!("SELECT * FROM {qualified}");
+        let result = session
+            .execute(&sql, usize::MAX)
+            .map_err(|error| error.to_string())?;
+        reporter.check()?;
+        reporter.add_rows(result.rows.len() as u64);
+        let columns: Vec<String> = result
+            .columns
+            .iter()
+            .map(|column| column.name.clone())
+            .collect();
+        let bytes = match format {
+            DataExportFormat::Csv => {
+                let mut csv = to_csv(&columns, &result.rows);
+                csv.insert(0, '\u{feff}');
+                csv.into_bytes()
+            }
+            DataExportFormat::Json => to_json(&columns, &result.rows).into_bytes(),
+            DataExportFormat::Xlsx => to_xlsx(&columns, &result.rows)?,
+        };
+        let path = if multiple {
+            destination.join(format!(
+                "{}.{}",
+                safe_file_stem(&table.name),
+                format.extension()
+            ))
+        } else {
+            destination.to_path_buf()
+        };
+        std::fs::write(&path, bytes).map_err(io_error)?;
+    }
+    Ok(())
+}
+
+fn data_export_ref(kind: ConnectionKind, table: &DataExportTable) -> String {
+    match kind {
+        ConnectionKind::Sqlite => quote_identifier(&table.name),
+        ConnectionKind::Mysql => match table.database.as_deref().filter(|db| !db.is_empty()) {
+            Some(database) => format!("{}.{}", mysql_quote(database), mysql_quote(&table.name)),
+            None => mysql_quote(&table.name),
+        },
+        ConnectionKind::Mssql => {
+            let mut parts = Vec::new();
+            if let Some(database) = table.database.as_deref().filter(|db| !db.is_empty()) {
+                parts.push(quote_mssql(database));
+            }
+            if let Some(schema) = table.schema.as_deref().filter(|schema| !schema.is_empty()) {
+                parts.push(quote_mssql(schema));
+            }
+            parts.push(quote_mssql(&table.name));
+            parts.join(".")
+        }
+    }
+}
+
 /// Writes `CREATE USER` / `GRANT` statements for the accounts visible in
 /// `mysql.user`, skipping MySQL's internal system accounts.
 pub fn write_mysql_users(session: &dyn Session, out: &mut dyn Write) -> Result<(), String> {
@@ -1627,6 +1741,83 @@ mod tests {
         let stripped = strip_definer(sql);
         assert!(!stripped.contains("DEFINER="));
         assert!(stripped.contains("SQL SECURITY DEFINER VIEW `v`"));
+    }
+
+    #[test]
+    fn exports_table_data_as_csv_json_and_xlsx() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE notes (id INTEGER, title TEXT);\
+                     INSERT INTO notes VALUES (1, 'a,b'), (2, '中文');\
+                     CREATE TABLE tags (id INTEGER, label TEXT);\
+                     INSERT INTO tags VALUES (1, 'x');",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "craftdb-data-export-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = DataExportTable {
+            database: None,
+            schema: None,
+            name: "notes".into(),
+        };
+        let tags = DataExportTable {
+            database: None,
+            schema: None,
+            name: "tags".into(),
+        };
+        let reporter = ExportReporter::new();
+        let csv_path = dir.join("notes.csv");
+        write_table_data_files(
+            &session,
+            ConnectionKind::Sqlite,
+            std::slice::from_ref(&notes),
+            DataExportFormat::Csv,
+            &csv_path,
+            &reporter,
+        )
+        .unwrap();
+        let csv = std::fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("id,title"));
+        assert!(csv.contains("\"a,b\""));
+        assert!(csv.contains("中文"));
+        assert_eq!(reporter.progress().rows, 2);
+
+        let out_dir = dir.join("all");
+        write_table_data_files(
+            &session,
+            ConnectionKind::Sqlite,
+            &[notes.clone(), tags],
+            DataExportFormat::Json,
+            &out_dir,
+            &reporter,
+        )
+        .unwrap();
+        let notes_json = std::fs::read_to_string(out_dir.join("notes.json")).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&notes_json).unwrap();
+        assert_eq!(parsed[0]["title"], "a,b");
+        assert!(out_dir.join("tags.json").exists());
+
+        let xlsx_path = dir.join("notes.xlsx");
+        write_table_data_files(
+            &session,
+            ConnectionKind::Sqlite,
+            std::slice::from_ref(&notes),
+            DataExportFormat::Xlsx,
+            &xlsx_path,
+            &reporter,
+        )
+        .unwrap();
+        let bytes = std::fs::read(&xlsx_path).unwrap();
+        assert!(bytes.starts_with(b"PK"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

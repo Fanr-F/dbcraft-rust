@@ -633,6 +633,7 @@ struct ExportDraft {
     connection_id: u64,
     database: Option<String>,
     mode: ExportMode,
+    format: ExportFormat,
     tables: Vec<String>,
     views: Vec<String>,
     routines: Vec<String>,
@@ -709,6 +710,14 @@ enum ExportKind {
     Csv,
     Json,
     Sql,
+    Xlsx,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportFormat {
+    Sql,
+    Csv,
+    Json,
     Xlsx,
 }
 
@@ -4626,7 +4635,7 @@ impl CraftDbApp {
         let mut views = Vec::new();
         let mut routines = Vec::new();
         let mut triggers = Vec::new();
-        if filterable && let Some(metadata) = self.metadata.get(&connection_id) {
+        if let Some(metadata) = self.metadata.get(&connection_id) {
             let in_scope = |item_database: Option<&str>| match kind {
                 ConnectionKind::Sqlite => true,
                 _ => match (database.as_deref(), item_database) {
@@ -4683,6 +4692,7 @@ impl CraftDbApp {
             connection_id,
             database,
             mode: ExportMode::SchemaAndData,
+            format: ExportFormat::Sql,
             tables,
             views,
             routines,
@@ -4751,6 +4761,173 @@ impl CraftDbApp {
             return;
         };
         self.start_database_export(connection_id, database, path, mode, selection);
+    }
+
+    fn resolve_data_export_tables(
+        &self,
+        connection_id: u64,
+        database: Option<&str>,
+        names: &[(bool, String)],
+    ) -> Vec<crate::db_export::DataExportTable> {
+        let metadata = self.metadata.get(&connection_id);
+        names
+            .iter()
+            .map(|(is_view, name)| {
+                let resolved = metadata.and_then(|metadata| {
+                    let list = if *is_view {
+                        &metadata.views
+                    } else {
+                        &metadata.tables
+                    };
+                    list.iter().find(|table| {
+                        table.name.eq_ignore_ascii_case(name)
+                            && match database {
+                                Some(database) => table
+                                    .database
+                                    .as_deref()
+                                    .is_some_and(|item| item.eq_ignore_ascii_case(database)),
+                                None => true,
+                            }
+                    })
+                });
+                match resolved {
+                    Some(table) => crate::db_export::DataExportTable {
+                        database: table.database.clone(),
+                        schema: table.schema.clone(),
+                        name: table.name.clone(),
+                    },
+                    None => crate::db_export::DataExportTable {
+                        database: database.map(str::to_string),
+                        schema: None,
+                        name: name.clone(),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    fn export_database_data(
+        &mut self,
+        connection_id: u64,
+        database: Option<String>,
+        format: crate::db_export::DataExportFormat,
+        tables: Vec<crate::db_export::DataExportTable>,
+    ) {
+        let _ = database;
+        if self.export_job.is_some() {
+            self.status = "已有导出任务在进行".into();
+            return;
+        }
+        if tables.is_empty() {
+            self.status = "请选择至少一个表或视图".into();
+            return;
+        }
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            return;
+        };
+        let server = match profile.kind {
+            ConnectionKind::Sqlite => None,
+            ConnectionKind::Mysql => match self.server_configs.get(&connection_id).cloned() {
+                Some(config @ ServerConfig::Mysql(_)) => Some(config),
+                _ => None,
+            },
+            ConnectionKind::Mssql => match self.server_configs.get(&connection_id).cloned() {
+                Some(config @ ServerConfig::Mssql(_)) => Some(config),
+                _ => None,
+            },
+        };
+        if !matches!(profile.kind, ConnectionKind::Sqlite) && server.is_none() {
+            self.status = format!(
+                "该 {} 连接缺少密码，请重新编辑连接",
+                profile.kind.label()
+            );
+            return;
+        }
+        let extension = format.extension();
+        let destination = if tables.len() == 1 {
+            let stem = crate::db_export::safe_file_stem(&tables[0].name);
+            let Some(path) = rfd::FileDialog::new()
+                .set_file_name(format!("{stem}.{extension}"))
+                .add_filter(format.label(), &[extension])
+                .set_title("导出表数据")
+                .save_file()
+            else {
+                return;
+            };
+            path
+        } else {
+            let Some(directory) = rfd::FileDialog::new()
+                .set_title("选择表数据导出目录")
+                .pick_folder()
+            else {
+                return;
+            };
+            directory
+        };
+        let target = profile.target.clone();
+        let kind = profile.kind;
+        let ctx = self.ctx.clone();
+        let thread_destination = destination.clone();
+        let table_list = tables;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reporter = std::sync::Arc::new(crate::db_export::ExportReporter::new());
+        let thread_reporter = reporter.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+                match kind {
+                    ConnectionKind::Sqlite => {
+                        let session =
+                            SqliteSession::open(&target).map_err(|error| error.to_string())?;
+                        crate::db_export::write_table_data_files(
+                            &session,
+                            kind,
+                            &table_list,
+                            format,
+                            &thread_destination,
+                            &thread_reporter,
+                        )
+                    }
+                    ConnectionKind::Mysql => {
+                        let Some(ServerConfig::Mysql(config)) = server else {
+                            return Err("缺少 MySQL 连接配置".into());
+                        };
+                        let session =
+                            MysqlSession::connect(config).map_err(|error| error.to_string())?;
+                        crate::db_export::write_table_data_files(
+                            &session,
+                            kind,
+                            &table_list,
+                            format,
+                            &thread_destination,
+                            &thread_reporter,
+                        )
+                    }
+                    ConnectionKind::Mssql => {
+                        let Some(ServerConfig::Mssql(config)) = server else {
+                            return Err("缺少 MSSQL 连接配置".into());
+                        };
+                        let session =
+                            MssqlSession::connect(config).map_err(|error| error.to_string())?;
+                        crate::db_export::write_table_data_files(
+                            &session,
+                            kind,
+                            &table_list,
+                            format,
+                            &thread_destination,
+                            &thread_reporter,
+                        )
+                    }
+                }
+            })();
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+        self.status = format!("正在导出表数据到 {}", destination.display());
+        self.export_job = Some(ExportJob {
+            receiver,
+            reporter,
+            path: destination,
+        });
     }
 
     fn start_database_export(
@@ -8723,7 +8900,7 @@ impl CraftDbApp {
             .map(|profile| profile.name.clone())
             .unwrap_or_default();
 
-        egui::Window::new("导出数据库 SQL")
+        egui::Window::new("导出数据库")
             .open(&mut open)
             .default_width(480.0)
             .resizable(false)
@@ -8732,22 +8909,46 @@ impl CraftDbApp {
                     Some(database) => format!("{connection} · {database}"),
                     None => connection.clone(),
                 });
-                ui.label("导出内容");
-                ui.radio_value(
-                    &mut draft.mode,
-                    ExportMode::Schema,
-                    "仅结构（表 / 视图 / 索引 / 触发器 / 例程）",
-                );
-                ui.radio_value(&mut draft.mode, ExportMode::Data, "仅数据（INSERT 语句）");
-                ui.radio_value(
-                    &mut draft.mode,
-                    ExportMode::SchemaAndData,
-                    "结构 + 数据（可恢复完整脚本）",
-                );
-                if draft.mode == ExportMode::Data {
-                    ui.weak("仅数据脚本假定目标表已经存在。");
+                ui.horizontal(|ui| {
+                    ui.label("导出格式");
+                    for (format, label) in [
+                        (ExportFormat::Sql, "SQL 脚本"),
+                        (ExportFormat::Csv, "CSV"),
+                        (ExportFormat::Json, "JSON"),
+                        (ExportFormat::Xlsx, "Excel"),
+                    ] {
+                        ui.selectable_value(&mut draft.format, format, label);
+                    }
+                });
+                ui.separator();
+                if draft.format == ExportFormat::Sql {
+                    ui.label("导出内容");
+                    ui.radio_value(
+                        &mut draft.mode,
+                        ExportMode::Schema,
+                        "仅结构（表 / 视图 / 索引 / 触发器 / 例程）",
+                    );
+                    ui.radio_value(&mut draft.mode, ExportMode::Data, "仅数据（INSERT 语句）");
+                    ui.radio_value(
+                        &mut draft.mode,
+                        ExportMode::SchemaAndData,
+                        "结构 + 数据（可恢复完整脚本）",
+                    );
+                    if draft.mode == ExportMode::Data {
+                        ui.weak("仅数据脚本假定目标表已经存在。");
+                    }
+                } else {
+                    ui.weak(
+                        "导出所选表 / 视图的全部数据；单个对象保存为文件，多个对象选择目录并为每个对象写一个文件。",
+                    );
                 }
-                if draft.filterable {
+                let show_selection = draft.filterable || draft.format != ExportFormat::Sql;
+                if show_selection
+                    && (!draft.tables.is_empty()
+                        || !draft.views.is_empty()
+                        || (draft.format == ExportFormat::Sql
+                            && (!draft.routines.is_empty() || !draft.triggers.is_empty())))
+                {
                     ui.separator();
                     ui.strong("导出对象");
                     ui.weak("取消勾选即排除该对象；表与视图为空时不会导出。");
@@ -8755,21 +8956,35 @@ impl CraftDbApp {
                         .max_height(220.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            for (label, section, universe) in [
-                                ("表", crate::db_export::ExportSection::Table, &draft.tables),
-                                ("视图", crate::db_export::ExportSection::View, &draft.views),
-                                (
+                            show_export_selection(
+                                ui,
+                                "表",
+                                crate::db_export::ExportSection::Table,
+                                &draft.tables,
+                                &mut draft.selection,
+                            );
+                            show_export_selection(
+                                ui,
+                                "视图",
+                                crate::db_export::ExportSection::View,
+                                &draft.views,
+                                &mut draft.selection,
+                            );
+                            if draft.format == ExportFormat::Sql {
+                                show_export_selection(
+                                    ui,
                                     "例程",
                                     crate::db_export::ExportSection::Routine,
                                     &draft.routines,
-                                ),
-                                (
+                                    &mut draft.selection,
+                                );
+                                show_export_selection(
+                                    ui,
                                     "触发器",
                                     crate::db_export::ExportSection::Trigger,
                                     &draft.triggers,
-                                ),
-                            ] {
-                                show_export_selection(ui, label, section, universe, &mut draft.selection);
+                                    &mut draft.selection,
+                                );
                             }
                         });
                 }
@@ -8785,12 +9000,48 @@ impl CraftDbApp {
             });
 
         if export {
-            self.export_database_sql(
-                draft.connection_id,
-                draft.database,
-                draft.mode,
-                draft.selection,
-            );
+            if draft.format == ExportFormat::Sql {
+                self.export_database_sql(
+                    draft.connection_id,
+                    draft.database,
+                    draft.mode,
+                    draft.selection,
+                );
+            } else {
+                let mut names = Vec::new();
+                for name in &draft.tables {
+                    if draft
+                        .selection
+                        .includes(crate::db_export::ExportSection::Table, name)
+                    {
+                        names.push((false, name.clone()));
+                    }
+                }
+                for name in &draft.views {
+                    if draft
+                        .selection
+                        .includes(crate::db_export::ExportSection::View, name)
+                    {
+                        names.push((true, name.clone()));
+                    }
+                }
+                if names.is_empty() {
+                    self.status = "请选择至少一个表或视图".into();
+                    self.export_dialog = Some(draft);
+                    return;
+                }
+                let tables = self.resolve_data_export_tables(
+                    draft.connection_id,
+                    draft.database.as_deref(),
+                    &names,
+                );
+                let format = match draft.format {
+                    ExportFormat::Csv => crate::db_export::DataExportFormat::Csv,
+                    ExportFormat::Json => crate::db_export::DataExportFormat::Json,
+                    _ => crate::db_export::DataExportFormat::Xlsx,
+                };
+                self.export_database_data(draft.connection_id, draft.database, format, tables);
+            }
         } else if open && !cancelled {
             self.export_dialog = Some(draft);
         }

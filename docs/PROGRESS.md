@@ -114,6 +114,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 100. 列属性编辑：`ColumnMeta` 增加 `comment` 字段，MySQL 读取 `COLUMN_COMMENT`、MSSQL 读取列级 `MS_Description`，对象树列后显示注释；列右键「编辑列属性…」修改默认值、注释与 MySQL 位置（第一位 / 指定列之后），实时预览 SQL；MySQL 生成完整 `MODIFY COLUMN`，MSSQL 用动态 SQL 删除 / 重建默认约束并增删改扩展属性，SQLite 提示使用重建表
 101. SQL Server Agent：MSSQL 连接菜单新增「SQL Server Agent…」窗口，读取 `msdb.dbo.sysjobs` 作业列表与 `sysjobhistory` 最近 20 条历史，显示描述、启用状态与成功 / 失败等状态译文；支持启停、启用 / 禁用与复制 `sp_update_job` 脚本；SQL 生成、转义与结果解析由单测覆盖，待 MSSQL Agent 真机验收
 102. MySQL 用户与权限导出：`db_export::write_mysql_users` 查询 `mysql.user`（跳过 `mysql.sys` / `mysql.session` / `mysql.infoschema` / `debian-sys-maint`），为每个账号执行 `SHOW CREATE USER` 与 `SHOW GRANTS FOR` 并写出带分号的语句和 `FLUSH PRIVILEGES;`；MySQL 连接菜单新增「导出用户与权限…」保存为 SQL 文件
+103. 数据库数据导出格式：导出数据库窗口新增 SQL / CSV / JSON / Excel 格式选择；非 SQL 格式复用所选表 / 视图（重新解析 `DataExportTable` 的库 / schema 限定名），单个对象写一个文件、多个对象选择目录并按表名写文件，后台线程执行并复用进度 / 取消状态栏；对象选择在非 SQL 格式下隐藏例程与触发器分组
 
 ## 当前能力（第二批）
 
@@ -169,7 +170,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 
 ## 验证情况
 
-- `cargo test --workspace`：185 个测试全部通过
+- `cargo test --workspace`：186 个测试全部通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：零警告
 - MySQL 8.4.7 真机（`192.168.50.142`，`root@%`）：
   - 连接、版本 / 当前用户 / 当前库查询、`craftdb_test` 建库建表、参数化 INSERT / SELECT
@@ -234,6 +235,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
   - 列属性编辑：单测覆盖 MySQL `MODIFY COLUMN`（默认值 / 注释 / `FIRST` / `AFTER` / 清除默认值）、MSSQL 默认约束动态删除与重建、列注释扩展属性增删改与引号转义、无修改与 SQLite 报错
   - SQL Server Agent：单测覆盖作业 / 历史查询 SQL、作业名引号转义、`sp_start_job` / `sp_stop_job` / `sp_update_job` 语句、脚本拼接，以及作业与历史结果解析（状态 0/1/2/3/4 译文）
   - MySQL 用户导出：假会话单测覆盖账号列表、`SHOW CREATE USER` / `SHOW GRANTS FOR` 输出与 `FLUSH PRIVILEGES` 结尾
+  - 数据导出格式：内存 SQLite 单测覆盖单表 CSV（BOM / 逗号转义 / 中文）、多表 JSON 目录输出（`notes.json` / `tags.json`）与 XLSX 文件头 / 行数进度统计
   - SQLite 索引 SQL：单元测试在内存库执行创建 / 删除并通过 `PRAGMA index_list` 校验
 - MSSQL 2016（`192.168.0.52`，`fanr` 库）：
   - 对象树显示 `dbo` 下 4 个表与 1 个视图，列类型包含 `nvarchar(100)` 等

@@ -30,7 +30,7 @@
 | 对象树与对象管理 | 例程重命名、对象树单击 / 双击行为、MSSQL 列顺序 |
 | 结果网格与表数据 | 列固定、选区按单元格导出 |
 | 执行计划 | 多语句实际计划、`EXEC` 展开 |
-| 数据库导出 | 用户与权限、CSV / JSON / Excel 数据导出格式、MSSQL 高级对象 |
+| 数据库导出 | MSSQL 完整 DDL 的少量细节 |
 | 事务与安全 | MSSQL 事务面板 |
 | 发布与平台 | 代码签名、自动更新、内嵌字体子集 |
 
@@ -112,7 +112,7 @@
 |---|---|---|---|
 | 流式写入与取消 | ✅ | 新增 `Session::for_each_row` 驱动级流式读取，SQLite / MySQL / MSSQL 均按 500 行一批生成 INSERT 并立即写入；状态栏显示当前对象、对象进度与累计行数，可随时「取消导出」，临时文件在失败 / 取消时删除 | P1 |
 | 按对象选择导出 | ✅ | 导出窗口按表 / 视图 / 例程 / 触发器分组勾选，支持全选 / 全不选；SQLite 额外从 `sqlite_schema` 读取触发器名称；选定数据库时生效，连接级「导出所有库」保持全量 | P1 |
-| 数据导出格式 | ❌ | 数据库导出只生成 SQL；不能像旧版那样把数据导成 CSV / JSON / Excel，也不能「按一条 SQL 导出」 | P2 |
+| 数据导出格式 | ✅ | 导出数据库窗口新增导出格式：SQL 脚本（原有结构 / 数据 / 两者与对象勾选）、CSV、JSON、Excel；非 SQL 格式导出所选表 / 视图的全部数据，单个对象保存为文件、多个对象选择目录并按 `<表名>.<扩展名>` 写入；结果网格原有导出即支持按一条 SQL 的结果导出 CSV / JSON / INSERT SQL / XLSX | P2 |
 | MySQL 用户与权限 | ✅ | MySQL 连接右键「导出用户与权限…」读取 `mysql.user` 中非内部账号，逐个执行 `SHOW CREATE USER` 与 `SHOW GRANTS FOR`，写出 `CREATE USER` / `GRANT` 语句与 `FLUSH PRIVILEGES;`；账号名中的引号与反斜杠会转义 | P2 |
 | MSSQL 高级对象 | ✅ | 索引元数据读取 `sys.index_columns.is_included_column` 与 `sys.indexes.filter_definition`；导出生成 `CREATE INDEX ... INCLUDE (...) WHERE ...`，并读取 `sys.synonyms` 生成 `CREATE SYNONYM ... FOR ...` | P2 |
 | MSSQL 完整 DDL | 🟡 | 建表 DDL 由元数据拼装，包含计算列、IDENTITY、CHECK、索引（含 `INCLUDE` / 筛选条件）与外键；视图 / 例程用 `OBJECT_DEFINITION`；仍未覆盖列排序规则、扩展属性等细节 | P2 |
