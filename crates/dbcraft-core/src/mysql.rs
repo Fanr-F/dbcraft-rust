@@ -204,7 +204,7 @@ fn open_connection(config: &MysqlConfig) -> Result<Conn, DbError> {
         .user(Some(config.user.as_str()))
         .pass(Some(config.password.as_str()))
         .prefer_socket(false)
-        .tcp_connect_timeout(Some(Duration::from_secs(10)))
+        .tcp_connect_timeout(Some(crate::connect_timeout()))
         // Report matched rows rather than changed rows so optimistic edits can
         // tell "row missing" from "same value written back".
         .additional_capabilities(CapabilityFlags::CLIENT_FOUND_ROWS);

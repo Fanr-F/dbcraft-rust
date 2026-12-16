@@ -175,29 +175,145 @@ fn register_cjk_fonts(ctx: &egui::Context) {
     }
 }
 
+fn local_font_paths(file_name: &str) -> Vec<String> {
+    let mut paths = vec![format!("C:/Windows/Fonts/{file_name}")];
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        paths.push(
+            std::path::PathBuf::from(local)
+                .join("Microsoft/Windows/Fonts")
+                .join(file_name)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    paths
+}
+
+fn register_font_choice(ctx: &egui::Context, family: &str, files: &[&str]) {
+    if pop_fonts::registered(ctx)
+        .iter()
+        .any(|face| face.family == family)
+    {
+        return;
+    }
+    let mut regular = None;
+    let mut bold = None;
+    for file in files {
+        for path in local_font_paths(file) {
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let lower = file.to_ascii_lowercase();
+            let is_bold = lower.contains("bold")
+                || lower.contains("semibold")
+                || lower.ends_with("consolab.ttf");
+            if is_bold {
+                bold.get_or_insert(bytes);
+            } else {
+                regular.get_or_insert(bytes);
+            }
+        }
+    }
+    if let Some(bytes) = regular {
+        pop_fonts::register(ctx, Face::from_owned(family, Weight::REGULAR, bytes));
+    }
+    if let Some(bytes) = bold {
+        pop_fonts::register(ctx, Face::from_owned(family, Weight::BOLD, bytes));
+    }
+}
+
+fn register_editor_fonts(ctx: &egui::Context) {
+    register_font_choice(
+        ctx,
+        "Consolas",
+        &["consola.ttf", "consolab.ttf", "consolai.ttf"],
+    );
+    register_font_choice(
+        ctx,
+        "Cascadia Code",
+        &[
+            "CascadiaCode.ttf",
+            "CascadiaCode-Regular.ttf",
+            "CascadiaMono.ttf",
+            "CascadiaMono-Regular.ttf",
+        ],
+    );
+    register_font_choice(
+        ctx,
+        "JetBrains Mono",
+        &[
+            "JetBrainsMono-Regular.ttf",
+            "JetBrainsMono-Bold.ttf",
+            "JetBrainsMonoNL-Regular.ttf",
+        ],
+    );
+}
+
 /// Installs the paired dark / light themes (egui visuals, widgets, fonts and
 /// the `egui-pop-editors` SQL editor tokens) using the reference project's
 /// palette, then selects the requested theme preference.
-pub fn apply_theme(ctx: &egui::Context, preference: ThemePreference) {
+pub fn apply_theme(
+    ctx: &egui::Context,
+    preference: ThemePreference,
+    editor_font_size: u32,
+    editor_font_family: &str,
+) {
     register_cjk_fonts(ctx);
-    let has_windows_fallback = pop_fonts::registered(ctx)
-        .iter()
-        .any(|face| face.family == WINDOWS_FAMILY);
+    register_editor_fonts(ctx);
+    let registered = pop_fonts::registered(ctx);
+    let has_face = |family: &str| registered.iter().any(|face| face.family == family);
+    let has_windows_fallback = has_face(WINDOWS_FAMILY);
 
     let mut ui_families = vec![json!("sans-serif")];
-    let mut mono_families = vec![json!("monospace")];
+    let mut mono_families: Vec<serde_json::Value> = Vec::new();
+    match editor_font_family {
+        "consolas" => {
+            if has_face("Consolas") {
+                mono_families.push(json!("Consolas"));
+            }
+        }
+        "cascadia" => {
+            if has_face("Cascadia Code") {
+                mono_families.push(json!("Cascadia Code"));
+            } else if has_face("Consolas") {
+                mono_families.push(json!("Consolas"));
+            }
+        }
+        "jetbrains" => {
+            if has_face("JetBrains Mono") {
+                mono_families.push(json!("JetBrains Mono"));
+            } else if has_face("Consolas") {
+                mono_families.push(json!("Consolas"));
+            }
+        }
+        _ => {
+            for family in ["Cascadia Code", "JetBrains Mono", "Consolas"] {
+                if has_face(family) {
+                    mono_families.push(json!(family));
+                }
+            }
+        }
+    }
     if has_windows_fallback {
         ui_families.push(json!(WINDOWS_FAMILY));
         mono_families.push(json!(WINDOWS_FAMILY));
     }
     ui_families.push(json!(EMBEDDED_FAMILY));
+    mono_families.push(json!("monospace"));
     mono_families.push(json!(EMBEDDED_FAMILY));
 
     let mut spec = ThemeSpec::new("pop-dark")
         .counterpart("pop-light")
         .override_token("font.family.ui", json!(ui_families))
-        .override_token("font.family.mono", json!(mono_families));
+        .override_token("font.family.mono", json!(mono_families))
+        .override_token(
+            "font.text-style.monospace",
+            json!({ "value": editor_font_size.clamp(8, 48) as f32, "unit": "px" }),
+        );
     for (path, size) in FONT_SIZE_OVERRIDES {
+        if *path == "font.text-style.monospace" {
+            continue;
+        }
         spec = spec.override_token(*path, json!({ "value": size, "unit": "px" }));
     }
     for (path, value) in DARK_OVERRIDES {

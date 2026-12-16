@@ -12,6 +12,34 @@ pub struct HistoryEntry {
     pub executed_at_ms: u64,
     pub duration_ms: u64,
     pub success: bool,
+    #[serde(default)]
+    pub connection_id: Option<u64>,
+    #[serde(default)]
+    pub connection_name: String,
+    #[serde(default)]
+    pub dialect: String,
+    #[serde(default)]
+    pub database_name: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    /// How many executions this entry represents (merged within 60s when
+    /// history deduplication is enabled).
+    #[serde(default = "default_executions")]
+    pub executions: u64,
+}
+
+fn default_executions() -> u64 {
+    1
+}
+
+/// Context recorded alongside a history entry.
+#[derive(Clone, Debug, Default)]
+pub struct HistoryMeta {
+    pub connection_id: Option<u64>,
+    pub connection_name: String,
+    pub dialect: String,
+    pub database_name: Option<String>,
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -22,6 +50,16 @@ pub struct HistoryStore {
 
 impl HistoryStore {
     pub fn add(&mut self, sql: impl Into<String>, duration_ms: u64, success: bool) -> u64 {
+        self.add_record(sql, duration_ms, success, HistoryMeta::default())
+    }
+
+    pub fn add_record(
+        &mut self,
+        sql: impl Into<String>,
+        duration_ms: u64,
+        success: bool,
+        meta: HistoryMeta,
+    ) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         self.entries.push(HistoryEntry {
@@ -30,8 +68,72 @@ impl HistoryStore {
             executed_at_ms: now_ms(),
             duration_ms,
             success,
+            connection_id: meta.connection_id,
+            connection_name: meta.connection_name,
+            dialect: meta.dialect,
+            database_name: meta.database_name,
+            source: meta.source,
+            executions: 1,
         });
         id
+    }
+
+    /// Adds a history entry, optionally merging an identical SQL on the same
+    /// connection executed within the last 60 seconds (reference
+    /// `historyDedupe` behavior).
+    pub fn add_record_with_dedupe(
+        &mut self,
+        sql: impl Into<String>,
+        duration_ms: u64,
+        success: bool,
+        meta: HistoryMeta,
+        dedupe: bool,
+    ) -> u64 {
+        let sql = sql.into();
+        if dedupe {
+            let now = now_ms();
+            if let Some(position) = self.entries.iter().rposition(|entry| {
+                entry.sql == sql
+                    && entry.connection_id == meta.connection_id
+                    && now.saturating_sub(entry.executed_at_ms) <= 60_000
+            }) {
+                let id = self.entries[position].id;
+                let mut entry = self.entries.remove(position);
+                entry.executed_at_ms = now;
+                entry.duration_ms = duration_ms;
+                entry.success = success;
+                entry.executions = entry.executions.max(1) + 1;
+                if meta.connection_name != entry.connection_name {
+                    entry.connection_name = meta.connection_name;
+                }
+                if meta.database_name.is_some() {
+                    entry.database_name = meta.database_name;
+                }
+                if !meta.source.is_empty() {
+                    entry.source = meta.source;
+                }
+                self.entries.push(entry);
+                return id;
+            }
+        }
+        self.add_record(sql, duration_ms, success, meta)
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.id != id);
+        self.entries.len() != before
+    }
+
+    pub fn clear_connection(&mut self, connection_id: Option<u64>) {
+        if let Some(connection_id) = connection_id {
+            self.entries
+                .retain(|entry| entry.connection_id != Some(connection_id));
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 
     pub fn entries(&self) -> &[HistoryEntry] {
@@ -57,6 +159,9 @@ impl HistoryStore {
     }
 
     pub fn trim_to(&mut self, limit: usize) {
+        if limit == 0 {
+            return;
+        }
         if self.entries.len() > limit {
             let excess = self.entries.len() - limit;
             self.entries.drain(0..excess);
@@ -113,5 +218,23 @@ mod tests {
         store.trim_to(2);
         assert_eq!(store.len(), 2);
         assert!(store.entries()[0].sql.contains('3'));
+        store.trim_to(0);
+        assert_eq!(store.len(), 2);
+    }
+
+    #[test]
+    fn dedupes_recent_identical_sql_on_same_connection() {
+        let mut store = HistoryStore::default();
+        let meta = HistoryMeta {
+            connection_id: Some(1),
+            ..HistoryMeta::default()
+        };
+        store.add_record_with_dedupe("SELECT 1", 1, true, meta.clone(), true);
+        store.add_record_with_dedupe("SELECT 1", 2, true, meta.clone(), true);
+        assert_eq!(store.len(), 1);
+        assert_eq!(store.entries()[0].executions, 2);
+        assert_eq!(store.entries()[0].duration_ms, 2);
+        store.add_record_with_dedupe("SELECT 1", 3, true, meta, false);
+        assert_eq!(store.len(), 2);
     }
 }

@@ -231,10 +231,10 @@ fn load_catalog(session: &SqliteSession) -> Catalog {
         .with_connection(|connection| {
             let mut statement = connection.prepare("PRAGMA table_info(users)")?;
             let rows = statement.query_map([], |row| {
-                Ok(ColumnInfo {
-                    name: row.get::<_, String>(1)?,
-                    data_type: row.get::<_, String>(2)?,
-                })
+                Ok(ColumnInfo::new(
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })?;
             let mut columns = Vec::new();
             for row in rows {
@@ -248,31 +248,21 @@ fn load_catalog(session: &SqliteSession) -> Catalog {
         snippets: Vec::new(),
         tables: vec![
             TableInfo {
-                database: None,
-                schema: None,
                 name: "users".into(),
                 columns,
+                ..TableInfo::default()
             },
             TableInfo {
-                database: None,
-                schema: None,
                 name: "orders".into(),
                 columns: vec![
-                    ColumnInfo {
-                        name: "id".into(),
-                        data_type: "INTEGER".into(),
-                    },
-                    ColumnInfo {
-                        name: "user_id".into(),
-                        data_type: "INTEGER".into(),
-                    },
-                    ColumnInfo {
-                        name: "total".into(),
-                        data_type: "REAL".into(),
-                    },
+                    ColumnInfo::new("id", "INTEGER"),
+                    ColumnInfo::new("user_id", "INTEGER"),
+                    ColumnInfo::new("total", "REAL"),
                 ],
+                ..TableInfo::default()
             },
         ],
+        ..Catalog::default()
     }
 }
 
@@ -313,9 +303,12 @@ impl AssistProvider for SqlAssist {
                         CompletionKind::Keyword => ItemKind::Keyword,
                         CompletionKind::Function => ItemKind::Function,
                         CompletionKind::Type => ItemKind::Type,
-                        CompletionKind::Table => ItemKind::Module,
-                        CompletionKind::Column => ItemKind::Field,
-                        CompletionKind::Schema => ItemKind::Module,
+                        CompletionKind::Table
+                        | CompletionKind::View
+                        | CompletionKind::Procedure
+                        | CompletionKind::Schema
+                        | CompletionKind::Database => ItemKind::Module,
+                        CompletionKind::Column | CompletionKind::Alias => ItemKind::Field,
                         CompletionKind::Snippet => ItemKind::Snippet,
                     })
             })
@@ -443,20 +436,14 @@ mod tests {
         engine.set_catalog(Catalog {
             snippets: Vec::new(),
             tables: vec![TableInfo {
-                database: None,
-                schema: None,
                 name: "users".into(),
                 columns: vec![
-                    ColumnInfo {
-                        name: "id".into(),
-                        data_type: "INTEGER".into(),
-                    },
-                    ColumnInfo {
-                        name: "name".into(),
-                        data_type: "TEXT".into(),
-                    },
+                    ColumnInfo::new("id", "INTEGER"),
+                    ColumnInfo::new("name", "TEXT"),
                 ],
+                ..TableInfo::default()
             }],
+            ..Catalog::default()
         });
         SqlAssist { engine }
     }

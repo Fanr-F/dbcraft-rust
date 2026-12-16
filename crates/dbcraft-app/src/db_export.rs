@@ -1737,6 +1737,7 @@ mod tests {
             }],
             routines: Vec::new(),
             error: None,
+            ..Metadata::default()
         }
     }
 

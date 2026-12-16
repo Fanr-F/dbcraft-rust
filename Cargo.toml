@@ -17,6 +17,7 @@ license = "MIT"
 authors = ["fanzhouqi"]
 
 [workspace.dependencies]
+arboard = { version = "3.7", default-features = false }
 eframe = "0.37.0"
 egui = "0.37.0"
 egui_extras = "0.37.0"
@@ -45,6 +46,7 @@ dbcraft-storage = { path = "crates/dbcraft-storage" }
 
 [patch.crates-io]
 egui-selectable-table = { path = "vendor/egui-selectable-table" }
+egui-pop-editors = { path = "vendor/egui-pop-editors" }
 
 [profile.release]
 opt-level = 3

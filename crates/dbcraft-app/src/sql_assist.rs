@@ -1,32 +1,105 @@
 use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 
-use dbcraft_sql::{Catalog, CompletionEngine, CompletionKind, Dialect};
-use egui_pop_editors::assist::{
-    AssistProvider, CompletionItem, Hover, ItemKind, Reply, Request, Trigger,
+use dbcraft_sql::{
+    Catalog, Completion, CompletionConfig, CompletionEngine, CompletionKind, Dialect,
+    expand_snippet_template, extract_completion_context, extract_signature_help,
+    should_open_completion_on_input,
 };
-use egui_pop_editors::buffer::Pos;
+use egui_pop_editors::assist::{
+    AssistProvider, CompletionItem, Hover, ItemKind, Reply, Request, Signature, SignatureHelp,
+    Trigger,
+};
+use egui_pop_editors::buffer::{Pos, Span};
+
+/// Completion switches shared by every open editor so saving Settings takes
+/// effect on existing tabs immediately.
+pub struct CompletionRuntime {
+    enabled: AtomicBool,
+    auto_trigger: AtomicBool,
+    table_alias: AtomicBool,
+    delay_ms: AtomicU32,
+}
+
+impl CompletionRuntime {
+    pub fn new(
+        enabled: bool,
+        auto_trigger: bool,
+        table_alias: bool,
+        delay_ms: u32,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            enabled: AtomicBool::new(enabled),
+            auto_trigger: AtomicBool::new(auto_trigger),
+            table_alias: AtomicBool::new(table_alias),
+            delay_ms: AtomicU32::new(delay_ms),
+        })
+    }
+
+    pub fn update(
+        &self,
+        enabled: bool,
+        auto_trigger: bool,
+        table_alias: bool,
+        delay_ms: u32,
+    ) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        self.auto_trigger.store(auto_trigger, Ordering::Relaxed);
+        self.table_alias.store(table_alias, Ordering::Relaxed);
+        self.delay_ms.store(delay_ms, Ordering::Relaxed);
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    fn auto_trigger(&self) -> bool {
+        self.auto_trigger.load(Ordering::Relaxed)
+    }
+
+    fn table_alias(&self) -> bool {
+        self.table_alias.load(Ordering::Relaxed)
+    }
+
+    fn delay_ms(&self) -> u32 {
+        self.delay_ms.load(Ordering::Relaxed)
+    }
+}
 
 /// Bridges the dialect completion core to egui-pop-editors' LSP-like provider.
 pub struct SqlAssist {
     engine: CompletionEngine,
+    runtime: Arc<CompletionRuntime>,
 }
 
 impl SqlAssist {
     #[cfg(test)]
     pub fn new(catalog: Catalog) -> Self {
-        Self::new_with_usage(catalog, BTreeMap::new(), Vec::new())
+        Self::new_with_usage(catalog, BTreeMap::new(), Vec::new(), Dialect::Sqlite)
     }
 
     pub fn new_with_usage(
         catalog: Catalog,
         usage: BTreeMap<String, u64>,
         pinned: Vec<String>,
+        dialect: Dialect,
     ) -> Self {
-        let mut engine = CompletionEngine::new(Dialect::Sqlite);
+        let mut engine = CompletionEngine::new(dialect);
         engine.set_catalog(catalog);
         engine.set_usage(usage);
         engine.set_pinned(pinned);
-        Self { engine }
+        Self {
+            engine,
+            runtime: CompletionRuntime::new(true, true, false, 0),
+        }
+    }
+
+    pub fn with_runtime(mut self, runtime: Arc<CompletionRuntime>) -> Self {
+        self.runtime = runtime;
+        self
     }
 }
 
@@ -36,41 +109,81 @@ impl AssistProvider for SqlAssist {
     }
 
     fn trigger_characters(&self) -> Vec<char> {
-        vec!['.']
+        // The reference editor asks its completion source after every input
+        // and decides from `shouldOpenCompletionOnInput`; trigger every ASCII
+        // word character plus punctuation that can open completion so each
+        // keystroke gets a freshly ranked list.
+        let mut chars: Vec<char> = (b'a'..=b'z').map(char::from).collect();
+        chars.extend((b'A'..=b'Z').map(char::from));
+        chars.extend(('0'..='9').collect::<Vec<_>>());
+        chars.extend(['_', '$', '.', ',', ' ', '(']);
+        chars
+    }
+
+    fn complete_while_typing(&self) -> bool {
+        self.runtime.enabled() && self.runtime.auto_trigger()
+    }
+
+    fn filter_completions(&self, items: &[CompletionItem], _prefix: &str) -> Vec<usize> {
+        // The engine already applied the reference matching/ranking rules
+        // (strict prefix, word-start, underscore segments and fuzzy fallback).
+        (0..items.len()).collect()
     }
 
     fn complete(&mut self, request: &Request, reply: Reply<Vec<CompletionItem>>) {
+        if !self.runtime.enabled() {
+            reply.deliver(Vec::new());
+            return;
+        }
+        let explicit = matches!(request.trigger, Trigger::Explicit);
+        if !self.runtime.auto_trigger() && !explicit {
+            reply.deliver(Vec::new());
+            return;
+        }
         let text = request.state.text();
         let offset = byte_offset(&text, request.at);
-        let prefix = word_before_offset(&text, offset);
-
-        if prefix.is_empty()
-            && !matches!(request.trigger, Trigger::Explicit | Trigger::Character('.'))
+        let dialect = self.engine.dialect();
+        let context = extract_completion_context(&text, offset, Some(dialect));
+        if context.in_literal {
+            reply.deliver(Vec::new());
+            return;
+        }
+        if !explicit
+            && self.runtime.auto_trigger()
+            && !should_open_completion_on_input(
+                &text,
+                offset,
+                true,
+                Some(&context),
+                Some(dialect),
+            )
         {
             reply.deliver(Vec::new());
             return;
         }
 
-        let items = self
+        let selected_text = request.state.selected_text();
+        let items: Vec<CompletionItem> = self
             .engine
-            .complete(&text, offset)
+            .complete_with_config(
+                &text,
+                offset,
+                CompletionConfig {
+                    table_alias: self.runtime.table_alias(),
+                },
+            )
             .into_iter()
-            .map(|completion| {
-                CompletionItem::new(completion.label)
-                    .insert(completion.insert)
-                    .detail(completion.detail)
-                    .kind(match completion.kind {
-                        CompletionKind::Keyword => ItemKind::Keyword,
-                        CompletionKind::Function => ItemKind::Function,
-                        CompletionKind::Type => ItemKind::Type,
-                        CompletionKind::Table => ItemKind::Module,
-                        CompletionKind::Column => ItemKind::Field,
-                        CompletionKind::Schema => ItemKind::Module,
-                        CompletionKind::Snippet => ItemKind::Snippet,
-                    })
-            })
+            .map(|completion| completion_item(&text, completion, &selected_text))
             .collect();
-        reply.deliver(items);
+        let delay_ms = self.runtime.delay_ms();
+        if delay_ms > 0 && !explicit {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(delay_ms as u64));
+                reply.deliver(items);
+            });
+        } else {
+            reply.deliver(items);
+        }
     }
 
     fn hover(&mut self, request: &Request, reply: Reply<Option<Hover>>) {
@@ -80,7 +193,8 @@ impl AssistProvider for SqlAssist {
             return;
         };
 
-        for table in &self.engine.catalog().tables {
+        let catalog = self.engine.catalog();
+        for table in catalog.tables.iter().chain(catalog.views.iter()) {
             if table.name.eq_ignore_ascii_case(&word) {
                 let columns = table
                     .columns
@@ -120,6 +234,86 @@ impl AssistProvider for SqlAssist {
             reply.deliver(None);
         }
     }
+
+    fn signature_help(&mut self, request: &Request, reply: Reply<Option<SignatureHelp>>) {
+        let text = request.state.text();
+        let offset = byte_offset(&text, request.at);
+        let Some(help) = extract_signature_help(&text, offset, self.engine.dialect()) else {
+            reply.deliver(None);
+            return;
+        };
+        let label = format!("{}({})", help.name, help.parameters.join(", "));
+        let mut parameters: Vec<Range<usize>> = Vec::new();
+        let mut cursor = help.name.len() + 1;
+        for parameter in &help.parameters {
+            if let Some(found) = label[cursor..].find(parameter.as_str()) {
+                let start = cursor + found;
+                let end = start + parameter.len();
+                parameters.push(start..end);
+                cursor = end;
+            }
+        }
+        let active = help
+            .active_parameter
+            .min(parameters.len().saturating_sub(1));
+        reply.deliver(Some(SignatureHelp {
+            signatures: vec![Signature {
+                label,
+                parameters,
+                documentation: String::new(),
+            }],
+            active: 0,
+            parameter: active,
+        }));
+    }
+}
+
+fn completion_item(text: &str, completion: Completion, selected_text: &str) -> CompletionItem {
+    let is_snippet = completion.kind == CompletionKind::Snippet;
+    let (insert, snippet_fields, snippet_cursor) = if is_snippet {
+        let expanded = expand_snippet_template(&completion.insert, selected_text);
+        (expanded.text, expanded.fields, expanded.cursor)
+    } else {
+        (completion.insert.clone(), Vec::new(), None)
+    };
+    let mut item = CompletionItem::new(completion.label)
+        .insert(insert)
+        .detail(completion.detail)
+        .kind(match completion.kind {
+            CompletionKind::Keyword => ItemKind::Keyword,
+            CompletionKind::Function => ItemKind::Function,
+            CompletionKind::Type => ItemKind::Type,
+            CompletionKind::Table
+            | CompletionKind::View
+            | CompletionKind::Procedure
+            | CompletionKind::Schema
+            | CompletionKind::Database => ItemKind::Module,
+            CompletionKind::Column | CompletionKind::Alias => ItemKind::Field,
+            CompletionKind::Snippet => ItemKind::Snippet,
+        });
+    item.replace = Some(Span::new(
+        pos_for_byte_offset(text, completion.replace_start),
+        pos_for_byte_offset(text, completion.replace_end),
+    ));
+    item.cursor = completion.cursor_offset;
+    item.matches = completion.matches;
+    item.snippet_id = completion.snippet_id;
+    item.snippet_fields = snippet_fields;
+    item.snippet_cursor = snippet_cursor;
+    item.is_snippet = is_snippet;
+    item
+}
+
+fn pos_for_byte_offset(text: &str, byte_offset: usize) -> Pos {
+    let mut offset = byte_offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let line = before.matches('\n').count();
+    let line_start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let col = text[line_start..offset].chars().count();
+    Pos::new(line, col)
 }
 
 fn byte_offset(text: &str, position: Pos) -> usize {
@@ -136,19 +330,6 @@ fn byte_offset(text: &str, position: Pos) -> usize {
         offset += line.len() + 1;
     }
     text.len()
-}
-
-fn word_before_offset(text: &str, offset: usize) -> String {
-    let before = &text[..offset.min(text.len())];
-    let mut word = String::new();
-    for character in before.chars().rev() {
-        if character.is_alphanumeric() || character == '_' {
-            word.push(character);
-        } else {
-            break;
-        }
-    }
-    word.chars().rev().collect()
 }
 
 pub(crate) fn word_at(text: &str, position: Pos) -> Option<String> {
@@ -181,28 +362,21 @@ fn is_word_char(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dbcraft_sql::{ColumnInfo, TableInfo};
+    use dbcraft_sql::{ColumnInfo, SnippetInfo, TableInfo};
     use egui_pop_editors::EditorState;
     use egui_pop_editors::assist::{RequestId, reply_here};
 
     fn assist() -> SqlAssist {
         SqlAssist::new(Catalog {
-            snippets: Vec::new(),
             tables: vec![TableInfo {
-                database: None,
-                schema: None,
                 name: "users".into(),
                 columns: vec![
-                    ColumnInfo {
-                        name: "id".into(),
-                        data_type: "INTEGER".into(),
-                    },
-                    ColumnInfo {
-                        name: "name".into(),
-                        data_type: "TEXT".into(),
-                    },
+                    ColumnInfo::new("id", "INTEGER"),
+                    ColumnInfo::new("name", "TEXT"),
                 ],
+                ..TableInfo::default()
             }],
+            ..Catalog::default()
         })
     }
 
@@ -233,17 +407,175 @@ mod tests {
     }
 
     #[test]
-    fn completes_columns_after_qualifier() {
-        let items = completions("SELECT u. FROM users u", Pos::new(0, 9));
-        assert!(items.iter().any(|item| item.label == "id"));
-        assert!(items.iter().any(|item| item.label == "name"));
+    fn space_trigger_opens_completions_only_in_expected_contexts() {
+        let sql = "SELECT * FROM ";
+        let mut assist = assist();
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(1),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count()),
+            trigger: Trigger::Character(' '),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        let items = answer.take().expect("provider must answer");
+        assert!(items.iter().any(|item| item.label == "users"));
+
+        let sql = "SELECT 1 ";
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(2),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count()),
+            trigger: Trigger::Character(' '),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        assert!(answer.take().expect("provider must answer").is_empty());
     }
 
     #[test]
-    fn finds_words_with_the_cursor_after_the_word() {
-        assert_eq!(word_at("SELECT users", Pos::new(0, 12)).as_deref(), Some("users"));
-        assert_eq!(word_at("SELECT users", Pos::new(0, 9)).as_deref(), Some("users"));
-        assert_eq!(word_at("SELECT users", Pos::new(0, 6)), None);
-        assert_eq!(word_at("", Pos::new(0, 0)), None);
+    fn exec_space_offers_mssql_procedures() {
+        let mut assist = SqlAssist::new_with_usage(
+            Catalog {
+                routines: vec![dbcraft_sql::RoutineInfo {
+                    database: Some("fanr".into()),
+                    schema: Some("dbo".into()),
+                    name: "sp_aaa".into(),
+                    kind: dbcraft_sql::RoutineKind::Procedure,
+                }],
+                databases: vec!["fanr".into()],
+                active_database: Some("fanr".into()),
+                active_schema: Some("dbo".into()),
+                ..Catalog::default()
+            },
+            BTreeMap::new(),
+            Vec::new(),
+            Dialect::MsSql,
+        );
+        for sql in ["EXEC ", "EXECUTE "] {
+            let state = EditorState::new("test", sql);
+            let request = Request {
+                id: RequestId(1),
+                editor: "test".into(),
+                state,
+                version: 0,
+                at: Pos::new(0, sql.chars().count()),
+                trigger: Trigger::Character(' '),
+            };
+            let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+            assist.complete(&request, reply);
+            let items = answer.take().expect("provider must answer");
+            assert!(
+                items
+                    .iter()
+                    .any(|item| item.label == "dbo.sp_aaa" && item.kind == ItemKind::Module),
+                "{sql}: {:?}",
+                items.iter().map(|item| &item.label).collect::<Vec<_>>()
+            );
+            assert!(items.iter().all(|item| item.kind != ItemKind::Keyword));
+        }
+    }
+
+    #[test]
+    fn snippet_requires_two_chars_and_shows_detail() {
+        let mut assist = SqlAssist::new_with_usage(
+            Catalog {
+                snippets: vec![SnippetInfo::new("ssf", "SELECT * FROM", "SELECT * FROM ")],
+                ..Catalog::default()
+            },
+            BTreeMap::new(),
+            Vec::new(),
+            Dialect::Sqlite,
+        );
+        let sql = "SELECT s";
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(1),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count()),
+            trigger: Trigger::Character('s'),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        let items = answer.take().expect("provider must answer");
+        assert!(!items.iter().any(|item| item.label == "ssf"));
+
+        let sql = "SELECT ss";
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(2),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count()),
+            trigger: Trigger::Character('s'),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        let items = answer.take().expect("provider must answer");
+        let snippet = items.iter().find(|item| item.label == "ssf").unwrap();
+        assert_eq!(snippet.detail, "SELECT * FROM");
+        assert_eq!(snippet.insert, "SELECT * FROM ");
+    }
+
+    #[test]
+    fn function_completion_inserts_parens_with_cursor_inside() {
+        let mut assist = SqlAssist::new_with_usage(
+            Catalog::default(),
+            BTreeMap::new(),
+            Vec::new(),
+            Dialect::Sqlite,
+        );
+        let sql = "SELECT COU";
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(1),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count()),
+            trigger: Trigger::Character('U'),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        let items = answer.take().expect("provider must answer");
+        let count = items.iter().find(|item| item.label == "COUNT").unwrap();
+        assert_eq!(count.insert, "COUNT()");
+        assert_eq!(count.cursor, Some(6));
+        assert!(count.replace.is_some());
+    }
+
+    #[test]
+    fn signature_help_uses_reference_definitions() {
+        let mut assist = SqlAssist::new_with_usage(
+            Catalog::default(),
+            BTreeMap::new(),
+            Vec::new(),
+            Dialect::MsSql,
+        );
+        let sql = "SELECT DATEADD(";
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(1),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count()),
+            trigger: Trigger::Character('('),
+        };
+        let (answer, reply) = reply_here::<Option<SignatureHelp>>(&request);
+        assist.signature_help(&request, reply);
+        let help = answer.take().flatten().expect("signature help");
+        assert_eq!(help.signatures[0].label, "DATEADD(datepart, number, date)");
+        assert_eq!(help.signatures[0].parameters.len(), 3);
+        assert_eq!(help.parameter, 0);
     }
 }

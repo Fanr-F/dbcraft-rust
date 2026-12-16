@@ -60,6 +60,7 @@ struct EditConfig {
     undo: Vec<EditAction>,
     redo: Vec<EditAction>,
     pending_text: Option<PendingText>,
+    last_edit_at: Option<Instant>,
     notice: Option<String>,
 }
 
@@ -257,6 +258,7 @@ impl ResultGrid {
                 config.undo.clear();
                 config.redo.clear();
                 config.pending_text = None;
+                config.last_edit_at = None;
                 config.notice = None;
             }
             None if editing => {
@@ -273,6 +275,7 @@ impl ResultGrid {
                     undo: Vec::new(),
                     redo: Vec::new(),
                     pending_text: None,
+                    last_edit_at: None,
                     notice: None,
                 });
             }
@@ -287,6 +290,23 @@ impl ResultGrid {
             .as_ref()
             .map(|edit| edit.dirty.len())
             .unwrap_or(0)
+    }
+
+    /// Whether auto-commit is enabled for this grid and edits have been idle
+    /// for at least `idle`.
+    pub fn auto_commit_ready(&self, idle: Duration) -> bool {
+        let Some(edit) = self.table.config.edit.as_ref() else {
+            return false;
+        };
+        if !edit.editing || edit.dirty.is_empty() {
+            return false;
+        }
+        let last = edit
+            .pending_text
+            .as_ref()
+            .map(|pending| pending.updated_at)
+            .or(edit.last_edit_at);
+        last.is_some_and(|time| time.elapsed() >= idle)
     }
 
     /// Number of cells that can still be undone. Typing that has not been
@@ -397,6 +417,7 @@ impl ResultGrid {
             undo: Vec::new(),
             redo: Vec::new(),
             pending_text: None,
+            last_edit_at: None,
             notice: None,
         });
         let frozen_columns = self.table.config.frozen_columns;
@@ -741,7 +762,7 @@ impl ResultGrid {
             .edit
             .as_ref()
             .is_some_and(|edit| edit.editing);
-        if !editing {
+        if !editing || !self.grid_cell_focused(ui) {
             return;
         }
         let (undo, redo) = ui.input_mut(|input| {
@@ -783,6 +804,20 @@ impl ResultGrid {
         } else if redo {
             self.redo();
         }
+    }
+
+    /// Whether a grid cell's inline editor owns keyboard focus. Grid undo/redo
+    /// shortcuts must not consume Ctrl+Z from the SQL editor or another input.
+    fn grid_cell_focused(&self, ui: &egui::Ui) -> bool {
+        let Some(focused) = ui.memory(|memory| memory.focused()) else {
+            return false;
+        };
+        let columns = self.table.config.columns.len();
+        self.table.get_displayed_rows().iter().any(|row| {
+            (0..=columns).any(|index| {
+                focused == egui::Id::unique(("dbcraft-grid-cell", row.id, ColumnId(index)))
+            })
+        })
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
@@ -1318,6 +1353,11 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
         if response.double_clicked() {
             table.config.cell_activated = Some((row.id, self.0));
         }
+        // Selecting a result cell takes keyboard ownership away from the SQL
+        // editor (or any other input) so Ctrl+C copies the grid selection.
+        if response.clicked() || response.drag_started() {
+            ui.memory_mut(|memory| memory.stop_text_input());
+        }
         response
     }
 
@@ -1496,6 +1536,7 @@ fn paste_table_text(
         changes,
     });
     edit.redo.clear();
+    edit.last_edit_at = Some(Instant::now());
     edit.notice = Some(notice);
     edit.undo.last().map(|action| action.changes.len()).unwrap_or(0)
 }
@@ -1508,6 +1549,7 @@ fn record_text_change(
     after: String,
 ) {
     let now = Instant::now();
+    edit.last_edit_at = Some(now);
     let coalesce = edit.pending_text.as_ref().is_some_and(|pending| {
         pending.row_id == row_id
             && pending.column == column
@@ -1584,6 +1626,11 @@ fn apply_cell_changes(table: &mut EditableTable, changes: &[CellChange], before:
             edit.dirty.insert((change.row_id, change.column));
         }
         applied += 1;
+    }
+    if applied > 0
+        && let Some(edit) = table.config.edit.as_mut()
+    {
+        edit.last_edit_at = Some(Instant::now());
     }
     applied
 }

@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
 use dbcraft_core::{DbValue, Session, SqliteSession};
-use dbcraft_sql::{Catalog, ColumnInfo, TableInfo};
+use dbcraft_sql::{
+    Catalog, ColumnInfo, CompletionObjectKind, SystemObjectInfo, TableInfo,
+};
 
 const MYSQL_SYSTEM_SCHEMAS: &str = "'information_schema','mysql','performance_schema','sys'";
 
@@ -20,6 +22,156 @@ fn scalar_text(session: &dyn Session, sql: &str) -> Option<String> {
             _ => None,
         })
     })
+}
+
+/// Loads system objects (catalog views, DMVs/DMFs, system stored procedures)
+/// for completion from the current database's `sys.all_objects`.
+fn load_mssql_system_objects(session: &dyn Session) -> Vec<SystemObjectInfo> {
+    let Ok(result) = session.execute(
+        "SELECT s.name AS schema_name, o.name AS object_name, o.type AS object_type \
+         FROM sys.all_objects o \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         WHERE o.type IN ('U', 'V', 'P', 'PC', 'X', 'IF', 'TF', 'FT') \
+           AND (o.is_ms_shipped = 1 OR s.name IN ('sys', 'INFORMATION_SCHEMA')) \
+         ORDER BY s.name, o.name",
+        1_000_000,
+    ) else {
+        return Vec::new();
+    };
+    let mut objects = Vec::new();
+    for row in result.rows {
+        let (
+            Some(DbValue::Text(schema)),
+            Some(DbValue::Text(name)),
+            Some(DbValue::Text(type_code)),
+        ) = (row.first(), row.get(1), row.get(2))
+        else {
+            continue;
+        };
+        let type_code = type_code.trim();
+        let kind = match type_code {
+            "U" => CompletionObjectKind::Table,
+            "V" => CompletionObjectKind::View,
+            "IF" | "TF" | "FT" => CompletionObjectKind::Function,
+            "P" | "PC" | "X" => CompletionObjectKind::Procedure,
+            _ => continue,
+        };
+        objects.push(SystemObjectInfo {
+            database: None,
+            schema: Some(schema.clone()),
+            name: name.clone(),
+            kind,
+            extended: type_code == "X",
+            columns: Vec::new(),
+        });
+    }
+    objects
+}
+
+fn load_mssql_system_columns(
+    session: &dyn Session,
+) -> std::collections::HashMap<(String, String), Vec<ColumnInfo>> {
+    let mut map: std::collections::HashMap<(String, String), Vec<ColumnInfo>> =
+        std::collections::HashMap::new();
+    let Ok(result) = session.execute(
+        "SELECT s.name, o.name, c.name, t.name \
+         FROM sys.all_objects o \
+         JOIN sys.schemas s ON s.schema_id = o.schema_id \
+         JOIN sys.columns c ON c.object_id = o.object_id \
+         JOIN sys.types t ON c.user_type_id = t.user_type_id \
+         WHERE o.type IN ('V', 'IF', 'TF', 'FT') \
+           AND (o.is_ms_shipped = 1 OR s.name IN ('sys', 'INFORMATION_SCHEMA')) \
+         ORDER BY s.name, o.name, c.column_id",
+        1_000_000,
+    ) else {
+        return map;
+    };
+    for row in result.rows {
+        let (
+            Some(DbValue::Text(schema)),
+            Some(DbValue::Text(table)),
+            Some(DbValue::Text(column)),
+            Some(DbValue::Text(data_type)),
+        ) = (row.first(), row.get(1), row.get(2), row.get(3))
+        else {
+            continue;
+        };
+        map.entry((schema.to_lowercase(), table.to_lowercase()))
+            .or_default()
+            .push(ColumnInfo {
+                name: column.clone(),
+                data_type: data_type.clone(),
+                primary_key: false,
+            });
+    }
+    map
+}
+
+fn load_mysql_system_objects(session: &dyn Session) -> Vec<SystemObjectInfo> {
+    let mut objects = Vec::new();
+    let mut columns: std::collections::HashMap<(String, String), Vec<ColumnInfo>> =
+        std::collections::HashMap::new();
+    if let Ok(result) = session.execute(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, COLUMN_TYPE \
+         FROM information_schema.COLUMNS \
+         WHERE TABLE_SCHEMA IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+         ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION",
+        1_000_000,
+    ) {
+        for row in result.rows {
+            let (
+                Some(DbValue::Text(schema)),
+                Some(DbValue::Text(table)),
+                Some(DbValue::Text(column)),
+                Some(DbValue::Text(data_type)),
+            ) = (row.first(), row.get(1), row.get(2), row.get(3))
+            else {
+                continue;
+            };
+            columns
+                .entry((schema.to_lowercase(), table.to_lowercase()))
+                .or_default()
+                .push(ColumnInfo {
+                    name: column.clone(),
+                    data_type: data_type.clone(),
+                    primary_key: false,
+                });
+        }
+    }
+    if let Ok(result) = session.execute(
+        "SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE \
+         FROM information_schema.TABLES \
+         WHERE TABLE_SCHEMA IN ('information_schema', 'mysql', 'performance_schema', 'sys') \
+         ORDER BY TABLE_SCHEMA, TABLE_NAME",
+        1_000_000,
+    ) {
+        for row in result.rows {
+            let (Some(DbValue::Text(schema)), Some(DbValue::Text(name))) =
+                (row.first(), row.get(1))
+            else {
+                continue;
+            };
+            let kind = if row.get(2).is_some_and(|value| {
+                matches!(value, DbValue::Text(text) if text.to_uppercase().contains("VIEW"))
+            }) {
+                CompletionObjectKind::View
+            } else {
+                CompletionObjectKind::Table
+            };
+            objects.push(SystemObjectInfo {
+                database: Some(schema.clone()),
+                schema: Some(schema.clone()),
+                name: name.clone(),
+                kind,
+                extended: false,
+                columns: columns
+                    .get(&(schema.to_lowercase(), name.to_lowercase()))
+                    .cloned()
+                    .unwrap_or_default(),
+            });
+        }
+    }
+    objects
 }
 
 fn append_error(target: &mut Option<String>, error: String) {
@@ -44,7 +196,12 @@ pub struct Metadata {
     pub tables: Vec<TableMeta>,
     pub views: Vec<TableMeta>,
     pub routines: Vec<RoutineMeta>,
+    /// MSSQL system catalog views, DMVs/DMFs and system procedures used by
+    /// completion even when the object tree hides system objects.
+    pub system_objects: Vec<SystemObjectInfo>,
     pub error: Option<String>,
+    pub server_version: Option<String>,
+    pub lower_case_table_names: Option<u8>,
 }
 
 #[derive(Clone, Debug)]
@@ -179,7 +336,10 @@ impl Metadata {
             }
         };
 
-        let mut metadata = Self::default();
+        let mut metadata = Self {
+            server_version: scalar_text(session, "SELECT sqlite_version()"),
+            ..Self::default()
+        };
         for row in objects.rows {
             let Some(DbValue::Text(kind)) = row.first() else {
                 continue;
@@ -273,7 +433,12 @@ impl Metadata {
             }
         };
 
-        let mut metadata = Self::default();
+        let mut metadata = Self {
+            server_version: scalar_text(session, "SELECT VERSION()"),
+            lower_case_table_names: scalar_text(session, "SELECT @@lower_case_table_names")
+                .and_then(|value| value.trim().parse::<u8>().ok()),
+            ..Self::default()
+        };
         for row in databases.rows {
             if let Some(DbValue::Text(database)) = row.first() {
                 metadata.databases.push(database.clone());
@@ -703,6 +868,9 @@ impl Metadata {
             }
         }
 
+        if !include_system {
+            metadata.system_objects.extend(load_mysql_system_objects(session));
+        }
         metadata
     }
 
@@ -714,6 +882,7 @@ impl Metadata {
         let mut metadata = Self {
             current_database: scalar_text(session, "SELECT DB_NAME()"),
             current_schema: scalar_text(session, "SELECT SCHEMA_NAME()"),
+            server_version: scalar_text(session, "SELECT @@VERSION"),
             ..Self::default()
         };
         let filter = if include_system {
@@ -753,6 +922,24 @@ impl Metadata {
                 continue;
             }
             let mut current = Self::load_mssql_current(session, include_system);
+            let mut system_objects = load_mssql_system_objects(session);
+            if metadata.current_database.as_deref() == Some(database.as_str()) {
+                let columns = load_mssql_system_columns(session);
+                for object in &mut system_objects {
+                    if let Some(schema) = object.schema.as_deref() {
+                        if let Some(list) = columns.get(&(
+                            schema.to_lowercase(),
+                            object.name.to_lowercase(),
+                        )) {
+                            object.columns = list.clone();
+                        }
+                    }
+                }
+            }
+            for object in &mut system_objects {
+                object.database = Some(database.clone());
+            }
+            metadata.system_objects.append(&mut system_objects);
             if metadata.current_database.as_deref() == Some(database.as_str()) {
                 metadata.current_schema = current.current_database.clone();
             }
@@ -774,6 +961,17 @@ impl Metadata {
 
         metadata.databases = databases;
         metadata.database_status = load_mssql_database_status(session, filter);
+        // Master system procedures are visible from every database; load them
+        // for EXEC completion even when the object tree hides system objects.
+        if !metadata.databases.iter().any(|database| database.eq_ignore_ascii_case("master"))
+            && session.execute("USE [master]", 1).is_ok()
+        {
+            let mut master_objects = load_mssql_system_objects(session);
+            for object in &mut master_objects {
+                object.database = Some("master".into());
+            }
+            metadata.system_objects.extend(master_objects);
+        }
         if let Some(database) = metadata.current_database.clone() {
             let _ = session.execute(&format!("USE {}", quote_mssql(&database)), 1);
         }
@@ -1371,6 +1569,7 @@ impl Metadata {
         })
     }
 
+    #[allow(dead_code)]
     pub fn find_routine(
         &self,
         database: Option<&str>,
@@ -1385,25 +1584,55 @@ impl Metadata {
     }
 
     pub fn catalog(&self) -> Catalog {
-        let mut tables = Vec::with_capacity(self.tables.len() + self.views.len());
-        for table in self.tables.iter().chain(self.views.iter()) {
-            tables.push(TableInfo {
-                database: table.database.clone(),
-                schema: table.schema.clone().or_else(|| table.database.clone()),
-                name: table.name.clone(),
-                columns: table
-                    .columns
-                    .iter()
-                    .map(|column| ColumnInfo {
-                        name: column.name.clone(),
-                        data_type: column.data_type.clone(),
-                    })
-                    .collect(),
-            });
-        }
+        let to_table = |table: &TableMeta| TableInfo {
+            database: table.database.clone(),
+            schema: table.schema.clone().or_else(|| table.database.clone()),
+            name: table.name.clone(),
+            columns: table
+                .columns
+                .iter()
+                .map(|column| ColumnInfo {
+                    name: column.name.clone(),
+                    data_type: column.data_type.clone(),
+                    primary_key: column.primary_key,
+                })
+                .collect(),
+            foreign_keys: table
+                .foreign_keys
+                .iter()
+                .map(|foreign_key| dbcraft_sql::ForeignKeyInfo {
+                    columns: foreign_key.columns.clone(),
+                    referenced_table: foreign_key.referenced_table.clone(),
+                    referenced_columns: foreign_key.referenced_columns.clone(),
+                })
+                .collect(),
+        };
         Catalog {
-            tables,
+            tables: self.tables.iter().map(to_table).collect(),
+            views: self.views.iter().map(to_table).collect(),
+            routines: self
+                .routines
+                .iter()
+                .map(|routine| dbcraft_sql::RoutineInfo {
+                    database: routine.database.clone(),
+                    schema: routine
+                        .schema
+                        .clone()
+                        .or_else(|| routine.database.clone().filter(|_| self.current_schema.is_none())),
+                    name: routine.name.clone(),
+                    kind: match routine.kind {
+                        RoutineKind::Procedure => dbcraft_sql::RoutineKind::Procedure,
+                        RoutineKind::Function => dbcraft_sql::RoutineKind::Function,
+                    },
+                })
+                .collect(),
+            databases: self.databases.clone(),
+            active_database: self.current_database.clone(),
+            active_schema: self.current_schema.clone(),
             snippets: Vec::new(),
+            system_objects: self.system_objects.clone(),
+            server_version: self.server_version.clone(),
+            lower_case_table_names: self.lower_case_table_names,
         }
     }
 }
@@ -2330,7 +2559,10 @@ mod tests {
         assert!(metadata.find_routine(Some("sales"), Some("dbo"), "fn_double").is_some());
         assert!(metadata.find_routine(Some("fanr"), Some("dbo"), "fn_double").is_some());
         assert_eq!(metadata.views[0].name, "active_users");
-        assert_eq!(metadata.catalog().tables.len(), 4);
+        let catalog = metadata.catalog();
+        assert_eq!(catalog.tables.len(), 2);
+        assert_eq!(catalog.views.len(), 2);
+        assert_eq!(catalog.routines.len(), 4);
         assert!(
             metadata
                 .views
@@ -2439,7 +2671,8 @@ mod tests {
         assert_eq!(metadata.tables[0].triggers[0].timing, "AFTER");
         assert_eq!(metadata.tables[0].triggers[0].events, "INSERT");
         assert_eq!(metadata.views.len(), 1);
-        assert_eq!(metadata.catalog().tables.len(), 2);
+        assert_eq!(metadata.catalog().tables.len(), 1);
+        assert_eq!(metadata.catalog().views.len(), 1);
     }
 
     #[test]

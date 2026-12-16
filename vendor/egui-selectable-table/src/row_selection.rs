@@ -1,10 +1,9 @@
-use ahash::{HashMap, HashMapExt, HashSet};
+use ahash::HashSet;
 use egui::Ui;
 
 #[cfg(feature = "rayon")]
 use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 
-use std::fmt::Write as _;
 use std::hash::Hash;
 
 use crate::{ColumnOperations, ColumnOrdering, SelectableRow, SelectableTable};
@@ -523,8 +522,6 @@ where
             self.active_columns.extend(self.all_columns.clone());
         }
 
-        let mut column_max_length = HashMap::new();
-
         // Iter through all the rows and find the rows that have at least one column as selected.
         // Keep track of the biggest length of a value of a column
         // active rows cannot be used here because hashset does not maintain an order.
@@ -533,17 +530,6 @@ where
             if row.selected_columns.is_empty() {
                 continue;
             }
-
-            for column in &self.active_columns {
-                if row.selected_columns.contains(column) {
-                    let column_text = column.column_text(&row.row_data);
-                    let field_length = column_text.len();
-                    let entry = column_max_length.entry(column).or_insert(0);
-                    if field_length > *entry {
-                        column_max_length.insert(column, field_length);
-                    }
-                }
-            }
             selected_rows.push(row);
             // We already got all the active rows if this matches
             if selected_rows.len() == self.active_rows.len() {
@@ -551,45 +537,42 @@ where
             }
         }
 
+        // Nothing selected: leave the system clipboard untouched.
+        if selected_rows.is_empty() {
+            return;
+        }
+
         let mut to_copy = String::new();
 
-        // Target is to ensure a fixed length after each column value of a row.
-        // If for example highest len is 10 but the current row's
-        // column value is 5, we will add the column value and add 5 more space after that
-        // to ensure alignment
-        for row in selected_rows {
+        // Tab-separated values, matching spreadsheet / editor paste expectations.
+        for (row_index, row) in selected_rows.into_iter().enumerate() {
+            if row_index > 0 {
+                to_copy.push('\n');
+            }
             let mut ongoing_column = self.first_column();
-            let mut row_text = String::new();
+            let mut first_field = true;
             loop {
-                if self.active_columns.contains(&ongoing_column)
-                    && row.selected_columns.contains(&ongoing_column)
-                {
-                    let column_text = ongoing_column.column_text(&row.row_data);
-                    let _ = write!(
-                        row_text,
-                        "{:<width$}",
-                        column_text,
-                        width = column_max_length[&ongoing_column] + 1
-                    );
-                } else if self.active_columns.contains(&ongoing_column)
-                    && !row.selected_columns.contains(&ongoing_column)
-                {
-                    let _ = write!(
-                        row_text,
-                        "{:<width$}",
-                        "",
-                        width = column_max_length[&ongoing_column] + 1
-                    );
+                if self.active_columns.contains(&ongoing_column) {
+                    if !first_field {
+                        to_copy.push('\t');
+                    }
+                    first_field = false;
+                    if row.selected_columns.contains(&ongoing_column) {
+                        let text = ongoing_column.column_text(&row.row_data);
+                        to_copy.push_str(
+                            &text.replace('\t', " ").replace(['\r', '\n'], " "),
+                        );
+                    }
                 }
                 if self.last_column() == ongoing_column {
                     break;
                 }
                 ongoing_column = self.next_column(&ongoing_column);
             }
-            to_copy.push_str(&row_text);
-            to_copy.push('\n');
         }
-        ui.ctx().copy_text(to_copy);
+        if !to_copy.is_empty() {
+            ui.ctx().copy_text(to_copy);
+        }
     }
 
     /// Enables the selection of full rows in the table.

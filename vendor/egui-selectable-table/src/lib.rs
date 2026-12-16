@@ -394,8 +394,13 @@ where
         Fn: FnOnce(TableBuilder) -> TableBuilder,
     {
         let is_ctrl_pressed = ui.ctx().input(|i| i.modifiers.ctrl);
-        let key_a_pressed = ui.ctx().input(|i| i.key_pressed(Key::A));
-        let copy_initiated = ui.ctx().input(|i| i.events.contains(&Event::Copy));
+        // A focused text editor or input owns Ctrl+C / Ctrl+A. Without this
+        // guard the table consumes the clipboard event from the whole window
+        // and overwrites copied editor text with an empty selection.
+        let text_edit_focused = ui.ctx().text_edit_focused();
+        let key_a_pressed = !text_edit_focused && ui.ctx().input(|i| i.key_pressed(Key::A));
+        let copy_initiated =
+            !text_edit_focused && ui.ctx().input(|i| i.events.contains(&Event::Copy));
         let ctx = ui.ctx().clone();
 
         if copy_initiated {
@@ -480,8 +485,13 @@ where
         Fn: for<'b> FnMut(TableBuilder<'b>, &[F]) -> TableBuilder<'b>,
     {
         let is_ctrl_pressed = ui.ctx().input(|i| i.modifiers.ctrl);
-        let key_a_pressed = ui.ctx().input(|i| i.key_pressed(Key::A));
-        let copy_initiated = ui.ctx().input(|i| i.events.contains(&Event::Copy));
+        // A focused text editor or input owns Ctrl+C / Ctrl+A. Without this
+        // guard the table consumes the clipboard event from the whole window
+        // and overwrites copied editor text with an empty selection.
+        let text_edit_focused = ui.ctx().text_edit_focused();
+        let key_a_pressed = !text_edit_focused && ui.ctx().input(|i| i.key_pressed(Key::A));
+        let copy_initiated =
+            !text_edit_focused && ui.ctx().input(|i| i.events.contains(&Event::Copy));
         let ctx = ui.ctx().clone();
 
         if copy_initiated {

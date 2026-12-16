@@ -12,6 +12,7 @@ name = "dbcraft"
 path = "src/main.rs"
 
 [dependencies]
+arboard.workspace = true
 dbcraft-core.workspace = true
 dbcraft-export.workspace = true
 dbcraft-sql.workspace = true

@@ -8,4 +8,5 @@ authors.workspace = true
 description = "Dialect-aware SQL splitting, masking, safety checks and completion for DBCraft"
 
 [dependencies]
+regex = "1"
 serde.workspace = true

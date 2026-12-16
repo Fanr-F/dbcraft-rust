@@ -1,0 +1,920 @@
+[
+  {
+    "prefix": "af",
+    "dialect": "mssql",
+    "name": "ALTER FUNCTION fragment",
+    "sql": "ALTER FUNCTION ",
+    "id": "builtin-af-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "ap",
+    "dialect": "mssql",
+    "name": "ALTER PROCEDURE fragment",
+    "sql": "ALTER PROCEDURE ",
+    "id": "builtin-ap-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "at",
+    "dialect": "all",
+    "name": "ALTER TABLE fragment",
+    "sql": "ALTER TABLE ",
+    "id": "builtin-at-all",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "ata",
+    "dialect": "mssql",
+    "name": "Add column",
+    "sql": "ALTER TABLE [schema].[table_name] ADD column_name INT;",
+    "id": "builtin-ata-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "ata",
+    "dialect": "mysql",
+    "name": "Add column",
+    "sql": "ALTER TABLE table_name ADD COLUMN column_name INT;",
+    "id": "builtin-ata-mysql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "ata",
+    "dialect": "sqlite",
+    "name": "Add column",
+    "sql": "ALTER TABLE table_name ADD COLUMN column_name INT;",
+    "id": "builtin-ata-sqlite",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "atac",
+    "dialect": "mssql",
+    "name": "Modify column",
+    "sql": "ALTER TABLE [schema].[table_name] ALTER COLUMN column_name INT;",
+    "id": "builtin-atac-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "atac",
+    "dialect": "mysql",
+    "name": "Modify column",
+    "sql": "ALTER TABLE table_name MODIFY COLUMN column_name INT;",
+    "id": "builtin-atac-mysql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "atd",
+    "dialect": "all",
+    "name": "Drop column",
+    "sql": "ALTER TABLE table_name DROP COLUMN column_name;",
+    "id": "builtin-atd-all",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "atdc",
+    "dialect": "mssql",
+    "name": "Drop constraint",
+    "sql": "ALTER TABLE [schema].[table_name] DROP CONSTRAINT constraint_name;",
+    "id": "builtin-atdc-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "atdt",
+    "dialect": "mssql",
+    "name": "Disable trigger",
+    "sql": "ALTER TABLE [schema].[table_name] DISABLE TRIGGER trigger_name;",
+    "id": "builtin-atdt-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "atdta",
+    "dialect": "mssql",
+    "name": "Disable all triggers on table",
+    "sql": "ALTER TABLE [schema].[table_name] DISABLE TRIGGER ALL;",
+    "id": "builtin-atdta-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "atet",
+    "dialect": "mssql",
+    "name": "Enable trigger",
+    "sql": "ALTER TABLE [schema].[table_name] ENABLE TRIGGER trigger_name;",
+    "id": "builtin-atet-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "ateta",
+    "dialect": "mssql",
+    "name": "Enable all triggers on table",
+    "sql": "ALTER TABLE [schema].[table_name] ENABLE TRIGGER ALL;",
+    "id": "builtin-ateta-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "be",
+    "dialect": "mssql",
+    "name": "BEGIN...END block",
+    "sql": "BEGIN\n    $CURSOR$\nEND",
+    "id": "builtin-be-mssql",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "be",
+    "dialect": "mysql",
+    "name": "BEGIN...END block",
+    "sql": "BEGIN\n    $CURSOR$\nEND",
+    "id": "builtin-be-mysql",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "bt",
+    "dialect": "mssql",
+    "name": "Begin transaction",
+    "sql": "BEGIN TRANSACTION;",
+    "id": "builtin-bt-mssql",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "bt",
+    "dialect": "mysql",
+    "name": "Begin transaction",
+    "sql": "START TRANSACTION;",
+    "id": "builtin-bt-mysql",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "bt",
+    "dialect": "sqlite",
+    "name": "Begin transaction",
+    "sql": "BEGIN TRANSACTION;",
+    "id": "builtin-bt-sqlite",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "cci",
+    "dialect": "mssql",
+    "name": "Create non-unique clustered index",
+    "sql": "CREATE CLUSTERED INDEX index_name\nON [schema].[table_name] (column_name);\n-- WITH PAD_INDEX\n--    | FILLFACTOR = fillfactor\n--    | IGNORE_DUP_KEY\n--    | DROP_EXISTING\n--    | STATISTICS_NORECOMPUTE\n--    | SORT_IN_TEMPDB\n-- ON filegroup\nGO",
+    "id": "builtin-cci-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cdb",
+    "dialect": "mssql",
+    "name": "Create database",
+    "sql": "CREATE DATABASE database_name\nON\nPRIMARY (\n  NAME = database_name_data,\n  FILENAME = 'database_name.mdf'\n)\nLOG ON\n(\n  NAME = database_name_log,\n  FILENAME = 'database_name.ldf'\n);\nGO",
+    "id": "builtin-cdb-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cdb",
+    "dialect": "mysql",
+    "name": "Create database",
+    "sql": "CREATE DATABASE database_name;",
+    "id": "builtin-cdb-mysql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cdbsnap",
+    "dialect": "mssql",
+    "name": "Create database snapshot",
+    "sql": "CREATE DATABASE database_name\nON\n(\n  NAME = database_name_data,\n  FILENAME = 'database_name.ss'\n)\nAS SNAPSHOT OF source_database;\nGO",
+    "id": "builtin-cdbsnap-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "citf",
+    "dialect": "mssql",
+    "name": "Create inline table-valued function",
+    "sql": "CREATE FUNCTION [schema].[function_name]\n    (@parameter_name AS INT)\nRETURNS TABLE\n--WITH ENCRYPTION|SCHEMABINDING, ...\nAS\nRETURN ( $CURSOR$ )\nGO",
+    "id": "builtin-citf-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cj",
+    "dialect": "all",
+    "name": "CROSS JOIN fragment",
+    "sql": "CROSS JOIN ",
+    "id": "builtin-cj-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "cl",
+    "dialect": "mssql",
+    "name": "Create SQL Server login",
+    "sql": "CREATE LOGIN $CURSOR$ /* Add WITH or FROM (below) as appropriate */\n--WITH\n--  PASSWORD = 'password' /* HASHED */ /* MUST CHANGE */\n--  SID = sid\n--  DEFAULT_DATABASE = database\n--  DEFAULT_LANGUAGE = language\n--  CHECK_EXPIRATION = ON | OFF\n--  CHECK_POLICY = ON | OFF\n--FROM\n--  WINDOWS\n--  CERTIFICATE certificate_name\n--  ASYMMETRIC KEY key_name\nGO",
+    "id": "builtin-cl-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "clrp",
+    "dialect": "mssql",
+    "name": "Create CLR stored procedure",
+    "sql": "CREATE PROCEDURE [schema].[procedure_name]\n(\n    @parameter_name AS INT\n)\n-- WITH EXECUTE AS CALLER|SELF|OWNER| 'user_name'\nAS EXTERNAL NAME [assembly].[class].[method]\nGO",
+    "id": "builtin-clrp-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "cni",
+    "dialect": "mssql",
+    "name": "Create non-unique nonclustered index",
+    "sql": "CREATE NONCLUSTERED INDEX index_name\nON [schema].[table_name] (column_name);\n-- WITH PAD_INDEX\n--    | FILLFACTOR = fillfactor\n--    | IGNORE_DUP_KEY\n--    | DROP_EXISTING\n--    | STATISTICS_NORECOMPUTE\n--    | SORT_IN_TEMPDB\n-- ON filegroup\nGO",
+    "id": "builtin-cni-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cni",
+    "dialect": "mysql",
+    "name": "Create index",
+    "sql": "CREATE INDEX index_name ON table_name (column_name);",
+    "id": "builtin-cni-mysql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cni",
+    "dialect": "sqlite",
+    "name": "Create index",
+    "sql": "CREATE INDEX index_name ON table_name (column_name);",
+    "id": "builtin-cni-sqlite",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cp",
+    "dialect": "mssql",
+    "name": "Create stored procedure",
+    "sql": "CREATE PROCEDURE [schema].[procedure_name]\n    @parameter_name AS INT\n-- WITH ENCRYPTION, RECOMPILE, EXECUTE AS CALLER|SELF|OWNER| 'user_name'\nAS\n    $CURSOR$\nGO",
+    "id": "builtin-cp-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cp",
+    "dialect": "mysql",
+    "name": "Create stored procedure",
+    "sql": "DELIMITER $$\nCREATE PROCEDURE procedure_name()\nBEGIN\n    $CURSOR$\nEND$$\nDELIMITER ;",
+    "id": "builtin-cp-mysql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "csf",
+    "dialect": "mssql",
+    "name": "Create scalar function",
+    "sql": "CREATE FUNCTION [schema].[function_name]\n    (@parameter_name AS INT)\nRETURNS INT\n--WITH ENCRYPTION|SCHEMABINDING, ...\nAS\nBEGIN\n    RETURN $CURSOR$\nEND\nGO",
+    "id": "builtin-csf-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "csf",
+    "dialect": "mysql",
+    "name": "Create scalar function",
+    "sql": "DELIMITER $$\nCREATE FUNCTION function_name()\nRETURNS INT\nDETERMINISTIC\nBEGIN\n    RETURN $CURSOR$\nEND$$\nDELIMITER ;",
+    "id": "builtin-csf-mysql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "ct",
+    "dialect": "all",
+    "name": "Create table",
+    "sql": "CREATE TABLE table_name\n(\n    $CURSOR$\n)",
+    "id": "builtin-ct-all",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cte",
+    "dialect": "all",
+    "name": "WITH cte fragment",
+    "sql": "WITH cte_name AS\n(\n    $CURSOR$\n)\nSELECT *\nFROM cte_name",
+    "id": "builtin-cte-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "ctf",
+    "dialect": "mssql",
+    "name": "Create multi-statement table-valued function",
+    "sql": "CREATE FUNCTION [schema].[function_name]\n    (@parameter_name AS INT)\nRETURNS @return_variable TABLE (/* table type definition */)\n--WITH ENCRYPTION|SCHEMABINDING, ...\nAS\nBEGIN\n    RETURN $CURSOR$\nEND\nGO",
+    "id": "builtin-ctf-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "ctr",
+    "dialect": "mssql",
+    "name": "Commit transaction",
+    "sql": "COMMIT TRANSACTION;",
+    "id": "builtin-ctr-mssql",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "ctr",
+    "dialect": "mysql",
+    "name": "Commit transaction",
+    "sql": "COMMIT;",
+    "id": "builtin-ctr-mysql",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "ctr",
+    "dialect": "sqlite",
+    "name": "Commit transaction",
+    "sql": "COMMIT TRANSACTION;",
+    "id": "builtin-ctr-sqlite",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "cu",
+    "dialect": "mssql",
+    "name": "Create database user",
+    "sql": "CREATE USER user_name\nFOR LOGIN login_name;\n-- FOR CERTIFICATE certificate_name\n-- FOR ASYMMETRIC KEY key_name\n-- WITHOUT LOGIN\n-- WITH DEFAULT_SCHEMA = schema_name\nGO",
+    "id": "builtin-cu-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "cu",
+    "dialect": "mysql",
+    "name": "Create database user",
+    "sql": "CREATE USER 'user_name'@'host' IDENTIFIED BY 'password';",
+    "id": "builtin-cu-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "cuci",
+    "dialect": "mssql",
+    "name": "Create unique clustered index",
+    "sql": "CREATE UNIQUE CLUSTERED INDEX index_name\nON [schema].[table_name] (column_name);\n-- WITH PAD_INDEX\n--    | FILLFACTOR = fillfactor\n--    | IGNORE_DUP_KEY\n--    | DROP_EXISTING\n--    | STATISTICS_NORECOMPUTE\n--    | SORT_IN_TEMPDB\n-- ON filegroup\nGO",
+    "id": "builtin-cuci-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cuni",
+    "dialect": "mssql",
+    "name": "Create unique nonclustered index",
+    "sql": "CREATE UNIQUE NONCLUSTERED INDEX index_name\nON [schema].[table_name] (column_name);\n-- WITH PAD_INDEX\n--    | FILLFACTOR = fillfactor\n--    | IGNORE_DUP_KEY\n--    | DROP_EXISTING\n--    | STATISTICS_NORECOMPUTE\n--    | SORT_IN_TEMPDB\n-- ON filegroup\nGO",
+    "id": "builtin-cuni-mssql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cuni",
+    "dialect": "mysql",
+    "name": "Create unique index",
+    "sql": "CREATE UNIQUE INDEX index_name ON table_name (column_name);",
+    "id": "builtin-cuni-mysql",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "cuni",
+    "dialect": "sqlite",
+    "name": "Create unique index",
+    "sql": "CREATE UNIQUE INDEX index_name ON table_name (column_name);",
+    "id": "builtin-cuni-sqlite",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "curff",
+    "dialect": "mssql",
+    "name": "Fast-forward read-only cursor",
+    "sql": "/* declare variables */\nDECLARE @variable INT;\n\nDECLARE cursor_name CURSOR FAST_FORWARD READ_ONLY FOR SELECT 1;\n\nOPEN cursor_name;\n\nFETCH NEXT FROM cursor_name INTO @variable;\n\nWHILE @@FETCH_STATUS = 0\nBEGIN\n    $CURSOR$\n\n    FETCH NEXT FROM cursor_name INTO @variable;\nEND\n\nCLOSE cursor_name;\nDEALLOCATE cursor_name;",
+    "id": "builtin-curff-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "cv",
+    "dialect": "all",
+    "name": "Create view",
+    "sql": "CREATE VIEW view_name AS\n    $CURSOR$",
+    "id": "builtin-cv-all",
+    "group": "DDL",
+    "enabled": true
+  },
+  {
+    "prefix": "dd",
+    "dialect": "mssql",
+    "name": "Drop database",
+    "sql": "DROP DATABASE database_name;",
+    "id": "builtin-dd-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "dd",
+    "dialect": "mysql",
+    "name": "Drop database",
+    "sql": "DROP DATABASE database_name;",
+    "id": "builtin-dd-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "df",
+    "dialect": "all",
+    "name": "DELETE FROM fragment",
+    "sql": "DELETE FROM table_name WHERE $CURSOR$",
+    "id": "builtin-df-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "dfn",
+    "dialect": "mssql",
+    "name": "Drop function",
+    "sql": "DROP FUNCTION function_name;",
+    "id": "builtin-dfn-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "dfn",
+    "dialect": "mysql",
+    "name": "Drop function",
+    "sql": "DROP FUNCTION function_name;",
+    "id": "builtin-dfn-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "di",
+    "dialect": "mssql",
+    "name": "Drop index",
+    "sql": "DROP INDEX index_name ON table_name;",
+    "id": "builtin-di-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "di",
+    "dialect": "mysql",
+    "name": "Drop index",
+    "sql": "DROP INDEX index_name ON table_name;",
+    "id": "builtin-di-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "di",
+    "dialect": "sqlite",
+    "name": "Drop index",
+    "sql": "DROP INDEX index_name;",
+    "id": "builtin-di-sqlite",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "dl",
+    "dialect": "mssql",
+    "name": "Drop login",
+    "sql": "DROP LOGIN login_name;",
+    "id": "builtin-dl-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "dp",
+    "dialect": "mssql",
+    "name": "Drop stored procedure",
+    "sql": "DROP PROCEDURE procedure_name;",
+    "id": "builtin-dp-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "dp",
+    "dialect": "mysql",
+    "name": "Drop stored procedure",
+    "sql": "DROP PROCEDURE procedure_name;",
+    "id": "builtin-dp-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "dt",
+    "dialect": "all",
+    "name": "Drop table",
+    "sql": "DROP TABLE table_name;",
+    "id": "builtin-dt-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "du",
+    "dialect": "mssql",
+    "name": "Drop user",
+    "sql": "DROP USER user_name;",
+    "id": "builtin-du-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "du",
+    "dialect": "mysql",
+    "name": "Drop user",
+    "sql": "DROP USER user_name;",
+    "id": "builtin-du-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "dv",
+    "dialect": "all",
+    "name": "Drop view",
+    "sql": "DROP VIEW view_name;",
+    "id": "builtin-dv-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "err",
+    "dialect": "mssql",
+    "name": "@@ERROR function call",
+    "sql": "@@ERROR",
+    "id": "builtin-err-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "fj",
+    "dialect": "mssql",
+    "name": "FULL JOIN fragment",
+    "sql": "FULL JOIN ",
+    "id": "builtin-fj-mssql",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "fj",
+    "dialect": "sqlite",
+    "name": "FULL JOIN fragment",
+    "sql": "FULL JOIN ",
+    "id": "builtin-fj-sqlite",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "foj",
+    "dialect": "mssql",
+    "name": "FULL OUTER JOIN fragment",
+    "sql": "FULL OUTER JOIN ",
+    "id": "builtin-foj-mssql",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "foj",
+    "dialect": "sqlite",
+    "name": "FULL OUTER JOIN fragment",
+    "sql": "FULL OUTER JOIN ",
+    "id": "builtin-foj-sqlite",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "gb",
+    "dialect": "all",
+    "name": "GROUP BY fragment",
+    "sql": "GROUP BY ",
+    "id": "builtin-gb-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "ifs",
+    "dialect": "mssql",
+    "name": "IF fragment",
+    "sql": "IF condition\nBEGIN\n    $CURSOR$\nEND",
+    "id": "builtin-ifs-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "ifs",
+    "dialect": "mysql",
+    "name": "IF fragment",
+    "sql": "IF condition THEN\n    $CURSOR$\nEND IF;",
+    "id": "builtin-ifs-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "ii",
+    "dialect": "all",
+    "name": "INSERT INTO fragment",
+    "sql": "INSERT INTO ",
+    "id": "builtin-ii-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "ij",
+    "dialect": "all",
+    "name": "INNER JOIN fragment",
+    "sql": "INNER JOIN ",
+    "id": "builtin-ij-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "is",
+    "dialect": "mssql",
+    "name": "INFORMATION_SCHEMA fragment",
+    "sql": "INFORMATION_SCHEMA",
+    "id": "builtin-is-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "is",
+    "dialect": "mysql",
+    "name": "INFORMATION_SCHEMA fragment",
+    "sql": "INFORMATION_SCHEMA",
+    "id": "builtin-is-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "j",
+    "dialect": "all",
+    "name": "JOIN fragment",
+    "sql": "JOIN ",
+    "id": "builtin-j-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "lj",
+    "dialect": "all",
+    "name": "LEFT JOIN fragment",
+    "sql": "LEFT JOIN ",
+    "id": "builtin-lj-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "loj",
+    "dialect": "all",
+    "name": "LEFT OUTER JOIN fragment",
+    "sql": "LEFT OUTER JOIN ",
+    "id": "builtin-loj-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "mro",
+    "dialect": "mssql",
+    "name": "Retrieve 20 most recently created objects",
+    "sql": "SELECT TOP 20 [name], [type], crdate\nFROM sysobjects\nORDER BY crdate DESC;",
+    "id": "builtin-mro-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "mro",
+    "dialect": "mysql",
+    "name": "Retrieve 20 most recently created objects",
+    "sql": "SELECT table_name, table_type, create_time\nFROM information_schema.tables\nORDER BY create_time DESC\nLIMIT 20;",
+    "id": "builtin-mro-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "neo",
+    "dialect": "all",
+    "name": "A word from one of our sponsors",
+    "sql": "-- I know Kung-Fu.",
+    "id": "builtin-neo-all",
+    "group": "其他",
+    "enabled": true
+  },
+  {
+    "prefix": "ob",
+    "dialect": "all",
+    "name": "ORDER BY fragment",
+    "sql": "ORDER BY ",
+    "id": "builtin-ob-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "rj",
+    "dialect": "all",
+    "name": "RIGHT JOIN fragment",
+    "sql": "RIGHT JOIN ",
+    "id": "builtin-rj-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "roj",
+    "dialect": "all",
+    "name": "RIGHT OUTER JOIN fragment",
+    "sql": "RIGHT OUTER JOIN ",
+    "id": "builtin-roj-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "rt",
+    "dialect": "mssql",
+    "name": "Rollback transaction",
+    "sql": "ROLLBACK TRANSACTION;",
+    "id": "builtin-rt-mssql",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "rt",
+    "dialect": "mysql",
+    "name": "Rollback transaction",
+    "sql": "ROLLBACK;",
+    "id": "builtin-rt-mysql",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "rt",
+    "dialect": "sqlite",
+    "name": "Rollback transaction",
+    "sql": "ROLLBACK TRANSACTION;",
+    "id": "builtin-rt-sqlite",
+    "group": "事务",
+    "enabled": true
+  },
+  {
+    "prefix": "san",
+    "dialect": "mssql",
+    "name": "Change the current ANSI_NULLS setting",
+    "sql": "SET ANSI_NULLS ON",
+    "id": "builtin-san-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "scf",
+    "dialect": "all",
+    "name": "Count number of records returned by query",
+    "sql": "SELECT COUNT(*) FROM ",
+    "id": "builtin-scf-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "sph",
+    "dialect": "mssql",
+    "name": "Execute sp_help",
+    "sql": "EXEC sp_help ",
+    "id": "builtin-sph-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "spt",
+    "dialect": "mssql",
+    "name": "Execute sp_helptext",
+    "sql": "EXEC sp_helptext ",
+    "id": "builtin-spt-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "sqi",
+    "dialect": "mssql",
+    "name": "Change the current QUOTED_IDENTIFIER setting",
+    "sql": "SET QUOTED_IDENTIFIER ON",
+    "id": "builtin-sqi-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "ssf",
+    "dialect": "all",
+    "name": "SELECT * FROM fragment",
+    "sql": "SELECT * FROM ",
+    "id": "builtin-ssf-all",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "st100",
+    "dialect": "mssql",
+    "name": "SELECT top 100 rows",
+    "sql": "SELECT TOP 100 * FROM ",
+    "id": "builtin-st100-mssql",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "st100",
+    "dialect": "mysql",
+    "name": "SELECT 100 rows",
+    "sql": "SELECT *\nFROM table_name\nLIMIT 100;",
+    "id": "builtin-st100-mysql",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "st100",
+    "dialect": "sqlite",
+    "name": "SELECT 100 rows",
+    "sql": "SELECT *\nFROM table_name\nLIMIT 100;",
+    "id": "builtin-st100-sqlite",
+    "group": "查询",
+    "enabled": true
+  },
+  {
+    "prefix": "sxa",
+    "dialect": "mssql",
+    "name": "Change the current XACT_ABORT setting",
+    "sql": "SET XACT_ABORT OFF",
+    "id": "builtin-sxa-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "tc",
+    "dialect": "mssql",
+    "name": "TRY ... CATCH fragment",
+    "sql": "BEGIN TRY\n    $CURSOR$\nEND TRY\nBEGIN CATCH\n    -- handle error\nEND CATCH",
+    "id": "builtin-tc-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "w2",
+    "dialect": "mssql",
+    "name": "Execute sp_who2",
+    "sql": "EXEC sp_who2",
+    "id": "builtin-w2-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "w2",
+    "dialect": "mysql",
+    "name": "Show process list",
+    "sql": "SHOW PROCESSLIST;",
+    "id": "builtin-w2-mysql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "xpfd",
+    "dialect": "mssql",
+    "name": "Retrieve free space on all fixed drives",
+    "sql": "EXEC master..xp_fixeddrives",
+    "id": "builtin-xpfd-mssql",
+    "group": "系统",
+    "enabled": true
+  },
+  {
+    "prefix": "yell",
+    "dialect": "all",
+    "name": "Vent your frustration",
+    "sql": "/*\n\n  AAAA   AAAA   AAAA   AAAA  RRRRR   GGGG  HH  HH  ######\n AA  AA AA  AA AA  AA AA  AA RR  RR GG  GG HH  HH  ######\n AA  AA AA  AA AA  AA AA  AA RR  RR GG     HH  HH   ####\n AAAAAA AAAAAA AAAAAA AAAAAA RRRRR  GG GGG HHHHHH    ##\n AA  AA AA  AA AA  AA AA  AA RR  RR GG  GG HH  HH\n AA  AA AA  AA AA  AA AA  AA RR  RR  GGG G HH  HH    ##\n\n*/",
+    "id": "builtin-yell-all",
+    "group": "其他",
+    "enabled": true
+  }
+]

@@ -545,6 +545,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 name = "dbcraft-app"
 version = "0.1.0"
 dependencies = [
+ "arboard",
  "dbcraft-core",
  "dbcraft-export",
  "dbcraft-sql",
@@ -608,6 +609,7 @@ dependencies = [
 name = "dbcraft-sql"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "serde",
 ]
 
@@ -796,8 +798,6 @@ dependencies = [
 [[package]]
 name = "egui-pop-editors"
 version = "0.24.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b310f8517436415ecc8261840ce2bb7ceec81d356a354213a89a837116ddf190"
 dependencies = [
  "egui",
  "egui-pop-core",

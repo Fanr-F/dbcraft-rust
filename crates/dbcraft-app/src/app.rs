@@ -12,7 +12,10 @@ use dbcraft_export::{InsertDialect, to_csv, to_insert_sql_dialect, to_json, to_x
 use dbcraft_sql::{Dialect, check_statement, split_statements, statement_at};
 use dbcraft_storage::{
     AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, CustomSnippet, DraftStore,
-    HistoryStore, QueryDraft, ThemeMode,
+    HistoryEntry, HistoryMeta, HistoryStore, ParsedSnippetFile, QueryDraft, SnippetDialect,
+    SqlKeywordCase, ThemeMode, default_snippets, merge_snippets, normalize_shortcut,
+    normalize_snippets, overwrite_with_imported, parse_snippet_file, serialize_snippets,
+    snippet_scopes_conflict,
 };
 use eframe::egui;
 use egui_pop_core::icon::Icon;
@@ -34,15 +37,122 @@ use crate::paths;
 use crate::plan_view::{PlanSnapshot, PlanView};
 use crate::query::{QueryEvent, QueryJob};
 use crate::result_grid::{ResultGrid, SortSpec};
-use crate::sql_assist::SqlAssist;
+use crate::sql_assist::{CompletionRuntime, SqlAssist};
 use crate::update;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistorySort {
+    TimeDesc,
+    TimeAsc,
+    DurationDesc,
+    DurationAsc,
+}
+
+impl HistorySort {
+    const ALL: [Self; 4] = [
+        Self::TimeDesc,
+        Self::TimeAsc,
+        Self::DurationDesc,
+        Self::DurationAsc,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::TimeDesc => "时间 · 最新",
+            Self::TimeAsc => "时间 · 最早",
+            Self::DurationDesc => "耗时 · 最长",
+            Self::DurationAsc => "耗时 · 最短",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoryTimeRange {
+    All,
+    Today,
+    Days1,
+    Days7,
+    Days30,
+}
+
+impl HistoryTimeRange {
+    const ALL: [Self; 5] = [Self::All, Self::Today, Self::Days1, Self::Days7, Self::Days30];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部时间",
+            Self::Today => "今天",
+            Self::Days1 => "最近 1 天",
+            Self::Days7 => "最近 7 天",
+            Self::Days30 => "最近 30 天",
+        }
+    }
+
+    fn cutoff_ms(self, now_ms: u64) -> Option<u64> {
+        match self {
+            Self::All => None,
+            Self::Today => Some(now_ms - now_ms % 86_400_000),
+            Self::Days1 => Some(now_ms.saturating_sub(86_400_000)),
+            Self::Days7 => Some(now_ms.saturating_sub(7 * 86_400_000)),
+            Self::Days30 => Some(now_ms.saturating_sub(30 * 86_400_000)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SettingsCategory {
+    General,
+    Editor,
+    Completion,
+    Snippets,
+    History,
+    Execution,
+    Table,
+    Shortcuts,
+    Data,
+    ObjectTree,
+    Update,
+}
+
+impl SettingsCategory {
+    const ALL: [Self; 11] = [
+        Self::General,
+        Self::Editor,
+        Self::Completion,
+        Self::Snippets,
+        Self::History,
+        Self::Execution,
+        Self::Table,
+        Self::Shortcuts,
+        Self::Data,
+        Self::ObjectTree,
+        Self::Update,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "通用",
+            Self::Editor => "编辑器",
+            Self::Completion => "补全",
+            Self::Snippets => "SQL 片段",
+            Self::History => "查询历史",
+            Self::Execution => "执行与连接",
+            Self::Table => "表数据",
+            Self::Shortcuts => "快捷键",
+            Self::Data => "数据与备份",
+            Self::ObjectTree => "对象树",
+            Self::Update => "更新",
+        }
+    }
+}
 
 pub struct DbCraftApp {
     ctx: egui::Context,
     data_dir: PathBuf,
     settings: AppSettings,
+    completion_runtime: Arc<CompletionRuntime>,
     history: HistoryStore,
     connections: ConnectionStore,
     server_configs: HashMap<u64, ServerConfig>,
@@ -58,9 +168,27 @@ pub struct DbCraftApp {
     /// Bumped to give the resizable object panel a fresh egui id after a
     /// double-click reset, discarding its stored width.
     sidebar_epoch: u64,
+    logo_texture: Option<egui::TextureHandle>,
+    show_new_connection_dialog: bool,
+    new_connection_draft: Option<ConnectionDraft>,
     show_settings: bool,
+    settings_draft: Option<AppSettings>,
+    settings_category: SettingsCategory,
+    /// Index of the shortcut row currently waiting for a key combination.
+    shortcut_capture: Option<usize>,
+    settings_notice: String,
+    settings_error: String,
+    snippet_editor: Option<SnippetEditState>,
+    snippet_dialect_filter: Option<SnippetDialect>,
+    snippet_group_filter: String,
+    snippet_pending_import: Option<ParsedSnippetFile>,
+    snippet_message: String,
+    hidden_results: bool,
+    results_pane_height: f32,
     show_history: bool,
     confirm_clear_history: bool,
+    confirm_clear_history_connection: Option<u64>,
+    history_notice: String,
     show_object_search: bool,
     object_search: String,
     object_search_selected: usize,
@@ -80,8 +208,23 @@ pub struct DbCraftApp {
     definition_matches: Vec<ObjectMatch>,
     connection_search: String,
     ddl_view: Option<DdlView>,
+    /// Debounces definition opens triggered twice by a double-click, matching
+    /// the reference app's 400ms guard.
+    last_definition_open: Option<(String, Instant)>,
     history_search: String,
+    history_status_filter: Option<bool>,
+    history_dialect_filter: Option<String>,
+    history_source_filter: Option<String>,
+    history_connection_filter: Option<u64>,
+    history_database_filter: String,
+    history_sort: HistorySort,
+    history_time_range: HistoryTimeRange,
+    history_masked: bool,
+    history_selected_id: Option<u64>,
+    history_limit: usize,
     pending_run: Option<PendingRun>,
+    pending_commit: Option<PendingCommit>,
+    auto_commit_blocked: Option<(u64, usize)>,
     pending_delete: Option<PendingDelete>,
     pending_drop: Option<PendingDrop>,
     insert_dialog: Option<InsertDraft>,
@@ -117,6 +260,7 @@ pub struct DbCraftApp {
     server_dialog: Option<ServerDraft>,
     export_job: Option<ExportJob>,
     export_dialog: Option<ExportDraft>,
+    result_export_dialog: Option<ResultExportDraft>,
     cell_viewer: Option<CellViewer>,
     show_plan: bool,
     dark: bool,
@@ -191,9 +335,9 @@ struct QueryTab {
     previous_plans: Vec<Option<PlanSnapshot>>,
     /// True while a manual `BEGIN TRANSACTION` is open on this MSSQL tab.
     in_transaction: bool,
-    /// Remaining `{{cursor}}` stops from the last expanded snippet, as
-    /// absolute character offsets.
-    snippet_jumps: Vec<usize>,
+    /// Remaining snippet field/cursor stops from the last expanded snippet,
+    /// as absolute character ranges (start..end; empty for a plain cursor).
+    snippet_jumps: Vec<(usize, usize)>,
     snippet_text_len: usize,
 }
 
@@ -201,6 +345,18 @@ struct PendingRun {
     tab_id: u64,
     sql: String,
     warnings: Vec<String>,
+}
+
+struct PendingCommit {
+    tab_id: u64,
+    edits: usize,
+    auto: bool,
+}
+
+struct SnippetEditState {
+    editing_id: Option<String>,
+    draft: CustomSnippet,
+    error: String,
 }
 
 struct DdlView {
@@ -554,6 +710,9 @@ enum TreeAction {
     Duplicate(u64),
     TestConnection(u64),
     ExportConnections,
+    ImportConnections,
+    OpenObjectSearch(String),
+    ToggleSystemObjects(bool),
     DropObject(u64, TableRef, bool),
 }
 
@@ -575,6 +734,10 @@ struct TableData {
     /// the grid.
     rowid: Option<String>,
     editing: bool,
+    /// Inline filter builder draft shown in the table-data toolbar.
+    filter_column: String,
+    filter_op: FilterOp,
+    filter_value: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -711,6 +874,131 @@ struct ServerDraft {
     error: Option<String>,
 }
 
+/// Unified new-connection modal draft matching the reference ConnectionDialog
+/// (SQLite file browser + MySQL / SQL Server server fields).
+#[derive(Clone)]
+struct ConnectionDraft {
+    connection_id: Option<u64>,
+    kind: ConnectionKind,
+    name: String,
+    group: String,
+    file_path: String,
+    host: String,
+    port: String,
+    instance: String,
+    user: String,
+    password: String,
+    database: String,
+    tls: bool,
+    save_password: bool,
+    error: Option<String>,
+    test_result: Option<(bool, String)>,
+}
+
+impl ConnectionDraft {
+    fn for_kind(kind: ConnectionKind) -> Self {
+        let (port, user, database, name) = match kind {
+            ConnectionKind::Sqlite => (String::new(), String::new(), String::new(), String::new()),
+            ConnectionKind::Mysql => (
+                std::env::var("DBCRAFT_MYSQL_PORT").unwrap_or_else(|_| "3306".into()),
+                std::env::var("DBCRAFT_MYSQL_USER").unwrap_or_else(|_| "root".into()),
+                std::env::var("DBCRAFT_MYSQL_DATABASE").unwrap_or_default(),
+                "MySQL".into(),
+            ),
+            ConnectionKind::Mssql => (
+                std::env::var("DBCRAFT_MSSQL_PORT").unwrap_or_else(|_| "1433".into()),
+                std::env::var("DBCRAFT_MSSQL_USER").unwrap_or_else(|_| "sa".into()),
+                std::env::var("DBCRAFT_MSSQL_DATABASE").unwrap_or_else(|_| "master".into()),
+                "MSSQL".into(),
+            ),
+        };
+        let host = match kind {
+            ConnectionKind::Mysql => {
+                std::env::var("DBCRAFT_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into())
+            }
+            ConnectionKind::Mssql => {
+                std::env::var("DBCRAFT_MSSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into())
+            }
+            ConnectionKind::Sqlite => String::new(),
+        };
+        let password = match kind {
+            ConnectionKind::Mysql => {
+                std::env::var("DBCRAFT_MYSQL_PASSWORD").unwrap_or_default()
+            }
+            ConnectionKind::Mssql => {
+                std::env::var("DBCRAFT_MSSQL_PASSWORD").unwrap_or_default()
+            }
+            ConnectionKind::Sqlite => String::new(),
+        };
+        let instance = match kind {
+            ConnectionKind::Mssql => {
+                std::env::var("DBCRAFT_MSSQL_INSTANCE").unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        let tls = kind == ConnectionKind::Mysql
+            && std::env::var("DBCRAFT_MYSQL_TLS")
+                .map(|value| matches!(value.as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+        let file_path = std::env::var("DBCRAFT_SQLITE_PATH").unwrap_or_default();
+        Self {
+            connection_id: None,
+            kind,
+            name,
+            group: String::new(),
+            file_path,
+            host,
+            port,
+            instance,
+            user,
+            password,
+            database,
+            tls,
+            save_password: true,
+            error: None,
+            test_result: None,
+        }
+    }
+
+    fn from_server(draft: ServerDraft) -> Self {
+        Self {
+            connection_id: draft.connection_id,
+            kind: draft.kind,
+            name: draft.name,
+            group: draft.group,
+            file_path: String::new(),
+            host: draft.host,
+            port: draft.port,
+            instance: draft.instance,
+            user: draft.user,
+            password: draft.password,
+            database: draft.database,
+            tls: draft.tls,
+            save_password: draft.save_password,
+            error: draft.error,
+            test_result: None,
+        }
+    }
+
+    fn to_server(&self) -> ServerDraft {
+        ServerDraft {
+            connection_id: self.connection_id,
+            kind: self.kind,
+            name: self.name.clone(),
+            group: self.group.clone(),
+            host: self.host.clone(),
+            port: self.port.clone(),
+            instance: self.instance.clone(),
+            user: self.user.clone(),
+            password: self.password.clone(),
+            database: self.database.clone(),
+            tls: self.tls,
+            save_password: self.save_password,
+            error: self.error.clone(),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct NewColumn {
     name: String,
@@ -746,7 +1034,7 @@ fn mssql_tx_sql(action: MssqlTxAction) -> &'static str {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExportKind {
     Csv,
     Json,
@@ -768,6 +1056,24 @@ struct ExportRequest {
     columns: Vec<String>,
     rows: Vec<Vec<DbValue>>,
     default_name: String,
+}
+
+/// State of the reference-style result export modal (`ExportDialog`).
+#[derive(Clone)]
+struct ResultExportDraft {
+    result_index: usize,
+    result_count: usize,
+    connection_kind: ConnectionKind,
+    title: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<DbValue>>,
+    format: ExportKind,
+    delimiter: String,
+    header: bool,
+    null_marker: String,
+    table_name: String,
+    selected_only: bool,
+    error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -866,9 +1172,19 @@ impl DbCraftApp {
         let _ = std::fs::create_dir_all(&data_dir);
 
         let mut settings = AppSettings::load_or_default(paths::settings_path(&data_dir));
+        settings.normalize();
         if std::env::var_os("DBCRAFT_SHOW_SYSTEM").is_some() {
             settings.show_system_objects = true;
         }
+        let history_masked = settings.history_mask;
+        dbcraft_core::set_connect_timeout_ms(settings.connect_timeout_ms as u64);
+        let completion_runtime = CompletionRuntime::new(
+            settings.completion_enabled,
+            settings.completion_auto_trigger,
+            settings.completion_table_alias,
+            settings.completion_delay_ms,
+        );
+        let _ = settings.save(paths::settings_path(&data_dir));
         let history = HistoryStore::load_or_default(paths::history_path(&data_dir));
         let connections = ConnectionStore::load_or_default(paths::connections_path(&data_dir));
 
@@ -876,6 +1192,7 @@ impl DbCraftApp {
             ctx: cc.egui_ctx.clone(),
             data_dir,
             settings,
+            completion_runtime,
             history,
             connections,
             server_configs: HashMap::new(),
@@ -888,8 +1205,22 @@ impl DbCraftApp {
             sidebar_width_dirty: false,
             sidebar_epoch: 0,
             show_settings: std::env::var_os("DBCRAFT_SHOW_SETTINGS").is_some(),
+            settings_draft: None,
+            settings_category: SettingsCategory::General,
+            shortcut_capture: None,
+            settings_notice: String::new(),
+            settings_error: String::new(),
+            snippet_editor: None,
+            snippet_dialect_filter: None,
+            snippet_group_filter: "any".into(),
+            snippet_pending_import: None,
+            snippet_message: String::new(),
+            hidden_results: false,
+            results_pane_height: 0.0,
             show_history: std::env::var_os("DBCRAFT_SHOW_HISTORY").is_some(),
             confirm_clear_history: false,
+            confirm_clear_history_connection: None,
+            history_notice: String::new(),
             show_object_search: std::env::var_os("DBCRAFT_SHOW_SEARCH").is_some(),
             object_search: std::env::var("DBCRAFT_SEARCH").unwrap_or_default(),
             object_search_selected: 0,
@@ -909,8 +1240,21 @@ impl DbCraftApp {
             definition_matches: Vec::new(),
             connection_search: String::new(),
             ddl_view: None,
+            last_definition_open: None,
             history_search: String::new(),
+            history_status_filter: None,
+            history_dialect_filter: None,
+            history_source_filter: None,
+            history_connection_filter: None,
+            history_database_filter: String::new(),
+            history_sort: HistorySort::TimeDesc,
+            history_time_range: HistoryTimeRange::All,
+            history_masked,
+            history_selected_id: None,
+            history_limit: 200,
             pending_run: None,
+            pending_commit: None,
+            auto_commit_blocked: None,
             pending_delete: None,
             pending_drop: None,
             pending_truncate: None,
@@ -946,12 +1290,16 @@ impl DbCraftApp {
             server_dialog: None,
             export_job: None,
             export_dialog: None,
+            result_export_dialog: None,
             cell_viewer: None,
             show_plan: false,
             dark: true,
             status: "就绪".into(),
             frame_count: 0,
             screenshot_path: std::env::var_os("DBCRAFT_SCREENSHOT").map(PathBuf::from),
+            logo_texture: None,
+            show_new_connection_dialog: false,
+            new_connection_draft: None,
             screenshot_requested: false,
             smoke: std::env::var_os("DBCRAFT_SMOKE").is_some(),
             auto_run: std::env::var_os("DBCRAFT_AUTO_RUN").is_some(),
@@ -1395,7 +1743,12 @@ impl DbCraftApp {
                 self.ctx.system_theme().unwrap_or(egui::Theme::Dark) == egui::Theme::Dark
             }
         };
-        fonts::apply_theme(&self.ctx, preference);
+        fonts::apply_theme(
+            &self.ctx,
+            preference,
+            self.settings.editor_font_size,
+            &self.settings.editor_font_family,
+        );
     }
 
     fn save_settings(&self) {
@@ -1451,93 +1804,61 @@ impl DbCraftApp {
     }
 
     fn open_server_dialog(&mut self, kind: ConnectionKind) {
-        let (name, host, port, user, password, database, instance) = match kind {
-            ConnectionKind::Mysql => (
-                "MySQL",
-                std::env::var("DBCRAFT_MYSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
-                std::env::var("DBCRAFT_MYSQL_PORT").unwrap_or_else(|_| "3306".into()),
-                std::env::var("DBCRAFT_MYSQL_USER").unwrap_or_else(|_| "root".into()),
-                std::env::var("DBCRAFT_MYSQL_PASSWORD").unwrap_or_default(),
-                std::env::var("DBCRAFT_MYSQL_DATABASE").unwrap_or_default(),
-                String::new(),
-            ),
-            ConnectionKind::Mssql => (
-                "MSSQL",
-                std::env::var("DBCRAFT_MSSQL_HOST").unwrap_or_else(|_| "127.0.0.1".into()),
-                std::env::var("DBCRAFT_MSSQL_PORT").unwrap_or_else(|_| "1433".into()),
-                std::env::var("DBCRAFT_MSSQL_USER").unwrap_or_else(|_| "sa".into()),
-                std::env::var("DBCRAFT_MSSQL_PASSWORD").unwrap_or_default(),
-                std::env::var("DBCRAFT_MSSQL_DATABASE").unwrap_or_else(|_| "master".into()),
-                std::env::var("DBCRAFT_MSSQL_INSTANCE").unwrap_or_default(),
-            ),
-            ConnectionKind::Sqlite => return,
-        };
-        let tls = kind == ConnectionKind::Mysql
-            && std::env::var("DBCRAFT_MYSQL_TLS")
-                .map(|value| matches!(value.as_str(), "1" | "true" | "yes"))
-                .unwrap_or(false);
-        self.server_dialog = Some(ServerDraft {
-            connection_id: None,
-            kind,
-            name: name.into(),
-            group: String::new(),
-            host,
-            port,
-            instance,
-            user,
-            password,
-            database,
-            tls,
-            save_password: true,
-            error: None,
-        });
+        self.new_connection_draft = Some(ConnectionDraft::for_kind(kind));
+        self.show_new_connection_dialog = true;
+        self.server_dialog = None;
     }
 
     fn open_server_for_profile(&mut self, id: u64) {
-        let Some(profile) = self.connections.get(id) else {
+        let Some(profile) = self.connections.get(id).cloned() else {
             return;
         };
-        if matches!(profile.kind, ConnectionKind::Sqlite) {
-            return;
+        let mut draft = ConnectionDraft::for_kind(profile.kind);
+        draft.connection_id = Some(id);
+        draft.name = profile.name.clone();
+        draft.group = profile.group.clone().unwrap_or_default();
+        match profile.kind {
+            ConnectionKind::Sqlite => {
+                draft.file_path = profile.target.clone();
+                draft.save_password = true;
+            }
+            ConnectionKind::Mysql | ConnectionKind::Mssql => {
+                let default_port = match profile.kind {
+                    ConnectionKind::Mysql => 3306,
+                    _ => 1433,
+                };
+                let (host, port) = split_server_target(&profile.target, default_port);
+                let default_user = match profile.kind {
+                    ConnectionKind::Mysql => "root",
+                    _ => "sa",
+                };
+                let password = self
+                    .server_configs
+                    .get(&id)
+                    .map(|config| match config {
+                        ServerConfig::Mysql(config) => config.password.clone(),
+                        ServerConfig::Mssql(config) => config.password.clone(),
+                    })
+                    .or_else(|| {
+                        profile
+                            .encrypted_password
+                            .as_deref()
+                            .and_then(|token| crate::secrets::unprotect(token).ok())
+                    })
+                    .unwrap_or_default();
+                draft.host = host;
+                draft.port = port;
+                draft.instance = profile.instance.clone().unwrap_or_default();
+                draft.user = profile.user.clone().unwrap_or_else(|| default_user.into());
+                draft.password = password;
+                draft.database = profile.database.clone().unwrap_or_default();
+                draft.tls = profile.tls;
+                draft.save_password = profile.encrypted_password.is_some();
+            }
         }
-        let default_port = match profile.kind {
-            ConnectionKind::Mysql => 3306,
-            _ => 1433,
-        };
-        let (host, port) = split_server_target(&profile.target, default_port);
-        let default_user = match profile.kind {
-            ConnectionKind::Mysql => "root",
-            _ => "sa",
-        };
-        let password = self
-            .server_configs
-            .get(&id)
-            .map(|config| match config {
-                ServerConfig::Mysql(config) => config.password.clone(),
-                ServerConfig::Mssql(config) => config.password.clone(),
-            })
-            .or_else(|| {
-                profile
-                    .encrypted_password
-                    .as_deref()
-                    .and_then(|token| crate::secrets::unprotect(token).ok())
-            })
-            .unwrap_or_default();
-        self.server_dialog = Some(ServerDraft {
-            connection_id: Some(id),
-            kind: profile.kind,
-            name: profile.name.clone(),
-            group: profile.group.clone().unwrap_or_default(),
-            host,
-            port,
-            instance: profile.instance.clone().unwrap_or_default(),
-            user: profile.user.clone().unwrap_or_else(|| default_user.into()),
-            password,
-            database: profile.database.clone().unwrap_or_default(),
-            tls: profile.tls,
-            save_password: profile.encrypted_password.is_some(),
-            error: None,
-        });
+        self.new_connection_draft = Some(draft);
+        self.show_new_connection_dialog = true;
+        self.server_dialog = None;
     }
 
     fn connect_server_draft(&mut self, mut draft: ServerDraft) {
@@ -1812,6 +2133,103 @@ impl DbCraftApp {
         self.status = format!("已打开 {target}");
     }
 
+    fn make_editor(
+        &self,
+        editor_id: String,
+        connection_id: u64,
+        kind: ConnectionKind,
+        dialect: Dialect,
+        sql: &str,
+    ) -> EditorState {
+        let usage = completion_usage(&self.history);
+        let mut catalog = self
+            .metadata
+            .get(&connection_id)
+            .map(Metadata::catalog)
+            .unwrap_or_default();
+        catalog.snippets = self
+            .settings
+            .custom_snippets
+            .iter()
+            .filter(|snippet| {
+                snippet.enabled && snippet_dialect_matches_kind(snippet.dialect, kind)
+            })
+            .map(|snippet| {
+                let (body, _) = expand_snippet(&snippet.sql, "");
+                dbcraft_sql::SnippetInfo {
+                    prefix: snippet.prefix.clone(),
+                    name: snippet.name.clone(),
+                    body,
+                    scope: match snippet.dialect {
+                        dbcraft_storage::SnippetDialect::All => dbcraft_sql::SnippetScope::All,
+                        dbcraft_storage::SnippetDialect::MsSql => dbcraft_sql::SnippetScope::MsSql,
+                        dbcraft_storage::SnippetDialect::MySql => dbcraft_sql::SnippetScope::MySql,
+                        dbcraft_storage::SnippetDialect::Sqlite => dbcraft_sql::SnippetScope::Sqlite,
+                    },
+                    enabled: snippet.enabled,
+                    boost: 0,
+                    id: Some(snippet.id.clone()),
+                }
+            })
+            .collect();
+        let indent = " ".repeat(self.settings.editor_tab_size.clamp(1, 16) as usize);
+        EditorState::new(editor_id, sql)
+            .language("sql")
+            .indent_with(&indent)
+            .assist(Box::new(
+                SqlAssist::new_with_usage(
+                    catalog,
+                    usage,
+                    self.settings.pinned_completions.clone(),
+                    dialect,
+                )
+                .with_runtime(self.completion_runtime.clone()),
+            ))
+    }
+
+    fn rebuild_all_editors(&mut self) {
+        let snapshots: Vec<(u64, String, Selection, ConnectionKind, Dialect)> = self
+            .tabs
+            .iter()
+            .map(|tab| {
+                (
+                    tab.id,
+                    tab.editor.text(),
+                    tab.editor.selection(),
+                    tab.kind,
+                    tab.dialect,
+                )
+            })
+            .collect();
+        let rebuilt: Vec<(u64, EditorState, Selection)> = snapshots
+            .into_iter()
+            .map(|(id, text, selection, kind, dialect)| {
+                let connection_id = self
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .map(|tab| tab.connection_id)
+                    .unwrap_or_default();
+                let editor = self.make_editor(
+                    format!("query-{id}"),
+                    connection_id,
+                    kind,
+                    dialect,
+                    &text,
+                );
+                let _ = editor.set_selection(selection);
+                (id, editor, selection)
+            })
+            .collect();
+        for (id, editor, selection) in rebuilt {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                tab.editor = editor;
+                tab.editor.set_selection(selection);
+                tab.snippet_jumps.clear();
+            }
+        }
+    }
+
     fn create_tab(&mut self, connection_id: u64) -> Option<usize> {
         let profile = self.connections.get(connection_id)?.clone();
         let session: Arc<dyn Session> = match profile.kind {
@@ -1872,21 +2290,11 @@ impl DbCraftApp {
         self.connections.mark_used(connection_id, now_millis());
         self.save_connections();
 
-        let usage = completion_usage(&self.history);
-        let mut catalog = self
-            .metadata
-            .get(&connection_id)
-            .map(Metadata::catalog)
-            .unwrap_or_default();
-        catalog.snippets = self
-            .settings
-            .custom_snippets
-            .iter()
-            .map(|snippet| dbcraft_sql::SnippetInfo {
-                name: snippet.name.clone(),
-                body: snippet.body.clone(),
-            })
-            .collect();
+        let dialect = match profile.kind {
+            ConnectionKind::Sqlite => Dialect::Sqlite,
+            ConnectionKind::Mysql => Dialect::MySql,
+            ConnectionKind::Mssql => Dialect::MsSql,
+        };
         let default_table = self
             .metadata
             .get(&connection_id)
@@ -1907,19 +2315,13 @@ impl DbCraftApp {
 
         self.next_tab_id += 1;
         let id = self.next_tab_id;
-        let editor = EditorState::new(format!("query-{id}"), &sql)
-            .language("sql")
-            .assist(Box::new(SqlAssist::new_with_usage(
-                catalog,
-                usage,
-                self.settings.pinned_completions.clone(),
-            )));
-
-        let dialect = match profile.kind {
-            ConnectionKind::Sqlite => Dialect::Sqlite,
-            ConnectionKind::Mysql => Dialect::MySql,
-            ConnectionKind::Mssql => Dialect::MsSql,
-        };
+        let editor = self.make_editor(
+            format!("query-{id}"),
+            connection_id,
+            profile.kind,
+            dialect,
+            &sql,
+        );
         self.tabs.push(QueryTab {
             id,
             title: format!("查询 {id}"),
@@ -2034,6 +2436,9 @@ impl DbCraftApp {
                 pk_columns,
                 rowid,
                 editing: std::env::var_os("DBCRAFT_AUTO_EDIT").is_some(),
+                filter_column: String::new(),
+                filter_op: FilterOp::Contains,
+                filter_value: String::new(),
             });
         }
         self.run_table_query(index);
@@ -2066,6 +2471,132 @@ impl DbCraftApp {
         );
         let _ = tab.editor.set_text(None, &sql, "table");
         self.begin_run_with_params(index, sql, params);
+    }
+
+    fn request_save_table_edits(&mut self, index: usize, auto: bool) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.job.is_some() {
+            return;
+        }
+        let edits = tab
+            .results
+            .get(tab.selected_result)
+            .map(ResultGrid::pending_edits)
+            .unwrap_or(0);
+        if edits == 0 {
+            return;
+        }
+        if self.settings.grid_confirm_commit {
+            let tab_id = tab.id;
+            self.pending_commit = Some(PendingCommit {
+                tab_id,
+                edits,
+                auto,
+            });
+        } else {
+            self.save_table_edits(index);
+        }
+    }
+
+    fn poll_auto_commit(&mut self, ctx: &egui::Context) {
+        if !self.settings.grid_auto_commit || self.pending_commit.is_some() {
+            return;
+        }
+        let mut ready = None;
+        for (index, tab) in self.tabs.iter().enumerate() {
+            if tab.job.is_some() || tab.table.is_none() {
+                continue;
+            }
+            let Some(grid) = tab.results.get(tab.selected_result) else {
+                continue;
+            };
+            let pending = grid.pending_edits();
+            if pending == 0 {
+                continue;
+            }
+            if self.auto_commit_blocked == Some((tab.id, pending)) {
+                continue;
+            }
+            if grid.auto_commit_ready(Duration::from_millis(800)) {
+                ready = Some(index);
+                break;
+            }
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        if let Some(index) = ready {
+            self.request_save_table_edits(index, true);
+        }
+    }
+
+    fn show_commit_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_commit.take() else {
+            return;
+        };
+        let mut decision = None;
+        let mut close = false;
+        let tokens = Tokens::of(ctx);
+        let response = egui::Modal::new(egui::Id::unique("confirm-commit-edits"))
+            .frame(modal_frame(&tokens))
+            .show(ctx, |ui| {
+                ui.set_width(500.0);
+                modal_header(
+                    ui,
+                    "确认提交修改",
+                    "将在一个事务中提交当前表数据的全部修改。",
+                    &tokens,
+                    &mut close,
+                );
+                modal_body(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("待提交 {} 处单元格修改。", pending.edits))
+                            .size(12.0)
+                            .color(tokens.text.default),
+                    );
+                    ui.add_space(8.0);
+                    modal_note(
+                        ui,
+                        "提交前会校验主键并执行乐观并发检查；任一修改失败将整体回滚。",
+                        &tokens,
+                    );
+                });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(
+                        ui,
+                        "提交修改",
+                        PaneButtonKind::Primary,
+                        true,
+                        &tokens,
+                    )
+                    .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                });
+            });
+        if response.should_close() {
+            close = true;
+        }
+        if close && decision.is_none() {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                if let Some(index) = self.tabs.iter().position(|tab| tab.id == pending.tab_id) {
+                    self.save_table_edits(index);
+                    if self.tabs[index].error.is_some() && pending.auto {
+                        self.auto_commit_blocked = Some((pending.tab_id, pending.edits));
+                    }
+                }
+            }
+            Some(false) => {
+                if pending.auto {
+                    self.auto_commit_blocked = Some((pending.tab_id, pending.edits));
+                }
+            }
+            None => self.pending_commit = Some(pending),
+        }
     }
 
     fn save_table_edits(&mut self, index: usize) {
@@ -3088,7 +3619,7 @@ impl DbCraftApp {
             format!("移到 {} 之后", draft.position)
         };
 
-        egui::Window::new(format!("列属性 · {}", draft.column.name))
+        reference_window(format!("列属性 · {}", draft.column.name))
             .open(&mut open)
             .default_width(560.0)
             .resizable(false)
@@ -4076,6 +4607,66 @@ impl DbCraftApp {
         }
     }
 
+    fn close_other_tabs(&mut self, keep: usize) {
+        if keep >= self.tabs.len() {
+            return;
+        }
+        let keep_id = self.tabs[keep].id;
+        let mut index = self.tabs.len();
+        while index > 0 {
+            index -= 1;
+            if index != keep {
+                self.close_tab(index);
+            }
+        }
+        if let Some(position) = self.tabs.iter().position(|tab| tab.id == keep_id) {
+            self.active_tab = Some(position);
+        }
+    }
+
+    fn close_tabs_to_right(&mut self, keep_up_to: usize) {
+        if keep_up_to + 1 >= self.tabs.len() {
+            return;
+        }
+        let mut index = self.tabs.len();
+        while index > keep_up_to + 1 {
+            index -= 1;
+            self.close_tab(index);
+        }
+    }
+
+    fn close_all_tabs(&mut self) {
+        while let Some(index) = self.tabs.len().checked_sub(1) {
+            self.close_tab(index);
+        }
+        self.show_plan = false;
+    }
+
+    fn duplicate_tab(&mut self, index: usize) {
+        let Some(source) = self.tabs.get(index) else {
+            return;
+        };
+        if source.table.is_some() {
+            self.status = "表数据标签不能复制".into();
+            return;
+        }
+        let connection_id = source.connection_id;
+        let sql = source.editor.text();
+        let title = source.title.clone();
+        if let Some(new_index) = self.create_tab(connection_id) {
+            if let Some(tab) = self.tabs.get_mut(new_index) {
+                tab.editor.load(&sql);
+                tab.title = title;
+                tab.summary = "已复制标签".into();
+                tab.results.clear();
+                tab.error = None;
+            }
+            self.show_plan = false;
+            self.active_tab = Some(new_index);
+            self.results_pane_height = 0.0;
+        }
+    }
+
     fn remove_connection(&mut self, id: u64) {
         if self.connections.remove(id).is_none() {
             return;
@@ -4363,7 +4954,25 @@ impl DbCraftApp {
             self.tabs[index].summary = "正在取消…".into();
             return;
         }
-        self.start_run(index);
+        if self.tabs[index].table.is_some() {
+            self.run_table_query(index);
+            return;
+        }
+        // F5 / 工具栏执行与参考应用一致：有选区只执行选区，无选区执行整段 SQL。
+        let selected = {
+            let tab = &self.tabs[index];
+            let selection = tab.editor.selection();
+            if selection.is_empty() {
+                String::new()
+            } else {
+                tab.editor.selected_text().trim().to_string()
+            }
+        };
+        if selected.is_empty() {
+            self.start_run(index);
+        } else {
+            self.start_run_sql(index, selected);
+        }
     }
 
     fn start_run(&mut self, index: usize) {
@@ -4378,30 +4987,38 @@ impl DbCraftApp {
         self.start_run_sql(index, sql);
     }
 
-    /// Executes the selected text, or the statement that contains the caret.
+    /// Opens the DDL of the table/view/routine under the caret in a new tab.
     fn goto_definition(&mut self, index: usize) {
         let Some(tab) = self.tabs.get(index) else {
             return;
         };
         let connection_id = tab.connection_id;
+        let kind = tab.kind;
         let selection = tab.editor.selection();
         let text = tab.editor.text();
-        let Some(word) = crate::sql_assist::word_at(&text, selection.head) else {
+        let Some((parts, hint)) = definition_target_at(&text, selection.head) else {
             self.status = "光标不在对象名上".into();
             return;
         };
+        let label = parts.join(".");
 
         let target = self
             .metadata
             .get(&connection_id)
-            .and_then(|metadata| find_definition(metadata, &word));
+            .and_then(|metadata| find_definition(metadata, kind, &parts, hint));
 
         match target {
-            Some(DefinitionTarget::Table(table)) => self.show_ddl(connection_id, &table),
-            Some(DefinitionTarget::Routine(routine)) => {
-                self.show_routine_sql(connection_id, &routine)
+            Some(DefinitionTarget::Table(table)) => {
+                self.ddl_view = None;
+                self.show_ddl(connection_id, &table);
+                self.open_ddl_tab(connection_id, format!("定义 · {}", table.name));
             }
-            None => self.status = format!("没有找到「{word}」的定义"),
+            Some(DefinitionTarget::Routine(routine)) => {
+                self.ddl_view = None;
+                self.show_routine_sql(connection_id, &routine);
+                self.open_ddl_tab(connection_id, format!("定义 · {}", routine.name));
+            }
+            None => self.status = format!("没有找到「{label}」的定义"),
         }
     }
 
@@ -4416,8 +5033,13 @@ impl DbCraftApp {
         let sql = {
             let tab = &self.tabs[index];
             let selection = tab.editor.selection();
-            if !selection.is_empty() {
-                tab.editor.selected_text()
+            let selected = if selection.is_empty() {
+                String::new()
+            } else {
+                tab.editor.selected_text().trim().to_string()
+            };
+            if !selected.is_empty() {
+                selected
             } else {
                 let text = tab.editor.text();
                 let cursor = cursor_char_offset(&text, selection.head.line, selection.head.col);
@@ -4491,6 +5113,7 @@ impl DbCraftApp {
         tab.current_sql.clear();
         tab.statement_total = 0;
         tab.job = Some(job);
+        self.hidden_results = false;
     }
 
     fn begin_run_by_id(&mut self, tab_id: u64, sql: String) {
@@ -4500,7 +5123,7 @@ impl DbCraftApp {
     }
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {
-        let mut history_events: Vec<(String, u64, bool)> = Vec::new();
+        let mut history_events: Vec<(String, u64, bool, HistoryMeta)> = Vec::new();
         let mut use_events: Vec<(u64, String)> = Vec::new();
         let mut any_running = false;
 
@@ -4511,6 +5134,24 @@ impl DbCraftApp {
             let mut keep = true;
             let connection_id = self.tabs[index].connection_id;
             let tab_kind = self.tabs[index].kind;
+            let history_meta = HistoryMeta {
+                connection_id: Some(connection_id),
+                connection_name: self
+                    .connections
+                    .get(connection_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_default(),
+                dialect: tab_kind.label().to_string(),
+                database_name: self
+                    .metadata
+                    .get(&connection_id)
+                    .and_then(|metadata| metadata.current_database.clone()),
+                source: if self.tabs[index].table.is_some() {
+                    "表数据".into()
+                } else {
+                    "编辑器".into()
+                },
+            };
             let mut use_candidate: Option<(usize, String)> = None;
             let mut applied_use: Option<String> = None;
             {
@@ -4570,7 +5211,7 @@ impl DbCraftApp {
                                 statement + 1,
                                 tab.statement_total.max(1)
                             );
-                            history_events.push((tab.current_sql.clone(), duration, true));
+                            history_events.push((tab.current_sql.clone(), duration, true, history_meta.clone()));
                         }
                         QueryEvent::Error {
                             index: statement,
@@ -4593,7 +5234,7 @@ impl DbCraftApp {
                                     tab.statement_total.max(1)
                                 )
                             };
-                            history_events.push((tab.current_sql.clone(), 0, false));
+                            history_events.push((tab.current_sql.clone(), 0, false, history_meta.clone()));
                         }
                         QueryEvent::Finished {
                             elapsed_ms,
@@ -4620,12 +5261,14 @@ impl DbCraftApp {
             }
         }
 
-        if !history_events.is_empty() {
-            for (sql, duration_ms, success) in history_events {
+        if !history_events.is_empty() && self.settings.history_enabled {
+            let dedupe = self.settings.history_dedupe;
+            for (sql, duration_ms, success, meta) in history_events {
                 if sql.trim().is_empty() {
                     continue;
                 }
-                self.history.add(sql, duration_ms, success);
+                self.history
+                    .add_record_with_dedupe(sql, duration_ms, success, meta, dedupe);
             }
             self.history.trim_to(self.settings.history_limit);
             self.save_history();
@@ -4637,6 +5280,28 @@ impl DbCraftApp {
 
         if any_running {
             ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+
+    fn switch_tab_database(&mut self, index: usize, database: String) {
+        let Some(tab) = self.tabs.get(index) else {
+            return;
+        };
+        if tab.job.is_some() || tab.kind == ConnectionKind::Sqlite {
+            return;
+        }
+        let use_sql = match tab.kind {
+            ConnectionKind::Mssql => format!("USE [{}];", database.replace(']', "]]")),
+            _ => format!("USE `{}`;", database.replace('`', "``")),
+        };
+        match tab.session.execute(&use_sql, 1) {
+            Ok(_) => {
+                let connection_id = tab.connection_id;
+                self.apply_current_database(connection_id, database);
+            }
+            Err(error) => {
+                self.status = format!("切换数据库失败：{error}");
+            }
         }
     }
 
@@ -5382,7 +6047,7 @@ impl DbCraftApp {
         let downloading = matches!(self.update_job, Some(UpdateJob::Downloading(_)));
         let busy = self.update_job.is_some();
 
-        egui::Window::new("检查更新")
+        reference_window("检查更新")
             .open(&mut open)
             .default_width(560.0)
             .resizable(true)
@@ -5494,60 +6159,116 @@ impl DbCraftApp {
 
     fn show_object_tree(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
+        let tokens = Tokens::of(ui.ctx());
+        let faint = faint_color(self.dark);
 
-        ui.horizontal(|ui| {
-            let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
-            ui.label(
-                egui::RichText::new("连接")
-                    .strong()
-                    .size(15.0)
-                    .color(tokens.text.strong),
-            );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button("＋ 打开…", |ui| {
-                    if ui.button("SQLite 数据库…").clicked() {
-                        action = Some(TreeAction::OpenFile);
-                        ui.close();
-                    }
-                    if ui.button("MySQL 连接…").clicked() {
-                        action = Some(TreeAction::OpenServer(ConnectionKind::Mysql));
-                        ui.close();
-                    }
-                    if ui.button("MSSQL 连接…").clicked() {
-                        action = Some(TreeAction::OpenServer(ConnectionKind::Mssql));
-                        ui.close();
-                    }
-                })
-                .response
-                .on_hover_text("新建连接 / 打开数据库");
+        egui::Frame::new()
+            .fill(tokens.surface.panel)
+            .inner_margin(egui::Margin {
+                left: 12,
+                right: 10,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 36.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new("连接")
+                                .strong()
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let plus = toolbar_icon_button(ui, "新建连接", false, |painter, rect, color| {
+                                Icon::Plus.paint(painter, rect, color);
+                            });
+                            egui::Popup::menu(&plus).show(|ui| {
+                                if ui.button("SQLite 数据库…").clicked() {
+                                    action = Some(TreeAction::OpenFile);
+                                    ui.close();
+                                }
+                                if ui.button("MySQL 连接…").clicked() {
+                                    action = Some(TreeAction::OpenServer(ConnectionKind::Mysql));
+                                    ui.close();
+                                }
+                                if ui.button("MSSQL 连接…").clicked() {
+                                    action = Some(TreeAction::OpenServer(ConnectionKind::Mssql));
+                                    ui.close();
+                                }
+                            });
+                            let transfer = toolbar_icon_button(
+                                ui,
+                                "导入 / 导出连接配置",
+                                false,
+                                paint_transfer_icon,
+                            );
+                            egui::Popup::menu(&transfer).show(|ui| {
+                                if ui.button("导出连接配置…").clicked() {
+                                    action = Some(TreeAction::ExportConnections);
+                                    ui.close();
+                                }
+                                if ui.button("导入连接配置…").clicked() {
+                                    action = Some(TreeAction::ImportConnections);
+                                    ui.close();
+                                }
+                            });
+                        });
+                    },
+                );
             });
-        });
-        ui.horizontal(|ui| {
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.connection_search)
-                    .hint_text("搜索连接名称、地址或分组")
-                    .desired_width(f32::INFINITY),
-            );
-            if response.has_focus()
-                && ui.input(|input| input.key_pressed(egui::Key::Escape))
-            {
-                self.connection_search.clear();
-            }
-            if !self.connection_search.is_empty() && ui.small_button("×").clicked() {
-                self.connection_search.clear();
-            }
-        });
-        let mut show_system_objects = self.settings.show_system_objects;
-        if ui
-            .checkbox(&mut show_system_objects, "显示系统对象")
-            .on_hover_text("显示 MySQL / MSSQL 的系统数据库与 sys 对象")
-            .changed()
-        {
-            self.settings.show_system_objects = show_system_objects;
-            self.save_settings();
-            self.refresh_all_metadata();
-        }
-        ui.separator();
+        let (header_line, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter()
+            .rect_filled(header_line, 0.0, tokens.border.default);
+
+        egui::Frame::new()
+            .fill(tokens.surface.overlay)
+            .stroke(egui::Stroke::new(1.0, tokens.border.default))
+            .corner_radius(7.0)
+            .inner_margin(egui::Margin::symmetric(8, 0))
+            .outer_margin(egui::Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 28.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        Icon::Search.paint(ui.painter(), icon_rect, tokens.text.muted);
+                        let response = ui.add(
+                            egui::TextEdit::singleline(&mut self.connection_search)
+                                .frame(egui::Frame::NONE)
+                                .hint_text(
+                                    egui::RichText::new("搜索连接 / 表 / 视图…（Enter 搜定义）")
+                                        .size(11.0)
+                                        .color(faint),
+                                )
+                                .desired_width(ui.available_width().max(20.0))
+                                .margin(egui::Margin::symmetric(0, 5)),
+                        );
+                        if response.has_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Escape))
+                        {
+                            self.connection_search.clear();
+                        }
+                        if response.has_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            let query = self.connection_search.trim().to_string();
+                            if !query.is_empty() {
+                                action = Some(TreeAction::OpenObjectSearch(query));
+                            }
+                        }
+                    },
+                );
+            });
 
         let needle = self.connection_search.trim().to_lowercase();
         let mut profiles = self
@@ -5572,13 +6293,22 @@ impl DbCraftApp {
                 .cmp(&left.last_used)
                 .then_with(|| left.id.cmp(&right.id))
         });
-        if profiles.is_empty() && !needle.is_empty() {
-            ui.weak("没有匹配的连接");
-        }
         let groups = group_connections(&profiles);
         let metadata = &self.metadata;
         let collapsed_nodes = &mut self.settings.collapsed_tree_nodes;
         let mut tree_changed = false;
+        let active_connection_id = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .map(|tab| tab.connection_id);
+        let show_system_objects = self.settings.show_system_objects;
+        egui::ScrollArea::vertical()
+            .id_salt("sidebar-tree-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+        if profiles.is_empty() && !needle.is_empty() {
+            ui.weak("没有匹配的连接");
+        }
         for (group, members) in groups {
             match group {
                 Some(name) => {
@@ -5595,6 +6325,8 @@ impl DbCraftApp {
                                         ui,
                                         profile,
                                         metadata.get(&profile.id),
+                                        active_connection_id,
+                                        show_system_objects,
                                         &mut action,
                                         collapsed_nodes,
                                         &mut tree_changed,
@@ -5617,6 +6349,8 @@ impl DbCraftApp {
                             ui,
                             profile,
                             metadata.get(&profile.id),
+                            active_connection_id,
+                            show_system_objects,
                             &mut action,
                             collapsed_nodes,
                             &mut tree_changed,
@@ -5625,6 +6359,7 @@ impl DbCraftApp {
                 }
             }
         }
+            });
         if tree_changed {
             self.save_settings();
         }
@@ -5651,7 +6386,11 @@ impl DbCraftApp {
                 self.open_table(id, table);
             }
             Some(TreeAction::ShowDdl(id, name)) => {
-                self.show_ddl(id, &name);
+                let key = format!("ddl:{id}:{}", name.label());
+                if self.allow_definition_open(key) {
+                    self.show_ddl(id, &name);
+                    self.open_ddl_tab(id, format!("定义 · {}", name.name));
+                }
             }
             Some(TreeAction::ExportDatabase(id, database)) => {
                 self.open_export_dialog(id, database);
@@ -5735,10 +6474,23 @@ impl DbCraftApp {
                 self.move_to_group(id, group);
             }
             Some(TreeAction::ShowTrigger(id, table, trigger)) => {
-                self.show_trigger_sql(id, &table, &trigger);
+                let key = format!("trigger:{id}:{}:{}", table.label(), trigger);
+                if self.allow_definition_open(key) {
+                    self.show_trigger_sql(id, &table, &trigger);
+                    self.open_ddl_tab(id, format!("触发器 · {trigger}"));
+                }
             }
             Some(TreeAction::ShowRoutine(id, routine)) => {
-                self.show_routine_sql(id, &routine);
+                let key = format!(
+                    "routine:{id}:{}:{}:{}",
+                    routine.kind.label(),
+                    routine.database.as_deref().unwrap_or(""),
+                    routine.label()
+                );
+                if self.allow_definition_open(key) {
+                    self.show_routine_sql(id, &routine);
+                    self.open_ddl_tab(id, format!("定义 · {}", routine.name));
+                }
             }
             Some(TreeAction::ShowAgent(id)) => {
                 self.open_agent_window(id);
@@ -5774,6 +6526,17 @@ impl DbCraftApp {
             Some(TreeAction::Duplicate(id)) => self.duplicate_connection(id),
             Some(TreeAction::TestConnection(id)) => self.test_connection(id),
             Some(TreeAction::ExportConnections) => self.export_connections_dialog(),
+            Some(TreeAction::ImportConnections) => self.import_connections_dialog(),
+            Some(TreeAction::OpenObjectSearch(query)) => {
+                self.object_search = query;
+                self.show_object_search = true;
+                self.focus_object_search = true;
+            }
+            Some(TreeAction::ToggleSystemObjects(value)) => {
+                self.settings.show_system_objects = value;
+                self.save_settings();
+                self.refresh_all_metadata();
+            }
             Some(TreeAction::DropObject(id, table, is_view)) => {
                 self.pending_drop = Some(PendingDrop {
                     connection_id: id,
@@ -5786,85 +6549,329 @@ impl DbCraftApp {
     }
 
     fn show_tabs(&mut self, ui: &mut egui::Ui) {
+        #[derive(Clone, Copy)]
+        enum TabMenuAction {
+            Close(usize),
+            CloseOthers(usize),
+            CloseRight(usize),
+            CloseAll,
+            Duplicate(usize),
+            Rename(usize),
+            Cancel(usize),
+        }
+
         let mut activate = None;
         let mut close = None;
         let mut new_tab = false;
         let mut rename_tab = None;
+        let mut menu_action: Option<TabMenuAction> = None;
+        let tokens = Tokens::of(ui.ctx());
+        let dark = self.dark;
+        let faint = faint_color(dark);
+        let active = self.active_tab;
+        let tab_count = self.tabs.len();
 
-        ui.horizontal(|ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("query-tabs")
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
-                        for (index, tab) in self.tabs.iter().enumerate() {
-                            let selected = self.active_tab == Some(index);
-                            let dialect_color = match tab.kind {
-                                ConnectionKind::Sqlite => {
-                                    if self.dark {
-                                        egui::Color32::from_rgb(56, 189, 248)
+        egui::Frame::new()
+            .fill(tokens.surface.panel)
+            .inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 4,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                egui::ScrollArea::horizontal()
+                    .id_salt("query-tabs")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(3.0, 0.0);
+                            for (index, tab) in self.tabs.iter().enumerate() {
+                                let selected = active == Some(index);
+                                let title = tab_title(tab);
+                                let running = tab.job.is_some();
+                                let failed = tab.error.is_some();
+                                let dirty = (tab.file_path.is_some() && tab.editor.is_dirty())
+                                    || tab
+                                        .results
+                                        .iter()
+                                        .any(|grid| grid.pending_edits() > 0);
+                                let is_table = tab.table.is_some();
+                                let tab_id = tab.id;
+                                let tab_name = tab.title.clone();
+                                let font = egui::FontId::new(
+                                    12.0,
+                                    egui::FontFamily::Proportional,
+                                );
+                                let text_color = if selected {
+                                    tokens.text.default
+                                } else {
+                                    tokens.text.muted
+                                };
+                                let galley = ui
+                                    .painter()
+                                    .layout_no_wrap(title, font, text_color);
+                                let width = galley.size().x + 55.0;
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(width, 30.0),
+                                    egui::Sense::click(),
+                                );
+                                let hovered = response.hovered();
+                                let close_rect = egui::Rect::from_center_size(
+                                    egui::pos2(rect.right() - 4.0 - 8.5, rect.center().y),
+                                    egui::vec2(17.0, 17.0),
+                                );
+                                let close_response = ui.interact(
+                                    close_rect,
+                                    ui.scope_id().with(("tab-close", tab.id)),
+                                    egui::Sense::click(),
+                                );
+                                let close_hovered = close_response.hovered();
+                                let painter = ui.painter();
+                                if selected {
+                                    painter.rect_filled(
+                                        rect,
+                                        egui::CornerRadius {
+                                            nw: 7,
+                                            ne: 7,
+                                            sw: 0,
+                                            se: 0,
+                                        },
+                                        tokens.surface.raised,
+                                    );
+                                    painter.rect_filled(
+                                        egui::Rect::from_min_size(
+                                            egui::pos2(rect.left() + 8.0, rect.top()),
+                                            egui::vec2(rect.width() - 16.0, 2.0),
+                                        ),
+                                        egui::CornerRadius::same(1),
+                                        tokens.accent.default,
+                                    );
+                                } else if hovered {
+                                    painter.rect_filled(
+                                        rect,
+                                        egui::CornerRadius {
+                                            nw: 7,
+                                            ne: 7,
+                                            sw: 0,
+                                            se: 0,
+                                        },
+                                        mix_color(
+                                            tokens.surface.panel,
+                                            tokens.surface.raised,
+                                            0.5,
+                                        ),
+                                    );
+                                }
+                                // Dialect colour bar (SQLite blue / MySQL amber / MSSQL purple).
+                                let bar = egui::Rect::from_center_size(
+                                    egui::pos2(rect.left() + 9.5, rect.center().y),
+                                    egui::vec2(3.0, 14.0),
+                                );
+                                painter.rect_filled(
+                                    bar,
+                                    1.5,
+                                    dialect_color(tab.kind, dark),
+                                );
+                                // Tab session state dot: running / failed / connected.
+                                let dot_center =
+                                    egui::pos2(rect.left() + 20.0, rect.center().y);
+                                if running {
+                                    painter.circle_filled(dot_center, 3.0, tokens.accent.default);
+                                } else if failed {
+                                    painter.circle_filled(dot_center, 3.0, tokens.status.danger);
+                                } else {
+                                    painter.circle_filled(dot_center, 3.0, tokens.status.success);
+                                }
+                                painter.galley(
+                                    egui::pos2(
+                                        rect.left() + 29.0,
+                                        rect.center().y - galley.size().y / 2.0,
+                                    ),
+                                    galley,
+                                    text_color,
+                                );
+                                if close_hovered {
+                                    painter.rect_filled(close_rect, 4.0, tokens.border.default);
+                                }
+                                if dirty && !close_hovered {
+                                    painter.circle_filled(
+                                        close_rect.center(),
+                                        3.5,
+                                        tokens.status.warning,
+                                    );
+                                } else {
+                                    Icon::Close.paint(
+                                        painter,
+                                        close_rect,
+                                        if close_hovered {
+                                            tokens.text.default
+                                        } else {
+                                            faint
+                                        },
+                                    );
+                                }
+                                let close_clicked = close_response
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text(if dirty {
+                                        "关闭（有未保存的 SQL 或未提交修改）"
                                     } else {
-                                        egui::Color32::from_rgb(2, 132, 199)
+                                        "关闭"
+                                    })
+                                    .clicked();
+                                if close_clicked {
+                                    close = Some(index);
+                                } else {
+                                    let response = response
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    let menu_response = response.clone();
+                                    menu_response.context_menu(|ui| {
+                                        if ui.button("关闭").clicked() {
+                                            menu_action = Some(TabMenuAction::Close(index));
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                tab_count > 1,
+                                                egui::Button::new("关闭其他"),
+                                            )
+                                            .clicked()
+                                        {
+                                            menu_action =
+                                                Some(TabMenuAction::CloseOthers(index));
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                index + 1 < tab_count,
+                                                egui::Button::new("关闭右侧"),
+                                            )
+                                            .clicked()
+                                        {
+                                            menu_action =
+                                                Some(TabMenuAction::CloseRight(index));
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("全部关闭").color(
+                                                    mix_color(
+                                                        tokens.status.danger,
+                                                        tokens.text.strong,
+                                                        0.25,
+                                                    ),
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            menu_action = Some(TabMenuAction::CloseAll);
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .add_enabled(
+                                                !is_table,
+                                                egui::Button::new("复制标签"),
+                                            )
+                                            .clicked()
+                                        {
+                                            menu_action =
+                                                Some(TabMenuAction::Duplicate(index));
+                                            ui.close();
+                                        }
+                                        if ui.button("重命名").clicked() {
+                                            menu_action = Some(TabMenuAction::Rename(index));
+                                            ui.close();
+                                        }
+                                        if running {
+                                            ui.separator();
+                                            if ui
+                                                .button(
+                                                    egui::RichText::new("取消查询").color(
+                                                        mix_color(
+                                                            tokens.status.danger,
+                                                            tokens.text.strong,
+                                                            0.25,
+                                                        ),
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                menu_action =
+                                                    Some(TabMenuAction::Cancel(index));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                                    if response.clicked() {
+                                        activate = Some(index);
+                                    }
+                                    if response.double_clicked() {
+                                        rename_tab = Some(TabRenameDraft {
+                                            tab_id,
+                                            name: tab_name,
+                                        });
                                     }
                                 }
-                                ConnectionKind::Mysql => {
-                                    if self.dark {
-                                        egui::Color32::from_rgb(251, 191, 36)
-                                    } else {
-                                        egui::Color32::from_rgb(180, 83, 9)
-                                    }
-                                }
-                                ConnectionKind::Mssql => {
-                                    if self.dark {
-                                        egui::Color32::from_rgb(192, 132, 252)
-                                    } else {
-                                        egui::Color32::from_rgb(126, 34, 206)
-                                    }
-                                }
-                            };
-                            ui.label(
-                                egui::RichText::new("●")
-                                    .size(9.0)
-                                    .color(dialect_color),
+                            }
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(26.0, 26.0),
+                                egui::Sense::click(),
                             );
-                            let text = egui::RichText::new(tab_title(tab)).color(if selected {
-                                tokens.text.strong
-                            } else {
-                                tokens.text.muted
-                            });
-                            let response = ui
-                                .add(egui::Button::new(text).selected(selected).corner_radius(6));
-                            if response.clicked() {
-                                activate = Some(index);
+                            let hovered = response.hovered();
+                            let painter = ui.painter();
+                            if hovered {
+                                painter.rect_filled(rect, 6.0, tokens.border.default);
                             }
-                            if response.double_clicked() {
-                                rename_tab = Some(TabRenameDraft {
-                                    tab_id: tab.id,
-                                    name: tab.title.clone(),
-                                });
+                            Icon::Plus.paint(
+                                painter,
+                                rect.shrink(4.0),
+                                if hovered { tokens.text.default } else { tokens.text.muted },
+                            );
+                            if response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text("新建查询")
+                                .clicked()
+                            {
+                                new_tab = true;
                             }
-                            if ui.small_button("×").clicked() {
-                                close = Some(index);
-                            }
-                            ui.add_space(2.0);
-                        }
-                        let new_query_button = egui::Button::new(
-                            egui::RichText::new("+ 新查询")
-                                .strong()
-                                .color(egui::Color32::from_rgb(248, 250, 252)),
-                        )
-                        .fill(egui::Color32::from_rgb(2, 132, 199))
-                        .stroke(egui::Stroke::NONE)
-                        .corner_radius(6);
-                        if ui.add(new_query_button).clicked() {
-                            new_tab = true;
-                        }
+                        });
                     });
-                });
-        });
-        ui.separator();
+            });
+        let (line, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(line, 0.0, tokens.border.default);
 
+        if let Some(action) = menu_action {
+            match action {
+                TabMenuAction::Close(index) => self.close_tab(index),
+                TabMenuAction::CloseOthers(index) => self.close_other_tabs(index),
+                TabMenuAction::CloseRight(index) => self.close_tabs_to_right(index),
+                TabMenuAction::CloseAll => self.close_all_tabs(),
+                TabMenuAction::Duplicate(index) => self.duplicate_tab(index),
+                TabMenuAction::Rename(index) => {
+                    if let Some(tab) = self.tabs.get(index) {
+                        self.tab_rename_dialog = Some(TabRenameDraft {
+                            tab_id: tab.id,
+                            name: tab.title.clone(),
+                        });
+                    }
+                }
+                TabMenuAction::Cancel(index) => {
+                    if let Some(tab) = self.tabs.get_mut(index)
+                        && let Some(job) = &tab.job
+                    {
+                        job.cancel();
+                        tab.summary = "正在取消…".into();
+                    }
+                }
+            }
+        }
         if let Some(index) = activate {
+            if self.active_tab != Some(index) {
+                self.show_plan = false;
+            }
             self.active_tab = Some(index);
         }
         if let Some(index) = close {
@@ -5885,7 +6892,7 @@ impl DbCraftApp {
         let mut open = true;
         let mut save = false;
         let mut cancelled = false;
-        egui::Window::new("重命名标签")
+        reference_window("重命名标签")
             .open(&mut open)
             .default_width(360.0)
             .resizable(false)
@@ -5932,7 +6939,14 @@ impl DbCraftApp {
         }
 
         let mut toggle_run = false;
-        let mut open_history = false;
+        let mut toolbar_new_query = false;
+        let mut toolbar_open_sql = false;
+        let mut toolbar_save_sql = false;
+        let mut toolbar_save_sql_as = false;
+        let mut toolbar_open_recent: Option<PathBuf> = None;
+        let recent_sql = self.settings.recent_sql_files.clone();
+        let mut snippet_record: Option<String> = None;
+        let mut reopen_after_snippet = false;
         let mut reload_table = false;
         let mut save_edits = false;
         let mut format = false;
@@ -5944,6 +6958,17 @@ impl DbCraftApp {
         let mut run_current = false;
         let mut goto_definition = false;
         let mut tx_action: Option<MssqlTxAction> = None;
+        let mut switch_db: Option<String> = None;
+        let (database_choices, current_database) = {
+            let tab = &self.tabs[index];
+            match self.metadata.get(&tab.connection_id) {
+                Some(metadata) => (
+                    metadata.databases.clone(),
+                    metadata.current_database.clone(),
+                ),
+                None => (Vec::new(), None),
+            }
+        };
         {
             let tab = &mut self.tabs[index];
             let running = tab.job.is_some();
@@ -6143,117 +7168,221 @@ impl DbCraftApp {
                 ui.separator();
             }
 
-            ui.horizontal(|ui| {
-                let run_label = if running { "取消 (F5)" } else { "执行 (F5)" };
-                let (run_fill, run_stroke) = if running {
-                    (
-                        egui::Color32::from_rgb(185, 28, 28),
-                        egui::Color32::from_rgb(248, 113, 113),
-                    )
-                } else {
-                    (
-                        egui::Color32::from_rgb(13, 148, 136),
-                        egui::Color32::from_rgb(45, 212, 191),
-                    )
-                };
-                let run_button = egui::Button::new(
-                    egui::RichText::new(run_label)
-                        .strong()
-                        .color(egui::Color32::from_rgb(240, 253, 250)),
-                )
-                .fill(run_fill)
-                .stroke(egui::Stroke::new(1.0, run_stroke))
-                .corner_radius(6);
-                if ui.add(run_button).clicked() {
-                    toggle_run = true;
-                }
-                if ui
-                    .add_enabled(!running, egui::Button::new("格式化"))
+            {
+                let tokens = Tokens::of(ui.ctx());
+                let (bar_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 38.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(bar_rect, 0.0, tokens.surface.panel);
+                ui.painter().hline(
+                    bar_rect.x_range(),
+                    bar_rect.bottom(),
+                    egui::Stroke::new(1.0, tokens.border.default),
+                );
+                let inner_rect = bar_rect.shrink2(egui::vec2(10.0, 4.0));
+                let mut bar = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(inner_rect)
+                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                );
+                bar.set_clip_rect(ui.clip_rect().intersect(bar_rect));
+                bar.spacing_mut().item_spacing.x = 8.0;
+                let bar_ui = &mut bar;
+                if pane_run_button(bar_ui, running, true, &tokens)
+                    .on_hover_text(if running {
+                        "取消当前查询（F5）"
+                    } else {
+                        "执行 SQL（F5 / Ctrl+Enter）"
+                    })
                     .clicked()
                 {
-                    format = true;
+                    toggle_run = true;
                 }
                 let can_plan = matches!(
                     tab.dialect,
                     Dialect::Sqlite | Dialect::MySql | Dialect::MsSql
                 );
-                if ui
-                    .add_enabled(!running && can_plan, egui::Button::new("执行计划"))
-                    .on_disabled_hover_text("执行计划目前支持 SQLite / MySQL / MSSQL")
-                    .clicked()
-                {
-                    build_plan = true;
-                }
                 let can_actual_plan = matches!(
                     tab.kind,
                     ConnectionKind::Mysql | ConnectionKind::Mssql
                 );
-                if ui
-                    .add_enabled(!running && can_actual_plan, egui::Button::new("实际计划"))
-                    .on_hover_text("真正执行当前语句后生成计划")
-                    .on_disabled_hover_text("SQLite 没有实际执行计划；MySQL / MSSQL 可用")
+                let plan_response = pane_plan_button(
+                    bar_ui,
+                    tab.plan_actual,
+                    !running && can_plan,
+                    &tokens,
+                );
+                let plan_response = if can_plan {
+                    plan_response.on_hover_text("查看执行计划（估计 / 实际）")
+                } else {
+                    plan_response.on_disabled_hover_text("执行计划目前支持 SQLite / MySQL / MSSQL")
+                };
+                egui::Popup::menu(&plan_response).show(|ui| {
+                    if ui.button("估计执行计划（不执行）").clicked() {
+                        build_plan = true;
+                        ui.close();
+                    }
+                    if ui
+                        .add_enabled(
+                            can_actual_plan,
+                            egui::Button::new(if can_actual_plan {
+                                "实际执行计划（会执行 SELECT）"
+                            } else {
+                                "实际执行计划（SQLite 不支持）"
+                            }),
+                        )
+                        .clicked()
+                    {
+                        actual_plan = true;
+                        ui.close();
+                    }
+                });
+                if tab.kind != ConnectionKind::Sqlite && tab.table.is_none() {
+                    let selected = current_database
+                        .clone()
+                        .or_else(|| database_choices.first().cloned())
+                        .unwrap_or_default();
+                    egui::ComboBox::from_id_salt(("tab-database", tab.id))
+                        .selected_text(egui::RichText::new(selected).size(11.0))
+                        .width(122.0)
+                        .show_ui(bar_ui, |ui| {
+                            for database in &database_choices {
+                                let is_current = current_database.as_deref()
+                                    == Some(database.as_str());
+                                if ui.selectable_label(is_current, database).clicked()
+                                    && !is_current
+                                {
+                                    switch_db = Some(database.clone());
+                                    ui.close();
+                                }
+                            }
+                        });
+                }
+                if pane_button(bar_ui, "新建查询", PaneButtonKind::Default, true, &tokens)
+                    .on_hover_text("新建查询")
                     .clicked()
                 {
-                    actual_plan = true;
+                    toolbar_new_query = true;
                 }
-                if ui.button("历史").clicked() {
-                    open_history = true;
+                if pane_button(bar_ui, "打开 SQL", PaneButtonKind::Default, true, &tokens)
+                    .on_hover_text("打开 SQL 文件")
+                    .clicked()
+                {
+                    toolbar_open_sql = true;
+                }
+                if pane_button(bar_ui, "保存 SQL", PaneButtonKind::Default, true, &tokens)
+                    .on_hover_text("保存 SQL 文件（Ctrl+S）")
+                    .clicked()
+                {
+                    toolbar_save_sql = true;
+                }
+                if pane_button(bar_ui, "另存为", PaneButtonKind::Default, true, &tokens)
+                    .on_hover_text("另存为 SQL 文件")
+                    .clicked()
+                {
+                    toolbar_save_sql_as = true;
+                }
+                if !recent_sql.is_empty() {
+                    egui::ComboBox::from_id_salt(("recent-sql-files", tab.id))
+                        .selected_text(egui::RichText::new("最近文件…").size(11.0))
+                        .width(96.0)
+                        .show_ui(bar_ui, |ui| {
+                            for path in &recent_sql {
+                                if ui
+                                    .button(file_label(Path::new(path)))
+                                    .on_hover_text(path)
+                                    .clicked()
+                                {
+                                    toolbar_open_recent = Some(PathBuf::from(path));
+                                    ui.close();
+                                }
+                            }
+                        });
+                }
+                if pane_button(bar_ui, "格式化", PaneButtonKind::Default, !running, &tokens)
+                    .on_hover_text("格式化 SQL（有选区只格式化选区；Shift+Alt+F）")
+                    .clicked()
+                {
+                    format = true;
                 }
                 if tab.kind == ConnectionKind::Mssql {
-                    ui.separator();
                     if tab.in_transaction {
-                        ui.colored_label(egui::Color32::from_rgb(230, 170, 70), "事务中");
-                        if ui
-                            .add_enabled(!running, egui::Button::new("提交"))
-                            .on_hover_text("COMMIT TRANSACTION")
-                            .clicked()
+                        compact_badge(
+                            bar_ui,
+                            "事务中",
+                            tokens.status.warning,
+                            &tokens,
+                        );
+                        if pane_button(
+                            bar_ui,
+                            "提交",
+                            PaneButtonKind::Default,
+                            !running,
+                            &tokens,
+                        )
+                        .on_hover_text("COMMIT TRANSACTION")
+                        .clicked()
                         {
                             tx_action = Some(MssqlTxAction::Commit);
                         }
-                        if ui
-                            .add_enabled(!running, egui::Button::new("回滚"))
-                            .on_hover_text("ROLLBACK TRANSACTION")
-                            .clicked()
+                        if pane_button(
+                            bar_ui,
+                            "回滚",
+                            PaneButtonKind::Danger,
+                            !running,
+                            &tokens,
+                        )
+                        .on_hover_text("ROLLBACK TRANSACTION")
+                        .clicked()
                         {
                             tx_action = Some(MssqlTxAction::Rollback);
                         }
-                    } else if ui
-                        .add_enabled(!running, egui::Button::new("开始事务"))
-                        .on_hover_text("在当前标签的 MSSQL 连接上执行 BEGIN TRANSACTION")
-                        .clicked()
+                    } else if pane_button(
+                        bar_ui,
+                        "开始事务",
+                        PaneButtonKind::Default,
+                        !running && tab.job.is_none(),
+                        &tokens,
+                    )
+                    .on_hover_text("在当前标签的 MSSQL 连接上执行 BEGIN TRANSACTION")
+                    .clicked()
                     {
                         tx_action = Some(MssqlTxAction::Begin);
                     }
                 }
-                ui.separator();
-                ui.weak(&tab.connection_name);
-                ui.separator();
-                if let Some(error) = &tab.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
-                } else {
-                    ui.label(&tab.summary);
-                }
-                if tab.last_run_ms > 0.0 {
-                    ui.weak(format!("{:.1} ms", tab.last_run_ms));
-                }
-            });
-            ui.separator();
+                let dialect_label = match tab.kind {
+                    ConnectionKind::Sqlite => "SQLite",
+                    ConnectionKind::Mysql => "MySQL",
+                    ConnectionKind::Mssql => "T-SQL",
+                };
+                pane_chip(bar_ui, dialect_label, &tokens);
+                bar_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if tab.error.is_some() {
+                        compact_badge(ui, "执行失败", tokens.status.danger, &tokens);
+                    } else {
+                        compact_badge(
+                            ui,
+                            &format!("{dialect_label} 会话"),
+                            tokens.status.success,
+                            &tokens,
+                        );
+                    }
+                });
+            }
 
-            let (f5, format_key, plan_key, ctrl_enter, f12) = ui.ctx().input(|input| {
-                (
-                    input.key_pressed(egui::Key::F5),
-                    input.modifiers.shift && input.modifiers.alt && input.key_pressed(egui::Key::F),
-                    input.modifiers.ctrl
-                        && input.modifiers.shift
-                        && input.key_pressed(egui::Key::E),
-                    input.modifiers.ctrl && input.key_pressed(egui::Key::Enter),
-                    input.key_pressed(egui::Key::F12),
-                )
-            });
+            let shortcuts_enabled = !self.show_settings;
+            let f5 = shortcuts_enabled && ui.ctx().input(|input| input.key_pressed(egui::Key::F5));
+            let run_shortcut = shortcuts_enabled
+                && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.run);
+            let format_key = shortcuts_enabled
+                && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.format);
+            let plan_key = shortcuts_enabled
+                && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.explain);
             if f5 {
                 toggle_run = true;
             }
-            if ctrl_enter {
+            if run_shortcut {
                 run_current = true;
             }
             if format_key {
@@ -6262,39 +7391,96 @@ impl DbCraftApp {
             if plan_key {
                 build_plan = true;
             }
-            if f12 {
-                goto_definition = true;
-            }
 
             let editor_id = egui::Id::unique(("egui_pop_editors", tab.editor.id()));
-            let editor_focused = ui.memory(|memory| memory.has_focus(editor_id));
+            let editor_focused =
+                shortcuts_enabled && ui.memory(|memory| memory.has_focus(editor_id));
+            if editor_focused
+                && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.definition)
+            {
+                goto_definition = true;
+            }
+            if editor_focused
+                && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.complete)
+            {
+                if let Some((modifiers, key)) =
+                    shortcut_to_egui(&self.settings.shortcuts.complete)
+                {
+                    ui.ctx().input_mut(|input| {
+                        input.consume_key(modifiers, key);
+                    });
+                }
+                tab.editor.request_completion();
+            }
             let tab_pressed = editor_focused
+                && !tab.editor.completion_open()
                 && ui.input(|input| {
                     input.key_pressed(egui::Key::Tab) && !input.modifiers.any()
                 });
             if tab_pressed {
-                let expansion = snippet_word(&tab.editor).and_then(|(replace, selected, word)| {
-                    find_snippet(&self.settings.custom_snippets, tab.dialect, &word)
-                        .map(|body| (replace, selected, body))
-                });
-                if let Some((replace, selected, body)) = expansion {
+                let expansion = if self.settings.completion_enabled {
+                    snippet_word(&tab.editor).and_then(|(replace, selected, word)| {
+                        if word.chars().count() < 2 {
+                            return None;
+                        }
+                        find_snippet_entry(&self.settings.custom_snippets, tab.dialect, &word)
+                            .map(|(body, id)| (replace, selected, body, id.map(str::to_string)))
+                    })
+                } else {
+                    None
+                };
+                if let Some((replace, selected, body, id)) = expansion {
+                    if let Some(id) = id {
+                        snippet_record = Some(id);
+                    }
                     ui.input_mut(|input| {
                         input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
                     });
-                    let (insert, cursors) = expand_snippet(body, &selected);
+                    let expanded = expand_snippet_full(body, &selected);
                     let start = pos_to_char_index(&tab.editor.text(), replace.span().start);
                     tab.editor.set_selection(replace);
-                    let _ = tab.editor.insert(None, &insert, EditKind::Completion, "snippet");
+                    let _ = tab.editor.insert(
+                        None,
+                        &expanded.text,
+                        EditKind::Completion,
+                        "snippet",
+                    );
                     let text = tab.editor.text();
-                    let stops: Vec<usize> = cursors.iter().map(|cursor| start + cursor).collect();
                     tab.snippet_text_len = text.chars().count();
-                    if let Some(first) = stops.first() {
-                        tab.editor.set_selection(Selection::caret(char_index_to_pos(
-                            &text,
-                            (*first).min(tab.snippet_text_len),
-                        )));
+                    let mut stops: Vec<(usize, usize)> = expanded
+                        .stops
+                        .iter()
+                        .map(|stop| (start + stop.start, start + stop.end))
+                        .collect();
+                    let clamp_range = |(from, to): (usize, usize), length: usize| {
+                        (from.min(length), to.min(length))
+                    };
+                    if let Some(selection) = expanded.selection {
+                        let (from, to) = clamp_range(
+                            (start + selection.0, start + selection.1),
+                            tab.snippet_text_len,
+                        );
+                        tab.editor.set_selection(Selection::new(
+                            char_index_to_pos(&text, from),
+                            char_index_to_pos(&text, to),
+                        ));
+                        tab.snippet_jumps = stops;
+                    } else if let Some(first) = stops.first().copied() {
+                        let (from, to) = clamp_range(first, tab.snippet_text_len);
+                        tab.editor.set_selection(Selection::new(
+                            char_index_to_pos(&text, from),
+                            char_index_to_pos(&text, to),
+                        ));
+                        tab.snippet_jumps = stops.split_off(1);
+                    } else {
+                        tab.snippet_jumps.clear();
                     }
-                    tab.snippet_jumps = stops.into_iter().skip(1).collect();
+                    if tab.editor.selection().is_empty()
+                        && self.settings.completion_enabled
+                        && self.settings.completion_auto_trigger
+                    {
+                        reopen_after_snippet = true;
+                    }
                 } else if !tab.snippet_jumps.is_empty() {
                     ui.input_mut(|input| {
                         input.consume_key(egui::Modifiers::NONE, egui::Key::Tab);
@@ -6303,22 +7489,126 @@ impl DbCraftApp {
                     let length = text.chars().count();
                     let delta = length as isize - tab.snippet_text_len as isize;
                     for stop in &mut tab.snippet_jumps {
-                        *stop = (*stop as isize + delta).max(0) as usize;
+                        stop.0 = (stop.0 as isize + delta).max(0) as usize;
+                        stop.1 = (stop.1 as isize + delta).max(0) as usize;
                     }
-                    let next = tab.snippet_jumps.remove(0);
-                    tab.editor
-                        .set_selection(Selection::caret(char_index_to_pos(&text, next.min(length))));
+                    let (from, to) = tab.snippet_jumps.remove(0);
+                    tab.editor.set_selection(Selection::new(
+                        char_index_to_pos(&text, from.min(length)),
+                        char_index_to_pos(&text, to.min(length)),
+                    ));
                     tab.snippet_text_len = length;
                 }
             }
 
             let height = ui.available_height().max(220.0);
-            let _ = CodeEditor::new()
+            let output = CodeEditor::new()
                 .label(&tab.title)
                 .height(height)
                 .show(ui, &tab.editor);
+            for signal in &output.signals {
+                if let egui_pop_editors::Signal::SnippetAccepted { id, remaining } = signal {
+                    let text = tab.editor.text();
+                    tab.snippet_text_len = text.chars().count();
+                    tab.snippet_jumps = remaining
+                        .iter()
+                        .map(|span| {
+                            (
+                                pos_to_char_index(&text, span.start),
+                                pos_to_char_index(&text, span.end),
+                            )
+                        })
+                        .collect();
+                    if let Some(id) = id {
+                        snippet_record.get_or_insert_with(|| id.clone());
+                    }
+                    if tab.editor.selection().is_empty()
+                        && self.settings.completion_enabled
+                        && self.settings.completion_auto_trigger
+                    {
+                        reopen_after_snippet = true;
+                    }
+                }
+            }
+            let has_selection = !tab.editor.selection().is_empty();
+            output.response.context_menu(|ui| {
+                if ui.button("执行 SQL").clicked() {
+                    run_current = true;
+                    ui.close();
+                }
+                if ui.button("查看执行计划").clicked() {
+                    build_plan = true;
+                    ui.close();
+                }
+                if ui.button("格式化 SQL").clicked() {
+                    format = true;
+                    ui.close();
+                }
+                if ui.button("转到定义").clicked() {
+                    goto_definition = true;
+                    ui.close();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("复制"))
+                    .clicked()
+                {
+                    let text = tab.editor.selected_text();
+                    if !text.is_empty() {
+                        ui.ctx().copy_text(text);
+                    }
+                    tab.editor.request_focus();
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("剪切"))
+                    .clicked()
+                {
+                    let text = tab.editor.selected_text();
+                    if !text.is_empty() {
+                        ui.ctx().copy_text(text);
+                        let _ = tab
+                            .editor
+                            .insert(None, "", EditKind::Cut, "context-menu");
+                    }
+                    tab.editor.request_focus();
+                    ui.close();
+                }
+                if ui.button("粘贴").clicked() {
+                    let pasted = arboard::Clipboard::new()
+                        .ok()
+                        .and_then(|mut clipboard| clipboard.get_text().ok());
+                    if let Some(text) = pasted.filter(|text| !text.is_empty()) {
+                        let text = text.replace("\r\n", "\n");
+                        let _ = tab
+                            .editor
+                            .insert(None, &text, EditKind::Paste, "context-menu");
+                    }
+                    tab.editor.request_focus();
+                    ui.close();
+                }
+            });
         }
 
+        if let Some(id) = snippet_record {
+            dbcraft_storage::record_snippet_usage(
+                &mut self.settings.snippet_usage,
+                &id,
+                now_millis(),
+            );
+            self.save_settings();
+            let jumps = self.tabs[index].snippet_jumps.clone();
+            let text_len = self.tabs[index].snippet_text_len;
+            self.rebuild_all_editors();
+            self.tabs[index].snippet_jumps = jumps;
+            self.tabs[index].snippet_text_len = text_len;
+        }
+        if reopen_after_snippet {
+            self.tabs[index].editor.request_completion_auto();
+        }
+        if let Some(database) = switch_db {
+            self.switch_tab_database(index, database);
+        }
         if run_current && self.tabs[index].job.is_none() {
             self.start_run_at_cursor(index);
         } else if format && self.tabs[index].job.is_none() {
@@ -6349,14 +7639,26 @@ impl DbCraftApp {
             self.request_delete(index);
         }
         if save_edits {
-            self.save_table_edits(index);
+            self.request_save_table_edits(index, false);
         } else if reload_table {
             self.run_table_query(index);
         } else if toggle_run {
             self.start_or_cancel(index);
         }
-        if open_history {
-            self.show_history = true;
+        if toolbar_new_query {
+            self.new_query();
+        }
+        if toolbar_open_sql {
+            self.open_sql_dialog();
+        }
+        if toolbar_save_sql {
+            self.save_sql(false);
+        }
+        if toolbar_save_sql_as {
+            self.save_sql(true);
+        }
+        if let Some(path) = toolbar_open_recent {
+            self.open_sql_path(path);
         }
     }
 
@@ -6556,163 +7858,825 @@ impl DbCraftApp {
     }
 
     fn format_tab(&mut self, index: usize) {
+        let keyword_case = self.settings.sql_keyword_case;
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        let sql = tab.editor.text();
-        if sql.trim().is_empty() {
+        let selection = tab.editor.selection();
+        let source = if selection.is_empty() {
+            tab.editor.text()
+        } else {
+            tab.editor.selected_text()
+        };
+        if source.trim().is_empty() {
             return;
         }
-        let formatted = format_sql(&sql);
-        let _ = tab.editor.set_text(None, &formatted, "format");
+        let formatted = format_sql(&source, keyword_case);
+        if selection.is_empty() {
+            let _ = tab.editor.set_text(None, &formatted, "format");
+        } else {
+            let original = tab.editor.text();
+            let start = pos_to_char_index(&original, selection.span().start);
+            tab.editor.set_selection(selection);
+            let _ = tab.editor.insert(None, &formatted, EditKind::Replace, "format");
+            let updated = tab.editor.text();
+            let end = start + formatted.chars().count();
+            tab.editor.set_selection(Selection::new(
+                char_index_to_pos(&updated, start),
+                char_index_to_pos(&updated, end),
+            ));
+        }
         tab.summary = "已格式化".into();
     }
 
     fn show_results(&mut self, ui: &mut egui::Ui) {
-        let mut export = None;
-        let mut activated_cell = None;
-        let mut sort_request = None;
+        let mut export: Option<ResultExportDraft> = None;
+        let mut activated_cell: Option<(String, DbValue)> = None;
+        let mut sort_request: Option<(usize, String, bool)> = None;
+        let mut view_toggle: Option<bool> = None;
+        let mut reload_table = false;
+        let mut open_insert = false;
+        let mut delete_rows = false;
+        let mut save_edits = false;
 
         if let Some(index) = self.active_tab {
             if index >= self.tabs.len() {
                 self.active_tab = None;
                 return;
             }
+            let show_plan = self.show_plan;
+            let tokens = Tokens::of(ui.ctx());
+            let tab = &mut self.tabs[index];
+            let running = tab.job.is_some();
+            let tab_id = tab.id;
 
-            {
-                let tab = &mut self.tabs[index];
-                ui.horizontal(|ui| {
-                    ui.strong("结果");
-                    ui.separator();
-                    ui.label(&tab.summary);
-                    if tab.last_run_ms > 0.0 {
-                        ui.weak(format!("{:.1} ms", tab.last_run_ms));
-                    }
-                    if !tab.results.is_empty() {
-                        ui.separator();
-                        ui.weak(format!("{} 个结果", tab.results.len()));
-                    }
-                    if tab.job.is_some() {
-                        ui.spinner();
-                    }
-                });
-                if let Some(error) = &tab.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
-                }
-                ui.separator();
-
-                if tab.results.is_empty() {
-                    if tab.job.is_some() {
-                        ui.weak("执行中…");
+            if let Some(table) = tab.table.as_mut() {
+                let selected = tab.selected_result;
+                let has_result = tab
+                    .results
+                    .get(selected)
+                    .is_some_and(ResultGrid::has_result);
+                let editable = tab
+                    .results
+                    .get(selected)
+                    .is_some_and(ResultGrid::is_editable);
+                let mut editing_now = tab
+                    .results
+                    .get(selected)
+                    .is_some_and(ResultGrid::editing);
+                let editing_toggle = editing_now;
+                let pending = tab
+                    .results
+                    .get(selected)
+                    .map(ResultGrid::pending_edits)
+                    .unwrap_or(0);
+                let (can_undo, can_redo) = tab
+                    .results
+                    .get(selected)
+                    .map(|grid| (grid.undo_depth(), grid.redo_depth()))
+                    .unwrap_or((0, 0));
+                let selected_count = tab
+                    .results
+                    .get_mut(selected)
+                    .map(ResultGrid::selected_row_count)
+                    .unwrap_or(0);
+                let action_notice = tab
+                    .results
+                    .get(selected)
+                    .and_then(ResultGrid::action_notice)
+                    .map(str::to_string);
+                let header_hint = if running {
+                    None
+                } else if tab.error.is_some() && tab.results.is_empty() {
+                    Some(("执行失败".to_string(), true))
+                } else if let Some(grid) =
+                    tab.results.get(selected).filter(|grid| grid.has_result())
+                {
+                    let hint = if grid.has_columns() {
+                        format!("{} 行 · {:.0} ms", grid.row_count(), tab.last_run_ms)
                     } else {
-                        ui.weak("执行查询后显示结果");
-                    }
+                        format!("执行成功 · {} · {:.0} ms", grid.summary(), tab.last_run_ms)
+                    };
+                    Some((hint, false))
                 } else {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let tab_id = tab.id;
-                            for result_index in 0..tab.results.len() {
-                                let _ = ui.push_id(("result-block", tab_id, result_index), |ui| {
-                                    let statement =
-                                        tab.results[result_index].statement().to_string();
-                                    let summary = tab.results[result_index].summary().to_string();
-                                    let has_columns = tab.results[result_index].has_columns();
-                                    let rows = tab.results[result_index].row_count();
+                    Some(("尚未执行".to_string(), false))
+                };
+                let has_export = has_result;
+                let show_columns_hint = !editable && has_result;
+                let export_title = tab.title.clone();
+                let export_count = tab.results.len();
+                let read_only_hint = if !supports_inline_edit(table.kind) {
+                    format!("{} 表数据目前为只读", table.kind.label())
+                } else {
+                    "该表没有主键，暂不支持内联编辑".to_string()
+                };
+                let mut undo_clicked = false;
+                let mut redo_clicked = false;
+                let mut rollback_clicked = false;
 
-                                    ui.horizontal(|ui| {
-                                        ui.strong(format!("结果 {}", result_index + 1));
-                                        if !statement.is_empty() {
-                                            ui.weak(sql_preview(&statement, 90));
+                let header_rect = {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 38.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(rect, 0.0, tokens.surface.panel);
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.bottom(),
+                        egui::Stroke::new(1.0, tokens.border.default),
+                    );
+                    rect
+                };
+                {
+                    let mut bar = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(header_rect.shrink2(egui::vec2(10.0, 4.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    bar.set_clip_rect(ui.clip_rect().intersect(header_rect));
+                    bar.spacing_mut().item_spacing.x = 8.0;
+                    bar.label(
+                        egui::RichText::new("表数据")
+                            .strong()
+                            .color(tokens.text.default),
+                    );
+                    if running {
+                        bar.spinner();
+                        bar.label(
+                            egui::RichText::new("执行中…")
+                                .size(11.0)
+                                .color(tokens.text.muted),
+                        );
+                    } else if let Some((hint, failed)) = &header_hint {
+                        if *failed {
+                            compact_badge(&mut bar, hint, tokens.status.danger, &tokens);
+                        } else {
+                            bar.label(
+                                egui::RichText::new(hint)
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                        }
+                    }
+                    bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if has_export {
+                            result_export_menu(
+                                ui,
+                                &mut tab.results[selected],
+                                selected,
+                                export_count,
+                                tab.kind,
+                                &export_title,
+                                &mut export,
+                            );
+                        }
+                    });
+                }
+
+                egui::Frame::new()
+                    .fill(mix_color(tokens.surface.panel, tokens.surface.canvas, 0.35))
+                    .inner_margin(egui::Margin {
+                        left: 10,
+                        right: 10,
+                        top: 6,
+                        bottom: 6,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = egui::vec2(7.0, 5.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("表 {}", table.table))
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            if pane_button(ui, "刷新", PaneButtonKind::Default, !running, &tokens)
+                                .on_hover_text("重新执行当前表查询")
+                                .clicked()
+                            {
+                                reload_table = true;
+                            }
+                            if pane_button(
+                                ui,
+                                "上一页",
+                                PaneButtonKind::Default,
+                                !running && table.page > 0,
+                                &tokens,
+                            )
+                            .on_hover_text("上一页")
+                            .clicked()
+                            {
+                                table.page = table.page.saturating_sub(1);
+                                reload_table = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!("第 {} 页", table.page + 1))
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            if pane_button(ui, "下一页", PaneButtonKind::Default, !running, &tokens)
+                                .on_hover_text("下一页")
+                                .clicked()
+                            {
+                                table.page += 1;
+                                reload_table = true;
+                            }
+                            ui.label(
+                                egui::RichText::new("每页")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            let page_size = table.page_size;
+                            egui::ComboBox::from_id_salt(("page-size", tab_id))
+                                .selected_text(
+                                    egui::RichText::new(page_size.to_string()).size(11.0),
+                                )
+                                .width(62.0)
+                                .show_ui(ui, |ui| {
+                                    for size in [50usize, 200, 500, 1000] {
+                                        if ui
+                                            .selectable_value(
+                                                &mut table.page_size,
+                                                size,
+                                                size.to_string(),
+                                            )
+                                            .clicked()
+                                        {
+                                            table.page = 0;
+                                            reload_table = true;
                                         }
-                                        ui.separator();
-                                        ui.weak(&summary);
-                                        if has_columns {
-                                            let selected_count = tab.results[result_index]
-                                                .selected_cell_count();
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.menu_button("导出", |ui| {
-                                                        for (kind, label) in [
-                                                            (ExportKind::Csv, "CSV"),
-                                                            (ExportKind::Json, "JSON"),
-                                                            (ExportKind::Sql, "INSERT SQL"),
-                                                            (ExportKind::Xlsx, "Excel"),
-                                                        ] {
-                                                            if ui.button(label).clicked() {
-                                                                export = export_request(
-                                                                    tab,
-                                                                    result_index,
-                                                                    kind,
-                                                                    false,
-                                                                );
-                                                                ui.close();
-                                                            }
-                                                        }
-                                                    });
-                                                    ui.add_enabled_ui(selected_count > 0, |ui| {
-                                                        ui.menu_button(
-                                                            format!(
-                                                                "导出选中区域 ({selected_count} 格)"
-                                                            ),
-                                                            |ui| {
-                                                                for (kind, label) in [
-                                                                    (ExportKind::Csv, "CSV"),
-                                                                    (ExportKind::Json, "JSON"),
-                                                                    (
-                                                                        ExportKind::Sql,
-                                                                        "INSERT SQL",
-                                                                    ),
-                                                                    (ExportKind::Xlsx, "Excel"),
-                                                                ] {
-                                                                    if ui.button(label).clicked() {
-                                                                        export = export_request(
-                                                                            tab,
-                                                                            result_index,
-                                                                            kind,
-                                                                            true,
-                                                                        );
-                                                                        ui.close();
-                                                                    }
-                                                                }
-                                                            },
-                                                        );
-                                                    });
-                                                },
+                                    }
+                                });
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("排序")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            let sort_columns: Vec<String> = table
+                                .columns
+                                .iter()
+                                .map(|column| column.name.clone())
+                                .collect();
+                            let primary_sort = table.sort.first().cloned();
+                            let sort_selected = primary_sort
+                                .as_ref()
+                                .map(|spec| spec.column.clone())
+                                .unwrap_or_default();
+                            egui::ComboBox::from_id_salt(("table-sort", tab_id))
+                                .selected_text(
+                                    egui::RichText::new(if sort_selected.is_empty() {
+                                        "不排序".to_string()
+                                    } else {
+                                        sort_selected.clone()
+                                    })
+                                    .size(11.0),
+                                )
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(sort_selected.is_empty(), "不排序")
+                                        .clicked()
+                                    {
+                                        table.sort.clear();
+                                        table.page = 0;
+                                        reload_table = true;
+                                    }
+                                    for column in &sort_columns {
+                                        if ui
+                                            .selectable_label(sort_selected == *column, column)
+                                            .clicked()
+                                        {
+                                            let descending = primary_sort
+                                                .as_ref()
+                                                .is_some_and(|spec| {
+                                                    spec.column.eq_ignore_ascii_case(column)
+                                                        && spec.descending
+                                                });
+                                            table.sort = vec![SortSpec {
+                                                column: column.clone(),
+                                                descending,
+                                            }];
+                                            table.page = 0;
+                                            reload_table = true;
+                                        }
+                                    }
+                                });
+                            if let Some(spec) = primary_sort.as_ref() {
+                                if pane_button(
+                                    ui,
+                                    if spec.descending { "降序" } else { "升序" },
+                                    PaneButtonKind::Default,
+                                    !running,
+                                    &tokens,
+                                )
+                                .on_hover_text("切换排序方向")
+                                .clicked()
+                                {
+                                    if let Some(first) = table.sort.first_mut() {
+                                        first.descending = !first.descending;
+                                    }
+                                    table.page = 0;
+                                    reload_table = true;
+                                }
+                                for (position, spec) in table.sort.iter().enumerate() {
+                                    compact_badge(
+                                        ui,
+                                        &format!(
+                                            "{}. {} {}",
+                                            position + 1,
+                                            spec.column,
+                                            if spec.descending { "↓" } else { "↑" }
+                                        ),
+                                        tokens.status.success,
+                                        &tokens,
+                                    );
+                                }
+                                if pane_button(
+                                    ui,
+                                    "清除排序",
+                                    PaneButtonKind::Default,
+                                    !running,
+                                    &tokens,
+                                )
+                                .clicked()
+                                {
+                                    table.sort.clear();
+                                    table.page = 0;
+                                    reload_table = true;
+                                }
+                            }
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("过滤")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            let filter_columns: Vec<(String, String)> = table
+                                .columns
+                                .iter()
+                                .map(|column| (column.name.clone(), column.data_type.clone()))
+                                .collect();
+                            let draft_column = if filter_columns
+                                .iter()
+                                .any(|(name, _)| *name == table.filter_column)
+                            {
+                                table.filter_column.clone()
+                            } else {
+                                filter_columns
+                                    .first()
+                                    .map(|(name, _)| name.clone())
+                                    .unwrap_or_default()
+                            };
+                            if table.filter_column != draft_column {
+                                table.filter_column = draft_column.clone();
+                                if let Some((_, data_type)) = filter_columns
+                                    .iter()
+                                    .find(|(name, _)| *name == table.filter_column)
+                                {
+                                    table.filter_op = default_filter_op(data_type);
+                                }
+                            }
+                            egui::ComboBox::from_id_salt(("filter-column", tab_id))
+                                .selected_text(
+                                    egui::RichText::new(if draft_column.is_empty() {
+                                        "选择列".to_string()
+                                    } else {
+                                        draft_column.clone()
+                                    })
+                                    .size(11.0),
+                                )
+                                .width(112.0)
+                                .show_ui(ui, |ui| {
+                                    for (column, data_type) in &filter_columns {
+                                        if ui
+                                            .selectable_label(
+                                                table.filter_column == *column,
+                                                column,
+                                            )
+                                            .clicked()
+                                        {
+                                            table.filter_column = column.clone();
+                                            table.filter_op = default_filter_op(data_type);
+                                        }
+                                    }
+                                });
+                            if !draft_column.is_empty() {
+                                let data_type = filter_columns
+                                    .iter()
+                                    .find(|(name, _)| *name == draft_column)
+                                    .map(|(_, data_type)| data_type.as_str())
+                                    .unwrap_or("");
+                                let operators = filter_ops_for_type(data_type);
+                                egui::ComboBox::from_id_salt(("filter-op", tab_id))
+                                    .selected_text(
+                                        egui::RichText::new(table.filter_op.label()).size(11.0),
+                                    )
+                                    .width(86.0)
+                                    .show_ui(ui, |ui| {
+                                        for op in operators {
+                                            ui.selectable_value(
+                                                &mut table.filter_op,
+                                                op,
+                                                op.label(),
                                             );
                                         }
                                     });
-
-                                    if has_columns {
-                                        let height = result_block_height(rows);
-                                        tab.results[result_index].show_sized(ui, height);
-                                        if let Some((column, value)) =
-                                            tab.results[result_index].take_activated_cell()
-                                        {
-                                            activated_cell = Some((column, value));
-                                        }
-                                        if let Some((column, shift)) =
-                                            tab.results[result_index].take_sort_request()
-                                        {
-                                            sort_request = Some((result_index, column, shift));
-                                        }
+                                if table.filter_op.needs_value() {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut table.filter_value)
+                                            .hint_text("包含内容")
+                                            .desired_width(100.0),
+                                    );
+                                }
+                                if pane_button(
+                                    ui,
+                                    "添加条件",
+                                    PaneButtonKind::Default,
+                                    !running
+                                        && (!table.filter_op.needs_value()
+                                            || !table.filter_value.trim().is_empty()),
+                                    &tokens,
+                                )
+                                .on_hover_text("添加条件（多个条件之间是 AND）")
+                                .clicked()
+                                {
+                                    let data_type = filter_columns
+                                        .iter()
+                                        .find(|(name, _)| *name == table.filter_column)
+                                        .map(|(_, data_type)| data_type.clone())
+                                        .unwrap_or_default();
+                                    table.filters.push(ColumnFilter {
+                                        column: table.filter_column.clone(),
+                                        data_type,
+                                        op: table.filter_op,
+                                        value: table.filter_value.trim().to_string(),
+                                    });
+                                    table.filter_value.clear();
+                                    table.page = 0;
+                                    reload_table = true;
+                                }
+                            }
+                            let mut remove_filter = None;
+                            for (filter_index, filter) in table.filters.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    compact_badge(
+                                        ui,
+                                        &format!(
+                                            "{} {}{}",
+                                            filter.column,
+                                            filter.op.label(),
+                                            if filter.value.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" {}", filter.value)
+                                            }
+                                        ),
+                                        tokens.status.success,
+                                        &tokens,
+                                    );
+                                    if ui.small_button("×").on_hover_text("移除条件").clicked() {
+                                        remove_filter = Some(filter_index);
                                     }
-                                    ui.add_space(10.0);
                                 });
                             }
+                            if let Some(filter_index) = remove_filter {
+                                table.filters.remove(filter_index);
+                                table.page = 0;
+                                reload_table = true;
+                            }
+                            if !table.filters.is_empty()
+                                && pane_button(ui, "清除", PaneButtonKind::Default, !running, &tokens)
+                                    .clicked()
+                            {
+                                table.filters.clear();
+                                table.page = 0;
+                                reload_table = true;
+                            }
                         });
+
+                        if editable {
+                            ui.add_space(2.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.checkbox(&mut editing_now, "编辑数据").changed() {
+                                    // applied after the table borrow ends
+                                }
+                                if pending > 0 {
+                                    compact_badge(
+                                        ui,
+                                        &format!("待提交 {pending} 项"),
+                                        tokens.status.warning,
+                                        &tokens,
+                                    );
+                                }
+                                if !running
+                                    && pane_button(
+                                        ui,
+                                        "新增行",
+                                        PaneButtonKind::Default,
+                                        true,
+                                        &tokens,
+                                    )
+                                    .on_hover_text("在结果末尾追加一行，提交时执行 INSERT")
+                                    .clicked()
+                                {
+                                    open_insert = true;
+                                }
+                                if pane_button(
+                                    ui,
+                                    "撤销",
+                                    PaneButtonKind::Default,
+                                    editing_now && can_undo > 0 && !running,
+                                    &tokens,
+                                )
+                                .on_hover_text("撤销最近一步本地编辑（Ctrl+Z）")
+                                .clicked()
+                                {
+                                    undo_clicked = true;
+                                }
+                                if pane_button(
+                                    ui,
+                                    "重做",
+                                    PaneButtonKind::Default,
+                                    editing_now && can_redo > 0 && !running,
+                                    &tokens,
+                                )
+                                .on_hover_text("重做（Ctrl+Y / Ctrl+Shift+Z）")
+                                .clicked()
+                                {
+                                    redo_clicked = true;
+                                }
+                                let delete_label = if selected_count > 0 {
+                                    format!("删除选中行 ({selected_count})")
+                                } else {
+                                    "删除选中行".to_string()
+                                };
+                                if pane_button(
+                                    ui,
+                                    &delete_label,
+                                    PaneButtonKind::Default,
+                                    selected_count > 0 && !running,
+                                    &tokens,
+                                )
+                                .on_hover_text("删除当前选中行，提交时执行 DELETE")
+                                .clicked()
+                                {
+                                    delete_rows = true;
+                                }
+                                if let Some(rowid) = &table.rowid {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "无主键：使用隐藏的 {rowid} 定位行"
+                                        ))
+                                        .size(11.0)
+                                        .color(tokens.text.muted),
+                                    );
+                                } else if !table.pk_columns.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "主键：{}",
+                                            table.pk_columns.join(", ")
+                                        ))
+                                        .size(11.0)
+                                        .color(tokens.text.muted),
+                                    );
+                                }
+                                if pane_button(
+                                    ui,
+                                    "提交修改",
+                                    PaneButtonKind::Run,
+                                    editing_now && pending > 0 && !running,
+                                    &tokens,
+                                )
+                                .on_hover_text("在一个事务中提交全部修改")
+                                .clicked()
+                                {
+                                    save_edits = true;
+                                }
+                                if pane_button(
+                                    ui,
+                                    "回滚",
+                                    PaneButtonKind::Default,
+                                    editing_now && pending > 0 && !running,
+                                    &tokens,
+                                )
+                                .on_hover_text("丢弃本次修改并重新加载")
+                                .clicked()
+                                {
+                                    rollback_clicked = true;
+                                }
+                                if let Some(notice) = &action_notice {
+                                    ui.label(
+                                        egui::RichText::new(notice)
+                                            .size(11.0)
+                                            .color(tokens.text.muted),
+                                    );
+                                }
+                            });
+                        } else if show_columns_hint {
+                            ui.label(
+                                egui::RichText::new(&read_only_hint)
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                        }
+                    });
+                let (line, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter().rect_filled(line, 0.0, tokens.border.default);
+
+                if editing_now != editing_toggle {
+                    if let Some(grid) = tab.results.get_mut(selected) {
+                        grid.set_editing(editing_now);
+                    }
+                    table.editing = editing_now;
+                }
+                if undo_clicked && let Some(grid) = tab.results.get_mut(selected) {
+                    grid.undo();
+                }
+                if redo_clicked && let Some(grid) = tab.results.get_mut(selected) {
+                    grid.redo();
+                }
+                if rollback_clicked {
+                    if let Some(grid) = tab.results.get_mut(selected) {
+                        grid.clear_edits();
+                    }
+                    table.editing = false;
+                    reload_table = true;
                 }
             }
 
-            if let Some(request) = export {
-                self.export(request);
+            if tab.table.is_none() {
+                let header_rect = {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 38.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(rect, 0.0, tokens.surface.panel);
+                    ui.painter().hline(
+                        rect.x_range(),
+                        rect.bottom(),
+                        egui::Stroke::new(1.0, tokens.border.default),
+                    );
+                    rect
+                };
+                {
+                    let mut bar = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(header_rect.shrink2(egui::vec2(10.0, 4.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                    );
+                    bar.set_clip_rect(ui.clip_rect().intersect(header_rect));
+                    bar.spacing_mut().item_spacing.x = 6.0;
+                    if result_view_tab(&mut bar, "结果", !show_plan, &tokens).clicked() {
+                        view_toggle = Some(false);
+                    }
+                    if result_view_tab(&mut bar, "执行计划", show_plan, &tokens).clicked() {
+                        view_toggle = Some(true);
+                    }
+                    bar.add_space(4.0);
+                    if show_plan {
+                        if let Some(error) = &tab.plan_error {
+                            compact_badge(&mut bar, "执行计划失败", tokens.status.danger, &tokens);
+                            if let Some(first) = error.lines().next() {
+                                bar.label(
+                                    egui::RichText::new(first)
+                                        .size(11.0)
+                                        .color(tokens.text.muted),
+                                );
+                            }
+                        } else if tab.plans.is_empty() {
+                            bar.label(
+                                egui::RichText::new("尚未生成执行计划")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                        } else {
+                            bar.label(
+                                egui::RichText::new(format!(
+                                    "{} 条 · {}计划",
+                                    tab.plans.len(),
+                                    if tab.plan_actual { "实际" } else { "估计" }
+                                ))
+                                .size(11.0)
+                                .color(tokens.text.muted),
+                            );
+                        }
+                    } else if running {
+                        bar.spinner();
+                        bar.label(
+                            egui::RichText::new("执行中…")
+                                .size(11.0)
+                                .color(tokens.text.muted),
+                        );
+                    } else if tab.results.is_empty() && tab.error.is_some() {
+                        compact_badge(&mut bar, "执行失败", tokens.status.danger, &tokens);
+                    } else if tab.results.len() > 1 {
+                        let success = tab.results.len();
+                        let total = tab.statement_total.max(success);
+                        let failed = if tab.error.is_some() {
+                            total.saturating_sub(success).max(1)
+                        } else {
+                            total.saturating_sub(success)
+                        };
+                        let mut hint = format!("{success} / {total} 条 · 成功 {success}");
+                        if failed > 0 {
+                            hint.push_str(&format!(" · 失败 {failed}"));
+                        }
+                        hint.push_str(&format!(" · {:.0} ms", tab.last_run_ms));
+                        bar.label(
+                            egui::RichText::new(hint)
+                                .size(11.0)
+                                .color(tokens.text.muted),
+                        );
+                    } else if let Some(grid) = tab.results.first() {
+                        let hint = if grid.has_columns() {
+                            format!("{} 行 · {:.0} ms", grid.row_count(), tab.last_run_ms)
+                        } else {
+                            format!(
+                                "执行成功 · {} · {:.0} ms",
+                                grid.summary(),
+                                tab.last_run_ms
+                            )
+                        };
+                        bar.label(
+                            egui::RichText::new(hint)
+                                .size(11.0)
+                                .color(tokens.text.muted),
+                        );
+                    } else {
+                        bar.label(
+                            egui::RichText::new("尚未执行")
+                                .size(11.0)
+                                .color(tokens.text.muted),
+                        );
+                    }
+                    bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !show_plan && tab.results.len() == 1 && tab.results[0].has_columns() {
+                            let export_title = tab.title.clone();
+                            let kind = tab.kind;
+                            result_export_menu(
+                                ui,
+                                &mut tab.results[0],
+                                0,
+                                1,
+                                kind,
+                                &export_title,
+                                &mut export,
+                            );
+                        }
+                    });
+                }
+                if show_plan {
+                    render_plan_inline(ui, tab, &tokens);
+                } else {
+                    render_result_body(
+                        ui,
+                        tab,
+                        &tokens,
+                        &mut export,
+                        &mut activated_cell,
+                        &mut sort_request,
+                    );
+                }
+            } else {
+                render_result_body(
+                    ui,
+                    tab,
+                    &tokens,
+                    &mut export,
+                    &mut activated_cell,
+                    &mut sort_request,
+                );
             }
+
             if let Some((column, value)) = activated_cell {
                 self.cell_viewer = Some(CellViewer::from_value(column, value));
             }
             if let Some((result_index, column, shift)) = sort_request {
                 self.handle_sort_request(index, result_index, column, shift);
+            }
+            if let Some(request) = export {
+                self.result_export_dialog = Some(request);
+            }
+            if let Some(view) = view_toggle {
+                self.show_plan = view;
+            }
+            if reload_table {
+                self.run_table_query(index);
+            } else if save_edits {
+                self.request_save_table_edits(index, false);
+            }
+            if open_insert {
+                self.open_insert_dialog(index);
+            }
+            if delete_rows {
+                self.request_delete(index);
             }
         } else {
             ui.weak("没有打开的查询");
@@ -6770,33 +8734,132 @@ impl DbCraftApp {
     }
 
     fn show_status(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
-            if let Some(index) = self.active_tab {
-                if let Some(tab) = self.tabs.get(index) {
-                    let dot_color = if tab.job.is_some() {
-                        tokens.accent.default
-                    } else {
-                        tokens.status.success
-                    };
-                    ui.label(egui::RichText::new("●").size(9.0).color(dot_color));
-                    ui.label(&tab.connection_name);
-                    ui.separator();
-                    ui.label(&tab.summary);
-                    if let Some(grid) = tab.results.get(tab.selected_result)
-                        && grid.has_result()
-                    {
-                        ui.weak(format!("{} 行", grid.row_count()));
-                    }
-                    if tab.job.is_some() {
-                        ui.spinner();
-                    }
+        let tokens = Tokens::of(ui.ctx());
+        let faint = faint_color(self.dark);
+        let active = self.active_tab.and_then(|index| self.tabs.get(index));
+        let info = active.map(|tab| {
+            (
+                tab.connection_name.clone(),
+                match tab.kind {
+                    ConnectionKind::Sqlite => "SQLite",
+                    ConnectionKind::Mysql => "MySQL",
+                    ConnectionKind::Mssql => "T-SQL",
+                },
+                self.metadata
+                    .get(&tab.connection_id)
+                    .and_then(|metadata| metadata.current_database.clone())
+                    .or_else(|| tab.table.as_ref().and_then(|table| table.database.clone())),
+                tab.in_transaction,
+                tab.job.is_some(),
+                tab.error.is_some(),
+                tab.results
+                    .get(tab.selected_result)
+                    .filter(|grid| grid.has_result())
+                    .map(|grid| grid.row_count()),
+                tab.last_run_ms,
+                tab.summary.clone(),
+            )
+        });
+        let session_count = self.tabs.len();
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
+            let (dot_rect, _) =
+                ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+            let online = info.is_some();
+            ui.painter().circle_filled(
+                dot_rect.center(),
+                3.5,
+                if online {
+                    tokens.status.success
+                } else {
+                    faint
+                },
+            );
+            if let Some((
+                connection_name,
+                dialect,
+                database,
+                in_transaction,
+                running,
+                failed,
+                rows,
+                elapsed,
+                summary,
+            )) = &info
+            {
+                ui.label(
+                    egui::RichText::new(connection_name)
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
+                ui.label(
+                    egui::RichText::new(*dialect)
+                        .size(11.0)
+                        .color(tokens.text.default),
+                );
+                if let Some(database) = database {
+                    ui.label(
+                        egui::RichText::new(format!("库 {database}"))
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    );
                 }
+                if *in_transaction {
+                    ui.label(
+                        egui::RichText::new("事务中")
+                            .size(11.0)
+                            .color(tokens.status.warning),
+                    );
+                }
+                status_sep(ui, tokens.border.default);
+                let run_text = if *running {
+                    "执行中…".to_string()
+                } else if *failed {
+                    "执行失败".to_string()
+                } else if let Some(rows) = rows {
+                    format!("{rows} 行")
+                } else if summary == "尚未执行" || summary.is_empty() {
+                    "—".to_string()
+                } else {
+                    summary.clone()
+                };
+                ui.label(
+                    egui::RichText::new(run_text)
+                        .size(11.0)
+                        .color(if *failed {
+                            tokens.status.danger
+                        } else {
+                            tokens.text.muted
+                        }),
+                );
+                if *elapsed > 0.0 {
+                    ui.label(
+                        egui::RichText::new(format!("{elapsed:.0} ms"))
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    );
+                }
+                status_sep(ui, tokens.border.default);
+                ui.label(
+                    egui::RichText::new(format!("{session_count} 个会话"))
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
             } else {
-                ui.label("就绪");
+                ui.label(
+                    egui::RichText::new("未连接")
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
+                status_sep(ui, tokens.border.default);
+                ui.label(
+                    egui::RichText::new("—")
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
             }
             if let Some(job) = &self.export_job {
-                ui.separator();
+                status_sep(ui, tokens.border.default);
                 let progress = job.reporter.progress();
                 let fraction = if progress.total == 0 {
                     0.0
@@ -6805,7 +8868,7 @@ impl DbCraftApp {
                 };
                 ui.add(
                     egui::ProgressBar::new(fraction)
-                        .desired_width(120.0)
+                        .desired_width(100.0)
                         .show_percentage(),
                 )
                 .on_hover_text(format!(
@@ -6822,205 +8885,1478 @@ impl DbCraftApp {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak(format!("DBCraft {VERSION}"));
-                ui.separator();
-                ui.weak(&self.status);
+                ui.spacing_mut().item_spacing.x = 9.0;
+                ui.label(
+                    egui::RichText::new(format!("v{VERSION}"))
+                        .size(10.0)
+                        .color(faint),
+                );
+                status_sep(ui, tokens.border.default);
+                ui.label(
+                    egui::RichText::new(&self.status)
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
             });
         });
+    }
+
+    fn validate_connection_draft(&mut self, draft: &mut ConnectionDraft) -> bool {
+        draft.error = None;
+        if draft.name.trim().is_empty() {
+            draft.error = Some("请填写连接名称".into());
+            return false;
+        }
+        if draft.kind == ConnectionKind::Sqlite {
+            if draft.file_path.trim().is_empty() {
+                draft.error = Some("请选择 SQLite 数据库文件".into());
+                return false;
+            }
+            return true;
+        }
+        if draft.host.trim().is_empty() {
+            draft.error = Some("请填写主机地址".into());
+            return false;
+        }
+        let instance = draft.instance.trim();
+        let has_instance = draft.kind == ConnectionKind::Mssql && !instance.is_empty();
+        if !has_instance {
+            match draft.port.trim().parse::<u16>() {
+                Ok(port) if port > 0 => {}
+                _ => {
+                    draft.error = Some("端口必须是 1-65535 的整数".into());
+                    return false;
+                }
+            }
+        }
+        if draft.user.trim().is_empty() {
+            draft.error = Some("请填写用户名".into());
+            return false;
+        }
+        true
+    }
+
+    fn connection_draft_config(&self, draft: &ConnectionDraft) -> Result<ServerConfig, String> {
+        let host = draft.host.trim().to_string();
+        let user = draft.user.trim().to_string();
+        let port = draft
+            .port
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "端口必须是 1-65535 的整数".to_string())?;
+        if port == 0 {
+            return Err("端口必须是 1-65535 的整数".into());
+        }
+        let database = {
+            let value = draft.database.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        };
+        let instance = {
+            let value = draft.instance.trim();
+            (draft.kind == ConnectionKind::Mssql && !value.is_empty())
+                .then(|| value.to_string())
+        };
+        match draft.kind {
+            ConnectionKind::Mysql => Ok(ServerConfig::Mysql(MysqlConfig {
+                host,
+                port,
+                user,
+                password: draft.password.clone(),
+                database,
+                tls: draft.tls,
+            })),
+            ConnectionKind::Mssql => Ok(ServerConfig::Mssql(MssqlConfig {
+                host,
+                port,
+                user,
+                password: draft.password.clone(),
+                database,
+                instance,
+            })),
+            ConnectionKind::Sqlite => Err("SQLite 连接不需要服务器配置".into()),
+        }
+    }
+
+    fn test_connection_draft(&mut self, draft: &mut ConnectionDraft) {
+        draft.error = None;
+        draft.test_result = None;
+        if draft.kind == ConnectionKind::Sqlite {
+            if draft.file_path.trim().is_empty() {
+                draft.error = Some("请选择 SQLite 数据库文件".into());
+                return;
+            }
+            let started = Instant::now();
+            let result = SqliteSession::open(Path::new(draft.file_path.trim()));
+            draft.test_result = Some((
+                result.is_ok(),
+                match result {
+                    Ok(_) => format!("SQLite 连接成功 · {} ms", started.elapsed().as_millis()),
+                    Err(error) => format!("SQLite 连接失败：{error}"),
+                },
+            ));
+            return;
+        }
+        if draft.name.trim().is_empty() {
+            draft.error = Some("请填写连接名称".into());
+            return;
+        }
+        if draft.host.trim().is_empty() {
+            draft.error = Some("请填写主机地址".into());
+            return;
+        }
+        if draft.user.trim().is_empty() {
+            draft.error = Some("请填写用户名".into());
+            return;
+        }
+        let config = match self.connection_draft_config(draft) {
+            Ok(config) => config,
+            Err(error) => {
+                draft.error = Some(error);
+                return;
+            }
+        };
+        let started = Instant::now();
+        let result = match config {
+            ServerConfig::Mysql(config) => MysqlSession::connect(config).map(|_| ()),
+            ServerConfig::Mssql(config) => MssqlSession::connect(config).map(|_| ()),
+        };
+        draft.test_result = Some((
+            result.is_ok(),
+            match result {
+                Ok(()) => format!("连接成功 · {} ms", started.elapsed().as_millis()),
+                Err(error) => format!("连接失败：{error}"),
+            },
+        ));
+    }
+
+    fn apply_new_connection(&mut self, mut draft: ConnectionDraft) -> bool {
+        if !self.validate_connection_draft(&mut draft) {
+            self.new_connection_draft = Some(draft);
+            return false;
+        }
+        if draft.kind == ConnectionKind::Sqlite {
+            let raw_path = PathBuf::from(draft.file_path.trim());
+            let path = std::fs::canonicalize(&raw_path).unwrap_or(raw_path);
+            let target = path.to_string_lossy().to_string();
+            let name = draft.name.trim().to_string();
+            let group = {
+                let value = draft.group.trim();
+                (!value.is_empty()).then(|| value.to_string())
+            };
+            if let Some(existing_id) = draft.connection_id {
+                if let Some(profile) = self.connections.get_mut(existing_id) {
+                    profile.name = name;
+                    profile.group = group;
+                    profile.target = target.clone();
+                }
+                self.metadata.insert(existing_id, Metadata::load(&target));
+                self.save_connections();
+                self.create_tab(existing_id);
+                self.status = format!("已更新连接 {target}");
+                self.new_connection_draft = None;
+                self.show_new_connection_dialog = false;
+                return true;
+            }
+            if let Some(existing_id) = self
+                .connections
+                .list()
+                .iter()
+                .find(|profile| {
+                    profile.kind == ConnectionKind::Sqlite
+                        && profile.target.eq_ignore_ascii_case(&target)
+                })
+                .map(|profile| profile.id)
+            {
+                if let Some(profile) = self.connections.get_mut(existing_id) {
+                    profile.name = name;
+                    profile.group = group;
+                }
+                self.metadata.insert(existing_id, Metadata::load(&target));
+                self.save_connections();
+                self.create_tab(existing_id);
+                self.status = format!("已打开 {target}");
+            } else {
+                let display_name =
+                    unique_connection_name(self.connections.list(), &name);
+                let id = self
+                    .connections
+                    .add(display_name, ConnectionKind::Sqlite, &target);
+                if let Some(profile) = self.connections.get_mut(id) {
+                    profile.group = group;
+                }
+                self.metadata.insert(id, Metadata::load(&target));
+                self.save_connections();
+                self.create_tab(id);
+                self.status = format!("已打开 {target}");
+            }
+            self.new_connection_draft = None;
+            self.show_new_connection_dialog = false;
+            return true;
+        }
+        let group = draft.group.trim().to_string();
+        let was_new = draft.connection_id.is_none();
+        let mut server = draft.to_server();
+        server.group = group.clone();
+        if !was_new {
+            let id = server.connection_id;
+            if let Some(id) = id {
+                // Existing server connections use the same connect path; keep
+                // the draft on failure.
+                self.connect_server_draft(server);
+                if let Some(failed) = self.server_dialog.take() {
+                    let _ = id;
+                    self.new_connection_draft =
+                        Some(ConnectionDraft::from_server(failed));
+                    return false;
+                }
+                self.new_connection_draft = None;
+                self.show_new_connection_dialog = false;
+                return true;
+            }
+        }
+        self.connect_server_draft(server);
+        if let Some(failed) = self.server_dialog.take() {
+            self.new_connection_draft = Some(ConnectionDraft::from_server(failed));
+            false
+        } else {
+            self.new_connection_draft = None;
+            self.show_new_connection_dialog = false;
+            true
+        }
+    }
+
+    fn show_new_connection_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_new_connection_dialog {
+            return;
+        }
+        if self.new_connection_draft.is_none() {
+            self.new_connection_draft = Some(ConnectionDraft::for_kind(ConnectionKind::Sqlite));
+        }
+        let tokens = Tokens::of(ctx);
+        let mut draft = self.new_connection_draft.take().unwrap_or_else(|| {
+            ConnectionDraft::for_kind(ConnectionKind::Sqlite)
+        });
+        let mut close = false;
+        let mut save = false;
+        let mut test = false;
+        let mut browse = false;
+        let mut new_kind: Option<ConnectionKind> = None;
+
+        let modal_response = egui::Modal::new(egui::Id::unique("new-connection-choice"))
+            .frame(modal_frame(&tokens))
+            .show(ctx, |ui| {
+                ui.set_width(780.0);
+                if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                let title = if draft.connection_id.is_some() {
+                    "编辑连接"
+                } else {
+                    "新建连接"
+                };
+                let subtitle = if draft.connection_id.is_some() {
+                    "修改连接配置并重新连接。"
+                } else {
+                    "选择数据库类型，填写连接信息。"
+                };
+                modal_header(ui, title, subtitle, &tokens, &mut close);
+                egui::ScrollArea::vertical()
+                    .id_salt("connection-form-scroll")
+                    .max_height(620.0)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        modal_body(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                ui.columns(3, |columns| {
+                                    for (index, kind) in [
+                                        ConnectionKind::Sqlite,
+                                        ConnectionKind::Mysql,
+                                        ConnectionKind::Mssql,
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    {
+                                        if connection_type_card(
+                                            &mut columns[index],
+                                            kind,
+                                            draft.kind == kind,
+                                            &tokens,
+                                        )
+                                        .clicked()
+                                            && draft.kind != kind
+                                        {
+                                            new_kind = Some(kind);
+                                        }
+                                    }
+                                });
+                            });
+                            ui.add_space(16.0);
+
+                            let field_width =
+                                ((ui.available_width() - 14.0) / 2.0 - 2.0).max(140.0);
+                            egui::Grid::new("connection-form")
+                                .num_columns(2)
+                                .spacing([14.0, 12.0])
+                                .show(ui, |ui| {
+                                    // Connection name / group.
+                                    ui.vertical(|ui| {
+                                        modal_field_label(ui, "连接名称", &tokens);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut draft.name)
+                                                .desired_width(field_width)
+                                                .hint_text("例如：本地开发库"),
+                                        );
+                                    });
+                                    ui.vertical(|ui| {
+                                        modal_field_label(ui, "分组", &tokens);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut draft.group)
+                                                .desired_width(field_width)
+                                                .hint_text("可选"),
+                                        );
+                                    });
+                                    ui.end_row();
+
+                                    if draft.kind == ConnectionKind::Sqlite {
+                                        ui.vertical(|ui| {
+                                            modal_field_label(ui, "数据库文件", &tokens);
+                                            let browse_width = 72.0;
+                                            let input_width =
+                                                (field_width * 2.0 + 14.0 - browse_width - 8.0)
+                                                    .max(180.0);
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut draft.file_path,
+                                                    )
+                                                    .desired_width(input_width)
+                                                    .hint_text(
+                                                        "选择或粘贴 .db / .sqlite 文件路径",
+                                                    ),
+                                                );
+                                                if pane_button(
+                                                    ui,
+                                                    "浏览…",
+                                                    PaneButtonKind::Default,
+                                                    true,
+                                                    &tokens,
+                                                )
+                                                .clicked()
+                                                {
+                                                    browse = true;
+                                                }
+                                            });
+                                        });
+                                        ui.end_row();
+                                    } else {
+                                        ui.vertical(|ui| {
+                                            modal_field_label(
+                                                ui,
+                                                if draft.kind == ConnectionKind::Mssql {
+                                                    "主机 / host\\实例名"
+                                                } else {
+                                                    "主机"
+                                                },
+                                                &tokens,
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut draft.host)
+                                                    .desired_width(field_width)
+                                                    .hint_text(if draft.kind
+                                                        == ConnectionKind::Mssql
+                                                    {
+                                                        "127.0.0.1 或 192.168.0.52\\SQLEXPRESS"
+                                                    } else {
+                                                        "127.0.0.1"
+                                                    }),
+                                            );
+                                        });
+                                        ui.vertical(|ui| {
+                                            modal_field_label(ui, "端口", &tokens);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut draft.port)
+                                                    .desired_width(field_width)
+                                                    .hint_text("3306 / 1433"),
+                                            );
+                                        });
+                                        ui.end_row();
+
+                                        ui.vertical(|ui| {
+                                            modal_field_label(ui, "用户名", &tokens);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut draft.user)
+                                                    .desired_width(field_width),
+                                            );
+                                        });
+                                        ui.vertical(|ui| {
+                                            modal_field_label(ui, "密码", &tokens);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut draft.password)
+                                                    .password(true)
+                                                    .desired_width(field_width),
+                                            );
+                                        });
+                                        ui.end_row();
+
+                                        if draft.kind == ConnectionKind::Mssql {
+                                            ui.vertical(|ui| {
+                                                modal_field_label(ui, "实例名（可选）", &tokens);
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut draft.instance,
+                                                    )
+                                                    .desired_width(field_width)
+                                                    .hint_text("如 SQLEXPRESS"),
+                                                );
+                                            });
+                                            ui.vertical(|ui| {
+                                                modal_field_label(ui, "数据库", &tokens);
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut draft.database,
+                                                    )
+                                                    .desired_width(field_width)
+                                                    .hint_text("可选"),
+                                                );
+                                            });
+                                            ui.end_row();
+                                        } else {
+                                            ui.vertical(|ui| {
+                                                modal_field_label(ui, "数据库", &tokens);
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut draft.database,
+                                                    )
+                                                    .desired_width(field_width)
+                                                    .hint_text("可选"),
+                                                );
+                                            });
+                                            ui.vertical(|ui| {
+                                                modal_field_label(ui, "连接安全", &tokens);
+                                                ui.checkbox(&mut draft.tls, "使用 TLS");
+                                            });
+                                            ui.end_row();
+                                        }
+
+                                        ui.vertical(|ui| {
+                                            modal_field_label(ui, "密码保存", &tokens);
+                                            ui.checkbox(&mut draft.save_password, "保存到本地");
+                                        });
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.add_space(10.0);
+                            if let Some(error) = &draft.error {
+                                modal_error(ui, error, &tokens);
+                                ui.add_space(6.0);
+                            }
+                            if let Some((ok, message)) = &draft.test_result {
+                                let color = if *ok {
+                                    tokens.status.success
+                                } else {
+                                    tokens.status.danger
+                                };
+                                egui::Frame::new()
+                                    .fill(mix_color(tokens.surface.canvas, color, 0.08))
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        mix_color(tokens.surface.canvas, color, 0.30),
+                                    ))
+                                    .corner_radius(7)
+                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.painter().circle_filled(
+                                                ui.cursor().min
+                                                    + egui::vec2(4.0, 8.0),
+                                                3.5,
+                                                color,
+                                            );
+                                            ui.add_space(10.0);
+                                            ui.label(
+                                                egui::RichText::new(message)
+                                                    .size(11.0)
+                                                    .color(color),
+                                            );
+                                        });
+                                    });
+                                ui.add_space(8.0);
+                            }
+                            if draft.kind == ConnectionKind::Sqlite {
+                                modal_note(
+                                    ui,
+                                    "连接配置保存在本地元数据库；SQLite 连接直接使用本地数据库文件，无需密码。",
+                                    &tokens,
+                                );
+                            } else if draft.kind == ConnectionKind::Mssql {
+                                modal_note(
+                                    ui,
+                                    "连接配置保存在本地元数据库，密码经系统加密后落盘；导出的配置不包含密码。MSSQL 使用 SQL 认证；命名实例需要 SQL Server Browser（UDP 1434），填写实例名后忽略端口。",
+                                    &tokens,
+                                );
+                            } else {
+                                modal_note(
+                                    ui,
+                                    "连接配置保存在本地元数据库，密码经系统加密后落盘；导出的配置不包含密码。勾选保存到本地后，重启无需重新输入密码。",
+                                    &tokens,
+                                );
+                            }
+                        });
+                    });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(ui, "保存", PaneButtonKind::Primary, true, &tokens).clicked() {
+                        save = true;
+                    }
+                    if pane_button(ui, "测试连接", PaneButtonKind::Default, true, &tokens)
+                        .on_hover_text("使用当前填写的参数测试连接，不保存")
+                        .clicked()
+                    {
+                        test = true;
+                    }
+                });
+            });
+        if modal_response.should_close() {
+            close = true;
+        }
+
+        if let Some(kind) = new_kind {
+            let mut next = ConnectionDraft::for_kind(kind);
+            if !draft.name.is_empty() {
+                next.name = draft.name.clone();
+            }
+            next.group = draft.group.clone();
+            if !draft.file_path.is_empty() {
+                next.file_path = draft.file_path.clone();
+            }
+            next.save_password = draft.save_password;
+            draft = next;
+        }
+        if browse {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("SQLite 数据库", &["db", "sqlite", "sqlite3"])
+                .set_title("选择 SQLite 数据库文件")
+                .pick_file()
+            {
+                let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+                draft.file_path = canonical.to_string_lossy().to_string();
+                if draft.name.trim().is_empty() {
+                    draft.name = canonical
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or("SQLite")
+                        .to_string();
+                }
+                draft.error = None;
+                draft.test_result = None;
+            }
+        }
+        if test && !save {
+            self.new_connection_draft = Some(draft);
+            let mut draft = self.new_connection_draft.take().unwrap();
+            self.test_connection_draft(&mut draft);
+            self.new_connection_draft = Some(draft);
+            return;
+        }
+        if save {
+            let _ = self.apply_new_connection(draft);
+            return;
+        }
+        if close {
+            self.show_new_connection_dialog = false;
+            self.new_connection_draft = None;
+        } else {
+            self.new_connection_draft = Some(draft);
+        }
     }
 
     fn show_settings_window(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
             return;
         }
-        let mut open = self.show_settings;
-        let mut draft = self.settings.clone();
+        let fresh = self.settings_draft.is_none();
+        if fresh {
+            self.settings_category = SettingsCategory::General;
+            self.shortcut_capture = None;
+            self.settings_notice.clear();
+            self.settings_error.clear();
+            self.snippet_editor = None;
+            self.snippet_dialect_filter = None;
+            self.snippet_group_filter = "any".into();
+            self.snippet_pending_import = None;
+            self.snippet_message.clear();
+        }
+        let tokens = Tokens::of(ctx);
+        let faint = faint_color(self.dark);
+        let mut draft = self.settings_draft.take().unwrap_or_else(|| self.settings.clone());
+        let mut category = self.settings_category;
+        let mut shortcut_capture = self.shortcut_capture;
+        let mut notice = self.settings_notice.clone();
+        let mut error = self.settings_error.clone();
         let data_dir = self.data_dir.clone();
-        let mut snippet_message: Option<String> = None;
+        let mut snippet_editor = self.snippet_editor.take();
+        let mut snippet_dialect_filter = self.snippet_dialect_filter;
+        let mut snippet_group_filter = std::mem::take(&mut self.snippet_group_filter);
+        let mut snippet_pending_import = self.snippet_pending_import.take();
+        let mut snippet_message = std::mem::take(&mut self.snippet_message);
         let mut check_update = false;
+        let mut open_data_dir = false;
+        let mut backup_data = false;
+        let mut restore_data = false;
+        let mut reset_all_data = false;
+        let mut clear_history = false;
+        let mut copy_stats = false;
+        let mut save = false;
+        let mut cancel = false;
+        let mut restore_defaults = false;
+        let header_line = format!(
+            "连接 {} 个 · 历史 {} 条 · 设置 1 项 · 元数据库 {:.1} KB",
+            self.connections.list().len(),
+            self.history.len(),
+            settings_data_bytes(&data_dir) as f64 / 1024.0
+        );
+        let stats_json = serde_json::json!({
+            "exportedAt": dbcraft_storage::iso8601_now(),
+            "connections": self.connections.list().len(),
+            "history": self.history.len(),
+            "settings": 1,
+            "databaseBytes": settings_data_bytes(&data_dir),
+        })
+        .to_string();
 
-        egui::Window::new("设置")
-            .open(&mut open)
-            .resizable(false)
+        if let Some(index) = shortcut_capture {
+            if let Some(result) = capture_shortcut_key(ctx) {
+                if let Some(accelerator) = result {
+                    let mut values = draft.shortcuts.entries_mut();
+                    if let Some((_, _, value)) = values.get_mut(index) {
+                        **value = accelerator;
+                    }
+                }
+                shortcut_capture = None;
+            }
+        }
+
+        egui::Modal::new(egui::Id::unique("settings-modal"))
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.surface.overlay)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        mix_color(tokens.border.default, tokens.border.strong, 0.45),
+                    ))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::same(0)),
+            )
             .show(ctx, |ui| {
-                ui.heading("外观");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut draft.theme, ThemeMode::Dark, "深色");
-                    ui.selectable_value(&mut draft.theme, ThemeMode::Light, "浅色");
-                    ui.selectable_value(&mut draft.theme, ThemeMode::System, "跟随系统");
-                });
-                ui.add_space(8.0);
-                ui.heading("查询");
-                ui.horizontal(|ui| {
-                    ui.label("结果最大行数");
-                    ui.add(
-                        egui::DragValue::new(&mut draft.max_result_rows)
-                            .range(100..=1_000_000)
-                            .speed(100.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("历史保留条数");
-                    ui.add(
-                        egui::DragValue::new(&mut draft.history_limit)
-                            .range(20..=5_000)
-                            .speed(10.0),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("查询超时（秒，0 表示不限）");
-                    ui.add(
-                        egui::DragValue::new(&mut draft.query_timeout_secs)
-                            .range(0..=3_600)
-                            .speed(1.0),
-                    );
-                });
-                ui.add_space(8.0);
-                ui.heading("SQL 片段");
-                ui.weak(
-                    "输入短码后按 Tab 展开；{{cursor}} 定位光标，{{selection}} 插入选中的文本。\
-                     保存后对当前标签的 Tab 展开立即生效，补全列表对新标签生效。",
+                ui.set_width(1080.0);
+                if shortcut_capture.is_none()
+                    && ctx.input(|input| input.key_pressed(egui::Key::Escape))
+                {
+                    cancel = true;
+                }
+
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 18,
+                        top: 14,
+                        bottom: 12,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_max_width((ui.available_width() - 44.0).max(200.0));
+                                ui.label(
+                                    egui::RichText::new("设置")
+                                        .strong()
+                                        .size(16.0)
+                                        .color(tokens.text.strong),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "设置保存在本地元数据库中，重启后仍然有效。",
+                                    )
+                                    .size(11.0)
+                                    .color(faint),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Min),
+                                |ui| {
+                                    if toolbar_icon_button(ui, "关闭", false, |p, rect, color| {
+                                        Icon::Close.paint(p, rect, color);
+                                    })
+                                    .clicked()
+                                    {
+                                        cancel = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                let (header_sep, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
                 );
-                let mut remove_snippet = None;
-                for (index, snippet) in draft.custom_snippets.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut snippet.name)
-                                .desired_width(90.0)
-                                .hint_text("短码"),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut snippet.body)
-                                .desired_width(360.0)
-                                .hint_text("SELECT {{cursor}};"),
-                        );
-                        if ui.small_button("删除").clicked() {
-                            remove_snippet = Some(index);
-                        }
-                    });
-                }
-                if let Some(index) = remove_snippet {
-                    draft.custom_snippets.remove(index);
-                }
-                if ui.button("添加片段").clicked() {
-                    draft.custom_snippets.push(CustomSnippet {
-                        name: format!("snip{}", draft.custom_snippets.len() + 1),
-                        body: "SELECT {{cursor}};".into(),
-                    });
-                }
+                ui.painter()
+                    .rect_filled(header_sep, 0.0, tokens.border.default);
+
+                let body_height = 540.0;
                 ui.horizontal(|ui| {
-                    if ui.button("导入 JSON…").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .add_filter("JSON", &["json"])
-                            .set_title("导入 SQL 片段")
-                            .pick_file()
-                    {
-                        match std::fs::read(&path)
-                            .map_err(|error| error.to_string())
-                            .and_then(|bytes| {
-                                serde_json::from_slice::<Vec<CustomSnippet>>(&bytes)
-                                    .map_err(|error| error.to_string())
-                            }) {
-                            Ok(snippets) => {
-                                draft.custom_snippets = snippets;
-                                snippet_message = Some(format!(
-                                    "已导入 {} 个片段",
-                                    draft.custom_snippets.len()
-                                ));
-                            }
-                            Err(error) => snippet_message = Some(format!("导入失败：{error}")),
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    let (nav_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(180.0, body_height),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(nav_rect, 0.0, tokens.surface.panel);
+                    ui.painter().rect_filled(
+                        egui::Rect::from_min_size(
+                            egui::pos2(nav_rect.right() - 1.0, nav_rect.top()),
+                            egui::vec2(1.0, body_height),
+                        ),
+                        0.0,
+                        tokens.border.default,
+                    );
+                    let nav_inner = nav_rect.shrink2(egui::vec2(12.0, 12.0));
+                    let nav_clip = ui.clip_rect().intersect(nav_rect);
+                    let mut nav_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(nav_inner)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    nav_ui.set_clip_rect(nav_clip);
+                    nav_ui.spacing_mut().item_spacing.y = 2.0;
+                    for option in SettingsCategory::ALL {
+                        if settings_nav_item(
+                            &mut nav_ui,
+                            option.label(),
+                            category == option,
+                            &tokens,
+                        )
+                        .clicked()
+                        {
+                            category = option;
+                            shortcut_capture = None;
+                            error.clear();
                         }
                     }
-                    if ui.button("导出 JSON…").clicked()
-                        && let Some(path) = rfd::FileDialog::new()
-                            .set_file_name("dbcraft-snippets.json")
-                            .add_filter("JSON", &["json"])
-                            .set_title("导出 SQL 片段")
-                            .save_file()
-                    {
-                        let bytes = serde_json::to_vec_pretty(&draft.custom_snippets)
-                            .unwrap_or_else(|_| b"[]".to_vec());
-                        match std::fs::write(&path, bytes) {
-                            Ok(()) => {
-                                snippet_message = Some(format!("已导出 {}", path.display()))
+
+                    let content_rect = egui::Rect::from_min_max(
+                        egui::pos2(nav_rect.right(), nav_rect.top()),
+                        egui::pos2(ui.max_rect().right(), nav_rect.bottom()),
+                    );
+                    let content_inner = content_rect.shrink2(egui::vec2(18.0, 16.0));
+                    let content_clip = ui.clip_rect().intersect(content_rect);
+                    let mut content_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(content_inner)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    content_ui.set_clip_rect(content_clip);
+                    egui::ScrollArea::vertical()
+                        .id_salt("settings-content-scroll")
+                        .max_height(content_inner.height())
+                        .auto_shrink([false, false])
+                        .show(&mut content_ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match category {
+                                SettingsCategory::General => {
+                                    settings_field_label(ui, "主题", &tokens);
+                                    settings_select(
+                                        ui,
+                                        "settings-theme",
+                                        260.0,
+                                        &mut draft.theme,
+                                        &[
+                                            (ThemeMode::Dark, "深色"),
+                                            (ThemeMode::Light, "浅色"),
+                                            (ThemeMode::System, "跟随系统"),
+                                        ],
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "切换界面深色 / 浅色主题，保存后立即生效。",
+                                        &tokens,
+                                    );
+                                }
+                                SettingsCategory::Editor => {
+                                    settings_field_label(ui, "编辑器字号", &tokens);
+                                    settings_select(
+                                        ui,
+                                        "settings-editor-font-size",
+                                        260.0,
+                                        &mut draft.editor_font_size,
+                                        &[
+                                            (12, "12 px"),
+                                            (13, "13 px"),
+                                            (14, "14 px"),
+                                            (16, "16 px"),
+                                        ],
+                                    );
+                                    settings_field_label(ui, "编辑器字体", &tokens);
+                                    let font_labels = [
+                                        ("default", "默认（Cascadia Code）"),
+                                        ("consolas", "Consolas"),
+                                        ("cascadia", "Cascadia Code"),
+                                        ("jetbrains", "JetBrains Mono"),
+                                    ];
+                                    let current_font = font_labels
+                                        .iter()
+                                        .find(|(value, _)| *value == draft.editor_font_family)
+                                        .map(|(_, label)| *label)
+                                        .unwrap_or("默认（Cascadia Code）");
+                                    egui::ComboBox::from_id_salt("settings-editor-font-family")
+                                        .selected_text(current_font)
+                                        .width(260.0)
+                                        .show_ui(ui, |ui| {
+                                            for (value, label) in font_labels {
+                                                ui.selectable_value(
+                                                    &mut draft.editor_font_family,
+                                                    value.to_string(),
+                                                    label,
+                                                );
+                                            }
+                                        });
+                                    settings_field_label(ui, "Tab 宽度", &tokens);
+                                    settings_select(
+                                        ui,
+                                        "settings-editor-tab-size",
+                                        260.0,
+                                        &mut draft.editor_tab_size,
+                                        &[(2, "2"), (4, "4"), (8, "8")],
+                                    );
+                                    settings_field_label(
+                                        ui,
+                                        "格式化关键字大小写",
+                                        &tokens,
+                                    );
+                                    settings_select(
+                                        ui,
+                                        "settings-sql-keyword-case",
+                                        260.0,
+                                        &mut draft.sql_keyword_case,
+                                        &[
+                                            (SqlKeywordCase::Upper, "大写"),
+                                            (SqlKeywordCase::Lower, "小写"),
+                                            (SqlKeywordCase::Preserve, "保持原样"),
+                                        ],
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "字号与字体保存后立即应用到编辑器；Tab 宽度用于新打开的编辑器和缩进行为。",
+                                        &tokens,
+                                    );
+                                }
+                                SettingsCategory::Completion => {
+                                    ui.checkbox(
+                                        &mut draft.completion_enabled,
+                                        "启用 SQL 补全",
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "SQL 片段也属于补全；关闭后补全弹层与短码直接 Tab 展开都会停用。",
+                                        &tokens,
+                                    );
+                                    let enabled = draft.completion_enabled;
+                                    let mut auto_trigger = draft.completion_auto_trigger;
+                                    ui.add_enabled(
+                                        enabled,
+                                        egui::Checkbox::new(
+                                            &mut auto_trigger,
+                                            "输入时自动弹出补全",
+                                        ),
+                                    );
+                                    if enabled {
+                                        draft.completion_auto_trigger = auto_trigger;
+                                    }
+                                    let mut table_alias =
+                                        draft.completion_table_alias;
+                                    ui.add_enabled(
+                                        enabled,
+                                        egui::Checkbox::new(
+                                            &mut table_alias,
+                                            "FROM/JOIN 表名自动加别名",
+                                        ),
+                                    );
+                                    if enabled {
+                                        draft.completion_table_alias = table_alias;
+                                    }
+                                    settings_field_label(
+                                        ui,
+                                        "自动补全延迟",
+                                        &tokens,
+                                    );
+                                    let delay_enabled =
+                                        draft.completion_enabled && draft.completion_auto_trigger;
+                                    let mut delay = draft.completion_delay_ms;
+                                    ui.add_enabled_ui(delay_enabled, |ui| {
+                                        settings_select(
+                                            ui,
+                                            "settings-completion-delay",
+                                            260.0,
+                                            &mut delay,
+                                            &[
+                                                (0, "立即"),
+                                                (100, "100 ms"),
+                                                (300, "300 ms"),
+                                                (500, "500 ms"),
+                                            ],
+                                        );
+                                    });
+                                    if delay_enabled {
+                                        draft.completion_delay_ms = delay;
+                                    }
+                                    settings_note(
+                                        ui,
+                                        "关闭自动弹出后仍可用快捷键手动触发补全；延迟档位用于自动触发节奏。",
+                                        &tokens,
+                                    );
+                                    settings_field_label(ui, "补全置顶", &tokens);
+                                    settings_note(
+                                        ui,
+                                        "置顶名称在补全候选中始终排在最前（不区分大小写），保存后对新标签生效。",
+                                        &tokens,
+                                    );
+                                    let mut remove_pin = None;
+                                    for (index, label) in
+                                        draft.pinned_completions.iter_mut().enumerate()
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(label)
+                                                    .desired_width(240.0)
+                                                    .hint_text("例如 users 或 count"),
+                                            );
+                                            if ui.small_button("删除").clicked() {
+                                                remove_pin = Some(index);
+                                            }
+                                        });
+                                    }
+                                    if let Some(index) = remove_pin {
+                                        draft.pinned_completions.remove(index);
+                                    }
+                                    if ui.button("添加置顶").clicked() {
+                                        draft.pinned_completions.push(String::new());
+                                    }
+                                }
+                                SettingsCategory::Snippets => {
+                                    show_settings_snippets(
+                                        ui,
+                                        &mut draft.custom_snippets,
+                                        &tokens,
+                                        &mut snippet_editor,
+                                        &mut snippet_dialect_filter,
+                                        &mut snippet_group_filter,
+                                        &mut snippet_pending_import,
+                                        &mut snippet_message,
+                                    );
+                                }
+                                SettingsCategory::History => {
+                                    settings_field_label(
+                                        ui,
+                                        "查询历史保留条数",
+                                        &tokens,
+                                    );
+                                    settings_select(
+                                        ui,
+                                        "settings-history-retention",
+                                        260.0,
+                                        &mut draft.history_limit,
+                                        &[
+                                            (1000, "1000 条"),
+                                            (5000, "5000 条"),
+                                            (10_000, "10000 条"),
+                                            (50_000, "50000 条"),
+                                            (0, "不限制"),
+                                        ],
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "超出保留条数后按最后执行时间淘汰；修改在下次写入历史时生效。选择「不限制」后不会自动淘汰，超过 50,000 条时搜索可能变慢。",
+                                        &tokens,
+                                    );
+                                    ui.checkbox(
+                                        &mut draft.history_enabled,
+                                        "记录查询历史",
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "关闭后新执行的查询不再写入历史；已有记录保留，可随时在历史面板清理。",
+                                        &tokens,
+                                    );
+                                    ui.checkbox(
+                                        &mut draft.history_dedupe,
+                                        "60 秒内相同 SQL 合并为一条",
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "开启后同连接同 SQL 在 60 秒内重复执行只保留一条并累计执行次数；关闭后每次都单独记录。",
+                                        &tokens,
+                                    );
+                                    ui.checkbox(
+                                        &mut draft.history_mask,
+                                        "历史默认脱敏显示",
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "开启后列表与右侧预览把 `password` / `token` 等赋值字面量显示为 `***`；搜索仍匹配原文。",
+                                        &tokens,
+                                    );
+                                }
+                                SettingsCategory::Execution => {
+                                    settings_field_label(ui, "查询超时", &tokens);
+                                    settings_select(
+                                        ui,
+                                        "settings-query-timeout",
+                                        260.0,
+                                        &mut draft.query_timeout_secs,
+                                        &[
+                                            (0, "不自动取消"),
+                                            (10, "10 秒"),
+                                            (30, "30 秒"),
+                                            (60, "60 秒"),
+                                            (120, "120 秒"),
+                                        ],
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "超时后复用取消逻辑；SQLite 会断开会话，需要点「重连」恢复。",
+                                        &tokens,
+                                    );
+                                    let connect_labels = [
+                                        (3_000, "3 秒"),
+                                        (5_000, "5 秒"),
+                                        (8_000, "8 秒"),
+                                        (10_000, "10 秒"),
+                                        (30_000, "30 秒"),
+                                    ];
+                                    let connect_text = connect_labels
+                                        .iter()
+                                        .find(|(value, _)| *value == draft.connect_timeout_ms)
+                                        .map(|(_, label)| *label)
+                                        .unwrap_or("8 秒");
+                                    settings_field_label(
+                                        ui,
+                                        "连接/测试超时",
+                                        &tokens,
+                                    );
+                                    egui::ComboBox::from_id_salt("settings-connect-timeout")
+                                        .selected_text(connect_text)
+                                        .width(260.0)
+                                        .show_ui(ui, |ui| {
+                                            for (value, label) in connect_labels {
+                                                ui.selectable_value(
+                                                    &mut draft.connect_timeout_ms,
+                                                    value,
+                                                    label,
+                                                );
+                                            }
+                                        });
+                                    settings_note(
+                                        ui,
+                                        "建立连接与测试连接时的等待上限，超时返回可读错误；修改在下次连接时生效。",
+                                        &tokens,
+                                    );
+                                    settings_field_label(
+                                        ui,
+                                        "结果最大行数",
+                                        &tokens,
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut draft.max_result_rows)
+                                            .range(100..=1_000_000)
+                                            .speed(100.0),
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "查询结果最多保留的行数；导出时也受该上限约束。",
+                                        &tokens,
+                                    );
+                                }
+                                SettingsCategory::Table => {
+                                    ui.checkbox(
+                                        &mut draft.grid_auto_commit,
+                                        "表数据默认自动提交",
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "开启后，已有行的修改在停止编辑 800ms 后自动提交；新增行仍需手动提交或关闭自动提交。",
+                                        &tokens,
+                                    );
+                                    ui.checkbox(
+                                        &mut draft.grid_confirm_commit,
+                                        "表数据提交前确认",
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "每次提交前弹出确认，自动提交时尤其建议开启；每个标签仍可单独切换。",
+                                        &tokens,
+                                    );
+                                }
+                                SettingsCategory::Shortcuts => {
+                                    settings_field_label(ui, "快捷键", &tokens);
+                                    for (index, (_action, label, value)) in draft
+                                        .shortcuts
+                                        .entries_mut()
+                                        .into_iter()
+                                        .enumerate()
+                                    {
+                                        let capturing = shortcut_capture == Some(index);
+                                        ui.horizontal(|ui| {
+                                            ui.add_sized(
+                                                [170.0, 24.0],
+                                                egui::Label::new(label),
+                                            );
+                                            let button = egui::Button::new(
+                                                egui::RichText::new(if capturing {
+                                                    "请按下快捷键…（Esc 取消）"
+                                                } else {
+                                                    value.as_str()
+                                                })
+                                                .size(12.0)
+                                                .color(if capturing {
+                                                    tokens.text.strong
+                                                } else {
+                                                    tokens.text.default
+                                                }),
+                                            )
+                                            .min_size(egui::vec2(220.0, 24.0))
+                                            .fill(if capturing {
+                                                mix_color(
+                                                    tokens.surface.panel,
+                                                    tokens.accent.default,
+                                                    0.28,
+                                                )
+                                            } else {
+                                                tokens.surface.raised
+                                            });
+                                            let response = ui
+                                                .add(button)
+                                                .on_hover_text("点击后直接按下组合键录入")
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                            if response.clicked() {
+                                                shortcut_capture = if capturing {
+                                                    None
+                                                } else {
+                                                    Some(index)
+                                                };
+                                            }
+                                        });
+                                    }
+                                    settings_note(
+                                        ui,
+                                        "点击快捷键框后直接按下组合键即可录入（Esc 取消）；保存时会自动规范化并检测重复。",
+                                        &tokens,
+                                    );
+                                }
+                                SettingsCategory::Data => {
+                                    settings_field_label(
+                                        ui,
+                                        "本地数据目录",
+                                        &tokens,
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(
+                                                data_dir.display().to_string(),
+                                            )
+                                            .size(11.0)
+                                            .color(tokens.text.default),
+                                        )
+                                        .selectable(true),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("打开数据目录").clicked() {
+                                            open_data_dir = true;
+                                        }
+                                        if ui.button("备份数据…").clicked() {
+                                            backup_data = true;
+                                        }
+                                        if ui.button("恢复备份…").clicked() {
+                                            restore_data = true;
+                                        }
+                                        if ui
+                                            .add(
+                                                egui::Button::new("重置应用数据…")
+                                                    .fill(mix_color(
+                                                        tokens.surface.canvas,
+                                                        tokens.status.danger,
+                                                        0.16,
+                                                    )),
+                                            )
+                                            .clicked()
+                                        {
+                                            reset_all_data = true;
+                                        }
+                                    });
+                                    settings_note(
+                                        ui,
+                                        "连接配置、查询历史、草稿与设置保存在此目录；若程序目录不可写会回退到 %LOCALAPPDATA%\\DBCraft。",
+                                        &tokens,
+                                    );
+                                    settings_field_label(ui, "本地统计", &tokens);
+                                    ui.label(
+                                        egui::RichText::new(&header_line)
+                                            .size(11.0)
+                                            .color(faint),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("复制统计").clicked() {
+                                            copy_stats = true;
+                                        }
+                                        if ui.button("清空查询历史").clicked() {
+                                            clear_history = true;
+                                        }
+                                    });
+                                    settings_note(
+                                        ui,
+                                        "备份会复制当前数据目录中的 JSON 配置到所选目录下的 DBCraft 备份子目录。",
+                                        &tokens,
+                                    );
+                                }
+                                SettingsCategory::ObjectTree => {
+                                    ui.checkbox(
+                                        &mut draft.show_system_objects,
+                                        "显示系统数据库（MySQL / MSSQL）",
+                                    )
+                                    .on_hover_text(
+                                        "显示 information_schema、mysql、performance_schema、sys 中的对象。",
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "保存后会重新加载已连接服务器的元数据；对象搜索中的系统对象开关独立于此设置。",
+                                        &tokens,
+                                    );
+                                }
+                                SettingsCategory::Update => {
+                                    settings_field_label(ui, "更新清单地址", &tokens);
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut draft.update_manifest_url,
+                                        )
+                                        .desired_width(520.0)
+                                        .hint_text("https://example.com/dbcraft-update.json"),
+                                    );
+                                    settings_note(
+                                        ui,
+                                        "清单 JSON 字段：version、url（更新程序下载地址）、notes、page_url。",
+                                        &tokens,
+                                    );
+                                    ui.checkbox(
+                                        &mut draft.auto_check_updates,
+                                        "启动时自动检查更新",
+                                    );
+                                    if ui.button("检查更新…").clicked() {
+                                        check_update = true;
+                                    }
+                                }
                             }
-                            Err(error) => snippet_message = Some(format!("导出失败：{error}")),
-                        }
-                    }
+                            if !notice.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(
+                                    egui::RichText::new(&notice)
+                                        .size(11.0)
+                                        .color(tokens.accent.default),
+                                );
+                            }
+                            if !error.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(&error)
+                                        .size(11.0)
+                                        .color(tokens.status.danger),
+                                );
+                            }
+                        });
                 });
-                if let Some(message) = &snippet_message {
-                    ui.weak(message);
-                }
-                ui.add_space(8.0);
-                ui.heading("补全置顶");
-                ui.weak("置顶名称在补全候选中始终排在最前（不区分大小写），保存后对新标签生效。");
-                let mut remove_pin = None;
-                for (index, label) in draft.pinned_completions.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(label)
-                                .desired_width(200.0)
-                                .hint_text("例如 users 或 count"),
-                        );
-                        if ui.small_button("删除").clicked() {
-                            remove_pin = Some(index);
-                        }
-                    });
-                }
-                if let Some(index) = remove_pin {
-                    draft.pinned_completions.remove(index);
-                }
-                if ui.button("添加置顶").clicked() {
-                    draft.pinned_completions.push(String::new());
-                }
-                ui.add_space(8.0);
-                ui.heading("对象树");
-                ui.checkbox(
-                    &mut draft.show_system_objects,
-                    "显示系统数据库（MySQL / MSSQL）",
-                )
-                    .on_hover_text(
-                        "显示 information_schema、mysql、performance_schema、sys 中的对象。",
-                    );
-                ui.add_space(8.0);
-                ui.heading("更新");
-                ui.horizontal(|ui| {
-                    ui.label("更新清单地址");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.update_manifest_url)
-                            .desired_width(360.0)
-                            .hint_text("https://example.com/dbcraft-update.json"),
-                    );
-                });
-                ui.weak(
-                    "清单 JSON 字段：version、url（更新程序下载地址）、notes、page_url。",
+
+                let (footer_sep, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
                 );
-                ui.checkbox(&mut draft.auto_check_updates, "启动时自动检查更新");
-                if ui.button("检查更新…").clicked() {
-                    check_update = true;
-                }
-                ui.add_space(8.0);
-                ui.heading("数据目录");
-                ui.label(data_dir.display().to_string());
-                if ui.button("打开数据目录").clicked() {
-                    let _ = std::process::Command::new("explorer")
-                        .arg(&data_dir)
-                        .spawn();
-                }
+                ui.painter()
+                    .rect_filled(footer_sep, 0.0, tokens.border.default);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 18,
+                        top: 10,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui.button("取消").clicked() {
+                                cancel = true;
+                            }
+                            if ui.button("恢复默认").clicked() {
+                                restore_defaults = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let can_save = draft != self.settings;
+                                    let save_button = egui::Button::new(
+                                        egui::RichText::new("保存")
+                                            .strong()
+                                            .color(tokens.text.on_accent),
+                                    )
+                                    .fill(tokens.accent.active)
+                                    .stroke(egui::Stroke::NONE)
+                                    .corner_radius(7);
+                                    if ui
+                                        .add_enabled(can_save, save_button)
+                                        .clicked()
+                                    {
+                                        save = true;
+                                    }
+                                },
+                            );
+                        });
+                    });
             });
 
-        let refresh_metadata = draft.show_system_objects != self.settings.show_system_objects;
-        self.show_settings = open;
-        if draft != self.settings {
+        if restore_defaults {
+            draft = AppSettings::default();
+            snippet_editor = None;
+            snippet_pending_import = None;
+            snippet_message.clear();
+            notice = "已恢复默认值，点击「保存」后生效。".into();
+            error.clear();
+        }
+        if save {
+            let normalized = normalize_snippets(draft.custom_snippets.clone());
+            if normalized.len() != draft.custom_snippets.len() {
+                error = "片段配置无效：请检查短码、SQL 与方言作用域是否冲突。".into();
+                save = false;
+            } else {
+                match draft.shortcuts.validated() {
+                    Ok(shortcuts) => {
+                        draft.shortcuts = shortcuts;
+                        draft.custom_snippets = normalized;
+                    }
+                    Err(message) => {
+                        error = message;
+                        save = false;
+                    }
+                }
+            }
+        }
+        if backup_data {
+            notice = self.backup_data_files();
+        }
+        if restore_data {
+            notice = self.restore_data_files();
+            draft = self.settings.clone();
+            snippet_editor = None;
+            snippet_pending_import = None;
+            snippet_message.clear();
+            error.clear();
+        }
+        if reset_all_data {
+            notice = self.reset_all_data();
+            draft = self.settings.clone();
+            snippet_editor = None;
+            snippet_pending_import = None;
+            snippet_message.clear();
+            error.clear();
+        }
+        if clear_history {
+            let confirmed = rfd::MessageDialog::new()
+                .set_title("清空查询历史")
+                .set_description("清空全部查询历史？该操作不可撤销。")
+                .set_buttons(rfd::MessageButtons::YesNo)
+                .show()
+                == rfd::MessageDialogResult::Yes;
+            if confirmed {
+                self.history.clear();
+                self.save_history();
+                notice = "查询历史已清空。".into();
+            } else {
+                notice = "已取消清空历史。".into();
+            }
+        }
+        if copy_stats {
+            ctx.copy_text(stats_json);
+            notice = "统计已复制到剪贴板。".into();
+        }
+        if save {
+            let previous = self.settings.clone();
+            let refresh_metadata =
+                draft.show_system_objects != previous.show_system_objects;
+            let completion_changed = draft.completion_enabled != previous.completion_enabled
+                || draft.completion_auto_trigger != previous.completion_auto_trigger
+                || draft.completion_table_alias != previous.completion_table_alias
+                || draft.completion_delay_ms != previous.completion_delay_ms;
+            let history_mask_changed = draft.history_mask != previous.history_mask;
+            let editors_changed = draft.editor_tab_size != previous.editor_tab_size
+                || draft.custom_snippets != previous.custom_snippets
+                || draft.pinned_completions != previous.pinned_completions;
+            self.completion_runtime.update(
+                draft.completion_enabled,
+                draft.completion_auto_trigger,
+                draft.completion_table_alias,
+                draft.completion_delay_ms,
+            );
+            dbcraft_core::set_connect_timeout_ms(draft.connect_timeout_ms as u64);
             self.settings = draft;
             self.save_settings();
             self.apply_theme();
-        }
-        if refresh_metadata {
-            self.refresh_all_metadata();
+            if editors_changed {
+                self.rebuild_all_editors();
+            }
+            if history_mask_changed {
+                self.history_masked = self.settings.history_mask;
+            }
+            if refresh_metadata {
+                self.refresh_all_metadata();
+            }
+            if completion_changed {
+                self.status = "补全设置已更新".into();
+            }
+            self.settings_draft = None;
+            self.shortcut_capture = None;
+            self.settings_notice.clear();
+            self.settings_error.clear();
+            self.snippet_editor = None;
+            self.snippet_pending_import = None;
+            self.settings_category = category;
+            self.show_settings = false;
+        } else if cancel {
+            self.settings_draft = None;
+            self.shortcut_capture = None;
+            self.settings_notice.clear();
+            self.settings_error.clear();
+            self.snippet_editor = None;
+            self.snippet_pending_import = None;
+            self.snippet_message.clear();
+            self.show_settings = false;
+        } else {
+            self.settings_draft = Some(draft);
+            self.settings_category = category;
+            self.shortcut_capture = shortcut_capture;
+            self.settings_notice = notice;
+            self.settings_error = error;
+            self.snippet_editor = snippet_editor;
+            self.snippet_dialect_filter = snippet_dialect_filter;
+            self.snippet_group_filter = snippet_group_filter;
+            self.snippet_pending_import = snippet_pending_import;
+            self.snippet_message = snippet_message;
         }
         if check_update {
             self.start_update_check(true);
+        }
+        if open_data_dir {
+            let _ = std::process::Command::new("explorer")
+                .arg(&data_dir)
+                .spawn();
         }
     }
 
@@ -7050,122 +10386,1287 @@ impl DbCraftApp {
         self.status = "已刷新全部连接与对象树".into();
     }
 
+    fn backup_data_files(&mut self) -> String {
+        const FILES: [&str; 4] = [
+            "settings.json",
+            "history.json",
+            "connections.json",
+            "drafts.json",
+        ];
+        let Some(root) = rfd::FileDialog::new()
+            .set_title("选择备份目录")
+            .pick_folder()
+        else {
+            return "已取消备份。".into();
+        };
+        let destination = root.join(format!("DBCraft-backup-{}", now_millis()));
+        if let Err(error) = std::fs::create_dir_all(&destination) {
+            return format!("创建备份目录失败：{error}");
+        }
+        let mut copied = 0usize;
+        for name in FILES {
+            let source = self.data_dir.join(name);
+            if !source.is_file() {
+                continue;
+            }
+            if let Err(error) = std::fs::copy(&source, destination.join(name)) {
+                return format!("备份 {name} 失败：{error}");
+            }
+            copied += 1;
+        }
+        format!("已备份 {copied} 个文件到 {}", destination.display())
+    }
+
+    fn restore_data_files(&mut self) -> String {
+        const FILES: [&str; 4] = [
+            "settings.json",
+            "history.json",
+            "connections.json",
+            "drafts.json",
+        ];
+        let Some(source_dir) = rfd::FileDialog::new()
+            .set_title("选择备份目录")
+            .pick_folder()
+        else {
+            return "已取消恢复。".into();
+        };
+        let has_any = FILES
+            .iter()
+            .any(|name| source_dir.join(name).is_file());
+        if !has_any {
+            return "所选目录没有可恢复的数据文件。".into();
+        }
+        let confirmed = rfd::MessageDialog::new()
+            .set_title("恢复备份")
+            .set_description("恢复备份会覆盖当前连接、查询历史、草稿与设置，并关闭所有标签。继续吗？")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes;
+        if !confirmed {
+            return "已取消恢复。".into();
+        }
+        let pre_restore = self
+            .data_dir
+            .join("backups")
+            .join(format!("pre-restore-{}", now_millis()));
+        let _ = std::fs::create_dir_all(&pre_restore);
+        for name in FILES {
+            let current = self.data_dir.join(name);
+            if current.is_file() {
+                let _ = std::fs::copy(&current, pre_restore.join(name));
+            }
+        }
+        let mut restored = 0usize;
+        for name in FILES {
+            let source = source_dir.join(name);
+            if !source.is_file() {
+                continue;
+            }
+            if let Err(error) = std::fs::copy(&source, self.data_dir.join(name)) {
+                return format!("恢复 {name} 失败：{error}");
+            }
+            restored += 1;
+        }
+        self.reload_data_from_disk();
+        format!(
+            "已恢复 {restored} 个数据文件并重新加载（恢复前备份：{}）",
+            pre_restore.display()
+        )
+    }
+
+    fn reset_all_data(&mut self) -> String {
+        const FILES: [&str; 4] = [
+            "settings.json",
+            "history.json",
+            "connections.json",
+            "drafts.json",
+        ];
+        let confirmed = rfd::MessageDialog::new()
+            .set_title("重置应用数据")
+            .set_description("将删除所有已保存连接、清空查询历史并恢复默认设置。此操作不可撤销。继续吗？")
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show()
+            == rfd::MessageDialogResult::Yes;
+        if !confirmed {
+            return "已取消重置。".into();
+        }
+        for name in FILES {
+            let path = self.data_dir.join(name);
+            if path.is_file() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        self.close_all_tabs();
+        self.settings = AppSettings::default();
+        self.connections = ConnectionStore::default();
+        self.history = HistoryStore::default();
+        self.server_configs.clear();
+        self.metadata.clear();
+        self.draft_signature.clear();
+        self.draft_dirty_since = None;
+        self.history_masked = self.settings.history_mask;
+        dbcraft_core::set_connect_timeout_ms(self.settings.connect_timeout_ms as u64);
+        self.completion_runtime.update(
+            self.settings.completion_enabled,
+            self.settings.completion_auto_trigger,
+            self.settings.completion_table_alias,
+            self.settings.completion_delay_ms,
+        );
+        self.save_settings();
+        self.save_history();
+        self.save_connections();
+        self.apply_theme();
+        self.status = "已重置应用数据".into();
+        "已重置应用数据。".into()
+    }
+
+    fn reload_data_from_disk(&mut self) {
+        self.close_all_tabs();
+        self.settings = AppSettings::load_or_default(paths::settings_path(&self.data_dir));
+        self.settings.normalize();
+        self.connections =
+            ConnectionStore::load_or_default(paths::connections_path(&self.data_dir));
+        self.history = HistoryStore::load_or_default(paths::history_path(&self.data_dir));
+        self.server_configs.clear();
+        self.metadata.clear();
+        self.load_saved_passwords();
+        self.load_all_metadata();
+        if let Ok(drafts) = DraftStore::load(paths::drafts_path(&self.data_dir)) {
+            self.restore_drafts(drafts.drafts);
+        }
+        self.history_masked = self.settings.history_mask;
+        self.completion_runtime.update(
+            self.settings.completion_enabled,
+            self.settings.completion_auto_trigger,
+            self.settings.completion_table_alias,
+            self.settings.completion_delay_ms,
+        );
+        dbcraft_core::set_connect_timeout_ms(self.settings.connect_timeout_ms as u64);
+        self.apply_theme();
+    }
+
     fn show_history_window(&mut self, ctx: &egui::Context) {
         if !self.show_history {
             return;
         }
+        let tokens = Tokens::of(ctx);
+        let faint = faint_color(self.dark);
+        let editor_tokens = EditorTokens::of(ctx);
         let mut open = self.show_history;
         let mut search = self.history_search.clone();
-        let entries: Vec<_> = self
-            .history
-            .search(&search)
-            .into_iter()
-            .take(200)
-            .cloned()
-            .collect();
-        let mut insert_sql = None;
-        let mut new_tab_sql = None;
-        let mut clear = false;
+        let mut status_filter = self.history_status_filter;
+        let mut dialect_filter = self.history_dialect_filter.clone();
+        let mut source_filter = self.history_source_filter.clone();
+        let mut connection_filter = self.history_connection_filter;
+        let mut database_filter = self.history_database_filter.clone();
+        let mut sort = self.history_sort;
+        let mut time_range = self.history_time_range;
+        let mut masked = self.history_masked;
+        let mut selected_id = self.history_selected_id;
+        let mut limit = self.history_limit;
+        let mut notice = self.history_notice.clone();
+        let mut copy_text: Option<String> = None;
+        let mut insert_entry: Option<HistoryEntry> = None;
+        let mut run_entry: Option<HistoryEntry> = None;
+        let mut delete_id: Option<u64> = None;
+        let mut clear_all = false;
+        let mut clear_connection = false;
+        let mut export_format: Option<&'static str> = None;
+        let mut export_now = false;
 
-        egui::Window::new("查询历史")
-            .open(&mut open)
-            .default_width(620.0)
+        let connection_options: Vec<(u64, String)> = self
+            .connections
+            .list()
+            .iter()
+            .map(|profile| (profile.id, profile.name.clone()))
+            .collect();
+        let dialect_options = ["SQLite", "MySQL", "MSSQL"];
+        let source_options = ["编辑器", "表数据"];
+
+        let all_entries = history_entries_filtered(
+            &self.history,
+            &search,
+            status_filter,
+            dialect_filter.as_deref(),
+            source_filter.as_deref(),
+            connection_filter,
+            &database_filter,
+            sort,
+            time_range,
+        );
+        let filtered_total = all_entries.len();
+        let entries: Vec<HistoryEntry> = all_entries.into_iter().take(limit).collect();
+        let has_filters = !search.trim().is_empty()
+            || status_filter.is_some()
+            || dialect_filter.is_some()
+            || source_filter.is_some()
+            || connection_filter.is_some()
+            || !database_filter.trim().is_empty()
+            || time_range != HistoryTimeRange::All;
+
+        egui::Modal::new(egui::Id::unique("history-modal"))
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.surface.overlay)
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        mix_color(tokens.border.default, tokens.border.strong, 0.45),
+                    ))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::same(0)),
+            )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("搜索");
-                    ui.text_edit_singleline(&mut search);
-                    if ui.button("清空历史").clicked() {
-                        clear = true;
-                    }
-                });
-                ui.separator();
-                egui::ScrollArea::vertical()
-                    .max_height(420.0)
+                ui.set_width(1080.0);
+                if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                    open = false;
+                }
+
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 18,
+                        top: 14,
+                        bottom: 12,
+                    })
                     .show(ui, |ui| {
-                        if entries.is_empty() {
-                            ui.weak("没有匹配的历史记录");
-                        }
-                        for entry in &entries {
-                            ui.horizontal(|ui| {
-                                ui.weak(if entry.success { "成功" } else { "失败" });
-                                ui.weak(format!("{} ms", entry.duration_ms));
-                                let preview: String = entry
-                                    .sql
-                                    .split_whitespace()
-                                    .collect::<Vec<_>>()
-                                    .join(" ")
-                                    .chars()
-                                    .take(100)
-                                    .collect();
-                                let response = ui.add(egui::Label::new(preview).truncate());
-                                if response.double_clicked() {
-                                    new_tab_sql = Some(entry.sql.clone());
-                                }
-                                response.clone().context_menu(|ui| {
-                                    if ui.button("复制 SQL").clicked() {
-                                        ui.ctx().copy_text(entry.sql.clone());
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                ui.set_max_width((ui.available_width() - 44.0).max(200.0));
+                                ui.label(
+                                    egui::RichText::new("查询历史")
+                                        .strong()
+                                        .size(16.0)
+                                        .color(tokens.text.strong),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "单击记录在右侧预览 SQL（语法高亮）；双击或点「插入编辑器」在标签栏打开。当前最多展示 {limit} 条，可按 200 条加载更多。Ctrl+E 可随时打开。"
+                                        ))
+                                        .size(11.0)
+                                        .color(faint),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Min),
+                                |ui| {
+                                    if toolbar_icon_button(ui, "关闭", false, |p, rect, color| {
+                                        Icon::Close.paint(p, rect, color);
+                                    })
+                                    .clicked()
+                                    {
+                                        open = false;
+                                    }
+                                },
+                            );
+                        });
+                    });
+                let (header_line, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(header_line, 0.0, tokens.border.default);
+
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 18,
+                        top: 12,
+                        bottom: 12,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing.y = 10.0;
+
+                        egui::Frame::new()
+                            .fill(tokens.surface.panel)
+                            .stroke(egui::Stroke::new(1.0, tokens.border.default))
+                            .corner_radius(7.0)
+                            .inner_margin(egui::Margin::symmetric(8, 0))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 28.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        let (icon_rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(13.0, 13.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        Icon::Search.paint(
+                                            ui.painter(),
+                                            icon_rect,
+                                            tokens.text.muted,
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut search)
+                                                .frame(egui::Frame::NONE)
+                                                .hint_text(
+                                                    egui::RichText::new("按 SQL 内容搜索…")
+                                                        .size(11.0)
+                                                        .color(faint),
+                                                )
+                                                .desired_width(
+                                                    ui.available_width().max(20.0),
+                                                )
+                                                .margin(egui::Margin::symmetric(0, 5)),
+                                        );
+                                    },
+                                );
+                            });
+
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                            // 数据库类型
+                            let mut dialect_choice = dialect_filter.clone();
+                            egui::ComboBox::from_id_salt("history-dialect")
+                                .selected_text(
+                                    egui::RichText::new(
+                                        dialect_choice.as_deref().unwrap_or("全部类型"),
+                                    )
+                                    .size(11.0),
+                                )
+                                .width(84.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(dialect_choice.is_none(), "全部类型")
+                                        .clicked()
+                                    {
+                                        dialect_choice = None;
+                                        ui.close();
+                                    }
+                                    for option in dialect_options {
+                                        if ui
+                                            .selectable_label(
+                                                dialect_choice.as_deref() == Some(option),
+                                                option,
+                                            )
+                                            .clicked()
+                                        {
+                                            dialect_choice = Some(option.to_string());
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            dialect_filter = dialect_choice;
+
+                            // 状态
+                            let mut status_choice = status_filter;
+                            egui::ComboBox::from_id_salt("history-status")
+                                .selected_text(
+                                    egui::RichText::new(match status_choice {
+                                        None => "全部状态",
+                                        Some(true) => "成功",
+                                        Some(false) => "失败",
+                                    })
+                                    .size(11.0),
+                                )
+                                .width(78.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(status_choice.is_none(), "全部状态")
+                                        .clicked()
+                                    {
+                                        status_choice = None;
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            status_choice == Some(true),
+                                            "成功",
+                                        )
+                                        .clicked()
+                                    {
+                                        status_choice = Some(true);
+                                        ui.close();
+                                    }
+                                    if ui
+                                        .selectable_label(
+                                            status_choice == Some(false),
+                                            "失败",
+                                        )
+                                        .clicked()
+                                    {
+                                        status_choice = Some(false);
                                         ui.close();
                                     }
                                 });
-                                response.on_hover_text(&entry.sql);
-                                if ui.small_button("插入").clicked() {
-                                    insert_sql = Some(entry.sql.clone());
-                                }
-                            });
+                            status_filter = status_choice;
+
+                            // 来源
+                            let mut source_choice = source_filter.clone();
+                            egui::ComboBox::from_id_salt("history-source")
+                                .selected_text(
+                                    egui::RichText::new(
+                                        source_choice.as_deref().unwrap_or("全部来源"),
+                                    )
+                                    .size(11.0),
+                                )
+                                .width(84.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(source_choice.is_none(), "全部来源")
+                                        .clicked()
+                                    {
+                                        source_choice = None;
+                                        ui.close();
+                                    }
+                                    for option in source_options {
+                                        if ui
+                                            .selectable_label(
+                                                source_choice.as_deref() == Some(option),
+                                                option,
+                                            )
+                                            .clicked()
+                                        {
+                                            source_choice = Some(option.to_string());
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            source_filter = source_choice;
+
+                            // 连接
+                            let mut connection_choice = connection_filter;
+                            let current_connection_label = connection_choice
+                                .and_then(|id| {
+                                    connection_options
+                                        .iter()
+                                        .find(|(option, _)| *option == id)
+                                        .map(|(_, name)| name.clone())
+                                })
+                                .or_else(|| {
+                                    connection_choice.and_then(|id| {
+                                        entries
+                                            .iter()
+                                            .find(|entry| entry.connection_id == Some(id))
+                                            .map(|entry| {
+                                                if entry.connection_name.is_empty() {
+                                                    format!("连接 {id}（已删除）")
+                                                } else {
+                                                    format!("{}（已删除）", entry.connection_name)
+                                                }
+                                            })
+                                    })
+                                })
+                                .unwrap_or_else(|| "全部连接".to_string());
+                            egui::ComboBox::from_id_salt("history-connection")
+                                .selected_text(
+                                    egui::RichText::new(current_connection_label).size(11.0),
+                                )
+                                .width(110.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(connection_choice.is_none(), "全部连接")
+                                        .clicked()
+                                    {
+                                        connection_choice = None;
+                                        ui.close();
+                                    }
+                                    for (id, name) in &connection_options {
+                                        if ui
+                                            .selectable_label(
+                                                connection_choice == Some(*id),
+                                                name,
+                                            )
+                                            .clicked()
+                                        {
+                                            connection_choice = Some(*id);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            connection_filter = connection_choice;
+
+                            // 排序
+                            let mut sort_choice = sort;
+                            egui::ComboBox::from_id_salt("history-sort")
+                                .selected_text(
+                                    egui::RichText::new(sort_choice.label()).size(11.0),
+                                )
+                                .width(102.0)
+                                .show_ui(ui, |ui| {
+                                    for option in HistorySort::ALL {
+                                        if ui
+                                            .selectable_label(
+                                                sort_choice == option,
+                                                option.label(),
+                                            )
+                                            .clicked()
+                                        {
+                                            sort_choice = option;
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            sort = sort_choice;
+
+                            // 时间范围
+                            let mut range_choice = time_range;
+                            egui::ComboBox::from_id_salt("history-time-range")
+                                .selected_text(
+                                    egui::RichText::new(range_choice.label()).size(11.0),
+                                )
+                                .width(96.0)
+                                .show_ui(ui, |ui| {
+                                    for option in HistoryTimeRange::ALL {
+                                        if ui
+                                            .selectable_label(
+                                                range_choice == option,
+                                                option.label(),
+                                            )
+                                            .clicked()
+                                        {
+                                            range_choice = option;
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            time_range = range_choice;
+
+                            ui.add(
+                                egui::TextEdit::singleline(&mut database_filter)
+                                    .hint_text(
+                                        egui::RichText::new("数据库包含…").size(11.0),
+                                    )
+                                    .desired_width(104.0)
+                                    .margin(egui::Margin::symmetric(6, 4)),
+                            );
+                            ui.checkbox(
+                                &mut masked,
+                                egui::RichText::new("脱敏显示")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                        });
+
+                        if !notice.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&notice)
+                                    .size(11.0)
+                                    .color(tokens.accent.default),
+                            );
                         }
+
+                        let split_height = 420.0;
+                        let mut current_selected = selected_id
+                            .and_then(|id| entries.iter().find(|entry| entry.id == id))
+                            .or_else(|| entries.first())
+                            .cloned();
+                        if let Some(selected) = &current_selected {
+                            selected_id = Some(selected.id);
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let total_width = ui.available_width();
+                            let list_width =
+                                ((total_width - 10.0) * 0.42).max(300.0).min(total_width - 330.0);
+                            let preview_width =
+                                (total_width - 10.0 - list_width).max(300.0);
+
+                            // Left list
+                            let (list_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(list_width, split_height),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(list_rect, 8.0, tokens.surface.overlay);
+                            ui.painter().rect_stroke(
+                                list_rect,
+                                8.0,
+                                egui::Stroke::new(1.0, tokens.border.default),
+                                egui::StrokeKind::Inside,
+                            );
+                            let list_inner = list_rect.shrink(1.0);
+                            let list_clip = ui.clip_rect().intersect(list_rect);
+                            let mut list_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(list_inner)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            list_ui.set_clip_rect(list_clip);
+                            egui::ScrollArea::vertical()
+                                .id_salt("history-list-scroll")
+                                .auto_shrink([false, false])
+                                .max_height(list_inner.height())
+                                .show(&mut list_ui, |ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                                    ui.set_width(ui.available_width());
+                                    if entries.is_empty() {
+                                        ui.add_space(150.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(if has_filters {
+                                                    "没有匹配的历史记录"
+                                                } else {
+                                                    "执行任意 SQL 后，这里会自动保存记录"
+                                                })
+                                                .size(12.0)
+                                                .color(faint),
+                                            );
+                                        });
+                                        return;
+                                    }
+                                    for entry in &entries {
+                                        let is_selected = current_selected
+                                            .as_ref()
+                                            .is_some_and(|selected| selected.id == entry.id);
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 54.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let hovered = response.hovered();
+                                        let painter = ui.painter();
+                                        if is_selected {
+                                            painter.rect_filled(
+                                                rect,
+                                                0.0,
+                                                tokens.surface.raised,
+                                            );
+                                            painter.rect_filled(
+                                                egui::Rect::from_min_size(
+                                                    rect.min,
+                                                    egui::vec2(2.0, rect.height()),
+                                                ),
+                                                0.0,
+                                                tokens.accent.default,
+                                            );
+                                        } else if hovered {
+                                            painter.rect_filled(
+                                                rect,
+                                                0.0,
+                                                tokens.surface.raised,
+                                            );
+                                        }
+                                        painter.line_segment(
+                                            [
+                                                egui::pos2(rect.left(), rect.bottom() - 0.5),
+                                                egui::pos2(rect.right(), rect.bottom() - 0.5),
+                                            ],
+                                            egui::Stroke::new(1.0, tokens.border.default),
+                                        );
+                                        let actions_width = 66.0;
+                                        let sql_left = rect.left() + 10.0;
+                                        let sql_max =
+                                            (rect.width() - 20.0 - actions_width).max(60.0);
+                                        let display_sql = if masked {
+                                            mask_sensitive_sql(&entry.sql)
+                                        } else {
+                                            entry.sql.clone()
+                                        };
+                                        let snippet =
+                                            history_snippet(&display_sql, &search, 200);
+                                        paint_elided(
+                                            painter,
+                                            egui::pos2(sql_left, rect.top() + 7.0),
+                                            &snippet,
+                                            egui::FontId::new(
+                                                12.0,
+                                                egui::FontFamily::Monospace,
+                                            ),
+                                            if is_selected {
+                                                tokens.text.default
+                                            } else {
+                                                tokens.text.default
+                                            },
+                                            sql_max,
+                                        );
+                                        let meta_font = egui::FontId::new(
+                                            10.0,
+                                            egui::FontFamily::Proportional,
+                                        );
+                                        let badge_font = egui::FontId::new(
+                                            9.5,
+                                            egui::FontFamily::Proportional,
+                                        );
+                                        let status_color = if entry.success {
+                                            tokens.status.success
+                                        } else {
+                                            tokens.status.danger
+                                        };
+                                        let mut meta_x = sql_left;
+                                        meta_x += paint_badge(
+                                            painter,
+                                            meta_x,
+                                            rect.top() + 35.0,
+                                            if entry.success { "成功" } else { "失败" },
+                                            status_color,
+                                            mix_color(tokens.border.default, status_color, 0.4),
+                                            &badge_font,
+                                        );
+                                        let mut push_meta = |text: String, color: egui::Color32| {
+                                            if meta_x > rect.right() - 74.0 {
+                                                return;
+                                            }
+                                            let galley = painter.layout_no_wrap(
+                                                text,
+                                                meta_font.clone(),
+                                                color,
+                                            );
+                                            let width = galley.size().x;
+                                            if meta_x + width > rect.right() - 74.0 {
+                                                return;
+                                            }
+                                            painter.galley(
+                                                egui::pos2(meta_x, rect.top() + 29.0),
+                                                galley,
+                                                color,
+                                            );
+                                            meta_x += width + 8.0;
+                                        };
+                                        push_meta(
+                                            format_history_time(entry.executed_at_ms),
+                                            faint,
+                                        );
+                                        push_meta(format!("{} ms", entry.duration_ms), faint);
+                                        if entry.executions > 1 {
+                                            push_meta(
+                                                format!("×{} 次", entry.executions),
+                                                faint,
+                                            );
+                                        }
+                                        if !entry.dialect.is_empty() {
+                                            push_meta(entry.dialect.clone(), faint);
+                                        }
+                                        if !entry.source.is_empty() {
+                                            push_meta(entry.source.clone(), faint);
+                                        }
+                                        if !entry.connection_name.is_empty() {
+                                            push_meta(entry.connection_name.clone(), faint);
+                                        }
+                                        if let Some(database) = &entry.database_name
+                                            && !database.is_empty()
+                                        {
+                                            push_meta(database.clone(), faint);
+                                        }
+
+                                        let action_x = rect.right() - 10.0 - 60.0;
+                                        let copy_rect = egui::Rect::from_min_size(
+                                            egui::pos2(action_x, rect.center().y - 9.04),
+                                            egui::vec2(18.35, 18.08),
+                                        );
+                                        let play_rect = egui::Rect::from_min_size(
+                                            egui::pos2(action_x + 20.0, rect.center().y - 9.04),
+                                            egui::vec2(18.35, 18.08),
+                                        );
+                                        let delete_rect = egui::Rect::from_min_size(
+                                            egui::pos2(action_x + 40.0, rect.center().y - 9.04),
+                                            egui::vec2(18.35, 18.08),
+                                        );
+                                        let copy_response = ui.interact(
+                                            copy_rect,
+                                            ui.scope_id().with(("history-copy", entry.id)),
+                                            egui::Sense::click(),
+                                        );
+                                        let play_response = ui.interact(
+                                            play_rect,
+                                            ui.scope_id().with(("history-play", entry.id)),
+                                            egui::Sense::click(),
+                                        );
+                                        let delete_response = ui.interact(
+                                            delete_rect,
+                                            ui.scope_id().with(("history-delete", entry.id)),
+                                            egui::Sense::click(),
+                                        );
+                                        if hovered {
+                                            let icon_color = tokens.text.default;
+                                            if copy_response.hovered() {
+                                                painter.rect_filled(
+                                                    copy_rect,
+                                                    4.0,
+                                                    tokens.border.default,
+                                                );
+                                            }
+                                            Icon::Copy.paint(painter, copy_rect, icon_color);
+                                            if play_response.hovered() {
+                                                painter.rect_filled(
+                                                    play_rect,
+                                                    4.0,
+                                                    tokens.border.default,
+                                                );
+                                            }
+                                            Icon::TriangleRight.paint(
+                                                painter,
+                                                play_rect,
+                                                icon_color,
+                                            );
+                                            if delete_response.hovered() {
+                                                painter.rect_filled(
+                                                    delete_rect,
+                                                    4.0,
+                                                    tokens.border.default,
+                                                );
+                                            }
+                                            Icon::Close.paint(
+                                                painter,
+                                                delete_rect,
+                                                if delete_response.hovered() {
+                                                    tokens.status.danger
+                                                } else {
+                                                    icon_color
+                                                },
+                                            );
+                                        }
+                                        if copy_response
+                                            .clone()
+                                            .on_hover_text("复制 SQL")
+                                            .clicked()
+                                        {
+                                            copy_text = Some(entry.sql.clone());
+                                        }
+                                        if play_response
+                                            .clone()
+                                            .on_hover_text("插入并执行")
+                                            .clicked()
+                                        {
+                                            run_entry = Some(entry.clone());
+                                        }
+                                        if delete_response
+                                            .clone()
+                                            .on_hover_text("删除此条")
+                                            .clicked()
+                                        {
+                                            delete_id = Some(entry.id);
+                                        }
+                                        if response.clicked()
+                                            && !copy_response.hovered()
+                                            && !play_response.hovered()
+                                            && !delete_response.hovered()
+                                        {
+                                            selected_id = Some(entry.id);
+                                            current_selected = Some(entry.clone());
+                                        }
+                                        if response.double_clicked() {
+                                            selected_id = Some(entry.id);
+                                            current_selected = Some(entry.clone());
+                                            insert_entry = Some(entry.clone());
+                                        }
+                                    }
+                                });
+
+                            // Right preview
+                            let (preview_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(preview_width, split_height),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(preview_rect, 8.0, tokens.surface.canvas);
+                            ui.painter().rect_stroke(
+                                preview_rect,
+                                8.0,
+                                egui::Stroke::new(1.0, tokens.border.default),
+                                egui::StrokeKind::Inside,
+                            );
+                            let preview_inner =
+                                preview_rect.shrink2(egui::vec2(12.0, 10.0));
+                            let preview_clip = ui.clip_rect().intersect(preview_rect);
+                            let mut preview_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .max_rect(preview_inner)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                            );
+                            preview_ui.set_clip_rect(preview_clip);
+                            preview_ui.set_width(preview_inner.width());
+                            if let Some(entry) = &current_selected {
+                                preview_ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(9.0, 4.0);
+                                    let status_color = if entry.success {
+                                        tokens.status.success
+                                    } else {
+                                        tokens.status.danger
+                                    };
+                                    egui::Frame::new()
+                                        .fill(mix_color(
+                                            tokens.surface.canvas,
+                                            status_color,
+                                            0.12,
+                                        ))
+                                        .corner_radius(999.0)
+                                        .inner_margin(egui::Margin::symmetric(7, 2))
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.x = 0.0;
+                                            ui.label(
+                                                egui::RichText::new(if entry.success {
+                                                    "成功"
+                                                } else {
+                                                    "失败"
+                                                })
+                                                .size(10.0)
+                                                .color(status_color),
+                                            );
+                                        });
+                                    let mut meta = |text: String| {
+                                        ui.label(
+                                            egui::RichText::new(text)
+                                                .size(10.0)
+                                                .color(faint),
+                                        );
+                                    };
+                                    meta(format_history_time(entry.executed_at_ms));
+                                    meta(format!(
+                                        "{} ms{}",
+                                        entry.duration_ms,
+                                        if entry.executions > 1 {
+                                            format!(" · ×{} 次", entry.executions)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ));
+                                    if !entry.dialect.is_empty() {
+                                        meta(entry.dialect.clone());
+                                    }
+                                    if !entry.source.is_empty() {
+                                        meta(entry.source.clone());
+                                    }
+                                    if let Some(database) = &entry.database_name
+                                        && !database.is_empty()
+                                    {
+                                        meta(database.clone());
+                                    }
+                                    if !entry.connection_name.is_empty() {
+                                        meta(entry.connection_name.clone());
+                                    }
+                                    if masked {
+                                        egui::Frame::new()
+                                            .stroke(egui::Stroke::new(
+                                                1.0,
+                                                tokens.border.strong,
+                                            ))
+                                            .corner_radius(4.0)
+                                            .inner_margin(egui::Margin::symmetric(5, 1))
+                                            .show(ui, |ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                ui.label(
+                                                    egui::RichText::new("脱敏显示")
+                                                        .size(9.5)
+                                                        .color(faint),
+                                                );
+                                            });
+                                    }
+                                });
+                                preview_ui.add_space(6.0);
+                                let code_height = (preview_ui.available_height() - 38.0).max(120.0);
+                                let (code_rect, _) = preview_ui.allocate_exact_size(
+                                    egui::vec2(preview_ui.available_width(), code_height),
+                                    egui::Sense::hover(),
+                                );
+                                preview_ui.painter().rect_filled(
+                                    code_rect,
+                                    6.0,
+                                    tokens.surface.overlay,
+                                );
+                                preview_ui.painter().rect_stroke(
+                                    code_rect,
+                                    6.0,
+                                    egui::Stroke::new(1.0, tokens.border.default),
+                                    egui::StrokeKind::Inside,
+                                );
+                                let code_inner = code_rect.shrink2(egui::vec2(12.0, 10.0));
+                                let code_clip =
+                                    preview_ui.clip_rect().intersect(code_rect);
+                                let mut code_ui = preview_ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(code_inner)
+                                        .layout(egui::Layout::top_down(egui::Align::Min)),
+                                );
+                                code_ui.set_clip_rect(code_clip);
+                                let display_sql = if masked {
+                                    mask_sensitive_sql(&entry.sql)
+                                } else {
+                                    entry.sql.clone()
+                                };
+                                let mut font = egui::TextStyle::Monospace.resolve(code_ui.style());
+                                font.size = 12.0;
+                                let wrap_width = (code_inner.width() - 14.0).max(100.0);
+                                let job = sql_preview_job(
+                                    &display_sql,
+                                    font,
+                                    &editor_tokens,
+                                    wrap_width,
+                                    Some(search.trim()),
+                                );
+                                egui::ScrollArea::both()
+                                    .id_salt("history-preview-scroll")
+                                    .auto_shrink([false, false])
+                                    .max_height(code_inner.height())
+                                    .show(&mut code_ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.add(egui::Label::new(job).selectable(true));
+                                    });
+                                preview_ui.add_space(8.0);
+                                preview_ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.x = 8.0;
+                                            let primary = egui::Button::new(
+                                                egui::RichText::new("插入并执行")
+                                                    .strong()
+                                                    .color(tokens.text.on_accent),
+                                            )
+                                            .fill(tokens.accent.active)
+                                            .stroke(egui::Stroke::NONE)
+                                            .corner_radius(7);
+                                            if ui.add(primary).clicked() {
+                                                run_entry = Some(entry.clone());
+                                            }
+                                            if ui
+                                                .button("插入编辑器")
+                                                .on_hover_text("在标签栏打开新标签（双击记录同效）")
+                                                .clicked()
+                                            {
+                                                insert_entry = Some(entry.clone());
+                                            }
+                                            if ui.button("复制 SQL").clicked() {
+                                                copy_text = Some(entry.sql.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            } else {
+                                preview_ui.add_space(160.0);
+                                preview_ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("从左侧选择一条记录查看 SQL")
+                                            .size(12.0)
+                                            .color(faint),
+                                    );
+                                });
+                            }
+                        });
+                    });
+
+                let (footer_line, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 1.0),
+                    egui::Sense::hover(),
+                );
+                ui.painter()
+                    .rect_filled(footer_line, 0.0, tokens.border.default);
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 18,
+                        right: 18,
+                        top: 10,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui.button("关闭").clicked() {
+                                open = false;
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if ui
+                                        .button(
+                                            egui::RichText::new("清空全部")
+                                                .color(tokens.status.danger),
+                                        )
+                                        .clicked()
+                                    {
+                                        clear_all = true;
+                                    }
+                                    if connection_filter.is_some()
+                                        && ui
+                                            .button(
+                                                egui::RichText::new("清空当前连接")
+                                                    .color(tokens.status.danger),
+                                            )
+                                            .clicked()
+                                    {
+                                        clear_connection = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !entries.is_empty(),
+                                            egui::Button::new("导出 CSV"),
+                                        )
+                                        .clicked()
+                                    {
+                                        export_format = Some("csv");
+                                        export_now = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !entries.is_empty(),
+                                            egui::Button::new("导出 SQL"),
+                                        )
+                                        .clicked()
+                                    {
+                                        export_format = Some("sql");
+                                        export_now = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !entries.is_empty(),
+                                            egui::Button::new("导出 JSON"),
+                                        )
+                                        .clicked()
+                                    {
+                                        export_format = Some("json");
+                                        export_now = true;
+                                    }
+                                    if ui.button("刷新").clicked() {
+                                        notice = "已刷新".into();
+                                    }
+                                    if filtered_total >= limit
+                                        && limit < 1000
+                                        && ui.button("加载更多").clicked()
+                                    {
+                                        limit = (limit + 200).min(1000);
+                                    }
+                                },
+                            );
+                        });
                     });
             });
 
         self.show_history = open;
         self.history_search = search;
-        if clear {
-            self.confirm_clear_history = true;
+        self.history_status_filter = status_filter;
+        self.history_dialect_filter = dialect_filter;
+        self.history_source_filter = source_filter;
+        self.history_connection_filter = connection_filter;
+        self.history_database_filter = database_filter;
+        self.history_sort = sort;
+        self.history_time_range = time_range;
+        self.history_masked = masked;
+        self.history_selected_id = selected_id;
+        self.history_limit = limit;
+
+        if let Some(text) = copy_text {
+            ctx.copy_text(text);
+            notice = "SQL 已复制到剪贴板。".into();
         }
-        if let Some(sql) = new_tab_sql {
-            let connection_id = self
-                .active_tab
-                .and_then(|index| self.tabs.get(index))
-                .map(|tab| tab.connection_id)
-                .or_else(|| self.connections.list().first().map(|profile| profile.id));
-            if let Some(connection_id) = connection_id {
-                self.create_tab_with_sql(connection_id, sql, false);
+        if let Some(id) = delete_id {
+            if self.history.remove(id) {
+                self.save_history();
+                notice = "已删除该条历史记录。".into();
+                if self.history_selected_id == Some(id) {
+                    self.history_selected_id = None;
+                }
+            }
+        }
+        if let Some(entry) = insert_entry {
+            self.show_history = false;
+            if let Some(connection_id) = history_connection_id(self, &entry) {
+                let sql = entry.sql.clone();
+                if let Some(index) = self.create_tab_with_sql(connection_id, sql, false) {
+                    let _ = index;
+                }
             } else {
                 self.status = "请先打开一个数据库".into();
             }
-        } else if let Some(sql) = insert_sql
-            && let Some(index) = self.active_tab
-            && let Some(tab) = self.tabs.get(index)
-        {
-            let _ = tab.editor.set_text(None, &sql, "history");
+        } else if let Some(entry) = run_entry {
+            self.show_history = false;
+            if let Some(connection_id) = history_connection_id(self, &entry) {
+                let sql = entry.sql.clone();
+                self.create_tab_with_sql(connection_id, sql, true);
+            } else {
+                self.status = "请先打开一个数据库".into();
+            }
         }
+        if clear_all {
+            self.confirm_clear_history = true;
+        }
+        if clear_connection && let Some(connection_id) = connection_filter {
+            self.confirm_clear_history_connection = Some(connection_id);
+        }
+        if export_now && let Some(format) = export_format {
+            let label = match format {
+                "json" => "JSON",
+                "sql" => "SQL",
+                _ => "CSV",
+            };
+            let entries_for_export: Vec<HistoryEntry> = entries
+                .iter()
+                .cloned()
+                .map(|mut entry| {
+                    if masked {
+                        entry.sql = mask_sensitive_sql(&entry.sql);
+                    }
+                    entry
+                })
+                .collect();
+            let content = history_export_contents(&entries_for_export, format);
+            let extension = format;
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(format!("dbcraft-history.{extension}"))
+                .add_filter(label, &[extension])
+                .save_file()
+            {
+                match std::fs::write(&path, content) {
+                    Ok(()) => {
+                        notice = format!("已完成导出：{}", path.display());
+                        self.status = format!("历史记录已导出：{}", path.display());
+                    }
+                    Err(error) => {
+                        notice = format!("导出失败：{error}");
+                        self.status = format!("导出历史失败：{error}");
+                    }
+                }
+            }
+        }
+        self.history_notice = notice;
     }
 
     fn show_clear_history_modal(&mut self, ctx: &egui::Context) {
-        if !self.confirm_clear_history {
+        let clear_connection = self.confirm_clear_history_connection;
+        let clear_all = self.confirm_clear_history;
+        if !clear_all && clear_connection.is_none() {
             return;
         }
-        let mut decision = None;
-        egui::Modal::new(egui::Id::unique("confirm-clear-history")).show(ctx, |ui| {
-            ui.heading("清空查询历史");
-            ui.label("将删除全部查询历史，此操作不可撤销。");
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("清空").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+        let connection_name = clear_connection
+            .and_then(|id| self.connections.get(id).map(|profile| profile.name.clone()))
+            .unwrap_or_else(|| "当前连接".to_string());
+        let title = if clear_connection.is_some() {
+            "清空当前连接的查询历史"
+        } else {
+            "清空查询历史"
+        };
+        let message = if clear_connection.is_some() {
+            format!("将删除「{connection_name}」的全部查询历史，此操作不可撤销。")
+        } else {
+            "将删除全部查询历史，此操作不可撤销。".to_string()
+        };
+        let decision = reference_confirm_modal(
+            ctx,
+            "confirm-clear-history",
+            title,
+            "",
+            520.0,
+            "清空",
+            |ui, tokens| {
+                ui.label(message);
+                ui.add_space(10.0);
+                modal_note(ui, "清空后无法恢复。", tokens);
+            },
+        );
         match decision {
             Some(true) => {
-                self.history = HistoryStore::default();
+                if let Some(connection_id) = clear_connection {
+                    self.history.clear_connection(Some(connection_id));
+                    self.status = format!("已清空「{connection_name}」的查询历史");
+                    self.confirm_clear_history_connection = None;
+                } else {
+                    self.history = HistoryStore::default();
+                    self.status = "已清空查询历史".into();
+                    self.confirm_clear_history = false;
+                }
                 self.save_history();
-                self.status = "已清空查询历史".into();
-                self.confirm_clear_history = false;
             }
-            Some(false) => self.confirm_clear_history = false,
+            Some(false) => {
+                self.confirm_clear_history = false;
+                self.confirm_clear_history_connection = None;
+            }
             None => {}
         }
     }
@@ -7426,6 +11927,42 @@ impl DbCraftApp {
             }
             Err(error) => self.status = format!("读取触发器失败：{error}"),
         }
+    }
+
+    fn allow_definition_open(&mut self, key: String) -> bool {
+        let now = Instant::now();
+        if self
+            .last_definition_open
+            .as_ref()
+            .is_some_and(|(last, at)| *last == key && now.duration_since(*at) < Duration::from_millis(400))
+        {
+            return false;
+        }
+        self.last_definition_open = Some((key, now));
+        true
+    }
+
+    /// Opens a DDL result captured in `ddl_view` as a new query tab instead of
+    /// a modal, matching the reference app's "定义 · 对象" tab.
+    fn open_ddl_tab(&mut self, connection_id: u64, title: String) {
+        let Some(view) = self.ddl_view.take() else {
+            return;
+        };
+        let Some(index) = self.create_tab(connection_id) else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.editor.load(&view.sql);
+            tab.title = title.clone();
+            tab.summary = view.source;
+            tab.results.clear();
+            tab.selected_result = 0;
+            tab.error = None;
+            tab.current_sql.clear();
+            tab.statement_total = 0;
+            tab.table = None;
+        }
+        self.status = format!("已打开 {title}");
     }
 
     fn show_routine_sql(&mut self, connection_id: u64, routine: &RoutineRef) {
@@ -7779,7 +12316,7 @@ impl DbCraftApp {
         .ok();
         let title = format!("重命名{}", draft.routine.kind.label());
         let label = draft.routine.kind.label();
-        egui::Window::new(title)
+        reference_window(title)
             .open(&mut open)
             .default_width(560.0)
             .resizable(false)
@@ -7851,7 +12388,7 @@ impl DbCraftApp {
             ConnectionKind::Mssql => "@p_id INT",
             _ => "IN p_id INT",
         };
-        egui::Window::new(title)
+        reference_window(title)
             .open(&mut open)
             .default_width(640.0)
             .resizable(true)
@@ -7942,24 +12479,25 @@ impl DbCraftApp {
         let Some((connection_id, routine)) = self.pending_routine_drop.take() else {
             return;
         };
-        let mut decision = None;
-        egui::Modal::new(egui::Id::unique("confirm-drop-routine")).show(ctx, |ui| {
-            ui.heading(format!("删除{}", routine.kind.label()));
-            ui.label(format!(
-                "将删除{}「{}」，此操作不可撤销。",
-                routine.kind.label(),
-                routine.label()
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("删除").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+        let title = format!("删除{}", routine.kind.label());
+        let subtitle = format!("对象：{}", routine.label());
+        let decision = reference_confirm_modal(
+            ctx,
+            "confirm-drop-routine",
+            &title,
+            &subtitle,
+            520.0,
+            "确认删除",
+            |ui, tokens| {
+                ui.label(format!(
+                    "将删除{}「{}」。",
+                    routine.kind.label(),
+                    routine.label()
+                ));
+                ui.add_space(10.0);
+                modal_note(ui, "删除操作不可撤销，建议先备份。", tokens);
+            },
+        );
         match decision {
             Some(true) => self.execute_routine_drop(connection_id, routine),
             Some(false) => {}
@@ -8030,7 +12568,7 @@ impl DbCraftApp {
         let mut copy_script: Option<String> = None;
         let mut load_history_for: Option<String> = None;
 
-        egui::Window::new("SQL Server Agent")
+        reference_window("SQL Server Agent")
             .open(&mut open)
             .default_size([760.0, 520.0])
             .show(ctx, |ui| {
@@ -8184,7 +12722,7 @@ impl DbCraftApp {
         let mut open = true;
         let sql = view.sql.clone();
         let source = view.source.clone();
-        egui::Window::new(format!("SQL · {}", view.title))
+        reference_window(format!("SQL · {}", view.title))
             .open(&mut open)
             .default_size([760.0, 520.0])
             .show(ctx, |ui| {
@@ -8217,7 +12755,7 @@ impl DbCraftApp {
             let window_frame = egui::Frame::window(&global_style)
                 .fill(tokens.surface.canvas)
                 .inner_margin(egui::Margin::same(0));
-            egui::Window::new("对象搜索")
+            reference_window("对象搜索")
                 .open(&mut empty_open)
                 .default_size([520.0, 180.0])
                 .resizable(false)
@@ -8480,7 +13018,7 @@ impl DbCraftApp {
             .fill(tokens.surface.canvas)
             .inner_margin(egui::Margin::same(0));
 
-        egui::Window::new("对象搜索")
+        reference_window("对象搜索")
             .open(&mut open)
             .default_size([1120.0, 720.0])
             .min_size([820.0, 520.0])
@@ -9755,7 +14293,7 @@ impl DbCraftApp {
             })
             .unwrap_or("执行计划");
 
-        egui::Window::new(title)
+        reference_window(title)
             .open(&mut open)
             .default_size([960.0, 620.0])
             .show(ctx, |ui| {
@@ -9821,50 +14359,80 @@ impl DbCraftApp {
         let multiple = statements.len() > 1;
         let mut decision = None;
 
-        egui::Modal::new(egui::Id::unique("confirm-actual-plan")).show(ctx, |ui| {
-            ui.set_width(460.0);
-            ui.heading("实际执行计划");
-            if multiple {
-                ui.label(format!(
-                    "实际计划会真正执行当前脚本中的全部 {} 条语句。若包含 INSERT / UPDATE / DELETE / DDL，\
-                     数据会被修改且不能自动回滚。建议只对 SELECT 使用。",
-                    statements.len()
-                ));
-            } else {
-                ui.label(
-                    "实际计划会真正执行当前语句。若语句包含 INSERT / UPDATE / DELETE / DDL，\
-                     数据会被修改且不能自动回滚。建议只对 SELECT 使用。",
+        let tokens = Tokens::of(ctx);
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::unique("confirm-actual-plan"))
+            .frame(modal_frame(&tokens))
+            .show(ctx, |ui| {
+                ui.set_width(560.0);
+                modal_header(
+                    ui,
+                    "实际执行计划",
+                    "实际计划会真正执行语句，请确认。",
+                    &tokens,
+                    &mut close,
                 );
-            }
-            ui.add_space(6.0);
-            if multiple {
-                for (index, statement) in statements.iter().enumerate().take(5) {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}. {}",
-                            index + 1,
-                            sql_preview(statement, 160)
-                        ))
-                        .monospace(),
+                modal_body(ui, |ui| {
+                    if multiple {
+                        ui.label(format!(
+                            "实际计划会真正执行当前脚本中的全部 {} 条语句。若包含 INSERT / UPDATE / DELETE / DDL，\
+                             数据会被修改且不能自动回滚。建议只对 SELECT 使用。",
+                            statements.len()
+                        ));
+                    } else {
+                        ui.label(
+                            "实际计划会真正执行当前语句。若语句包含 INSERT / UPDATE / DELETE / DDL，\
+                             数据会被修改且不能自动回滚。建议只对 SELECT 使用。",
+                        );
+                    }
+                    ui.add_space(10.0);
+                    let preview: String = if multiple {
+                        let mut lines = Vec::new();
+                        for (index, statement) in statements.iter().enumerate().take(5) {
+                            lines.push(format!(
+                                "{}. {}",
+                                index + 1,
+                                sql_preview(statement, 160)
+                            ));
+                        }
+                        if statements.len() > 5 {
+                            lines.push(format!("… 以及其余 {} 条语句", statements.len() - 5));
+                        }
+                        lines.join("\n")
+                    } else {
+                        statements
+                            .first()
+                            .map(|statement| sql_preview(statement, 200))
+                            .unwrap_or_default()
+                    };
+                    modal_pre(ui, &preview, &tokens, 220.0);
+                    ui.add_space(10.0);
+                    modal_note(
+                        ui,
+                        "确认后语句将真正执行，无法自动回滚。",
+                        &tokens,
                     );
-                }
-                if statements.len() > 5 {
-                    ui.weak(format!("… 以及其余 {} 条语句", statements.len() - 5));
-                }
-            } else {
-                let statement = statements.first().map(String::as_str).unwrap_or("");
-                ui.label(egui::RichText::new(sql_preview(statement, 160)).monospace());
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("执行并生成实际计划").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
+                });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(
+                        ui,
+                        "执行并生成实际计划",
+                        PaneButtonKind::Danger,
+                        true,
+                        &tokens,
+                    )
+                    .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                });
             });
-        });
+        if response.should_close() {
+            close = true;
+        }
+        if close && decision.is_none() {
+            decision = Some(false);
+        }
 
         match decision {
             Some(true) => {
@@ -9878,37 +14446,76 @@ impl DbCraftApp {
     }
 
     fn show_cell_viewer_window(&mut self, ctx: &egui::Context) {
-        let mut open = true;
         let mut copy = false;
+        let mut close = false;
+        let tokens = Tokens::of(ctx);
         if let Some(viewer) = self.cell_viewer.as_mut() {
-            egui::Window::new(format!("单元格 · {}", viewer.column))
-                .open(&mut open)
-                .default_pos(egui::pos2(360.0, 120.0))
-                .default_size([720.0, 480.0])
-                .resizable(true)
+            let response = egui::Modal::new(egui::Id::unique("cell-viewer-modal"))
+                .frame(modal_frame(&tokens))
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.weak(&viewer.note);
-                        if ui.button("复制").clicked() {
+                    ui.set_width(760.0);
+                    let subtitle = viewer.note.clone();
+                    modal_header(ui, &viewer.column, &subtitle, &tokens, &mut close);
+                    modal_body(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut viewer.wrap, "自动换行");
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} 字符",
+                                            viewer.text.chars().count()
+                                        ))
+                                        .size(11.0)
+                                        .color(tokens.text.muted),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(tokens.surface.canvas)
+                            .stroke(egui::Stroke::new(1.0, tokens.border.default))
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_height(300.0);
+                                egui::ScrollArea::both()
+                                    .id_salt("cell-viewer-scroll")
+                                    .max_height(440.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let label = egui::Label::new(
+                                            egui::RichText::new(&viewer.text).monospace(),
+                                        )
+                                        .selectable(true);
+                                        let label = if viewer.wrap {
+                                            label.wrap()
+                                        } else {
+                                            label.extend()
+                                        };
+                                        ui.add(label);
+                                    });
+                            });
+                    });
+                    modal_footer(ui, &tokens, "关闭", &mut close, |ui| {
+                        if pane_button(
+                            ui,
+                            "复制内容",
+                            PaneButtonKind::Primary,
+                            true,
+                            &tokens,
+                        )
+                        .clicked()
+                        {
                             copy = true;
                         }
-                        ui.checkbox(&mut viewer.wrap, "自动换行");
                     });
-                    ui.separator();
-                    egui::ScrollArea::both()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let label =
-                                egui::Label::new(egui::RichText::new(&viewer.text).monospace())
-                                    .selectable(true);
-                            let label = if viewer.wrap {
-                                label.wrap()
-                            } else {
-                                label.extend()
-                            };
-                            ui.add(label);
-                        });
                 });
+            if response.should_close() {
+                close = true;
+            }
         }
         if copy {
             let text = self
@@ -9917,8 +14524,9 @@ impl DbCraftApp {
                 .map(|viewer| viewer.text.clone())
                 .unwrap_or_default();
             ctx.copy_text(text);
+            self.status = "已复制单元格内容".into();
         }
-        if !open {
+        if close {
             self.cell_viewer = None;
         }
     }
@@ -9932,7 +14540,7 @@ impl DbCraftApp {
         let mut cancelled = false;
         let title = format!("{} 连接", draft.kind.label());
 
-        egui::Window::new(title)
+        reference_window(title)
             .open(&mut open)
             .default_pos(egui::pos2(300.0, 110.0))
             .default_width(440.0)
@@ -9998,7 +14606,7 @@ impl DbCraftApp {
         let mut save = false;
         let mut cancelled = false;
 
-        egui::Window::new("重命名连接")
+        reference_window("重命名连接")
             .open(&mut open)
             .default_width(420.0)
             .resizable(false)
@@ -10040,7 +14648,7 @@ impl DbCraftApp {
         let mut save = false;
         let mut cancelled = false;
 
-        egui::Window::new("连接分组")
+        reference_window("连接分组")
             .open(&mut open)
             .default_width(420.0)
             .resizable(false)
@@ -10075,9 +14683,6 @@ impl DbCraftApp {
         let Some(mut draft) = self.index_dialog.take() else {
             return;
         };
-        let mut open = true;
-        let mut create = false;
-        let mut cancelled = false;
         let kind = self
             .connections
             .get(draft.connection_id)
@@ -10100,78 +14705,87 @@ impl DbCraftApp {
         )
         .ok();
         let editing = draft.original_name.is_some();
-        let title = if editing { "编辑索引" } else { "新建索引" };
-
-        egui::Window::new(title)
-            .open(&mut open)
-            .default_width(520.0)
-            .resizable(false)
+        let title = if editing { "编辑索引" } else { "创建索引" };
+        let subtitle = format!("表：{}", draft.table.label());
+        let tokens = Tokens::of(ctx);
+        let mut close = false;
+        let mut create = false;
+        let response = egui::Modal::new(egui::Id::unique("index-dialog"))
+            .frame(modal_frame(&tokens))
             .show(ctx, |ui| {
-                ui.weak(format!("表 {}", draft.table.label()));
-                if let Some(original) = &draft.original_name {
-                    ui.weak(format!("原索引 {original}：保存时会删除旧索引后重建"));
-                }
-                ui.horizontal(|ui| {
-                    ui.label("名称");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.name)
-                            .desired_width(320.0)
-                            .hint_text("idx_table_column"),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("列");
+                ui.set_width(600.0);
+                modal_header(ui, title, &subtitle, &tokens, &mut close);
+                modal_body(ui, |ui| {
+                    if let Some(original) = &draft.original_name {
+                        modal_note(
+                            ui,
+                            &format!("原索引 {original}：保存时会删除旧索引后重建。"),
+                            &tokens,
+                        );
+                        ui.add_space(8.0);
+                    }
+                    modal_field_label(ui, "列（逗号分隔）", &tokens);
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.columns)
-                            .desired_width(320.0)
-                            .hint_text("col1, col2"),
+                            .desired_width(f32::INFINITY)
+                            .hint_text("例如：status, created_at"),
                     );
-                });
-                if kind == ConnectionKind::Mssql {
-                    ui.horizontal(|ui| {
-                        ui.label("INCLUDE");
+                    ui.add_space(12.0);
+                    modal_field_label(ui, "索引名（可留空自动生成）", &tokens);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut draft.name)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("例如：idx_orders_status"),
+                    );
+                    if kind == ConnectionKind::Mssql {
+                        ui.add_space(12.0);
+                        modal_field_label(ui, "INCLUDE（可选）", &tokens);
                         ui.add(
                             egui::TextEdit::singleline(&mut draft.included)
-                                .desired_width(320.0)
-                                .hint_text("可选，包含列 col3, col4"),
+                                .desired_width(f32::INFINITY)
+                                .hint_text("包含列 col3, col4"),
                         );
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("筛选条件");
+                        ui.add_space(12.0);
+                        modal_field_label(ui, "筛选条件（可选）", &tokens);
                         ui.add(
                             egui::TextEdit::singleline(&mut draft.filter)
-                                .desired_width(320.0)
-                                .hint_text("可选，例如 status = 1"),
+                                .desired_width(f32::INFINITY)
+                                .hint_text("例如 status = 1"),
                         );
-                    });
-                }
-                ui.checkbox(&mut draft.unique, "唯一索引");
-                if let Some(sql) = &preview {
-                    ui.separator();
-                    ui.weak("SQL 预览");
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(sql).monospace())
-                            .wrap()
-                            .selectable(true),
-                    );
-                }
-                if let Some(error) = &draft.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button(if editing { "保存" } else { "创建" }).clicked() {
-                        create = true;
                     }
-                    if ui.button("取消").clicked() {
-                        cancelled = true;
+                    ui.add_space(10.0);
+                    ui.checkbox(&mut draft.unique, "唯一索引");
+                    ui.add_space(10.0);
+                    if let Some(sql) = &preview {
+                        modal_pre(ui, sql, &tokens, 220.0);
+                        ui.add_space(8.0);
+                    }
+                    if let Some(error) = &draft.error {
+                        modal_error(ui, error, &tokens);
+                        ui.add_space(6.0);
+                    }
+                    modal_note(ui, "DDL 会在当前连接上直接执行。", &tokens);
+                });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(
+                        ui,
+                        if editing { "保存" } else { "执行" },
+                        PaneButtonKind::Primary,
+                        true,
+                        &tokens,
+                    )
+                    .clicked()
+                    {
+                        create = true;
                     }
                 });
             });
-
+        if response.should_close() {
+            close = true;
+        }
         if create {
             self.create_index(draft);
-        } else if open && !cancelled {
+        } else if !close {
             self.index_dialog = Some(draft);
         }
     }
@@ -10180,26 +14794,44 @@ impl DbCraftApp {
         let Some(pending) = self.pending_index_drop.take() else {
             return;
         };
+        let tokens = Tokens::of(ctx);
         let mut decision = None;
-
-        egui::Modal::new(egui::Id::unique("confirm-drop-index")).show(ctx, |ui| {
-            ui.heading("删除索引");
-            ui.label(format!(
-                "将从 {} 删除索引「{}」，此操作不可撤销。",
-                pending.table.label(),
-                pending.index
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("删除").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
+        let mut close = false;
+        let subtitle = format!("表：{}", pending.table.label());
+        let response = egui::Modal::new(egui::Id::unique("confirm-drop-index"))
+            .frame(modal_frame(&tokens))
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                modal_header(ui, "删除索引", &subtitle, &tokens, &mut close);
+                modal_body(ui, |ui| {
+                    ui.label(format!(
+                        "将从 {} 删除索引「{}」。",
+                        pending.table.label(),
+                        pending.index
+                    ));
+                    ui.add_space(10.0);
+                    modal_note(ui, "删除操作不可撤销，建议先备份。", &tokens);
+                });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(
+                        ui,
+                        "确认删除",
+                        PaneButtonKind::Danger,
+                        true,
+                        &tokens,
+                    )
+                    .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                });
             });
-        });
-
+        if response.should_close() {
+            close = true;
+        }
+        if close && decision.is_none() {
+            decision = Some(false);
+        }
         match decision {
             Some(true) => self.execute_index_drop(pending),
             Some(false) => {}
@@ -10231,7 +14863,7 @@ impl DbCraftApp {
         )
         .ok();
 
-        egui::Window::new("添加列")
+        reference_window("添加列")
             .open(&mut open)
             .default_width(520.0)
             .resizable(false)
@@ -10300,7 +14932,7 @@ impl DbCraftApp {
         let mut drop = false;
         let mut cancelled = false;
 
-        egui::Window::new("删除列")
+        reference_window("删除列")
             .open(&mut open)
             .default_width(460.0)
             .resizable(false)
@@ -10367,7 +14999,7 @@ impl DbCraftApp {
         )
         .ok();
 
-        egui::Window::new("重命名表")
+        reference_window("重命名表")
             .open(&mut open)
             .default_width(520.0)
             .resizable(false)
@@ -10420,7 +15052,7 @@ impl DbCraftApp {
         let mut cancelled = false;
         let preview = sqlite_rebuild_preview(&draft.table.name, &draft.body, &draft.suffix);
 
-        egui::Window::new("重建表")
+        reference_window("重建表")
             .open(&mut open)
             .default_width(760.0)
             .show(ctx, |ui| {
@@ -10498,34 +15130,35 @@ impl DbCraftApp {
         let Some(draft) = self.pending_rebuild.take() else {
             return;
         };
-        let mut decision = None;
         let preview = sqlite_rebuild_preview(&draft.table.name, &draft.body, &draft.suffix)
             .unwrap_or_default();
 
-        egui::Modal::new(egui::Id::unique("confirm-rebuild-table")).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.heading("确认重建表");
-            ui.label(format!(
-                "将重建表「{}」。应用会在一个事务里创建临时表、复制数据、删除旧表并改名，\
-                 索引与触发器按原定义重建。",
-                draft.table.label()
-            ));
-            ui.colored_label(
-                egui::Color32::from_rgb(230, 170, 70),
-                "重建期间请勿让其他连接写入该表；失败会整体回滚。",
-            );
-            ui.add_space(6.0);
-            ui.weak(preview);
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("重建").clicked() {
-                    decision = Some(true);
+        let subtitle = format!("表：{}", draft.table.label());
+        let decision = reference_confirm_modal(
+            ctx,
+            "confirm-rebuild-table",
+            "确认重建表",
+            &subtitle,
+            640.0,
+            "重建",
+            |ui, tokens| {
+                ui.label(format!(
+                    "将重建表「{}」。应用会在一个事务里创建临时表、复制数据、删除旧表并改名，\
+                     索引与触发器按原定义重建。",
+                    draft.table.label()
+                ));
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("重建期间请勿让其他连接写入该表；失败会整体回滚。")
+                        .size(12.0)
+                        .color(tokens.status.warning),
+                );
+                ui.add_space(10.0);
+                if !preview.trim().is_empty() {
+                    modal_pre(ui, &preview, tokens, 260.0);
                 }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+            },
+        );
 
         match decision {
             Some(true) => self.rebuild_table(draft),
@@ -10558,7 +15191,7 @@ impl DbCraftApp {
             .ok()
         });
 
-        egui::Window::new("重命名列")
+        reference_window("重命名列")
             .open(&mut open)
             .default_width(520.0)
             .resizable(false)
@@ -10646,7 +15279,7 @@ impl DbCraftApp {
             .ok()
         });
 
-        egui::Window::new("修改列类型")
+        reference_window("修改列类型")
             .open(&mut open)
             .default_width(540.0)
             .resizable(false)
@@ -10757,7 +15390,7 @@ impl DbCraftApp {
 
         let editing = draft.original_name.is_some();
         let title = if editing { "编辑外键" } else { "新建外键" };
-        egui::Window::new(title)
+        reference_window(title)
             .open(&mut open)
             .default_width(560.0)
             .resizable(false)
@@ -10862,117 +15495,393 @@ impl DbCraftApp {
         }
     }
 
+    fn perform_result_export(&mut self, draft: &ResultExportDraft) -> Result<bool, String> {
+        if draft.format == ExportKind::Sql && draft.table_name.trim().is_empty() {
+            return Err("SQL Insert 需要填写目标表名。".into());
+        }
+        let (extension, label) = match draft.format {
+            ExportKind::Csv => ("csv", "CSV"),
+            ExportKind::Json => ("json", "JSON"),
+            ExportKind::Sql => ("sql", "SQL"),
+            ExportKind::Xlsx => ("xlsx", "Excel"),
+        };
+        let suffix = if draft.result_count > 1 {
+            format!("_{}", draft.result_index + 1)
+        } else {
+            String::new()
+        };
+        let selection = if draft.selected_only { "_selection" } else { "" };
+        let base = match draft.format {
+            ExportKind::Sql => {
+                let cleaned: String = draft
+                    .table_name
+                    .trim()
+                    .chars()
+                    .map(|character| {
+                        if "\\/:*?\"<>|".contains(character) {
+                            '_'
+                        } else {
+                            character
+                        }
+                    })
+                    .collect();
+                if cleaned.trim().is_empty() {
+                    "result".into()
+                } else {
+                    cleaned.trim().to_string()
+                }
+            }
+            _ => "result".to_string(),
+        };
+        let default_name = format!("{base}{suffix}{selection}.{extension}");
+        let Some(path) = rfd::FileDialog::new()
+            .set_file_name(&default_name)
+            .add_filter(label, &[extension])
+            .set_title("导出结果")
+            .save_file()
+        else {
+            return Ok(false);
+        };
+        let content: Vec<u8> = match draft.format {
+            ExportKind::Csv => {
+                let mut csv = to_csv_with_options(
+                    &draft.columns,
+                    &draft.rows,
+                    &draft.delimiter,
+                    draft.header,
+                    &draft.null_marker,
+                );
+                csv.insert(0, '\u{feff}');
+                csv.into_bytes()
+            }
+            ExportKind::Json => to_json(&draft.columns, &draft.rows).into_bytes(),
+            ExportKind::Sql => {
+                let dialect = match draft.connection_kind {
+                    ConnectionKind::Sqlite => InsertDialect::Sqlite,
+                    ConnectionKind::Mysql => InsertDialect::Mysql,
+                    ConnectionKind::Mssql => InsertDialect::Mssql,
+                };
+                to_insert_sql_dialect(
+                    draft.table_name.trim(),
+                    &draft.columns,
+                    &draft.rows,
+                    dialect,
+                )
+                .into_bytes()
+            }
+            ExportKind::Xlsx => to_xlsx(&draft.columns, &draft.rows)
+                .map_err(|error| format!("导出失败：{error}"))?,
+        };
+        std::fs::write(&path, content).map_err(|error| format!("导出失败：{error}"))?;
+        self.status = format!("已导出 {}", path.display());
+        Ok(true)
+    }
+
+    fn show_result_export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut draft) = self.result_export_dialog.take() else {
+            return;
+        };
+        let tokens = Tokens::of(ctx);
+        let mut close = false;
+        let mut do_export = false;
+        let subtitle = format!(
+            "将 {} 行 × {} 列导出为文件；数据以数据库返回值为准。",
+            draft.rows.len(),
+            draft.columns.len()
+        );
+        let row_count = draft.rows.len();
+        let can_export = row_count > 0;
+        let response = egui::Modal::new(egui::Id::unique("result-export-dialog"))
+            .frame(modal_frame(&tokens))
+            .show(ctx, |ui| {
+                ui.set_width(680.0);
+                modal_header(ui, "导出结果", &subtitle, &tokens, &mut close);
+                modal_body(ui, |ui| {
+                    modal_note(
+                        ui,
+                        "导出文件将包含完整查询结果；如包含密码、令牌或个人数据，请妥善保管并在必要时脱敏。",
+                        &tokens,
+                    );
+                    ui.add_space(12.0);
+                    modal_field_label(ui, "格式", &tokens);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(14.0, 6.0);
+                        for (fmt, label) in [
+                            (ExportKind::Csv, "CSV（Excel 兼容）"),
+                            (ExportKind::Json, "JSON"),
+                            (ExportKind::Sql, "SQL Insert"),
+                            (ExportKind::Xlsx, "Excel（.xlsx）"),
+                        ] {
+                            if ui.radio_value(&mut draft.format, fmt, label).changed() {
+                                draft.error = None;
+                            }
+                        }
+                    });
+                    ui.add_space(12.0);
+                    if draft.format == ExportKind::Csv {
+                        modal_field_label(ui, "CSV 选项", &tokens);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(12.0, 6.0);
+                            ui.label("分隔符");
+                            let delimiter_label = match draft.delimiter.as_str() {
+                                ";" => "分号",
+                                "\t" => "Tab",
+                                _ => "逗号",
+                            };
+                            egui::ComboBox::from_id_salt("export-csv-delimiter")
+                                .selected_text(delimiter_label)
+                                .width(76.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut draft.delimiter,
+                                        ",".to_string(),
+                                        "逗号",
+                                    );
+                                    ui.selectable_value(
+                                        &mut draft.delimiter,
+                                        ";".to_string(),
+                                        "分号",
+                                    );
+                                    ui.selectable_value(
+                                        &mut draft.delimiter,
+                                        "\t".to_string(),
+                                        "Tab",
+                                    );
+                                });
+                            ui.checkbox(&mut draft.header, "包含表头");
+                            ui.label("NULL 标记");
+                            let null_label = if draft.null_marker.is_empty() {
+                                "空字段"
+                            } else {
+                                "\\N"
+                            };
+                            egui::ComboBox::from_id_salt("export-csv-null")
+                                .selected_text(null_label)
+                                .width(82.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut draft.null_marker,
+                                        String::new(),
+                                        "空字段",
+                                    );
+                                    ui.selectable_value(
+                                        &mut draft.null_marker,
+                                        "\\N".to_string(),
+                                        "\\N",
+                                    );
+                                });
+                        });
+                        ui.add_space(12.0);
+                    }
+                    if draft.format == ExportKind::Sql {
+                        modal_field_label(ui, "目标表名", &tokens);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.table_name)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("例如：orders"),
+                        );
+                        ui.add_space(12.0);
+                    }
+                    modal_note(
+                        ui,
+                        &format!(
+                            "CSV 使用 UTF-8 BOM + CRLF，NULL 按上方选项输出；JSON 区分 null 与空串；SQL Insert 按当前方言转义标识符与字符串；Excel 生成单工作表 .xlsx，数字保持数值、NULL 留空。导出只包含已加载的 {row_count} 行。"
+                        ),
+                        &tokens,
+                    );
+                    if let Some(error) = &draft.error {
+                        ui.add_space(8.0);
+                        modal_error(ui, error, &tokens);
+                    }
+                });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(
+                        ui,
+                        "导出",
+                        PaneButtonKind::Primary,
+                        can_export,
+                        &tokens,
+                    )
+                    .clicked()
+                    {
+                        do_export = true;
+                    }
+                });
+            });
+        if response.should_close() {
+            close = true;
+        }
+        if do_export {
+            match self.perform_result_export(&draft) {
+                Ok(true) => {}
+                Ok(false) => self.result_export_dialog = Some(draft),
+                Err(error) => {
+                    draft.error = Some(error);
+                    self.result_export_dialog = Some(draft);
+                }
+            }
+        } else if !close {
+            self.result_export_dialog = Some(draft);
+        }
+    }
+
     fn show_export_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.export_dialog.take() else {
             return;
         };
-        let mut open = true;
         let mut export = false;
-        let mut cancelled = false;
+        let mut close = false;
         let connection = self
             .connections
             .get(draft.connection_id)
             .map(|profile| profile.name.clone())
             .unwrap_or_default();
-
-        egui::Window::new("导出数据库")
-            .open(&mut open)
-            .default_width(480.0)
-            .resizable(false)
+        let tokens = Tokens::of(ctx);
+        let subtitle = match &draft.database {
+            Some(database) => format!("{connection} · {database}"),
+            None => connection.clone(),
+        };
+        let primary_label = match draft.format {
+            ExportFormat::Sql => match draft.mode {
+                ExportMode::Schema => "导出结构",
+                ExportMode::Data => "导出数据",
+                ExportMode::SchemaAndData => "导出结构与数据",
+            },
+            _ => "导出数据",
+        };
+        let response = egui::Modal::new(egui::Id::unique("database-export-dialog"))
+            .frame(modal_frame(&tokens))
             .show(ctx, |ui| {
-                ui.weak(match &draft.database {
-                    Some(database) => format!("{connection} · {database}"),
-                    None => connection.clone(),
-                });
-                ui.horizontal(|ui| {
-                    ui.label("导出格式");
-                    for (format, label) in [
-                        (ExportFormat::Sql, "SQL 脚本"),
-                        (ExportFormat::Csv, "CSV"),
-                        (ExportFormat::Json, "JSON"),
-                        (ExportFormat::Xlsx, "Excel"),
-                    ] {
-                        ui.selectable_value(&mut draft.format, format, label);
-                    }
-                });
-                ui.separator();
-                if draft.format == ExportFormat::Sql {
-                    ui.label("导出内容");
-                    ui.radio_value(
-                        &mut draft.mode,
-                        ExportMode::Schema,
-                        "仅结构（表 / 视图 / 索引 / 触发器 / 例程）",
-                    );
-                    ui.radio_value(&mut draft.mode, ExportMode::Data, "仅数据（INSERT 语句）");
-                    ui.radio_value(
-                        &mut draft.mode,
-                        ExportMode::SchemaAndData,
-                        "结构 + 数据（可恢复完整脚本）",
-                    );
-                    if draft.mode == ExportMode::Data {
-                        ui.weak("仅数据脚本假定目标表已经存在。");
-                    }
-                } else {
-                    ui.weak(
-                        "导出所选表 / 视图的全部数据；单个对象保存为文件，多个对象选择目录并为每个对象写一个文件。",
-                    );
-                }
-                let show_selection = draft.filterable || draft.format != ExportFormat::Sql;
-                if show_selection
-                    && (!draft.tables.is_empty()
-                        || !draft.views.is_empty()
-                        || (draft.format == ExportFormat::Sql
-                            && (!draft.routines.is_empty() || !draft.triggers.is_empty())))
-                {
-                    ui.separator();
-                    ui.strong("导出对象");
-                    ui.weak("取消勾选即排除该对象；表与视图为空时不会导出。");
-                    egui::ScrollArea::vertical()
-                        .max_height(220.0)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            show_export_selection(
+                ui.set_width(760.0);
+                modal_header(ui, "导出数据库", &subtitle, &tokens, &mut close);
+                modal_body(ui, |ui| {
+                    modal_field_label(ui, "导出格式", &tokens);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        for (fmt, label, hint) in [
+                            (ExportFormat::Sql, "SQL 脚本", "INSERT / DDL"),
+                            (ExportFormat::Csv, "CSV", "Excel 兼容"),
+                            (ExportFormat::Json, "JSON", "数组对象"),
+                            (ExportFormat::Xlsx, "Excel", "单工作表"),
+                        ] {
+                            let active = draft.format == fmt;
+                            let label = format!("{label} · {hint}");
+                            if pane_button(
                                 ui,
-                                "表",
-                                crate::db_export::ExportSection::Table,
-                                &draft.tables,
-                                &mut draft.selection,
-                            );
-                            show_export_selection(
-                                ui,
-                                "视图",
-                                crate::db_export::ExportSection::View,
-                                &draft.views,
-                                &mut draft.selection,
-                            );
-                            if draft.format == ExportFormat::Sql {
-                                show_export_selection(
-                                    ui,
-                                    "例程",
-                                    crate::db_export::ExportSection::Routine,
-                                    &draft.routines,
-                                    &mut draft.selection,
-                                );
-                                show_export_selection(
-                                    ui,
-                                    "触发器",
-                                    crate::db_export::ExportSection::Trigger,
-                                    &draft.triggers,
-                                    &mut draft.selection,
-                                );
+                                &label,
+                                if active {
+                                    PaneButtonKind::Primary
+                                } else {
+                                    PaneButtonKind::Default
+                                },
+                                true,
+                                &tokens,
+                            )
+                            .clicked()
+                            {
+                                draft.format = fmt;
                             }
-                        });
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("选择文件并导出").clicked() {
-                        export = true;
+                        }
+                    });
+                    ui.add_space(12.0);
+                    if draft.format == ExportFormat::Sql {
+                        modal_field_label(ui, "导出内容", &tokens);
+                        ui.radio_value(
+                            &mut draft.mode,
+                            ExportMode::Schema,
+                            "仅结构（表 / 视图 / 索引 / 触发器 / 例程）",
+                        );
+                        ui.radio_value(&mut draft.mode, ExportMode::Data, "仅数据（INSERT 语句）");
+                        ui.radio_value(
+                            &mut draft.mode,
+                            ExportMode::SchemaAndData,
+                            "结构 + 数据（可恢复完整脚本）",
+                        );
+                        if draft.mode == ExportMode::Data {
+                            ui.add_space(4.0);
+                            modal_note(ui, "仅数据脚本假定目标表已经存在。", &tokens);
+                        }
+                    } else {
+                        modal_note(
+                            ui,
+                            "导出所选表 / 视图的全部数据；单个对象保存为文件，多个对象选择目录并为每个对象写一个文件。",
+                            &tokens,
+                        );
                     }
-                    if ui.button("取消").clicked() {
-                        cancelled = true;
+                    ui.add_space(10.0);
+                    let show_selection = draft.filterable || draft.format != ExportFormat::Sql;
+                    if show_selection
+                        && (!draft.tables.is_empty()
+                            || !draft.views.is_empty()
+                            || (draft.format == ExportFormat::Sql
+                                && (!draft.routines.is_empty() || !draft.triggers.is_empty())))
+                    {
+                        modal_field_label(ui, "导出对象", &tokens);
+                        modal_note(ui, "取消勾选即排除该对象；表与视图为空时不会导出。", &tokens);
+                        ui.add_space(6.0);
+                        egui::Frame::new()
+                            .fill(tokens.surface.canvas)
+                            .stroke(egui::Stroke::new(1.0, tokens.border.default))
+                            .corner_radius(8)
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .id_salt("export-objects-scroll")
+                                    .max_height(300.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        show_export_selection(
+                                            ui,
+                                            "表",
+                                            crate::db_export::ExportSection::Table,
+                                            &draft.tables,
+                                            &mut draft.selection,
+                                        );
+                                        show_export_selection(
+                                            ui,
+                                            "视图",
+                                            crate::db_export::ExportSection::View,
+                                            &draft.views,
+                                            &mut draft.selection,
+                                        );
+                                        if draft.format == ExportFormat::Sql {
+                                            show_export_selection(
+                                                ui,
+                                                "例程",
+                                                crate::db_export::ExportSection::Routine,
+                                                &draft.routines,
+                                                &mut draft.selection,
+                                            );
+                                            show_export_selection(
+                                                ui,
+                                                "触发器",
+                                                crate::db_export::ExportSection::Trigger,
+                                                &draft.triggers,
+                                                &mut draft.selection,
+                                            );
+                                        }
+                                    });
+                            });
+                    }
+                    ui.add_space(10.0);
+                    modal_note(
+                        ui,
+                        "导出脚本使用当前数据库方言转义标识符与字符串；导出不包含连接密码。",
+                        &tokens,
+                    );
+                });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(ui, primary_label, PaneButtonKind::Primary, true, &tokens)
+                        .clicked()
+                    {
+                        export = true;
                     }
                 });
             });
+        if response.should_close() {
+            close = true;
+        }
 
         if export {
             if draft.format == ExportFormat::Sql {
@@ -11017,7 +15926,7 @@ impl DbCraftApp {
                 };
                 self.export_database_data(draft.connection_id, draft.database, format, tables);
             }
-        } else if open && !cancelled {
+        } else if !close {
             self.export_dialog = Some(draft);
         }
     }
@@ -11049,7 +15958,7 @@ impl DbCraftApp {
             draft.timing = trigger_timings(kind)[0].to_string();
         }
 
-        egui::Window::new("新建触发器")
+        reference_window("新建触发器")
             .open(&mut open)
             .default_width(620.0)
             .resizable(true)
@@ -11129,9 +16038,6 @@ impl DbCraftApp {
         let Some(mut draft) = self.view_edit_dialog.take() else {
             return;
         };
-        let mut open = true;
-        let mut save = false;
-        let mut cancelled = false;
         let kind = self
             .connections
             .get(draft.connection_id)
@@ -11145,53 +16051,46 @@ impl DbCraftApp {
             &draft.definition,
         )
         .ok();
-
-        egui::Window::new("编辑视图定义")
-            .open(&mut open)
-            .default_width(760.0)
-            .default_height(560.0)
-            .resizable(true)
+        let subtitle = format!("视图：{}", draft.table.label());
+        let tokens = Tokens::of(ctx);
+        let mut close = false;
+        let mut save = false;
+        let response = egui::Modal::new(egui::Id::unique("edit-view-dialog"))
+            .frame(modal_frame(&tokens))
             .show(ctx, |ui| {
-                ui.weak(format!("视图 {}", draft.table.label()));
-                ui.label("定义（SELECT）");
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.definition)
-                        .desired_rows(12)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                );
-                if let Some(sql) = &preview {
-                    ui.separator();
-                    ui.weak("SQL 预览");
-                    egui::ScrollArea::vertical()
-                        .max_height(120.0)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(sql).monospace(),
-                                )
-                                .wrap()
-                                .selectable(true),
-                            );
-                        });
-                }
-                if let Some(error) = &draft.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("保存").clicked() {
-                        save = true;
+                ui.set_width(720.0);
+                modal_header(ui, "编辑视图定义", &subtitle, &tokens, &mut close);
+                modal_body(ui, |ui| {
+                    modal_field_label(ui, "定义（SELECT）", &tokens);
+                    ui.add(
+                        egui::TextEdit::multiline(&mut draft.definition)
+                            .desired_rows(14)
+                            .desired_width(f32::INFINITY)
+                            .code_editor(),
+                    );
+                    ui.add_space(12.0);
+                    if let Some(sql) = &preview {
+                        modal_pre(ui, sql, &tokens, 200.0);
                     }
-                    if ui.button("取消").clicked() {
-                        cancelled = true;
+                    if let Some(error) = &draft.error {
+                        ui.add_space(8.0);
+                        modal_error(ui, error, &tokens);
+                    }
+                    ui.add_space(8.0);
+                    modal_note(ui, "保存后在当前连接更新视图定义。", &tokens);
+                });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(ui, "保存", PaneButtonKind::Primary, true, &tokens).clicked() {
+                        save = true;
                     }
                 });
             });
-
+        if response.should_close() {
+            close = true;
+        }
         if save {
             self.update_view(draft);
-        } else if open && !cancelled {
+        } else if !close {
             self.view_edit_dialog = Some(draft);
         }
     }
@@ -11200,9 +16099,6 @@ impl DbCraftApp {
         let Some(mut draft) = self.view_dialog.take() else {
             return;
         };
-        let mut open = true;
-        let mut create = false;
-        let mut cancelled = false;
         let kind = self
             .connections
             .get(draft.connection_id)
@@ -11216,56 +16112,64 @@ impl DbCraftApp {
             &draft.query,
         )
         .ok();
-
-        egui::Window::new("新建视图")
-            .open(&mut open)
-            .default_width(620.0)
-            .resizable(true)
+        let tokens = Tokens::of(ctx);
+        let mut close = false;
+        let mut create = false;
+        let response = egui::Modal::new(egui::Id::unique("create-view-dialog"))
+            .frame(modal_frame(&tokens))
             .show(ctx, |ui| {
-                if let Some(database) = &draft.database {
-                    ui.weak(format!("范围 {database}"));
-                }
-                ui.horizontal(|ui| {
-                    ui.label("名称");
+                ui.set_width(680.0);
+                modal_header(
+                    ui,
+                    "新建视图",
+                    "填写视图名与 SELECT 定义，预览后执行。",
+                    &tokens,
+                    &mut close,
+                );
+                modal_body(ui, |ui| {
+                    if let Some(database) = &draft.database {
+                        modal_note(ui, &format!("范围 {database}"), &tokens);
+                        ui.add_space(6.0);
+                    }
+                    modal_field_label(ui, "视图名", &tokens);
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.name)
-                            .desired_width(360.0)
-                            .hint_text("active_users"),
+                            .desired_width(f32::INFINITY)
+                            .hint_text("视图名"),
                     );
-                });
-                ui.label("定义（SELECT）");
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.query)
-                        .desired_rows(8)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                );
-                if let Some(sql) = &preview {
-                    ui.separator();
-                    ui.weak("SQL 预览");
+                    ui.add_space(12.0);
+                    modal_field_label(ui, "视图定义（SELECT / WITH）", &tokens);
                     ui.add(
-                        egui::Label::new(egui::RichText::new(sql).monospace())
-                            .wrap()
-                            .selectable(true),
+                        egui::TextEdit::multiline(&mut draft.query)
+                            .desired_rows(10)
+                            .desired_width(f32::INFINITY)
+                            .code_editor(),
                     );
-                }
-                if let Some(error) = &draft.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("创建").clicked() {
-                        create = true;
+                    ui.add_space(12.0);
+                    if let Some(sql) = &preview {
+                        modal_pre(ui, sql, &tokens, 220.0);
+                    } else if draft.name.trim().is_empty() && draft.query.trim().is_empty() {
+                        modal_note(ui, "填写视图名与 SELECT 定义后显示 SQL 预览。", &tokens);
                     }
-                    if ui.button("取消").clicked() {
-                        cancelled = true;
+                    if let Some(error) = &draft.error {
+                        ui.add_space(8.0);
+                        modal_error(ui, error, &tokens);
+                    }
+                    ui.add_space(8.0);
+                    modal_note(ui, "执行后将在当前连接创建该视图。", &tokens);
+                });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(ui, "执行", PaneButtonKind::Primary, true, &tokens).clicked() {
+                        create = true;
                     }
                 });
             });
-
+        if response.should_close() {
+            close = true;
+        }
         if create {
             self.create_view(draft);
-        } else if open && !cancelled {
+        } else if !close {
             self.view_dialog = Some(draft);
         }
     }
@@ -11292,7 +16196,7 @@ impl DbCraftApp {
         )
         .ok();
 
-        egui::Window::new("新建 CHECK 约束")
+        reference_window("新建 CHECK 约束")
             .open(&mut open)
             .default_width(560.0)
             .resizable(false)
@@ -11355,25 +16259,24 @@ impl DbCraftApp {
         let Some(pending) = self.pending_check_drop.take() else {
             return;
         };
-        let mut decision = None;
-
-        egui::Modal::new(egui::Id::unique("confirm-drop-check")).show(ctx, |ui| {
-            ui.heading("删除 CHECK 约束");
-            ui.label(format!(
-                "将从 {} 删除 CHECK 约束「{}」，此操作不可撤销。",
-                pending.table.label(),
-                pending.name
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("删除").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+        let subtitle = format!("表：{}", pending.table.label());
+        let decision = reference_confirm_modal(
+            ctx,
+            "confirm-drop-check",
+            "删除 CHECK 约束",
+            &subtitle,
+            520.0,
+            "确认删除",
+            |ui, tokens| {
+                ui.label(format!(
+                    "将从 {} 删除 CHECK 约束「{}」。",
+                    pending.table.label(),
+                    pending.name
+                ));
+                ui.add_space(10.0);
+                modal_note(ui, "删除操作不可撤销，建议先备份。", tokens);
+            },
+        );
 
         match decision {
             Some(true) => self.execute_check_drop(pending),
@@ -11386,25 +16289,24 @@ impl DbCraftApp {
         let Some(pending) = self.pending_foreign_key_drop.take() else {
             return;
         };
-        let mut decision = None;
-
-        egui::Modal::new(egui::Id::unique("confirm-drop-foreign-key")).show(ctx, |ui| {
-            ui.heading("删除外键");
-            ui.label(format!(
-                "将从 {} 删除外键「{}」，此操作不可撤销。",
-                pending.table.label(),
-                pending.name
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("删除").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+        let subtitle = format!("表：{}", pending.table.label());
+        let decision = reference_confirm_modal(
+            ctx,
+            "confirm-drop-foreign-key",
+            "删除外键",
+            &subtitle,
+            520.0,
+            "确认删除",
+            |ui, tokens| {
+                ui.label(format!(
+                    "将从 {} 删除外键「{}」。",
+                    pending.table.label(),
+                    pending.name
+                ));
+                ui.add_space(10.0);
+                modal_note(ui, "删除操作不可撤销，建议先备份。", tokens);
+            },
+        );
 
         match decision {
             Some(true) => self.execute_foreign_key_drop(pending),
@@ -11417,25 +16319,24 @@ impl DbCraftApp {
         let Some(pending) = self.pending_trigger_drop.take() else {
             return;
         };
-        let mut decision = None;
-
-        egui::Modal::new(egui::Id::unique("confirm-drop-trigger")).show(ctx, |ui| {
-            ui.heading("删除触发器");
-            ui.label(format!(
-                "将从 {} 删除触发器「{}」，此操作不可撤销。",
-                pending.table.label(),
-                pending.name
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("删除").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+        let subtitle = format!("表：{}", pending.table.label());
+        let decision = reference_confirm_modal(
+            ctx,
+            "confirm-drop-trigger",
+            "删除触发器",
+            &subtitle,
+            520.0,
+            "确认删除",
+            |ui, tokens| {
+                ui.label(format!(
+                    "将从 {} 删除触发器「{}」。",
+                    pending.table.label(),
+                    pending.name
+                ));
+                ui.add_space(10.0);
+                modal_note(ui, "删除操作不可撤销，建议先备份。", tokens);
+            },
+        );
 
         match decision {
             Some(true) => self.execute_trigger_drop(pending),
@@ -11465,7 +16366,7 @@ impl DbCraftApp {
         )
         .ok();
 
-        egui::Window::new("表注释")
+        reference_window("表注释")
             .open(&mut open)
             .default_width(560.0)
             .resizable(false)
@@ -11522,7 +16423,7 @@ impl DbCraftApp {
         let mut create = false;
         let mut cancelled = false;
 
-        egui::Window::new("新建表")
+        reference_window("新建表")
             .open(&mut open)
             .default_pos(egui::pos2(260.0, 80.0))
             .default_size([760.0, 540.0])
@@ -11683,7 +16584,7 @@ impl DbCraftApp {
         let mut cancelled = false;
         let tab_id = draft.tab_id;
 
-        egui::Window::new("筛选条件")
+        reference_window("筛选条件")
             .open(&mut open)
             .default_pos(egui::pos2(300.0, 100.0))
             .default_width(720.0)
@@ -11788,7 +16689,7 @@ impl DbCraftApp {
         let mut save = false;
         let mut cancelled = false;
 
-        egui::Window::new(format!("插入行 · {}", draft.table))
+        reference_window(format!("插入行 · {}", draft.table))
             .open(&mut open)
             .default_width(480.0)
             .resizable(false)
@@ -11841,25 +16742,20 @@ impl DbCraftApp {
         let Some(pending) = self.pending_delete.take() else {
             return;
         };
-        let mut decision = None;
-
-        egui::Modal::new(egui::Id::unique("confirm-delete")).show(ctx, |ui| {
-            ui.heading("删除行");
-            ui.label(format!(
-                "将从表 {} 删除 {} 行，是否继续？",
-                pending.table,
-                pending.keys.len()
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("删除").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+        let subtitle = format!("表：{}", pending.table);
+        let decision = reference_confirm_modal(
+            ctx,
+            "confirm-delete",
+            "删除行",
+            &subtitle,
+            520.0,
+            "确认删除",
+            |ui, tokens| {
+                ui.label(format!("将从表 {} 删除 {} 行，是否继续？", pending.table, pending.keys.len()));
+                ui.add_space(10.0);
+                modal_note(ui, "删除操作提交后不可撤销。", tokens);
+            },
+        );
 
         match decision {
             Some(true) => self.execute_delete(pending),
@@ -11872,29 +16768,25 @@ impl DbCraftApp {
         let Some(pending) = self.pending_drop.take() else {
             return;
         };
-        let mut decision = None;
-
-        egui::Modal::new(egui::Id::unique("confirm-drop-object")).show(ctx, |ui| {
-            ui.heading(if pending.is_view {
-                "删除视图"
-            } else {
-                "删除表"
-            });
-            ui.label(format!(
-                "将永久删除{}「{}」，此操作不可撤销。",
-                if pending.is_view { "视图" } else { "表" },
-                pending.table.label()
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("删除").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+        let title = if pending.is_view { "删除视图" } else { "删除表" };
+        let subtitle = format!("对象：{}", pending.table.label());
+        let decision = reference_confirm_modal(
+            ctx,
+            "confirm-drop-object",
+            title,
+            &subtitle,
+            520.0,
+            "确认删除",
+            |ui, tokens| {
+                ui.label(format!(
+                    "将永久删除{}「{}」。",
+                    if pending.is_view { "视图" } else { "表" },
+                    pending.table.label()
+                ));
+                ui.add_space(10.0);
+                modal_note(ui, "删除操作不可撤销，建议先备份。", tokens);
+            },
+        );
 
         match decision {
             Some(true) => self.execute_drop(pending),
@@ -11907,24 +16799,23 @@ impl DbCraftApp {
         let Some(pending) = self.pending_truncate.take() else {
             return;
         };
-        let mut decision = None;
-
-        egui::Modal::new(egui::Id::unique("confirm-truncate-table")).show(ctx, |ui| {
-            ui.heading("清空表");
-            ui.label(format!(
-                "将删除表「{}」的全部数据，保留表结构，此操作不可撤销。",
-                pending.table.label()
-            ));
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("清空").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
-            });
-        });
+        let subtitle = format!("表：{}", pending.table.label());
+        let decision = reference_confirm_modal(
+            ctx,
+            "confirm-truncate-table",
+            "清空表",
+            &subtitle,
+            520.0,
+            "清空",
+            |ui, tokens| {
+                ui.label(format!(
+                    "将删除表「{}」的全部数据，保留表结构。",
+                    pending.table.label()
+                ));
+                ui.add_space(10.0);
+                modal_note(ui, "此操作不可撤销，建议先备份。", tokens);
+            },
+        );
 
         match decision {
             Some(true) => self.execute_truncate(pending),
@@ -11938,23 +16829,56 @@ impl DbCraftApp {
             return;
         };
         let mut decision = None;
-
-        egui::Modal::new(egui::Id::unique("confirm-dangerous")).show(ctx, |ui| {
-            ui.heading("确认执行危险语句");
-            ui.label("以下语句会修改或删除数据，请确认：");
-            for warning in &pending.warnings {
-                ui.colored_label(egui::Color32::from_rgb(230, 170, 70), warning);
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("仍然执行").clicked() {
-                    decision = Some(true);
-                }
-                if ui.button("取消").clicked() {
-                    decision = Some(false);
-                }
+        let tokens = Tokens::of(ctx);
+        let mut close = false;
+        let response = egui::Modal::new(egui::Id::unique("confirm-dangerous"))
+            .frame(modal_frame(&tokens))
+            .show(ctx, |ui| {
+                ui.set_width(680.0);
+                modal_header(
+                    ui,
+                    "确认执行危险语句",
+                    "以下语句会修改或删除数据，请确认：",
+                    &tokens,
+                    &mut close,
+                );
+                modal_body(ui, |ui| {
+                    for warning in &pending.warnings {
+                        ui.label(
+                            egui::RichText::new(format!("⚠ {warning}"))
+                                .size(12.0)
+                                .color(tokens.status.warning),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    modal_pre(ui, &pending.sql, &tokens, 260.0);
+                    ui.add_space(10.0);
+                    modal_note(
+                        ui,
+                        "确认后将按上方 SQL 原样执行，且该操作可能无法撤销。",
+                        &tokens,
+                    );
+                });
+                modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                    if pane_button(
+                        ui,
+                        "仍然执行",
+                        PaneButtonKind::Danger,
+                        true,
+                        &tokens,
+                    )
+                    .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                });
             });
-        });
+        if response.should_close() {
+            close = true;
+        }
+        if close && decision.is_none() {
+            decision = Some(false);
+        }
 
         match decision {
             Some(true) => self.begin_run_by_id(pending.tab_id, pending.sql),
@@ -11962,6 +16886,909 @@ impl DbCraftApp {
             None => self.pending_run = Some(pending),
         }
     }
+}
+
+fn render_result_body(
+    ui: &mut egui::Ui,
+    tab: &mut QueryTab,
+    tokens: &Tokens,
+    export: &mut Option<ResultExportDraft>,
+    activated_cell: &mut Option<(String, DbValue)>,
+    sort_request: &mut Option<(usize, String, bool)>,
+) {
+    if tab.job.is_some() {
+        let height = ui.available_height().max(200.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), height),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.add_space((height * 0.28).max(24.0));
+                ui.spinner();
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("执行中…")
+                        .strong()
+                        .size(13.0)
+                        .color(tokens.text.default),
+                );
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new("正在等待数据库返回结果")
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
+            },
+        );
+        return;
+    }
+
+    if let Some(error) = &tab.error {
+        render_result_error(ui, error, tokens);
+    }
+
+    if tab.results.is_empty() {
+        if tab.error.is_none() {
+            let height = ui.available_height().max(160.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), height),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.add_space((height * 0.32).max(20.0));
+                    ui.label(
+                        egui::RichText::new("执行查询后显示结果")
+                            .size(12.0)
+                            .color(tokens.text.muted),
+                    );
+                },
+            );
+        }
+        return;
+    }
+
+    if tab.results.len() == 1 {
+        let has_columns = tab.results[0].has_columns();
+        let summary = tab.results[0].summary().to_string();
+        if !has_columns {
+            let height = ui.available_height().max(160.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), height),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.add_space((height * 0.3).max(20.0));
+                    ui.label(
+                        egui::RichText::new("执行成功")
+                            .strong()
+                            .size(13.0)
+                            .color(tokens.text.default),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(&summary)
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    );
+                },
+            );
+            return;
+        }
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top: 8,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                let height = (ui.available_height() - 2.0).max(180.0);
+                let grid = &mut tab.results[0];
+                grid.show_sized(ui, height);
+                if let Some((column, value)) = grid.take_activated_cell() {
+                    *activated_cell = Some((column, value));
+                }
+                if let Some((column, shift)) = grid.take_sort_request() {
+                    *sort_request = Some((0, column, shift));
+                }
+            });
+        return;
+    }
+
+    let tab_id = tab.id;
+    egui::ScrollArea::vertical()
+        .id_salt(("results-scroll", tab_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for result_index in 0..tab.results.len() {
+                let _ = ui.push_id(("result-block", tab_id, result_index), |ui| {
+                    let statement = tab.results[result_index].statement().to_string();
+                    let summary = tab.results[result_index].summary().to_string();
+                    let has_columns = tab.results[result_index].has_columns();
+                    let rows = tab.results[result_index].row_count();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new(format!("结果 {}", result_index + 1))
+                                .strong()
+                                .color(tokens.text.default),
+                        );
+                        compact_badge(ui, "成功", tokens.status.success, tokens);
+                        ui.label(
+                            egui::RichText::new(&summary)
+                                .size(11.0)
+                                .color(tokens.text.muted),
+                        );
+                        if !statement.is_empty() {
+                            ui.label(
+                                egui::RichText::new(sql_preview(&statement, 110))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            )
+                            .on_hover_text(&statement);
+                        }
+                        if has_columns {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let count = tab.results.len();
+                                    let title = tab.title.clone();
+                                    let kind = tab.kind;
+                                    let grid = &mut tab.results[result_index];
+                                    result_export_menu(
+                                        ui,
+                                        grid,
+                                        result_index,
+                                        count,
+                                        kind,
+                                        &title,
+                                        export,
+                                    );
+                                },
+                            );
+                        }
+                    });
+                    if has_columns {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 10,
+                                right: 10,
+                                top: 4,
+                                bottom: 8,
+                            })
+                            .show(ui, |ui| {
+                                let height = result_block_height(rows);
+                                let grid = &mut tab.results[result_index];
+                                grid.show_sized(ui, height);
+                                if let Some((column, value)) = grid.take_activated_cell() {
+                                    *activated_cell = Some((column, value));
+                                }
+                                if let Some((column, shift)) = grid.take_sort_request() {
+                                    *sort_request = Some((result_index, column, shift));
+                                }
+                            });
+                    } else {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(&summary)
+                                        .size(12.0)
+                                        .color(tokens.text.muted),
+                                );
+                            });
+                    }
+                    ui.add_space(8.0);
+                });
+            }
+        });
+}
+
+fn render_plan_inline(ui: &mut egui::Ui, tab: &mut QueryTab, tokens: &Tokens) {
+    if tab.plans.len() > 1 {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("语句")
+                    .size(11.0)
+                    .color(tokens.text.muted),
+            );
+            let selected_label = tab
+                .plan_labels
+                .get(tab.plan_selected)
+                .cloned()
+                .unwrap_or_else(|| "?".into());
+            egui::ComboBox::from_id_salt(("plan-statement", tab.id))
+                .selected_text(selected_label)
+                .width(520.0)
+                .show_ui(ui, |ui| {
+                    for (index, label) in tab.plan_labels.iter().enumerate() {
+                        ui.selectable_value(&mut tab.plan_selected, index, label);
+                    }
+                });
+        });
+        let (line, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), 1.0),
+            egui::Sense::hover(),
+        );
+        ui.painter().rect_filled(line, 8.0, tokens.border.default);
+    }
+    if tab.plan_actual {
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(
+                egui::RichText::new("该计划来自实际执行，已包含真实行数 / 时间")
+                    .size(11.0)
+                    .color(tokens.text.muted),
+            );
+        });
+    }
+    if let Some(error) = &tab.plan_error {
+        render_result_error(ui, error, tokens);
+    }
+    let selected = tab.plan_selected;
+    if let Some(plan) = tab.plans.get_mut(selected) {
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top: 8,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                plan.show(ui);
+            });
+    } else if tab.plan_error.is_none() {
+        let height = ui.available_height().max(160.0);
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), height),
+            egui::Layout::top_down(egui::Align::Center),
+            |ui| {
+                ui.add_space((height * 0.32).max(20.0));
+                ui.label(
+                    egui::RichText::new(
+                        "点击工具栏「执行计划」生成估计计划，或「实际执行计划」真正执行后生成实际计划",
+                    )
+                    .size(11.0)
+                    .color(tokens.text.muted),
+                );
+            },
+        );
+    }
+}
+
+fn render_result_error(ui: &mut egui::Ui, error: &str, tokens: &Tokens) {
+    egui::Frame::new()
+        .fill(mix_color(tokens.surface.canvas, tokens.status.danger, 0.08))
+        .stroke(egui::Stroke::new(
+            1.0,
+            mix_color(tokens.surface.canvas, tokens.status.danger, 0.32),
+        ))
+        .corner_radius(7)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .outer_margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: 8,
+            bottom: 0,
+        })
+        .show(ui, |ui| {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(error)
+                        .size(12.0)
+                        .color(mix_color(tokens.status.danger, tokens.text.strong, 0.35)),
+                )
+                .wrap()
+                .selectable(true),
+            );
+        });
+}
+
+fn result_export_menu(
+    ui: &mut egui::Ui,
+    grid: &mut ResultGrid,
+    result_index: usize,
+    result_count: usize,
+    kind: ConnectionKind,
+    title: &str,
+    export: &mut Option<ResultExportDraft>,
+) {
+    if !grid.has_result() {
+        return;
+    }
+    let selected_count = grid.selected_cell_count();
+    let title = title.to_string();
+    ui.menu_button("导出", |ui| {
+        if ui.button("导出结果…").clicked() {
+            if let Some(draft) = open_export_draft(
+                grid,
+                result_index,
+                result_count,
+                kind,
+                &title,
+                false,
+            ) {
+                *export = Some(draft);
+            }
+            ui.close();
+        }
+        if selected_count > 0
+            && ui
+                .button(format!("导出选中区域…（{selected_count} 格）"))
+                .clicked()
+        {
+            if let Some(draft) = open_export_draft(
+                grid,
+                result_index,
+                result_count,
+                kind,
+                &title,
+                true,
+            ) {
+                *export = Some(draft);
+            }
+            ui.close();
+        }
+    });
+}
+
+fn open_export_draft(
+    grid: &mut ResultGrid,
+    selected: usize,
+    result_count: usize,
+    kind: ConnectionKind,
+    title: &str,
+    selected_only: bool,
+) -> Option<ResultExportDraft> {
+    let (columns, rows) = if selected_only {
+        grid.selected_cells()?
+    } else {
+        (grid.column_names(), grid.rows())
+    };
+    Some(ResultExportDraft {
+        result_index: selected,
+        result_count,
+        connection_kind: kind,
+        title: title.to_string(),
+        columns,
+        rows,
+        format: ExportKind::Csv,
+        delimiter: ",".into(),
+        header: true,
+        null_marker: String::new(),
+        table_name: "export_data".into(),
+        selected_only,
+        error: None,
+    })
+}
+
+fn to_csv_with_options(
+    columns: &[String],
+    rows: &[Vec<DbValue>],
+    delimiter: &str,
+    header: bool,
+    null_marker: &str,
+) -> String {
+    fn cell_text(value: Option<&DbValue>, null_marker: &str) -> String {
+        match value {
+            None | Some(DbValue::Null) => null_marker.to_string(),
+            Some(value) => value.display(),
+        }
+    }
+    fn push_row(out: &mut String, cells: &[String], delimiter: &str) {
+        for (index, cell) in cells.iter().enumerate() {
+            if index > 0 {
+                out.push_str(delimiter);
+            }
+            let needs_quote = cell.contains('"')
+                || cell.contains('\n')
+                || cell.contains('\r')
+                || (!delimiter.is_empty() && cell.contains(delimiter));
+            if needs_quote {
+                out.push('"');
+                out.push_str(&cell.replace('"', "\"\""));
+                out.push('"');
+            } else {
+                out.push_str(cell);
+            }
+        }
+        out.push_str("\r\n");
+    }
+    let mut out = String::new();
+    if header {
+        push_row(&mut out, columns, delimiter);
+    }
+    for row in rows {
+        let cells: Vec<String> = (0..columns.len().max(row.len()))
+            .map(|index| cell_text(row.get(index), null_marker))
+            .collect();
+        push_row(&mut out, &cells, delimiter);
+    }
+    out
+}
+
+fn filter_ops_for_type(data_type: &str) -> Vec<FilterOp> {
+    let lowered = data_type.to_ascii_lowercase();
+    if lowered.contains("bool") || lowered == "bit" {
+        vec![
+            FilterOp::Equals,
+            FilterOp::NotEquals,
+            FilterOp::IsNull,
+            FilterOp::IsNotNull,
+        ]
+    } else if [
+        "int", "num", "dec", "real", "float", "double", "money", "date", "time", "serial",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle))
+    {
+        vec![
+            FilterOp::Equals,
+            FilterOp::NotEquals,
+            FilterOp::Greater,
+            FilterOp::GreaterEqual,
+            FilterOp::Less,
+            FilterOp::LessEqual,
+            FilterOp::IsNull,
+            FilterOp::IsNotNull,
+        ]
+    } else {
+        vec![
+            FilterOp::Contains,
+            FilterOp::Equals,
+            FilterOp::NotEquals,
+            FilterOp::IsNull,
+            FilterOp::IsNotNull,
+        ]
+    }
+}
+
+fn load_logo_texture(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    let bytes = include_bytes!("../../../resources/icon.png");
+    let decoder = png::Decoder::new(std::io::Cursor::new(bytes.as_slice()));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buffer = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buffer).ok()?;
+    let data = &buffer[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => data.to_vec(),
+        png::ColorType::Rgb => data
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|pixel| [pixel[0], pixel[1], pixel[2], 255])
+            .collect(),
+        _ => return None,
+    };
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [info.width as usize, info.height as usize],
+        &rgba,
+    );
+    Some(ctx.load_texture("dbcraft-logo", image, egui::TextureOptions::LINEAR))
+}
+
+/// The filled accent button used by the main toolbar ("新建连接").
+fn modal_frame(tokens: &Tokens) -> egui::Frame {
+    egui::Frame::new()
+        .fill(tokens.surface.overlay)
+        .stroke(egui::Stroke::new(
+            1.0,
+            mix_color(tokens.border.default, tokens.border.strong, 0.45),
+        ))
+        .corner_radius(14.0)
+        .inner_margin(egui::Margin::same(0))
+}
+
+/// Compatibility builder that turns the legacy `reference_window(...)`
+/// popups into centered reference-style modal dialogs: dimmed backdrop,
+/// 16px title header with subtitle area and close icon, padded body with a
+/// bounded scroll area, 14px radius surface and Escape / backdrop dismissal.
+/// The dialog body provides its own fields and action buttons.
+struct ReferenceWindow<'a> {
+    title: String,
+    width: f32,
+    open: Option<&'a mut bool>,
+}
+
+fn reference_window(title: impl Into<String>) -> ReferenceWindow<'static> {
+    ReferenceWindow {
+        title: title.into(),
+        width: 520.0,
+        open: None,
+    }
+}
+
+impl<'a> ReferenceWindow<'a> {
+    fn open<'b>(self, open: &'b mut bool) -> ReferenceWindow<'b> {
+        ReferenceWindow {
+            title: self.title,
+            width: self.width,
+            open: Some(open),
+        }
+    }
+
+    fn default_width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    fn default_height(self, _height: f32) -> Self {
+        self
+    }
+
+    fn default_size(mut self, size: [f32; 2]) -> Self {
+        self.width = size[0];
+        self
+    }
+
+    fn default_pos(self, _pos: egui::Pos2) -> Self {
+        self
+    }
+
+    fn min_size(self, _size: [f32; 2]) -> Self {
+        self
+    }
+
+    fn resizable(self, _resizable: bool) -> Self {
+        self
+    }
+
+    fn collapsible(self, _collapsible: bool) -> Self {
+        self
+    }
+
+    fn frame(self, _frame: egui::Frame) -> Self {
+        self
+    }
+
+    fn show<R>(
+        self,
+        ctx: &egui::Context,
+        add_contents: impl FnOnce(&mut egui::Ui) -> R,
+    ) {
+        if self.open.as_deref().is_some_and(|flag| !*flag) {
+            return;
+        }
+        let open = self.open;
+        let title = self.title;
+        let width = self.width.clamp(320.0, 1120.0);
+        let tokens = Tokens::of(ctx);
+        let mut close = false;
+        let max_height = (ctx.content_rect().height() * 0.72).max(180.0);
+        let response = egui::Modal::new(egui::Id::unique(("reference-window", &title)))
+            .frame(modal_frame(&tokens))
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                modal_header(ui, &title, "", &tokens, &mut close);
+                modal_body(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(("reference-window-scroll", &title))
+                        .max_height(max_height)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            let _ = add_contents(ui);
+                        });
+                });
+            });
+        if close || response.should_close() {
+            if let Some(flag) = open {
+                *flag = false;
+            }
+        }
+    }
+}
+
+fn modal_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    tokens: &Tokens,
+    close: &mut bool,
+) {
+    let faint = faint_color(ui.visuals().dark_mode);
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 18,
+            right: 18,
+            top: 14,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 44.0).max(180.0));
+                    ui.label(
+                        egui::RichText::new(title)
+                            .strong()
+                            .size(16.0)
+                            .color(tokens.text.strong),
+                    );
+                    if !subtitle.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(subtitle)
+                                .size(11.0)
+                                .color(faint),
+                        );
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    if toolbar_icon_button(ui, "关闭", false, |p, rect, color| {
+                        Icon::Close.paint(p, rect, color);
+                    })
+                    .clicked()
+                    {
+                        *close = true;
+                    }
+                });
+            });
+        });
+    let (line, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 1.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(line, 0.0, tokens.border.default);
+}
+
+fn modal_footer(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    cancel_label: &str,
+    cancel: &mut bool,
+    add_actions: impl FnOnce(&mut egui::Ui),
+) {
+    let (line, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 1.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(line, 0.0, tokens.border.default);
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 18,
+            right: 18,
+            top: 12,
+            bottom: 12,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if pane_button(ui, cancel_label, PaneButtonKind::Default, true, tokens).clicked() {
+                    *cancel = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    add_actions(ui);
+                });
+            });
+        });
+}
+
+/// Shared danger-confirmation modal in the reference `DangerConfirmDialog`
+/// layout. Returns `Some(true)` when confirmed, `Some(false)` when cancelled
+/// or dismissed, and `None` while still open.
+fn reference_confirm_modal(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    subtitle: &str,
+    width: f32,
+    confirm_label: &str,
+    add_body: impl FnOnce(&mut egui::Ui, &Tokens),
+) -> Option<bool> {
+    let tokens = Tokens::of(ctx);
+    let mut close = false;
+    let mut confirm = false;
+    let response = egui::Modal::new(egui::Id::unique(id))
+        .frame(modal_frame(&tokens))
+        .show(ctx, |ui| {
+            ui.set_width(width);
+            modal_header(ui, title, subtitle, &tokens, &mut close);
+            modal_body(ui, |ui| add_body(ui, &tokens));
+            modal_footer(ui, &tokens, "取消", &mut close, |ui| {
+                if pane_button(
+                    ui,
+                    confirm_label,
+                    PaneButtonKind::Danger,
+                    true,
+                    &tokens,
+                )
+                .clicked()
+                {
+                    confirm = true;
+                }
+            });
+        });
+    if response.should_close() {
+        close = true;
+    }
+    if confirm {
+        Some(true)
+    } else if close {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn modal_body(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 18,
+            right: 18,
+            top: 16,
+            bottom: 16,
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn modal_field_label(ui: &mut egui::Ui, label: &str, tokens: &Tokens) {
+    ui.label(
+        egui::RichText::new(label)
+            .size(11.0)
+            .color(tokens.text.muted),
+    );
+    ui.add_space(4.0);
+}
+
+fn modal_note(ui: &mut egui::Ui, text: &str, tokens: &Tokens) {
+    let faint = faint_color(ui.visuals().dark_mode);
+    ui.label(
+        egui::RichText::new(text)
+            .size(11.0)
+            .color(faint),
+    );
+    let _ = tokens;
+}
+
+fn connection_type_card(
+    ui: &mut egui::Ui,
+    kind: ConnectionKind,
+    active: bool,
+    tokens: &Tokens,
+) -> egui::Response {
+    let (title, hint, dot_color) = match kind {
+        ConnectionKind::Sqlite => (
+            "SQLite",
+            "本地数据库文件",
+            egui::Color32::from_rgb(56, 189, 248),
+        ),
+        ConnectionKind::Mysql => (
+            "MySQL",
+            "服务器连接",
+            egui::Color32::from_rgb(251, 191, 36),
+        ),
+        ConnectionKind::Mssql => (
+            "SQL Server",
+            "MSSQL / T-SQL",
+            egui::Color32::from_rgb(192, 132, 252),
+        ),
+    };
+    let width = ui.available_width().max(120.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 64.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    let fill = if active {
+        mix_color(tokens.surface.overlay, tokens.accent.default, 0.08)
+    } else if hovered {
+        mix_color(tokens.surface.overlay, tokens.surface.raised, 0.35)
+    } else {
+        tokens.surface.overlay
+    };
+    let stroke = if active {
+        mix_color(tokens.surface.overlay, tokens.accent.default, 0.55)
+    } else if hovered {
+        tokens.border.strong
+    } else {
+        tokens.border.default
+    };
+    painter.rect_filled(rect, 9.0, fill);
+    painter.rect_stroke(
+        rect,
+        9.0,
+        egui::Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let pad = 10.0;
+    painter.circle_filled(egui::pos2(rect.left() + pad + 4.0, rect.top() + 15.0), 4.0, dot_color);
+    painter.text(
+        egui::pos2(rect.left() + pad + 14.0, rect.top() + 15.0),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+        tokens.text.strong,
+    );
+    painter.text(
+        egui::pos2(rect.left() + pad, rect.top() + 38.0),
+        egui::Align2::LEFT_CENTER,
+        hint,
+        egui::FontId::new(10.0, egui::FontFamily::Proportional),
+        faint_color(ui.visuals().dark_mode),
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn modal_pre(ui: &mut egui::Ui, text: &str, tokens: &Tokens, max_height: f32) {
+    egui::Frame::new()
+        .fill(tokens.surface.canvas)
+        .stroke(egui::Stroke::new(1.0, tokens.border.default))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 9))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::ScrollArea::vertical()
+                .id_salt("modal-pre")
+                .max_height(max_height)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(text)
+                                .monospace()
+                                .size(12.0)
+                                .color(tokens.text.default),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
+        });
+}
+
+fn modal_error(ui: &mut egui::Ui, text: &str, tokens: &Tokens) {
+    ui.label(
+        egui::RichText::new(text)
+            .size(12.0)
+            .color(tokens.status.danger),
+    );
+}
+
+fn toolbar_primary_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    icon: Option<Icon>,
+    tokens: &Tokens,
+) -> egui::Response {
+    let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+    let icon_side = 14.0;
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), tokens.text.on_accent);
+    let content_width = galley.size().x + icon.map_or(0.0, |_| icon_side + 6.0);
+    let width = (content_width + 22.0).max(84.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let fill = if hovered {
+        mix_color(tokens.accent.active, tokens.accent.hover, 0.18)
+    } else {
+        tokens.accent.active
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7.0, fill);
+    let mut x = rect.center().x - content_width / 2.0;
+    if let Some(icon) = icon {
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(x, rect.center().y - icon_side / 2.0),
+            egui::vec2(icon_side, icon_side),
+        );
+        icon.paint(painter, icon_rect, tokens.text.on_accent);
+        x += icon_side + 6.0;
+    }
+    painter.text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        tokens.text.on_accent,
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Icon-only top-bar button styled after the reference project's
@@ -12047,6 +17874,7 @@ fn paint_refresh_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
 impl eframe::App for DbCraftApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs(ctx);
+        self.poll_auto_commit(ctx);
         self.poll_export();
         self.poll_update();
         if self.update_job.is_some() {
@@ -12066,7 +17894,12 @@ impl eframe::App for DbCraftApp {
             let dark = theme == egui::Theme::Dark;
             if dark != self.dark {
                 self.dark = dark;
-                fonts::apply_theme(ui.ctx(), egui::ThemePreference::System);
+                fonts::apply_theme(
+                    ui.ctx(),
+                    egui::ThemePreference::System,
+                    self.settings.editor_font_size,
+                    &self.settings.editor_font_family,
+                );
             }
         }
         if self.cancel_frame == Some(self.frame_count)
@@ -12074,38 +17907,44 @@ impl eframe::App for DbCraftApp {
         {
             self.start_or_cancel(index);
         }
-        let search_key = ui.ctx().input(|input| {
-            input.modifiers.ctrl && input.modifiers.shift && input.key_pressed(egui::Key::F)
-        });
+        // While the Settings modal is open (especially while capturing a new
+        // shortcut), global shortcuts must not fire behind it.
+        let settings_modal = self.show_settings;
+        let search_key = !settings_modal
+            && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.object_search);
         if search_key {
             self.show_object_search = true;
             self.focus_object_search = true;
         }
+        if !settings_modal && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.history) {
+            self.show_history = true;
+        }
+        if !settings_modal
+            && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.toggle_results)
+            && let Some(index) = self.active_tab
+            && self.tabs.get(index).is_some_and(|tab| tab.table.is_none())
+        {
+            self.hidden_results = !self.hidden_results;
+        }
 
-        let mut open_file = false;
-        let mut open_mysql = false;
-        let mut open_mssql = false;
-        let mut import_connections = false;
-        let mut export_database = false;
         let mut open_sql_dialog = false;
         let mut save_sql = false;
         let mut save_sql_as = false;
-        let mut open_recent_sql = None;
-        let mut new_query = false;
-        let mut quit = false;
-        let mut toggle_theme = false;
         let mut refresh_all = false;
-        let mut check_update = false;
+        let save_key = !settings_modal && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.save);
 
-        let (open_key, save_key, save_as_key, close_tab_key) = ui.ctx().input(|input| {
-            let ctrl = input.modifiers.ctrl;
-            (
-                ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::O),
-                ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::S),
-                ctrl && input.modifiers.shift && input.key_pressed(egui::Key::S),
-                ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::W),
-            )
-        });
+        let (open_key, save_as_key, close_tab_key) =
+            ui.ctx().input(|input| {
+                if settings_modal {
+                    return (false, false, false);
+                }
+                let ctrl = input.modifiers.ctrl;
+                (
+                    ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::O),
+                    ctrl && input.modifiers.shift && input.key_pressed(egui::Key::S),
+                    ctrl && !input.modifiers.shift && input.key_pressed(egui::Key::W),
+                )
+            });
         if close_tab_key
             && let Some(index) = self.active_tab
         {
@@ -12120,196 +17959,102 @@ impl eframe::App for DbCraftApp {
             save_sql = true;
         }
 
-        let recent_sql = self.settings.recent_sql_files.clone();
-        egui::Panel::top("menu")
+        let tokens = Tokens::of(ui.ctx());
+        if self.logo_texture.is_none() {
+            self.logo_texture = load_logo_texture(ui.ctx());
+        }
+        egui::Panel::top("toolbar")
+            .exact_size(52.0)
             .frame(
                 egui::Frame::new()
-                    .fill(egui_pop_core::theme::Tokens::of(ui.ctx()).surface.overlay)
-                    .inner_margin(egui::Margin::symmetric(10, 6)),
+                    .fill(tokens.surface.overlay)
+                    .inner_margin(egui::Margin::symmetric(14, 0)),
             )
             .show(ui, |ui| {
-            egui::MenuBar::new().ui(ui, |ui| {
-                let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
-                ui.label(
-                    egui::RichText::new("DBCraft")
-                        .strong()
-                        .size(16.0)
-                        .color(tokens.accent.default),
-                );
-                ui.add_space(4.0);
-                ui.menu_button("＋ 新建连接", |ui| {
-                    if ui.button("SQLite 数据库…").clicked() {
-                        open_file = true;
-                        ui.close();
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    if let Some(texture) = &self.logo_texture {
+                        let image = egui::Image::new((texture.id(), egui::vec2(30.0, 30.0)))
+                            .corner_radius(9.0);
+                        ui.add(image);
                     }
-                    if ui.button("MySQL 连接…").clicked() {
-                        open_mysql = true;
-                        ui.close();
+                    ui.label(
+                        egui::RichText::new("DBCraft")
+                            .strong()
+                            .size(14.0)
+                            .color(tokens.text.strong),
+                    );
+                    ui.add_space(2.0);
+                    if toolbar_primary_button(ui, "新建连接", Some(Icon::Plus), &tokens).clicked()
+                    {
+                        self.show_new_connection_dialog = true;
                     }
-                    if ui.button("MSSQL 连接…").clicked() {
-                        open_mssql = true;
-                        ui.close();
-                    }
-                });
-                ui.separator();
-                ui.menu_button("文件", |ui| {
-                    if ui.button("打开 SQLite 数据库…").clicked() {
-                        open_file = true;
-                        ui.close();
-                    }
-                    if ui.button("打开 MySQL 连接…").clicked() {
-                        open_mysql = true;
-                        ui.close();
-                    }
-                    if ui.button("打开 MSSQL 连接…").clicked() {
-                        open_mssql = true;
-                        ui.close();
-                    }
-                    if ui.button("导入连接配置…").clicked() {
-                        import_connections = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("打开 SQL 文件… (Ctrl+O)").clicked() {
-                        open_sql_dialog = true;
-                        ui.close();
-                    }
-                    if ui.button("导出当前数据库 SQL…").clicked() {
-                        export_database = true;
-                        ui.close();
-                    }
-                    ui.menu_button("最近 SQL 文件", |ui| {
-                        if recent_sql.is_empty() {
-                            ui.weak("暂无最近文件");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if toolbar_icon_button(ui, "设置", false, |p, rect, color| {
+                            Icon::Settings.paint(p, rect, color);
+                        })
+                        .clicked()
+                        {
+                            self.show_settings = true;
                         }
-                        for path in &recent_sql {
-                            if ui
-                                .button(file_label(Path::new(path)))
-                                .on_hover_text(path)
-                                .clicked()
-                            {
-                                open_recent_sql = Some(PathBuf::from(path));
-                                ui.close();
-                            }
+                        if toolbar_icon_button(ui, "查询历史 (Ctrl+E)", false, |p, rect, color| {
+                            // The tooltip keeps the default shortcut; the configured
+                            // shortcut is matched above in `ui()`.
+                            Icon::History.paint(p, rect, color);
+                        })
+                        .clicked()
+                        {
+                            self.show_history = true;
+                        }
+                        if toolbar_icon_button(
+                            ui,
+                            "搜索数据库对象 (Ctrl+Shift+F)",
+                            false,
+                            |p, rect, color| {
+                                Icon::Search.paint(p, rect, color);
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.show_object_search = true;
+                            self.focus_object_search = true;
+                        }
+                        if toolbar_icon_button(
+                            ui,
+                            "刷新全部连接与对象树",
+                            false,
+                            paint_refresh_icon,
+                        )
+                        .clicked()
+                        {
+                            refresh_all = true;
                         }
                     });
-                    if ui.button("保存 SQL 文件 (Ctrl+S)").clicked() {
-                        save_sql = true;
-                        ui.close();
-                    }
-                    if ui.button("SQL 文件另存为… (Ctrl+Shift+S)").clicked() {
-                        save_sql_as = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("新建查询").clicked() {
-                        new_query = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("设置").clicked() {
-                        self.show_settings = true;
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui.button("退出").clicked() {
-                        quit = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("查询", |ui| {
-                    let running = self
-                        .active_tab
-                        .and_then(|index| self.tabs.get(index))
-                        .is_some_and(|tab| tab.job.is_some());
-                    if ui.button(if running { "取消" } else { "执行" }).clicked() {
-                        if let Some(index) = self.active_tab {
-                            self.start_or_cancel(index);
-                        }
-                        ui.close();
-                    }
-                    if ui.button("查询历史").clicked() {
-                        self.show_history = true;
-                        ui.close();
-                    }
-                    if ui.button("对象搜索").clicked() {
-                        self.show_object_search = true;
-                        self.focus_object_search = true;
-                        ui.close();
-                    }
-                });
-                ui.menu_button("帮助", |ui| {
-                    ui.label(format!("DBCraft {VERSION}"));
-                    ui.label("Rust + egui 重写版");
-                    ui.separator();
-                    if ui.button("检查更新…").clicked() {
-                        check_update = true;
-                        ui.close();
-                    }
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    use egui_pop_core::icon::Icon;
-                    if toolbar_icon_button(ui, "设置", false, |p, rect, color| {
-                        Icon::Settings.paint(p, rect, color);
-                    })
-                    .clicked()
-                    {
-                        self.show_settings = true;
-                    }
-                    if toolbar_icon_button(ui, "查询历史 (Ctrl+E)", false, |p, rect, color| {
-                        Icon::History.paint(p, rect, color);
-                    })
-                    .clicked()
-                    {
-                        self.show_history = true;
-                    }
-                    if toolbar_icon_button(
-                        ui,
-                        "搜索数据库对象 (Ctrl+Shift+F)",
-                        false,
-                        |p, rect, color| {
-                            Icon::Search.paint(p, rect, color);
-                        },
-                    )
-                    .clicked()
-                    {
-                        self.show_object_search = true;
-                        self.focus_object_search = true;
-                    }
-                    if toolbar_icon_button(ui, "刷新全部连接与对象树", false, paint_refresh_icon).clicked()
-                    {
-                        refresh_all = true;
-                    }
-                    if toolbar_icon_button(ui, "切换深色 / 浅色主题", false, |p, rect, color| {
-                        Icon::Theme.paint(p, rect, color);
-                    })
-                    .clicked()
-                    {
-                        toggle_theme = true;
-                    }
                 });
             });
-        });
         if refresh_all {
             self.refresh_all_objects();
         }
-        if check_update {
-            self.start_update_check(true);
-        }
 
-        egui::Panel::bottom("status").show(ui, |ui| self.show_status(ui));
-
-        egui::Panel::bottom("results")
-            .resizable(true)
-            .default_size(360.0)
-            .min_size(260.0)
-            .show(ui, |ui| self.show_results(ui));
+        egui::Panel::bottom("status")
+            .exact_size(26.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.surface.panel)
+                    .inner_margin(egui::Margin::symmetric(12, 0)),
+            )
+            .show(ui, |ui| self.show_status(ui));
 
         let panel = egui::Panel::left(("objects", self.sidebar_epoch))
             .resizable(true)
             .default_size(self.settings.sidebar_width.max(180) as f32)
             .min_size(180.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.surface.panel)
+                    .inner_margin(egui::Margin::same(0)),
+            )
             .show(ui, |ui| self.show_object_tree(ui));
         let panel_rect = panel.response.rect;
         let reset_width = ui.ctx().input(|input| {
@@ -12344,40 +18089,150 @@ impl eframe::App for DbCraftApp {
             }
         }
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.show_tabs(ui);
-            self.show_active_editor(ui);
-        });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(tokens.surface.canvas)
+                    .inner_margin(egui::Margin::same(0)),
+            )
+            .show(ui, |ui| {
+                self.show_tabs(ui);
+                let area = ui.available_rect_before_wrap();
+                if area.height() <= 0.0 {
+                    return;
+                }
+                if self.tabs.is_empty() {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(area.width(), area.height()),
+                        egui::Layout::top_down(egui::Align::Center),
+                        |ui| {
+                            ui.add_space((area.height() * 0.32).max(40.0));
+                            ui.label(
+                                egui::RichText::new("没有打开的标签")
+                                    .size(13.0)
+                                    .color(tokens.text.muted),
+                            );
+                            ui.add_space(10.0);
+                            let button = egui::Button::new(
+                                egui::RichText::new("新建查询")
+                                    .strong()
+                                    .color(tokens.text.on_accent),
+                            )
+                            .fill(tokens.accent.default)
+                            .stroke(egui::Stroke::NONE)
+                            .corner_radius(7)
+                            .min_size(egui::vec2(92.0, 30.0));
+                            if ui.add(button).clicked() {
+                                self.new_query();
+                            }
+                        },
+                    );
+                    return;
+                }
+                let is_table_tab = self
+                    .active_tab
+                    .and_then(|index| self.tabs.get(index))
+                    .is_some_and(|tab| tab.table.is_some());
+                if is_table_tab {
+                    self.show_results(ui);
+                    let _ = ui.allocate_rect(area, egui::Sense::hover());
+                    return;
+                }
+                if self.hidden_results {
+                    self.show_active_editor(ui);
+                    let _ = ui.allocate_rect(area, egui::Sense::hover());
+                    return;
+                }
+                let splitter_height = 7.0;
+                let min_editor = 170.0f32.min(area.height() * 0.5);
+                let min_results = 120.0f32.min(area.height() - min_editor - splitter_height);
+                // The reference defaults to 38% editor / 62% results.
+                let auto_results = area.height() * 0.62;
+                let mut results_height = if self.results_pane_height > 0.0 {
+                    self.results_pane_height
+                } else {
+                    auto_results
+                };
+                let max_results = (area.height() - min_editor - splitter_height).max(min_results);
+                results_height = results_height.clamp(min_results, max_results);
+                let editor_rect = egui::Rect::from_min_max(
+                    area.min,
+                    egui::pos2(area.max.x, area.max.y - results_height - splitter_height),
+                );
+                let splitter_rect = egui::Rect::from_min_size(
+                    egui::pos2(area.min.x, editor_rect.max.y),
+                    egui::vec2(area.width(), splitter_height),
+                );
+                let results_rect = egui::Rect::from_min_max(
+                    egui::pos2(area.min.x, splitter_rect.max.y),
+                    area.max,
+                );
+                let splitter_response = ui.interact(
+                    splitter_rect,
+                    ui.scope_id().with("results-splitter"),
+                    egui::Sense::click_and_drag(),
+                );
+                if splitter_response.dragged() {
+                    let delta = ui.input(|input| input.pointer.delta().y);
+                    results_height = (results_height - delta).clamp(min_results, max_results);
+                    self.results_pane_height = results_height;
+                }
+                if splitter_response.double_clicked() {
+                    self.results_pane_height = 0.0;
+                }
+                let splitter_active =
+                    splitter_response.hovered() || splitter_response.dragged();
+                if splitter_active {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeRow);
+                }
+                ui.painter()
+                    .rect_filled(splitter_rect, 0.0, tokens.surface.canvas);
+                ui.painter().hline(
+                    splitter_rect.x_range(),
+                    splitter_rect.center().y,
+                    egui::Stroke::new(
+                        2.0,
+                        if splitter_active {
+                            tokens.accent.default
+                        } else {
+                            tokens.border.default
+                        },
+                    ),
+                );
+                if splitter_active
+                    && splitter_response
+                        .on_hover_text("拖动调整编辑器与查询结果的高度；双击恢复默认")
+                        .hovered()
+                {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeRow);
+                }
+                {
+                    let clip = ui.clip_rect().intersect(editor_rect);
+                    let mut editor_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(editor_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    editor_ui.set_clip_rect(clip);
+                    self.show_active_editor(&mut editor_ui);
+                }
+                {
+                    ui.painter()
+                        .rect_filled(results_rect, 0.0, tokens.surface.canvas);
+                    let clip = ui.clip_rect().intersect(results_rect);
+                    let mut results_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(results_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    results_ui.set_clip_rect(clip);
+                    self.show_results(&mut results_ui);
+                }
+                let _ = ui.allocate_rect(area, egui::Sense::hover());
+            });
 
-        if open_file {
-            self.open_sqlite_dialog();
-        }
-        if open_mysql {
-            self.open_mysql_dialog();
-        }
-        if open_mssql {
-            self.open_mssql_dialog();
-        }
-        if import_connections {
-            self.import_connections_dialog();
-        }
-        if export_database {
-            let connection_id = self
-                .active_tab
-                .and_then(|index| self.tabs.get(index))
-                .map(|tab| tab.connection_id)
-                .or_else(|| self.connections.list().first().map(|profile| profile.id));
-            if let Some(connection_id) = connection_id {
-                self.open_export_dialog(connection_id, None);
-            } else {
-                self.status = "请先打开一个数据库".into();
-            }
-        }
         if open_sql_dialog {
             self.open_sql_dialog();
-        }
-        if let Some(path) = open_recent_sql {
-            self.open_sql_path(path);
         }
         if save_sql {
             self.save_sql(false);
@@ -12385,28 +18240,13 @@ impl eframe::App for DbCraftApp {
         if save_sql_as {
             self.save_sql(true);
         }
-        if new_query {
-            self.new_query();
-        }
-        if toggle_theme {
-            self.settings.theme = if self.dark {
-                ThemeMode::Light
-            } else {
-                ThemeMode::Dark
-            };
-            self.save_settings();
-            self.apply_theme();
-        }
-        if quit {
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
-        }
 
+        self.show_new_connection_dialog(ui.ctx());
         self.show_settings_window(ui.ctx());
         self.show_update_window(ui.ctx());
         self.show_history_window(ui.ctx());
         self.show_object_search_window(ui.ctx());
         self.show_ddl_window(ui.ctx());
-        self.show_plan_window(ui.ctx());
         self.show_actual_plan_modal(ui.ctx());
         self.show_cell_viewer_window(ui.ctx());
         self.show_filter_window(ui.ctx());
@@ -12423,6 +18263,7 @@ impl eframe::App for DbCraftApp {
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
         self.show_export_window(ui.ctx());
+        self.show_result_export_dialog(ui.ctx());
         self.show_trigger_window(ui.ctx());
         self.show_tab_rename_window(ui.ctx());
         self.show_view_window(ui.ctx());
@@ -12444,6 +18285,7 @@ impl eframe::App for DbCraftApp {
         self.show_check_drop_modal(ui.ctx());
         self.show_trigger_drop_modal(ui.ctx());
         self.show_clear_history_modal(ui.ctx());
+        self.show_commit_confirm_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
 
         if !self.auto_update_checked && self.frame_count >= 30 {
@@ -13029,6 +18871,1041 @@ fn paint_badge(
     width + 4.0
 }
 
+fn settings_data_bytes(data_dir: &Path) -> u64 {
+    ["settings.json", "history.json", "connections.json", "drafts.json"]
+        .iter()
+        .filter_map(|name| std::fs::metadata(data_dir.join(name)).ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
+fn settings_select<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    width: f32,
+    selected: &mut T,
+    options: &[(T, &str)],
+) {
+    let current = options
+        .iter()
+        .find(|(value, _)| *value == *selected)
+        .map(|(_, label)| *label)
+        .unwrap_or("");
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(current)
+        .width(width)
+        .show_ui(ui, |ui| {
+            for (value, label) in options {
+                ui.selectable_value(selected, *value, *label);
+            }
+        });
+}
+
+fn snippet_summary(sql: &str) -> String {
+    let first_line = sql
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .replace("$CURSOR$", "");
+    let trimmed = first_line.trim();
+    let mut summary: String = trimmed.chars().take(80).collect();
+    if trimmed.chars().count() > 80 {
+        summary.push('…');
+    }
+    summary
+}
+
+fn validate_snippet_draft(
+    draft: &CustomSnippet,
+    snippets: &[CustomSnippet],
+    editing_id: Option<&str>,
+) -> Result<(), String> {
+    let prefix = draft.prefix.trim();
+    if prefix.is_empty()
+        || prefix.chars().count() > 32
+        || !prefix
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '_')
+    {
+        return Err("短码需为 1–32 个字母、数字或下划线。".into());
+    }
+    if draft.sql.trim().is_empty() {
+        return Err("SQL 不能为空。".into());
+    }
+    if draft.sql.chars().count() > 20_000 {
+        return Err("SQL 超过 20,000 字符上限。".into());
+    }
+    if draft.name.trim().chars().count() > 80 {
+        return Err("名称不能超过 80 字符。".into());
+    }
+    if draft.group.trim().chars().count() > 40 {
+        return Err("分类不能超过 40 字符。".into());
+    }
+    let mut candidate = draft.clone();
+    candidate.prefix = prefix.to_string();
+    if snippets.iter().any(|snippet| {
+        Some(snippet.id.as_str()) != editing_id
+            && snippet_scopes_conflict(&candidate, snippet)
+    }) {
+        return Err("该短码在当前方言作用域下已存在；不同方言可以共用同一短码。".into());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_settings_snippets(
+    ui: &mut egui::Ui,
+    snippets: &mut Vec<CustomSnippet>,
+    tokens: &Tokens,
+    editor: &mut Option<SnippetEditState>,
+    dialect_filter: &mut Option<SnippetDialect>,
+    group_filter: &mut String,
+    pending_import: &mut Option<ParsedSnippetFile>,
+    message: &mut String,
+) {
+    if let Some(mut state) = editor.take() {
+        let editing = state.editing_id.is_some();
+        let mut cancel = false;
+        let mut save = false;
+        ui.horizontal(|ui| {
+            if ui.button("返回列表").clicked() {
+                cancel = true;
+            }
+            ui.add_space(6.0);
+            ui.strong(if editing { "编辑片段" } else { "新增片段" });
+        });
+        ui.add_space(8.0);
+        settings_field_label(ui, "短码", tokens);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.draft.prefix)
+                .desired_width(260.0)
+                .char_limit(32)
+                .hint_text("如 ssf"),
+        );
+        settings_field_label(ui, "名称", tokens);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.draft.name)
+                .desired_width(360.0)
+                .char_limit(80)
+                .hint_text("可空，用于补全弹层右侧说明"),
+        );
+        settings_field_label(ui, "分类", tokens);
+        ui.add(
+            egui::TextEdit::singleline(&mut state.draft.group)
+                .desired_width(260.0)
+                .char_limit(40)
+                .hint_text("如 查询 / DDL / 自定义"),
+        );
+        settings_field_label(ui, "方言", tokens);
+        let dialect_options = [
+            (SnippetDialect::All, "全部方言"),
+            (SnippetDialect::MsSql, "MSSQL"),
+            (SnippetDialect::MySql, "MySQL 系"),
+            (SnippetDialect::Sqlite, "SQLite"),
+        ];
+        let dialect_text = dialect_options
+            .iter()
+            .find(|(value, _)| *value == state.draft.dialect)
+            .map(|(_, label)| *label)
+            .unwrap_or("全部方言");
+        egui::ComboBox::from_id_salt("snippet-edit-dialect")
+            .selected_text(dialect_text)
+            .width(260.0)
+            .show_ui(ui, |ui| {
+                for (value, label) in dialect_options {
+                    ui.selectable_value(&mut state.draft.dialect, value, label);
+                }
+            });
+        ui.add_space(6.0);
+        ui.checkbox(&mut state.draft.enabled, "启用（出现在补全中）");
+        settings_field_label(ui, "SQL", tokens);
+        ui.add(
+            egui::TextEdit::multiline(&mut state.draft.sql)
+                .desired_rows(8)
+                .desired_width(f32::INFINITY)
+                .code_editor()
+                .hint_text("插入文本；可用 $CURSOR$、$table_name$ 或 ${1:default}"),
+        );
+        settings_note(
+            ui,
+            "输入短码后按 Tab 或回车插入。$CURSOR$ 定位最终光标；$name$ 或 ${1:default} 会变成可 Tab 跳转的字段；$SELECTEDTEXT$ 插入当前选区。",
+            tokens,
+        );
+        if !state.error.is_empty() {
+            ui.label(
+                egui::RichText::new(&state.error)
+                    .size(11.0)
+                    .color(tokens.status.danger),
+            );
+        }
+        ui.horizontal(|ui| {
+            if ui.button("取消").clicked() {
+                cancel = true;
+            }
+            if ui.button("保存片段").clicked() {
+                save = true;
+            }
+        });
+        if save {
+            match validate_snippet_draft(
+                &state.draft,
+                snippets,
+                state.editing_id.as_deref(),
+            ) {
+                Ok(()) => {
+                    let mut snippet = state.draft.clone();
+                    snippet.prefix = snippet.prefix.trim().to_string();
+                    snippet.name = snippet.name.trim().to_string();
+                    snippet.group = snippet.group.trim().to_string();
+                    if let Some(id) = state.editing_id.as_deref() {
+                        if let Some(existing) = snippets
+                            .iter_mut()
+                            .find(|candidate| candidate.id == id)
+                        {
+                            snippet.id = existing.id.clone();
+                            *existing = snippet;
+                        }
+                    } else {
+                        if snippet.id.trim().is_empty() {
+                            snippet.id = format!(
+                                "snippet-{}-{}",
+                                now_millis(),
+                                snippet.prefix.to_ascii_lowercase()
+                            );
+                        }
+                        snippets.push(snippet);
+                    }
+                    *message = "已保存片段（点击设置底部「保存」后生效）。".into();
+                    cancel = true;
+                }
+                Err(error) => state.error = error,
+            }
+        }
+        if !cancel {
+            *editor = Some(state);
+        }
+        return;
+    }
+
+    let mut new_clicked = false;
+    let mut restore_clicked = false;
+    let mut import_clicked = false;
+    let mut export_clicked = false;
+    ui.horizontal_wrapped(|ui| {
+        new_clicked = ui.button("新增片段").clicked();
+        restore_clicked = ui.button("恢复默认片段").clicked();
+        import_clicked = ui.button("导入 JSON…").clicked();
+        export_clicked = ui.button("导出 JSON…").clicked();
+    });
+    if restore_clicked {
+        *snippets = default_snippets();
+        *message = "已恢复默认片段（点击设置底部「保存」后生效）。".into();
+    }
+    if import_clicked
+        && let Some(path) = rfd::FileDialog::new()
+            .add_filter("JSON", &["json"])
+            .set_title("导入 SQL 片段")
+            .pick_file()
+    {
+        match std::fs::read(&path)
+            .map_err(|error| format!("读取片段文件失败：{error}"))
+            .and_then(|bytes| parse_snippet_file(&bytes))
+        {
+            Ok(parsed) => {
+                if parsed.snippets.is_empty() {
+                    *message = if parsed.skipped > 0 {
+                        format!(
+                            "文件中的 {} 条片段均无效（短码/SQL/方言不合法）。",
+                            parsed.skipped
+                        )
+                    } else {
+                        "文件中没有片段。".into()
+                    };
+                } else {
+                    *pending_import = Some(parsed);
+                    message.clear();
+                }
+            }
+            Err(error) => *message = error,
+        }
+    }
+    if export_clicked
+        && let Some(path) = rfd::FileDialog::new()
+            .set_file_name("dbcraft-snippets.json")
+            .add_filter("JSON", &["json"])
+            .set_title("导出 SQL 片段")
+            .save_file()
+    {
+        let json = serialize_snippets(snippets)
+            .unwrap_or_else(|_| "{\"version\":1,\"snippets\":[]}".into());
+        match std::fs::write(&path, json) {
+            Ok(()) => *message = format!("已导出 {} 条片段到 {}", snippets.len(), path.display()),
+            Err(error) => *message = format!("导出失败：{error}"),
+        }
+    }
+
+    let mut groups: Vec<String> = Vec::new();
+    for snippet in snippets.iter() {
+        if !snippet.group.is_empty() && !groups.contains(&snippet.group) {
+            groups.push(snippet.group.clone());
+        }
+    }
+    groups.sort_by_key(|group| group.to_lowercase());
+    ui.horizontal_wrapped(|ui| {
+        let dialect_text = match *dialect_filter {
+            None => "全部作用域",
+            Some(SnippetDialect::All) => "全部方言",
+            Some(SnippetDialect::MsSql) => "MSSQL",
+            Some(SnippetDialect::MySql) => "MySQL 系",
+            Some(SnippetDialect::Sqlite) => "SQLite",
+        };
+        egui::ComboBox::from_id_salt("snippet-filter-dialect")
+            .selected_text(dialect_text)
+            .width(120.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(dialect_filter, None, "全部作用域");
+                for dialect in SnippetDialect::ALL {
+                    ui.selectable_value(dialect_filter, Some(dialect), dialect.label());
+                }
+            });
+        let group_text = match group_filter.as_str() {
+            "any" => "全部分类".to_string(),
+            "__ungrouped__" => "未分类".to_string(),
+            group => group.to_string(),
+        };
+        egui::ComboBox::from_id_salt("snippet-filter-group")
+            .selected_text(group_text)
+            .width(140.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(group_filter, "any".to_string(), "全部分类");
+                ui.selectable_value(group_filter, "__ungrouped__".to_string(), "未分类");
+                for group in &groups {
+                    ui.selectable_value(group_filter, group.clone(), group);
+                }
+            });
+    });
+    settings_note(
+        ui,
+        "片段会出现在补全列表中；输入短码后按 Tab 或回车插入。默认片段来自内置转换集，可编辑、禁用或删除。",
+        tokens,
+    );
+
+    if let Some(parsed) = pending_import.take() {
+        let count = parsed.snippets.len();
+        let skipped = parsed.skipped;
+        ui.label(
+            egui::RichText::new(format!(
+                "将导入 {count} 条，跳过 {skipped} 条无效条目；导入后仍需点设置底部「保存」。"
+            ))
+            .size(11.0)
+            .color(tokens.text.default),
+        );
+        let mut merge = false;
+        let mut overwrite = false;
+        let mut cancel_import = false;
+        ui.horizontal(|ui| {
+            merge = ui.button("合并").clicked();
+            overwrite = ui.button("覆盖").clicked();
+            cancel_import = ui.button("取消").clicked();
+        });
+        if merge {
+            let (merged, added, conflicts) =
+                merge_snippets(snippets, &parsed.snippets);
+            *snippets = merged;
+            *message = format!(
+                "已合并 {added} 条，跳过 {} 条（冲突/无效/达到上限）。",
+                conflicts + skipped
+            );
+        } else if overwrite {
+            *snippets = overwrite_with_imported(&parsed.snippets);
+            *message = format!(
+                "已覆盖为 {} 条，跳过 {} 条无效条目。",
+                snippets.len(),
+                skipped
+            );
+        } else if !cancel_import {
+            *pending_import = Some(parsed);
+        } else {
+            *message = "已取消导入。".into();
+        }
+    }
+    if !message.is_empty() {
+        ui.label(
+            egui::RichText::new(message.as_str())
+                .size(11.0)
+                .color(tokens.accent.default),
+        );
+    }
+
+    let mut visible: Vec<usize> = snippets
+        .iter()
+        .enumerate()
+        .filter(|(_, snippet)| {
+            let dialect_ok = dialect_filter
+                .map(|dialect| snippet.dialect == dialect)
+                .unwrap_or(true);
+            let group_ok = match group_filter.as_str() {
+                "any" => true,
+                "__ungrouped__" => snippet.group.is_empty(),
+                group => snippet.group == group,
+            };
+            dialect_ok && group_ok
+        })
+        .map(|(index, _)| index)
+        .collect();
+    visible.sort_by_key(|&index| {
+        let snippet = &snippets[index];
+        (
+            if snippet.group.is_empty() {
+                (1u8, String::new())
+            } else {
+                (0u8, snippet.group.to_lowercase())
+            },
+            index,
+        )
+    });
+
+    if visible.is_empty() {
+        ui.add_space(16.0);
+        ui.label(
+            egui::RichText::new("没有匹配的片段")
+                .size(12.0)
+                .color(tokens.text.muted),
+        );
+        return;
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let muted = |text: &'static str| {
+            egui::RichText::new(text)
+                .size(10.5)
+                .color(tokens.text.muted)
+        };
+        ui.add_sized([32.0, 18.0], egui::Label::new(muted("启用")));
+        ui.add_sized([96.0, 18.0], egui::Label::new(muted("短码")));
+        ui.add_sized([140.0, 18.0], egui::Label::new(muted("名称")));
+        ui.add_sized([78.0, 18.0], egui::Label::new(muted("方言")));
+        ui.label(muted("SQL"));
+    });
+
+    let mut current_group: Option<String> = None;
+    let mut edit_index: Option<usize> = None;
+    let mut delete_index: Option<usize> = None;
+    for index in visible {
+        let snippet = &snippets[index];
+        let group = snippet.group.clone();
+        if current_group.as_deref() != Some(group.as_str()) {
+            current_group = Some(group.clone());
+            let count = snippets
+                .iter()
+                .filter(|candidate| candidate.group == group)
+                .count();
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "{}  ({count})",
+                    if group.is_empty() { "未分类" } else { &group }
+                ))
+                .strong()
+                .size(11.0)
+                .color(tokens.text.muted),
+            );
+        }
+        let prefix = snippet.prefix.clone();
+        let name = if snippet.name.is_empty() {
+            "—".to_string()
+        } else {
+            snippet.name.clone()
+        };
+        let dialect_label = snippet.dialect.label();
+        let summary = snippet_summary(&snippet.sql);
+        let full_sql = snippet.sql.clone();
+        let mut enabled = snippet.enabled;
+        let row_color = if enabled {
+            tokens.text.default
+        } else {
+            tokens.text.muted
+        };
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut enabled, "").changed() {
+                snippets[index].enabled = enabled;
+            }
+            ui.add_sized(
+                [96.0, 20.0],
+                egui::Label::new(
+                    egui::RichText::new(&prefix)
+                        .monospace()
+                        .size(12.0)
+                        .color(row_color),
+                ),
+            );
+            ui.add_sized(
+                [140.0, 20.0],
+                egui::Label::new(egui::RichText::new(&name).size(12.0).color(row_color)),
+            );
+            ui.add_sized(
+                [78.0, 20.0],
+                egui::Label::new(
+                    egui::RichText::new(dialect_label)
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                ),
+            );
+            let summary_width = (ui.available_width() - 96.0).max(120.0);
+            ui.add_sized(
+                [summary_width, 20.0],
+                egui::Label::new(
+                    egui::RichText::new(summary)
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                )
+                .truncate(),
+            )
+            .on_hover_text(full_sql);
+            if ui.small_button("编辑").clicked() {
+                edit_index = Some(index);
+            }
+            if ui.small_button("删除").clicked() {
+                delete_index = Some(index);
+            }
+        });
+    }
+    if let Some(index) = edit_index
+        && let Some(snippet) = snippets.get(index)
+    {
+        *editor = Some(SnippetEditState {
+            editing_id: Some(snippet.id.clone()),
+            draft: snippet.clone(),
+            error: String::new(),
+        });
+    } else if let Some(index) = delete_index
+        && index < snippets.len()
+    {
+        let removed = snippets.remove(index);
+        *message = format!("已删除片段「{}」（点击设置底部「保存」后生效）。", removed.prefix);
+    }
+}
+
+fn settings_nav_item(
+    ui: &mut egui::Ui,
+    label: &str,
+    selected: bool,
+    tokens: &Tokens,
+) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 6.0, tokens.surface.raised);
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
+            0.0,
+            tokens.accent.default,
+        );
+    } else if hovered {
+        painter.rect_filled(rect, 6.0, tokens.surface.raised);
+    }
+    painter.text(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+        if selected {
+            tokens.accent.default
+        } else if hovered {
+            tokens.text.default
+        } else {
+            tokens.text.muted
+        },
+    );
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn settings_field_label(ui: &mut egui::Ui, label: &str, tokens: &Tokens) {
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(label)
+            .size(11.0)
+            .color(tokens.text.muted),
+    );
+    ui.add_space(4.0);
+}
+
+fn settings_note(ui: &mut egui::Ui, text: &str, tokens: &Tokens) {
+    ui.add_space(5.0);
+    ui.label(
+        egui::RichText::new(text)
+            .size(11.0)
+            .color(faint_color(ui.visuals().dark_mode)),
+    );
+    ui.add_space(8.0);
+    let _ = tokens;
+}
+
+fn status_sep(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(1.0, 11.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, color);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaneButtonKind {
+    Default,
+    Primary,
+    Run,
+    Danger,
+    Plan,
+    Tab,
+}
+
+/// Draws a reference-style `.btn` (30px tall, 7px radius) for the query
+/// toolbars so they match the Electron app's editor and table toolbars.
+fn pane_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    kind: PaneButtonKind,
+    enabled: bool,
+    tokens: &Tokens,
+) -> egui::Response {
+    let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+    let text_color = tokens.text.default;
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), text_color);
+    let width = (galley.size().x + 20.0).max(28.0);
+    let height = if kind == PaneButtonKind::Tab { 26.0 } else { 30.0 };
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, height), sense);
+    let hovered = enabled && (response.hovered() || response.has_focus());
+    let (fill, stroke_color, label_color) = match kind {
+        PaneButtonKind::Default => (
+            if hovered {
+                mix_color(tokens.surface.panel, tokens.border.default, 0.55)
+            } else {
+                tokens.border.default
+            },
+            if hovered {
+                tokens.accent.default
+            } else {
+                tokens.border.strong
+            },
+            if hovered {
+                tokens.text.strong
+            } else {
+                tokens.text.default
+            },
+        ),
+        PaneButtonKind::Primary => (
+            if hovered {
+                mix_color(tokens.accent.active, tokens.accent.hover, 0.18)
+            } else {
+                tokens.accent.active
+            },
+            tokens.accent.active,
+            tokens.text.on_accent,
+        ),
+        PaneButtonKind::Run => (
+            if hovered {
+                egui::Color32::from_rgb(15, 118, 110)
+            } else {
+                egui::Color32::from_rgb(13, 148, 136)
+            },
+            if hovered {
+                egui::Color32::from_rgb(45, 212, 191)
+            } else {
+                egui::Color32::from_rgb(15, 118, 110)
+            },
+            egui::Color32::from_rgb(240, 253, 250),
+        ),
+        PaneButtonKind::Danger => (
+            mix_color(tokens.surface.canvas, tokens.status.danger, 0.16),
+            mix_color(tokens.surface.canvas, tokens.status.danger, 0.45),
+            mix_color(tokens.status.danger, tokens.text.strong, 0.25),
+        ),
+        PaneButtonKind::Plan => (
+            mix_color(tokens.surface.canvas, tokens.accent.default, 0.09),
+            mix_color(tokens.surface.canvas, tokens.accent.default, 0.32),
+            tokens.accent.default,
+        ),
+        PaneButtonKind::Tab => (
+            if hovered && !enabled {
+                tokens.border.default
+            } else if hovered {
+                tokens.border.default
+            } else {
+                egui::Color32::TRANSPARENT
+            },
+            if hovered {
+                tokens.border.strong
+            } else {
+                tokens.border.default
+            },
+            tokens.text.default,
+        ),
+    };
+    let (fill, stroke_color, label_color) = if enabled {
+        (fill, stroke_color, label_color)
+    } else {
+        (
+            mix_color(fill, tokens.surface.canvas, 0.55),
+            mix_color(stroke_color, tokens.surface.canvas, 0.55),
+            mix_color(label_color, tokens.surface.canvas, 0.55),
+        )
+    };
+    if kind == PaneButtonKind::Tab {
+        let painter = ui.painter();
+        if enabled && hovered {
+            painter.rect_filled(rect, 5.0, tokens.surface.raised);
+        }
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, label_color);
+        return response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7.0, fill);
+    painter.rect_stroke(
+        rect,
+        7.0,
+        egui::Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, label_color);
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// The reference editor toolbar's single 执行 / 取消 button with play/stop icon.
+fn pane_run_button(
+    ui: &mut egui::Ui,
+    running: bool,
+    enabled: bool,
+    tokens: &Tokens,
+) -> egui::Response {
+    let label = if running { "取消" } else { "执行" };
+    let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), tokens.text.default);
+    let width = (galley.size().x + 13.0 + 6.0 + 22.0).max(62.0);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, 30.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hovered = enabled && response.hovered();
+    let (fill, stroke_color, label_color, icon_color) = if running {
+        (
+            mix_color(tokens.surface.canvas, tokens.status.danger, if hovered { 0.26 } else { 0.16 }),
+            mix_color(
+                tokens.surface.canvas,
+                tokens.status.danger,
+                if hovered { 0.6 } else { 0.45 },
+            ),
+            mix_color(tokens.status.danger, tokens.text.strong, 0.25),
+            mix_color(tokens.status.danger, tokens.text.strong, 0.25),
+        )
+    } else if hovered {
+        (
+            tokens.accent.active,
+            tokens.accent.active,
+            tokens.text.on_accent,
+            tokens.text.on_accent,
+        )
+    } else {
+        (
+            tokens.accent.default,
+            tokens.accent.default,
+            tokens.text.on_accent,
+            tokens.text.on_accent,
+        )
+    };
+    let (fill, stroke_color, label_color, icon_color) = if enabled {
+        (fill, stroke_color, label_color, icon_color)
+    } else {
+        (
+            mix_color(fill, tokens.surface.canvas, 0.55),
+            mix_color(stroke_color, tokens.surface.canvas, 0.55),
+            mix_color(label_color, tokens.surface.canvas, 0.55),
+            mix_color(icon_color, tokens.surface.canvas, 0.55),
+        )
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7.0, fill);
+    painter.rect_stroke(
+        rect,
+        7.0,
+        egui::Stroke::new(1.0, stroke_color),
+        egui::StrokeKind::Inside,
+    );
+    let content_width = 13.0 + 6.0 + galley.size().x;
+    let mut x = rect.center().x - content_width / 2.0;
+    let icon_center = egui::pos2(x + 6.5, rect.center().y);
+    if running {
+        painter.rect_filled(
+            egui::Rect::from_center_size(icon_center, egui::vec2(9.5, 9.5)),
+            1.5,
+            icon_color,
+        );
+    } else {
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(icon_center.x - 5.0, icon_center.y - 6.5),
+                egui::pos2(icon_center.x - 5.0, icon_center.y + 6.5),
+                egui::pos2(icon_center.x + 7.0, icon_center.y),
+            ],
+            icon_color,
+            egui::Stroke::NONE,
+        ));
+    }
+    x += 13.0 + 6.0;
+    painter.text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        font,
+        label_color,
+    );
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// 执行计划 button including the 估计 / 实际 mode chip.
+fn pane_plan_button(
+    ui: &mut egui::Ui,
+    actual: bool,
+    enabled: bool,
+    tokens: &Tokens,
+) -> egui::Response {
+    let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+    let chip_font = egui::FontId::new(9.0, egui::FontFamily::Proportional);
+    let chip_label = if actual { "实际" } else { "估计" };
+    let galley = ui
+        .painter()
+        .layout_no_wrap("执行计划".to_string(), font.clone(), tokens.text.default);
+    let chip_galley = ui
+        .painter()
+        .layout_no_wrap(chip_label.to_string(), chip_font.clone(), tokens.text.default);
+    let chip_width = chip_galley.size().x + 10.0;
+    let width = 10.0 + 13.0 + 6.0 + galley.size().x + 5.0 + chip_width + 10.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, 30.0),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let hovered = enabled && response.hovered();
+    let base = if enabled {
+        (
+            mix_color(
+                tokens.surface.canvas,
+                tokens.accent.default,
+                if hovered { 0.16 } else { 0.09 },
+            ),
+            if hovered {
+                tokens.accent.default
+            } else {
+                mix_color(tokens.surface.canvas, tokens.accent.default, 0.32)
+            },
+            tokens.accent.default,
+        )
+    } else {
+        (
+            mix_color(
+                mix_color(tokens.surface.canvas, tokens.accent.default, 0.09),
+                tokens.surface.canvas,
+                0.55,
+            ),
+            mix_color(
+                mix_color(tokens.surface.canvas, tokens.accent.default, 0.32),
+                tokens.surface.canvas,
+                0.55,
+            ),
+            mix_color(tokens.accent.default, tokens.surface.canvas, 0.55),
+        )
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7.0, base.0);
+    painter.rect_stroke(
+        rect,
+        7.0,
+        egui::Stroke::new(1.0, base.1),
+        egui::StrokeKind::Inside,
+    );
+    let mut x = rect.left() + 10.0;
+    // Small plan glyph: three connected nodes.
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(x, rect.center().y - 6.5),
+        egui::vec2(13.0, 13.0),
+    );
+    let c = icon_rect.center();
+    painter.line_segment(
+        [egui::pos2(c.x, c.y - 4.0), egui::pos2(c.x, c.y)],
+        egui::Stroke::new(1.2, base.2),
+    );
+    painter.line_segment(
+        [egui::pos2(c.x, c.y), egui::pos2(c.x - 4.0, c.y + 4.0)],
+        egui::Stroke::new(1.2, base.2),
+    );
+    painter.line_segment(
+        [egui::pos2(c.x, c.y), egui::pos2(c.x + 4.0, c.y + 4.0)],
+        egui::Stroke::new(1.2, base.2),
+    );
+    for point in [
+        egui::pos2(c.x, c.y - 4.5),
+        egui::pos2(c.x - 4.5, c.y + 4.5),
+        egui::pos2(c.x + 4.5, c.y + 4.5),
+    ] {
+        painter.circle_filled(point, 1.8, base.2);
+    }
+    x += 13.36 + 6.0;
+    painter.text(
+        egui::pos2(x, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        "执行计划",
+        font,
+        base.2,
+    );
+    x += galley.size().x + 5.44;
+    let chip_rect = egui::Rect::from_center_size(
+        egui::pos2(x + chip_width / 2.0, rect.center().y),
+        egui::vec2(chip_width, 16.5),
+    );
+    let chip_fill = if actual {
+        mix_color(tokens.surface.canvas, tokens.status.warning, 0.18)
+    } else {
+        mix_color(tokens.surface.canvas, tokens.accent.default, 0.16)
+    };
+    let chip_text = if actual {
+        tokens.status.warning
+    } else {
+        tokens.accent.default
+    };
+    let chip_fill = if enabled {
+        chip_fill
+    } else {
+        mix_color(chip_fill, tokens.surface.canvas, 0.55)
+    };
+    let chip_text = if enabled {
+        chip_text
+    } else {
+        mix_color(chip_text, tokens.surface.canvas, 0.55)
+    };
+    painter.rect_filled(chip_rect, 8.0, chip_fill);
+    painter.galley(
+        egui::pos2(
+            chip_rect.center().x - chip_galley.size().x / 2.0,
+            chip_rect.center().y - chip_galley.size().y / 2.0,
+        ),
+        chip_galley,
+        chip_text,
+    );
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
+}
+
+/// Result view tab (结果 / 执行计划) from the reference explain.css.
+fn result_view_tab(
+    ui: &mut egui::Ui,
+    label: &str,
+    active: bool,
+    tokens: &Tokens,
+) -> egui::Response {
+    let font = egui::FontId::new(12.0, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), tokens.text.default);
+    let width = galley.size().x + 20.0;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 26.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    if active {
+        painter.rect_filled(rect, 5.0, tokens.surface.raised);
+        painter.rect_stroke(
+            rect,
+            5.0,
+            egui::Stroke::new(1.0, tokens.border.default),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if active || hovered {
+        tokens.text.default
+    } else {
+        tokens.text.muted
+    };
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, color);
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn compact_badge(ui: &mut egui::Ui, text: &str, color: egui::Color32, tokens: &Tokens) {
+    let font = egui::FontId::new(10.0, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, color);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + 14.0, 18.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(
+        rect,
+        9.0,
+        egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30),
+    );
+    ui.painter().galley(
+        egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        color,
+    );
+    let _ = tokens;
+}
+
+fn pane_chip(ui: &mut egui::Ui, label: &str, tokens: &Tokens) -> egui::Response {
+    let font = egui::FontId::new(10.0, egui::FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, tokens.accent.default);
+    let width = galley.size().x + 16.0;
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 18.0), egui::Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        999.0,
+        mix_color(tokens.surface.canvas, tokens.accent.default, 0.10),
+    );
+    painter.rect_stroke(
+        rect,
+        999.0,
+        egui::Stroke::new(
+            1.0,
+            mix_color(tokens.border.default, tokens.accent.default, 0.20),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        egui::pos2(rect.center().x - galley.size().x / 2.0, rect.center().y - galley.size().y / 2.0),
+        galley,
+        tokens.accent.default,
+    );
+    response
+}
+
 fn search_chip(
     ui: &mut egui::Ui,
     label: &str,
@@ -13296,7 +20173,7 @@ fn preview_code_state(
     let mut font = egui::TextStyle::Monospace.resolve(child.style());
     font.size = 12.0;
     let wrap_width = (inner.width() - 18.0).max(120.0);
-    let job = sql_preview_job(&preview_text, font, editor_tokens, wrap_width);
+    let job = sql_preview_job(&preview_text, font, editor_tokens, wrap_width, None);
     let max_height = child.available_height().max(60.0);
     egui::ScrollArea::vertical()
         .id_salt("object-search-preview-code")
@@ -13517,6 +20394,7 @@ fn sql_preview_job(
     font: egui::FontId,
     editor_tokens: &EditorTokens,
     wrap_width: f32,
+    highlight: Option<&str>,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width.max(80.0);
@@ -13527,6 +20405,7 @@ fn sql_preview_job(
         italics,
         ..Default::default()
     };
+    let highlight = highlight.map(str::trim).filter(|value| !value.is_empty());
     let bytes = text.as_bytes();
     let mut index = 0;
     while index < bytes.len() {
@@ -13623,11 +20502,346 @@ fn sql_preview_job(
             index += ch.len_utf8();
             (Kind::Plain, false)
         };
-        job.append(&text[start..index], 0.0, format(kind, italics));
+        append_highlighted(
+            &mut job,
+            &text[start..index],
+            &format(kind, italics),
+            highlight,
+        );
     }
     job
 }
 
+fn append_highlighted(
+    job: &mut egui::text::LayoutJob,
+    segment: &str,
+    base: &egui::TextFormat,
+    highlight: Option<&str>,
+) {
+    let Some(needle) = highlight else {
+        job.append(segment, 0.0, base.clone());
+        return;
+    };
+    let lower_segment = segment.to_lowercase();
+    let lower_needle = needle.to_lowercase();
+    if lower_needle.is_empty() {
+        job.append(segment, 0.0, base.clone());
+        return;
+    }
+    let mut cursor = 0;
+    while cursor < segment.len() {
+        let Some(position) = lower_segment[cursor..].find(&lower_needle) else {
+            job.append(&segment[cursor..], 0.0, base.clone());
+            return;
+        };
+        let begin = cursor + position;
+        let finish = begin + lower_needle.len();
+        if !segment.is_char_boundary(begin) || !segment.is_char_boundary(finish) {
+            job.append(&segment[cursor..], 0.0, base.clone());
+            return;
+        }
+        if begin > cursor {
+            job.append(&segment[cursor..begin], 0.0, base.clone());
+        }
+        let mut matched = base.clone();
+        matched.background = egui::Color32::from_rgba_unmultiplied(250, 204, 21, 72);
+        job.append(&segment[begin..finish], 0.0, matched);
+        cursor = finish;
+    }
+}
+
+
+fn history_entries_filtered(
+    store: &HistoryStore,
+    search: &str,
+    status: Option<bool>,
+    dialect: Option<&str>,
+    source: Option<&str>,
+    connection_id: Option<u64>,
+    database: &str,
+    sort: HistorySort,
+    time_range: HistoryTimeRange,
+) -> Vec<HistoryEntry> {
+    let needle = search.trim().to_lowercase();
+    let database_needle = database.trim().to_lowercase();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    let cutoff = time_range.cutoff_ms(now_ms);
+    let mut results: Vec<HistoryEntry> = store
+        .entries()
+        .iter()
+        .filter(|entry| {
+            if !needle.is_empty() && !entry.sql.to_lowercase().contains(&needle) {
+                return false;
+            }
+            if let Some(status) = status
+                && entry.success != status
+            {
+                return false;
+            }
+            if let Some(dialect) = dialect
+                && !entry.dialect.eq_ignore_ascii_case(dialect)
+            {
+                return false;
+            }
+            if let Some(source) = source
+                && !entry.source.eq_ignore_ascii_case(source)
+            {
+                return false;
+            }
+            if let Some(connection_id) = connection_id
+                && entry.connection_id != Some(connection_id)
+            {
+                return false;
+            }
+            if !database_needle.is_empty()
+                && !entry
+                    .database_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&database_needle)
+            {
+                return false;
+            }
+            if let Some(cutoff) = cutoff
+                && entry.executed_at_ms < cutoff
+            {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    match sort {
+        HistorySort::TimeDesc => results.sort_by(|left, right| {
+            right
+                .executed_at_ms
+                .cmp(&left.executed_at_ms)
+                .then_with(|| right.id.cmp(&left.id))
+        }),
+        HistorySort::TimeAsc => results.sort_by(|left, right| {
+            left.executed_at_ms
+                .cmp(&right.executed_at_ms)
+                .then_with(|| left.id.cmp(&right.id))
+        }),
+        HistorySort::DurationDesc => results.sort_by(|left, right| {
+            right
+                .duration_ms
+                .cmp(&left.duration_ms)
+                .then_with(|| right.executed_at_ms.cmp(&left.executed_at_ms))
+        }),
+        HistorySort::DurationAsc => results.sort_by(|left, right| {
+            left.duration_ms
+                .cmp(&right.duration_ms)
+                .then_with(|| right.executed_at_ms.cmp(&left.executed_at_ms))
+        }),
+    }
+    results
+}
+
+fn format_history_time(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    let days = (total_seconds / 86_400) as i64;
+    let remaining = total_seconds % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    if month <= 2 {
+        year += 1;
+    }
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02}",
+        remaining / 3600,
+        (remaining % 3600) / 60,
+        remaining % 60
+    )
+}
+
+fn history_snippet(sql: &str, query: &str, max_chars: usize) -> String {
+    let collapsed = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    let needle = query.trim();
+    if !needle.is_empty() {
+        let lower = collapsed.to_lowercase();
+        let lower_needle = needle.to_lowercase();
+        if let Some(byte_pos) = lower.find(&lower_needle) {
+            let char_pos = lower[..byte_pos].chars().count();
+            let needle_chars = needle.chars().count();
+            let chars: Vec<char> = collapsed.chars().collect();
+            let start = char_pos.saturating_sub(30);
+            let end = (char_pos + needle_chars + 70).min(chars.len());
+            let mut text: String = chars[start..end].iter().collect();
+            if start > 0 {
+                text.insert(0, '…');
+            }
+            if end < chars.len() {
+                text.push('…');
+            }
+            return text;
+        }
+    }
+    if collapsed.chars().count() > max_chars {
+        let mut text: String = collapsed.chars().take(max_chars).collect();
+        text.push('…');
+        text
+    } else {
+        collapsed
+    }
+}
+
+fn mask_sensitive_sql(sql: &str) -> String {
+    const SENSITIVE: &[&str] = &[
+        "password",
+        "passwd",
+        "pwd",
+        "token",
+        "secret",
+        "access_token",
+        "api_key",
+        "apikey",
+        "authorization",
+    ];
+    let chars: Vec<char> = sql.chars().collect();
+    let mut output = String::new();
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch.is_alphabetic() || ch == '_' {
+            let start = index;
+            while index < chars.len() && (chars[index].is_alphanumeric() || chars[index] == '_') {
+                index += 1;
+            }
+            let word: String = chars[start..index].iter().collect();
+            output.push_str(&word);
+            if SENSITIVE.contains(&word.to_lowercase().as_str()) {
+                let mut look = index;
+                while look < chars.len() && chars[look].is_whitespace() {
+                    look += 1;
+                }
+                if look < chars.len()
+                    && chars[look] == '='
+                    && chars.get(look + 1) != Some(&'=')
+                {
+                    while index < look {
+                        output.push(chars[index]);
+                        index += 1;
+                    }
+                    output.push('=');
+                    index += 1;
+                    let mut value_start = index;
+                    while value_start < chars.len() && chars[value_start].is_whitespace() {
+                        value_start += 1;
+                    }
+                    while index < value_start {
+                        output.push(chars[index]);
+                        index += 1;
+                    }
+                    if index < chars.len() {
+                        let first = chars[index];
+                        if first == '\'' || first == '"' {
+                            let quote = first;
+                            index += 1;
+                            while index < chars.len() {
+                                let current = chars[index];
+                                index += 1;
+                                if current == quote {
+                                    if index < chars.len() && chars[index] == quote {
+                                        index += 1;
+                                        continue;
+                                    }
+                                    break;
+                                } else if current == '\\' && index < chars.len() {
+                                    index += 1;
+                                }
+                            }
+                            output.push_str("'***'");
+                            continue;
+                        } else if first.is_alphanumeric()
+                            || matches!(first, '-' | '_' | '.' | '@' | '$' | ':')
+                        {
+                            while index < chars.len()
+                                && !chars[index].is_whitespace()
+                                && !matches!(chars[index], ',' | ';' | ')')
+                            {
+                                index += 1;
+                            }
+                            output.push_str("'***'");
+                            continue;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        output.push(ch);
+        index += 1;
+    }
+    output
+}
+
+fn history_export_contents(entries: &[HistoryEntry], format: &str) -> String {
+    match format {
+        "json" => serde_json::to_string_pretty(entries).unwrap_or_default(),
+        "sql" => {
+            let mut output = String::new();
+            for entry in entries {
+                output.push_str(&format!(
+                    "-- {} · {} · {} ms\n{}\n\n",
+                    format_history_time(entry.executed_at_ms),
+                    if entry.success { "成功" } else { "失败" },
+                    entry.duration_ms,
+                    if entry.sql.trim_end().ends_with(';') {
+                        entry.sql.clone()
+                    } else {
+                        format!("{};", entry.sql)
+                    }
+                ));
+            }
+            output
+        }
+        _ => {
+            let mut output = String::from(
+                "id,executed_at,status,duration_ms,dialect,source,connection,database,sql\n",
+            );
+            let escape = |value: &str| format!("\"{}\"", value.replace('"', "\"\""));
+            for entry in entries {
+                output.push_str(&format!(
+                    "{},{},{},{},{},{},{},{},{}\n",
+                    entry.id,
+                    escape(&format_history_time(entry.executed_at_ms)),
+                    if entry.success { "success" } else { "failed" },
+                    entry.duration_ms,
+                    escape(&entry.dialect),
+                    escape(&entry.source),
+                    escape(&entry.connection_name),
+                    escape(entry.database_name.as_deref().unwrap_or("")),
+                    escape(&entry.sql),
+                ));
+            }
+            output
+        }
+    }
+}
+
+fn history_connection_id(app: &DbCraftApp, entry: &HistoryEntry) -> Option<u64> {
+    entry
+        .connection_id
+        .filter(|id| app.connections.get(*id).is_some())
+        .or_else(|| {
+            app.active_tab
+                .and_then(|index| app.tabs.get(index))
+                .map(|tab| tab.connection_id)
+        })
+        .or_else(|| app.connections.list().first().map(|profile| profile.id))
+}
 
 fn tab_title(tab: &QueryTab) -> String {
     let mut title = tab
@@ -13703,7 +20917,7 @@ fn sort_from_env() -> Vec<SortSpec> {
 }
 
 fn result_block_height(rows: usize) -> f32 {
-    (rows as f32 * 24.0 + 40.0).clamp(80.0, 300.0)
+    (rows as f32 * 28.0 + 56.0).clamp(180.0, 460.0)
 }
 
 fn sql_preview(sql: &str, max_chars: usize) -> String {
@@ -14211,34 +21425,215 @@ fn record_collapsing_click(nodes: &mut Vec<String>, key: &str, default_open: boo
     true
 }
 
+fn dialect_color(kind: ConnectionKind, dark: bool) -> egui::Color32 {
+    match kind {
+        ConnectionKind::Sqlite => {
+            if dark {
+                egui::Color32::from_rgb(56, 189, 248)
+            } else {
+                egui::Color32::from_rgb(2, 132, 199)
+            }
+        }
+        ConnectionKind::Mysql => {
+            if dark {
+                egui::Color32::from_rgb(251, 191, 36)
+            } else {
+                egui::Color32::from_rgb(180, 83, 9)
+            }
+        }
+        ConnectionKind::Mssql => {
+            if dark {
+                egui::Color32::from_rgb(192, 132, 252)
+            } else {
+                egui::Color32::from_rgb(126, 34, 206)
+            }
+        }
+    }
+}
+
+fn paint_transfer_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let scale = rect.width() / 24.0;
+    let at = |x: f32, y: f32| {
+        egui::pos2(rect.left() + x * scale, rect.top() + y * scale)
+    };
+    let stroke = egui::Stroke::new((rect.width() / 11.0).max(1.25), color);
+    painter.line(vec![at(8.0, 19.0), at(8.0, 5.0)], stroke);
+    painter.line(vec![at(4.0, 9.0), at(8.0, 5.0), at(12.0, 9.0)], stroke);
+    painter.line(vec![at(16.0, 5.0), at(16.0, 19.0)], stroke);
+    painter.line(vec![at(12.0, 15.0), at(16.0, 19.0), at(20.0, 15.0)], stroke);
+}
+
+fn show_connection_header(
+    ui: &mut egui::Ui,
+    profile: &ConnectionProfile,
+    metadata: Option<&Metadata>,
+    active: bool,
+    open: bool,
+) -> egui::Response {
+    let tokens = Tokens::of(ui.ctx());
+    let dark = ui.visuals().dark_mode;
+    let faint = faint_color(dark);
+    let width = ui.available_width();
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(width, 42.0), egui::Sense::click());
+    let hovered = response.hovered();
+    let painter = ui.painter();
+    let card = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), rect.top() + 1.0),
+        egui::pos2(rect.right(), rect.bottom() - 2.0),
+    );
+    if active {
+        painter.rect_filled(
+            card,
+            8.0,
+            mix_color(tokens.surface.panel, tokens.accent.default, 0.08),
+        );
+        painter.rect_stroke(
+            card,
+            8.0,
+            egui::Stroke::new(
+                1.0,
+                mix_color(tokens.border.default, tokens.accent.default, 0.28),
+            ),
+            egui::StrokeKind::Inside,
+        );
+    } else if hovered {
+        painter.rect_filled(card, 8.0, tokens.surface.raised);
+    }
+    let bar = egui::Rect::from_min_size(
+        egui::pos2(card.left() + 4.0, card.top() + 6.0),
+        egui::vec2(3.0, card.height() - 12.0),
+    );
+    painter.rect_filled(bar, 1.5, dialect_color(profile.kind, dark));
+    let chevron_rect = egui::Rect::from_min_size(
+        egui::pos2(card.left() + 13.0, card.center().y - 5.0),
+        egui::vec2(10.0, 10.0),
+    );
+    if open {
+        Icon::ChevronDown.paint(
+            painter,
+            chevron_rect,
+            if hovered || active {
+                tokens.text.default
+            } else {
+                tokens.text.muted
+            },
+        );
+    } else {
+        Icon::ChevronRight.paint(
+            painter,
+            chevron_rect,
+            if hovered || active {
+                tokens.text.default
+            } else {
+                tokens.text.muted
+            },
+        );
+    }
+    let text_x = card.left() + 28.0;
+    let right_reserved = if profile.production { 58.0 } else { 22.0 };
+    let name_max = (card.right() - right_reserved - text_x).max(40.0);
+    paint_elided(
+        painter,
+        egui::pos2(text_x, card.top() + 6.0),
+        &profile.name,
+        egui::FontId::new(12.0, egui::FontFamily::Proportional),
+        if active {
+            tokens.text.strong
+        } else {
+            tokens.text.default
+        },
+        name_max,
+    );
+    let subtitle = format!(
+        "{} · {}",
+        profile.kind.label(),
+        connection_target_label(profile)
+    );
+    paint_elided(
+        painter,
+        egui::pos2(text_x, card.top() + 23.0),
+        &subtitle,
+        egui::FontId::new(10.0, egui::FontFamily::Proportional),
+        faint,
+        (card.right() - text_x - 8.0).max(40.0),
+    );
+    let state_color = match metadata {
+        Some(metadata) if metadata.error.is_some() => tokens.status.danger,
+        Some(_) => tokens.status.success,
+        None => faint,
+    };
+    painter.circle_filled(egui::pos2(card.right() - 14.0, card.center().y), 3.5, state_color);
+    if profile.production {
+        let badge_rect = egui::Rect::from_center_size(
+            egui::pos2(card.right() - 42.0, card.center().y),
+            egui::vec2(40.0, 16.0),
+        );
+        painter.rect_filled(
+            badge_rect,
+            4.0,
+            mix_color(tokens.surface.panel, tokens.status.warning, 0.14),
+        );
+        painter.text(
+            badge_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "生产",
+            egui::FontId::new(9.5, egui::FontFamily::Proportional),
+            tokens.status.warning,
+        );
+    }
+    response
+}
+
 fn show_connection_entry(
     ui: &mut egui::Ui,
     profile: &ConnectionProfile,
     metadata: Option<&Metadata>,
+    active_connection_id: Option<u64>,
+    show_system_objects: bool,
     action: &mut Option<TreeAction>,
     collapsed_nodes: &mut Vec<String>,
     tree_changed: &mut bool,
 ) {
-    let header = format!("{}  ·  {}", profile.name, profile.kind.label());
     let connection_key = format!("connection:{}", profile.id);
     let connection_open = collapsing_is_open(collapsed_nodes, &connection_key, true);
     let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
-    let response = egui::CollapsingHeader::new(header)
-        .id_salt(("connection", profile.id))
-        .default_open(connection_open)
-        .show(ui, |ui| {
-            ui.add(egui::Label::new(
-                egui::RichText::new(connection_target_label(profile))
-                    .weak()
-                    .small(),
-            ));
-            if profile.production {
-                ui.colored_label(
-                    tokens.status.warning,
-                    egui::RichText::new("生产连接").small(),
-                );
+    let header_response = show_connection_header(
+        ui,
+        profile,
+        metadata,
+        active_connection_id == Some(profile.id),
+        connection_open,
+    );
+    if connection_open {
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 4,
+                top: 2,
+                bottom: 6,
+            })
+            .show(ui, |ui| {
+            let system_supported = matches!(
+                profile.kind,
+                ConnectionKind::Sqlite | ConnectionKind::Mssql
+            );
+            let mut system_enabled = show_system_objects;
+            if ui
+                .add_enabled(
+                    system_supported,
+                    egui::Checkbox::new(&mut system_enabled, "显示系统对象"),
+                )
+                .on_hover_text(if system_supported {
+                    "显示或隐藏数据库系统对象（如 sqlite_*、sys.*、master/msdb 系统表）"
+                } else {
+                    "当前连接类型没有可显示的系统对象"
+                })
+                .changed()
+            {
+                *action = Some(TreeAction::ToggleSystemObjects(system_enabled));
             }
-            ui.add_space(4.0);
+            ui.add_space(2.0);
 
             match metadata {
                 Some(metadata) => {
@@ -14529,12 +21924,17 @@ fn show_connection_entry(
                     ui.weak("元数据加载中…");
                 }
             }
-        });
-    if response.header_response.clicked() {
+            });
+    }
+    if header_response.clicked() {
         *tree_changed |= record_collapsing_click(collapsed_nodes, &connection_key, true);
     }
+    if header_response.double_clicked() {
+        *action = Some(TreeAction::NewTab(profile.id));
+    }
+    let header_response = header_response.on_hover_cursor(egui::CursorIcon::PointingHand);
 
-    response.header_response.context_menu(|ui| {
+    header_response.context_menu(|ui| {
         if ui.button("新建查询").clicked() {
             *action = Some(TreeAction::NewTab(profile.id));
             ui.close();
@@ -14637,9 +22037,8 @@ fn show_connection_entry(
         }
     });
 
-    let header = &response.header_response;
-    header.dnd_set_drag_payload(profile.id);
-    if let Some(id) = header.dnd_release_payload::<u64>() {
+    header_response.dnd_set_drag_payload(profile.id);
+    if let Some(id) = header_response.dnd_release_payload::<u64>() {
         *action = Some(TreeAction::MoveToGroup(*id, profile.group.clone()));
     }
 }
@@ -14879,11 +22278,22 @@ fn show_table_group<'a, I>(
                                 for trigger in &table.triggers {
                                     let summary =
                                         format!("{} {}", trigger.timing, trigger.events);
-                                    let row = ui.horizontal(|ui| {
-                                        ui.label(&trigger.name);
+                                    let response = ui.horizontal(|ui| {
+                                        let response = ui
+                                            .add(
+                                                egui::Label::new(&trigger.name)
+                                                    .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text(format!(
+                                                "打开触发器 {} 的 SQL",
+                                                trigger.name
+                                            ));
                                         ui.weak(summary.trim());
+                                        response
                                     });
-                                    row.response.context_menu(|ui| {
+                                    let trigger_row = response.inner;
+                                    trigger_row.clone().context_menu(|ui| {
                                         if ui.button("查看定义").clicked() {
                                             *action = Some(TreeAction::ShowTrigger(
                                                 connection_id,
@@ -14901,6 +22311,13 @@ fn show_table_group<'a, I>(
                                             ui.close();
                                         }
                                     });
+                                    if trigger_row.clicked() {
+                                        *action = Some(TreeAction::ShowTrigger(
+                                            connection_id,
+                                            table_ref.clone(),
+                                            trigger.name.clone(),
+                                        ));
+                                    }
                                 }
                             });
                         }
@@ -15067,7 +22484,14 @@ fn show_routine_groups<'a, I>(
                         name: routine.name.clone(),
                         kind: routine.kind,
                     };
-                    let response = ui.label(&routine.name);
+                    let response = ui
+                        .add(egui::Label::new(&routine.name).sense(egui::Sense::click()))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!(
+                            "打开{} {} 的定义",
+                            routine_kind.label(),
+                            routine.name
+                        ));
                     response.clone().context_menu(|ui| {
                         if ui.button("查看定义").clicked() {
                             *action = Some(TreeAction::ShowRoutine(
@@ -15115,7 +22539,7 @@ fn show_routine_groups<'a, I>(
                             ui.close();
                         }
                     });
-                    if response.double_clicked() {
+                    if response.clicked() {
                         *action = Some(TreeAction::ShowRoutine(
                             connection_id,
                             routine_ref,
@@ -15126,76 +22550,444 @@ fn show_routine_groups<'a, I>(
     }
 }
 
-fn find_definition(metadata: &Metadata, word: &str) -> Option<DefinitionTarget> {
-    let current = metadata.current_database.as_deref();
-    let table = metadata
-        .tables
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefinitionHint {
+    Routine,
+    Function,
+    Relation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefinitionObjectKind {
+    Table,
+    View,
+    Procedure,
+    Function,
+}
+
+struct DefinitionQuery {
+    database: Option<String>,
+    schema: Option<String>,
+    name: String,
+}
+
+fn definition_lex_state_blocks(chars: &[char], cursor: usize) -> bool {
+    let mut index = 0;
+    while index < cursor && index < chars.len() {
+        let character = chars[index];
+        if character == '\'' {
+            let start = index;
+            index += 1;
+            let mut closed = false;
+            while index < chars.len() {
+                if chars[index] == '\'' {
+                    if index + 1 < chars.len() && chars[index + 1] == '\'' {
+                        index += 2;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                index += 1;
+            }
+            let close = if closed { index } else { chars.len() };
+            if cursor > start && cursor <= close {
+                return true;
+            }
+            index = if closed {
+                index + 1
+            } else {
+                chars.len()
+            };
+            continue;
+        }
+        if character == '-' && chars.get(index + 1) == Some(&'-') {
+            index += 2;
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            if cursor <= index {
+                return true;
+            }
+            continue;
+        }
+        if character == '/' && chars.get(index + 1) == Some(&'*') {
+            let mut depth = 1usize;
+            index += 2;
+            while index < chars.len() && depth > 0 {
+                if chars[index] == '/' && chars.get(index + 1) == Some(&'*') {
+                    depth += 1;
+                    index += 2;
+                } else if chars[index] == '*' && chars.get(index + 1) == Some(&'/') {
+                    depth -= 1;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            if cursor < index {
+                return true;
+            }
+            continue;
+        }
+        index += 1;
+    }
+    false
+}
+
+fn definition_bare_char(character: char) -> bool {
+    character.is_alphanumeric() || matches!(character, '_' | '$' | '#' | '@')
+}
+
+fn definition_piece_start(character: char) -> bool {
+    definition_bare_char(character) || matches!(character, '[' | '"' | '`')
+}
+
+fn parse_definition_piece(
+    chars: &[char],
+    start: usize,
+    end: usize,
+) -> Option<(String, usize)> {
+    let first = *chars.get(start)?;
+    if matches!(first, '[' | '"' | '`') {
+        let close = if first == '[' { ']' } else { first };
+        let mut index = start + 1;
+        let mut piece = String::new();
+        while index < end {
+            if chars[index] == close {
+                if index + 1 < end && chars[index + 1] == close {
+                    piece.push(close);
+                    index += 2;
+                    continue;
+                }
+                return Some((piece, index + 1));
+            }
+            piece.push(chars[index]);
+            index += 1;
+        }
+        None
+    } else if definition_bare_char(first) {
+        let mut index = start;
+        let mut piece = String::new();
+        while index < end && definition_bare_char(chars[index]) {
+            piece.push(chars[index]);
+            index += 1;
+        }
+        Some((piece, index))
+    } else {
+        None
+    }
+}
+
+fn parse_definition_chain(
+    chars: &[char],
+    start: usize,
+    end: usize,
+) -> Option<(usize, usize, Vec<String>)> {
+    if start >= end || !definition_piece_start(chars[start]) {
+        return None;
+    }
+    let mut pieces = Vec::new();
+    let mut position = start;
+    let mut last_end = start;
+    loop {
+        if position < end && definition_piece_start(chars[position]) {
+            let (piece, next) = parse_definition_piece(chars, position, end)?;
+            pieces.push(piece);
+            last_end = next;
+            position = next;
+        } else if !pieces.is_empty() {
+            // `db..name`: an empty segment between two dots.
+            pieces.push(String::new());
+            last_end = position;
+        } else {
+            break;
+        }
+        let mut look = position;
+        while look < end && chars[look].is_whitespace() {
+            look += 1;
+        }
+        if look < end && chars[look] == '.' {
+            position = look + 1;
+            while position < end && chars[position].is_whitespace() {
+                position += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    Some((start, last_end, pieces))
+}
+
+fn definition_hint_at(
+    chars: &[char],
+    line_start: usize,
+    chain_start: usize,
+    chain_end: usize,
+) -> Option<DefinitionHint> {
+    let mut before_end = chain_start;
+    while before_end > line_start
+        && (chars[before_end - 1].is_whitespace() || chars[before_end - 1] == '(')
+    {
+        before_end -= 1;
+    }
+    let mut before_start = before_end;
+    while before_start > line_start && definition_bare_char(chars[before_start - 1]) {
+        before_start -= 1;
+    }
+    let keyword: String = chars[before_start..before_end]
         .iter()
-        .chain(metadata.views.iter())
-        .find(|table| {
-            table.name.eq_ignore_ascii_case(word) && table.database.as_deref() == current
-        })
-        .or_else(|| {
-            metadata
-                .tables
-                .iter()
-                .chain(metadata.views.iter())
-                .find(|table| table.name.eq_ignore_ascii_case(word))
-        })
-        .or_else(|| {
-            metadata
-                .tables
-                .iter()
-                .find(|table| {
-                    table.database.as_deref() == current
-                        && table
-                            .columns
-                            .iter()
-                            .any(|column| column.name.eq_ignore_ascii_case(word))
-                })
-                .or_else(|| {
-                    metadata.tables.iter().find(|table| {
-                        table
-                            .columns
-                            .iter()
-                            .any(|column| column.name.eq_ignore_ascii_case(word))
-                    })
-                })
-        });
-    if let Some(table) = table {
-        return Some(DefinitionTarget::Table(TableRef {
-            database: table.database.clone(),
-            schema: table.schema.clone(),
-            name: table.name.clone(),
-        }));
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if matches!(
+        keyword.as_str(),
+        "EXEC" | "EXECUTE" | "CALL" | "PROCEDURE" | "PROC" | "FUNCTION"
+    ) {
+        return Some(DefinitionHint::Routine);
+    }
+    let mut after = chain_end;
+    while after < chars.len() && chars[after].is_whitespace() {
+        after += 1;
+    }
+    if chars.get(after) == Some(&'(') {
+        return Some(DefinitionHint::Function);
+    }
+    if matches!(
+        keyword.as_str(),
+        "FROM" | "JOIN" | "UPDATE" | "INTO" | "TABLE" | "VIEW" | "TRUNCATE" | "REFERENCES"
+    ) {
+        return Some(DefinitionHint::Relation);
+    }
+    None
+}
+
+/// Extracts the possibly qualified identifier under the caret, plus a hint
+/// from the surrounding SQL (`EXEC dbo.sp_x` → routine, `FROM dbo.t` →
+/// relation, `dbo.fn(` → function). Mirrors `extractDefinitionTarget` in the
+/// reference renderer.
+fn definition_target_at(
+    text: &str,
+    position: Pos,
+) -> Option<(Vec<String>, Option<DefinitionHint>)> {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let cursor = pos_to_char_index(text, position).min(chars.len());
+    if definition_lex_state_blocks(&chars, cursor) {
+        return None;
+    }
+    let mut line_start = cursor;
+    while line_start > 0 && chars[line_start - 1] != '\n' {
+        line_start -= 1;
+    }
+    let mut line_end = cursor;
+    while line_end < chars.len() && chars[line_end] != '\n' {
+        line_end += 1;
     }
 
-    metadata
-        .find_routine(
-            metadata.current_database.as_deref(),
-            metadata.current_schema.as_deref(),
-            word,
-        )
-        .or_else(|| {
-            metadata.routines.iter().find(|routine| {
-                routine.name.eq_ignore_ascii_case(word)
-                    && routine.database.as_deref() == current
-            })
-        })
-        .or_else(|| {
-            metadata
-                .routines
-                .iter()
-                .find(|routine| routine.name.eq_ignore_ascii_case(word))
-        })
-        .map(|routine| {
+    let mut scan = line_start;
+    while scan < line_end {
+        if definition_piece_start(chars[scan])
+            && let Some((start, end, pieces)) = parse_definition_chain(&chars, scan, line_end)
+        {
+            if cursor >= start && cursor <= end {
+                if pieces.is_empty()
+                    || pieces.len() > 4
+                    || pieces.first().is_some_and(|piece| piece.is_empty())
+                    || pieces.last().is_some_and(|piece| piece.is_empty())
+                    || pieces
+                        .iter()
+                        .any(|piece| piece.starts_with('@') || piece.starts_with('#'))
+                {
+                    return None;
+                }
+                let hint = definition_hint_at(&chars, line_start, start, end);
+                return Some((pieces, hint));
+            }
+            scan = end.max(scan + 1);
+            continue;
+        }
+        scan += 1;
+    }
+    None
+}
+
+fn resolve_definition_query(
+    metadata: &Metadata,
+    kind: ConnectionKind,
+    parts: &[String],
+) -> Option<DefinitionQuery> {
+    let (database, schema, name) = match kind {
+        ConnectionKind::Mssql => match parts {
+            [name] => (metadata.current_database.clone(), None, name.clone()),
+            [schema, name] => (
+                metadata.current_database.clone(),
+                Some(schema.clone()),
+                name.clone(),
+            ),
+            [database, schema, name] => (
+                Some(database.clone()),
+                Some(if schema.is_empty() {
+                    "dbo".to_string()
+                } else {
+                    schema.clone()
+                }),
+                name.clone(),
+            ),
+            _ => return None,
+        },
+        ConnectionKind::Mysql => match parts {
+            [name] => (metadata.current_database.clone(), None, name.clone()),
+            [database, name] => (Some(database.clone()), None, name.clone()),
+            _ => return None,
+        },
+        ConnectionKind::Sqlite => {
+            let name = parts.last()?.clone();
+            (None, None, name)
+        }
+    };
+    if name.is_empty()
+        || database.as_deref() == Some("")
+        || schema.as_deref() == Some("")
+    {
+        return None;
+    }
+    Some(DefinitionQuery {
+        database,
+        schema,
+        name,
+    })
+}
+
+fn definition_text_matches(actual: Option<&str>, expected: Option<&str>) -> bool {
+    match expected {
+        Some(expected) => actual.is_some_and(|actual| actual.eq_ignore_ascii_case(expected)),
+        None => true,
+    }
+}
+
+fn definition_rank(hint: Option<DefinitionHint>, kind: DefinitionObjectKind) -> u8 {
+    match hint {
+        Some(DefinitionHint::Routine) => match kind {
+            DefinitionObjectKind::Procedure => 0,
+            DefinitionObjectKind::Function => 1,
+            DefinitionObjectKind::Table | DefinitionObjectKind::View => 2,
+        },
+        Some(DefinitionHint::Function) => match kind {
+            DefinitionObjectKind::Function => 0,
+            DefinitionObjectKind::Procedure => 1,
+            DefinitionObjectKind::Table | DefinitionObjectKind::View => 2,
+        },
+        Some(DefinitionHint::Relation) => match kind {
+            DefinitionObjectKind::Table => 0,
+            DefinitionObjectKind::View => 1,
+            DefinitionObjectKind::Function => 2,
+            DefinitionObjectKind::Procedure => 3,
+        },
+        None => match kind {
+            DefinitionObjectKind::Table => 0,
+            DefinitionObjectKind::View => 1,
+            DefinitionObjectKind::Procedure | DefinitionObjectKind::Function => 2,
+        },
+    }
+}
+
+fn find_definition(
+    metadata: &Metadata,
+    kind: ConnectionKind,
+    parts: &[String],
+    hint: Option<DefinitionHint>,
+) -> Option<DefinitionTarget> {
+    let query = resolve_definition_query(metadata, kind, parts)?;
+    let mut candidates: Vec<(u8, bool, DefinitionTarget)> = Vec::new();
+    let mut add_table = |table: &TableMeta, object_kind: DefinitionObjectKind| {
+        if !table.name.eq_ignore_ascii_case(&query.name)
+            || !definition_text_matches(table.database.as_deref(), query.database.as_deref())
+            || !definition_text_matches(table.schema.as_deref(), query.schema.as_deref())
+        {
+            return;
+        }
+        let is_dbo = kind == ConnectionKind::Mssql
+            && table
+                .schema
+                .as_deref()
+                .is_some_and(|schema| schema.eq_ignore_ascii_case("dbo"));
+        candidates.push((
+            definition_rank(hint, object_kind),
+            is_dbo,
+            DefinitionTarget::Table(TableRef {
+                database: table.database.clone(),
+                schema: table.schema.clone(),
+                name: table.name.clone(),
+            }),
+        ));
+    };
+    for table in &metadata.tables {
+        add_table(table, DefinitionObjectKind::Table);
+    }
+    for view in &metadata.views {
+        add_table(view, DefinitionObjectKind::View);
+    }
+    for routine in &metadata.routines {
+        if !routine.name.eq_ignore_ascii_case(&query.name)
+            || !definition_text_matches(routine.database.as_deref(), query.database.as_deref())
+            || !definition_text_matches(routine.schema.as_deref(), query.schema.as_deref())
+        {
+            continue;
+        }
+        let object_kind = match routine.kind {
+            RoutineKind::Procedure => DefinitionObjectKind::Procedure,
+            RoutineKind::Function => DefinitionObjectKind::Function,
+        };
+        let is_dbo = kind == ConnectionKind::Mssql
+            && routine
+                .schema
+                .as_deref()
+                .is_some_and(|schema| schema.eq_ignore_ascii_case("dbo"));
+        candidates.push((
+            definition_rank(hint, object_kind),
+            is_dbo,
             DefinitionTarget::Routine(RoutineRef {
                 database: routine.database.clone(),
                 schema: routine.schema.clone(),
                 name: routine.name.clone(),
                 kind: routine.kind,
-            })
+            }),
+        ));
+    }
+    candidates.sort_by_key(|(rank, is_dbo, _)| (*rank, !*is_dbo));
+    if let Some((_, _, target)) = candidates.into_iter().next() {
+        return Some(target);
+    }
+
+    if hint == Some(DefinitionHint::Routine) {
+        return None;
+    }
+    // A bare column name resolves to its table, as before.
+    let mut tables: Vec<&TableMeta> = metadata
+        .tables
+        .iter()
+        .filter(|table| {
+            table
+                .columns
+                .iter()
+                .any(|column| column.name.eq_ignore_ascii_case(&query.name))
         })
+        .collect();
+    tables.sort_by_key(|table| {
+        (
+            !definition_text_matches(table.database.as_deref(), query.database.as_deref()),
+            !definition_text_matches(table.schema.as_deref(), query.schema.as_deref()),
+        )
+    });
+    tables.first().map(|table| {
+        DefinitionTarget::Table(TableRef {
+            database: table.database.clone(),
+            schema: table.schema.clone(),
+            name: table.name.clone(),
+        })
+    })
 }
 
 fn insert_value(text: &str, data_type: &str, not_null: bool) -> DbValue {
@@ -15351,10 +23143,108 @@ fn plan_unsupported_reason(
     }
 }
 
-fn format_sql(sql: &str) -> String {
+/// Reads one key combination for the Settings shortcut capture field.
+///
+/// Returns `Some(Some(accelerator))` when a combination was captured,
+/// `Some(None)` when the user cancelled with Escape, and `None` while the
+/// field is still waiting for a key.
+fn capture_shortcut_key(ctx: &egui::Context) -> Option<Option<String>> {
+    let is_modifier_key = |key: egui::Key| {
+        matches!(
+            key,
+            egui::Key::ShiftLeft
+                | egui::Key::ShiftRight
+                | egui::Key::ControlLeft
+                | egui::Key::ControlRight
+                | egui::Key::AltLeft
+                | egui::Key::AltRight
+                | egui::Key::SuperLeft
+                | egui::Key::SuperRight
+        )
+    };
+    let mut caught: Option<Option<String>> = None;
+    ctx.input_mut(|input| {
+        let events = std::mem::take(&mut input.events);
+        let mut kept = Vec::with_capacity(events.len());
+        for event in events {
+            match &event {
+                // Swallow typed characters so they do not leak into the app
+                // or focus navigation while the shortcut field is listening.
+                egui::Event::Text(_) => {}
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if caught.is_none() && !is_modifier_key(*key) => {
+                    let plain = !modifiers.ctrl && !modifiers.alt && !modifiers.shift
+                        && !modifiers.command;
+                    if *key == egui::Key::Escape && plain {
+                        caught = Some(None);
+                    } else {
+                        let mut parts = Vec::new();
+                        if modifiers.ctrl || modifiers.command {
+                            parts.push("Ctrl");
+                        }
+                        if modifiers.alt {
+                            parts.push("Alt");
+                        }
+                        if modifiers.shift {
+                            parts.push("Shift");
+                        }
+                        parts.push(key.name());
+                        caught = Some(Some(normalize_shortcut(&parts.join("+"))));
+                    }
+                }
+                _ => kept.push(event),
+            }
+        }
+        input.events = kept;
+    });
+    caught
+}
+
+fn shortcut_to_egui(accelerator: &str) -> Option<(egui::Modifiers, egui::Key)> {
+    let normalized = normalize_shortcut(accelerator);
+    if normalized.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = normalized.split('+').collect();
+    let key = egui::Key::from_name(parts.last()?)?;
+    let mut modifiers = egui::Modifiers::NONE;
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" => modifiers.ctrl = true,
+            "alt" => modifiers.alt = true,
+            "shift" => modifiers.shift = true,
+            _ => {}
+        }
+    }
+    Some((modifiers, key))
+}
+
+fn shortcut_pressed(ctx: &egui::Context, accelerator: &str) -> bool {
+    let Some((modifiers, key)) = shortcut_to_egui(accelerator) else {
+        return false;
+    };
+    ctx.input(|input| {
+        input.modifiers.ctrl == modifiers.ctrl
+            && input.modifiers.alt == modifiers.alt
+            && input.modifiers.shift == modifiers.shift
+            && input.key_pressed(key)
+    })
+}
+
+fn format_sql(sql: &str, keyword_case: SqlKeywordCase) -> String {
+    let uppercase = match keyword_case {
+        SqlKeywordCase::Upper => Some(true),
+        SqlKeywordCase::Lower => Some(false),
+        SqlKeywordCase::Preserve => None,
+    };
     let options = sqlformat::FormatOptions {
         indent: sqlformat::Indent::Spaces(4),
-        uppercase: Some(true),
+        uppercase,
         dialect: sqlformat::Dialect::Generic,
         ..Default::default()
     };
@@ -15659,32 +23549,158 @@ fn snippet_word(editor: &EditorState) -> Option<(Selection, String, String)> {
     Some((replace, selected, word))
 }
 
+fn snippet_dialect_matches_kind(dialect: SnippetDialect, kind: ConnectionKind) -> bool {
+    match dialect {
+        SnippetDialect::All => true,
+        SnippetDialect::MsSql => kind == ConnectionKind::Mssql,
+        SnippetDialect::MySql => kind == ConnectionKind::Mysql,
+        SnippetDialect::Sqlite => kind == ConnectionKind::Sqlite,
+    }
+}
+
+fn snippet_dialect_matches(snippet_dialect: SnippetDialect, dialect: Dialect) -> bool {
+    match snippet_dialect {
+        SnippetDialect::All => true,
+        SnippetDialect::MsSql => matches!(dialect, Dialect::MsSql),
+        SnippetDialect::MySql => matches!(dialect, Dialect::MySql | Dialect::MariaDb),
+        SnippetDialect::Sqlite => matches!(dialect, Dialect::Sqlite),
+    }
+}
+
+fn find_snippet_entry<'a>(
+    custom: &'a [CustomSnippet],
+    dialect: Dialect,
+    name: &str,
+) -> Option<(&'a str, Option<&'a str>)> {
+    let mut matched_scope = false;
+    for snippet in custom {
+        if snippet.prefix.eq_ignore_ascii_case(name)
+            && snippet_dialect_matches(snippet.dialect, dialect)
+        {
+            matched_scope = true;
+            if snippet.enabled {
+                return Some((snippet.sql.as_str(), Some(snippet.id.as_str())));
+            }
+        }
+    }
+    if matched_scope {
+        return None;
+    }
+    dbcraft_sql::builtin_snippet(dialect, name).map(|body| (body, None))
+}
+
 fn find_snippet<'a>(
     custom: &'a [CustomSnippet],
     dialect: Dialect,
     name: &str,
 ) -> Option<&'a str> {
-    custom
-        .iter()
-        .find(|snippet| snippet.name.eq_ignore_ascii_case(name))
-        .map(|snippet| snippet.body.as_str())
-        .or_else(|| dbcraft_sql::builtin_snippet(dialect, name))
+    find_snippet_entry(custom, dialect, name).map(|(body, _)| body)
 }
 
-/// Expands `{{selection}}` and returns the text plus every `{{cursor}}`
-/// position (as character offsets in the cleaned text).
-fn expand_snippet(body: &str, selected: &str) -> (String, Vec<usize>) {
-    let expanded = body.replace("{{selection}}", selected);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SnippetStop {
+    start: usize,
+    end: usize,
+}
+
+struct ExpandedSnippet {
+    text: String,
+    stops: Vec<SnippetStop>,
+    selection: Option<(usize, usize)>,
+}
+
+/// Expands snippet markers and returns the expanded text, Tab stops (field
+/// ranges / cursor offsets) and the `$SELECTIONSTART$..$SELECTIONEND$` range.
+///
+/// Supports the legacy `{{cursor}}` / `{{selection}}` markers and the
+/// reference app's Redgate/CodeMirror style markers: `$CURSOR$`,
+/// `$SELECTEDTEXT$`, `$SELECTIONSTART$`/`$SELECTIONEND$`, named literals
+/// (`$table_name$`) and `${1:default}` fields.
+fn expand_snippet_full(body: &str, selected: &str) -> ExpandedSnippet {
     let mut cleaned = String::new();
-    let mut cursors = Vec::new();
-    let mut rest = expanded.as_str();
-    while let Some(position) = rest.find("{{cursor}}") {
-        cleaned.push_str(&rest[..position]);
-        cursors.push(cleaned.chars().count());
-        rest = &rest[position + "{{cursor}}".len()..];
+    let mut stops = Vec::new();
+    let mut selection_markers = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("{{selection}}") {
+            cleaned.push_str(selected);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("{{cursor}}") {
+            let at = cleaned.chars().count();
+            stops.push(SnippetStop { start: at, end: at });
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("$SELECTEDTEXT$") {
+            cleaned.push_str(selected);
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("$CURSOR$") {
+            let at = cleaned.chars().count();
+            stops.push(SnippetStop { start: at, end: at });
+            rest = after;
+        } else if let Some(after) = rest
+            .strip_prefix("$SELECTIONSTART$")
+            .or_else(|| rest.strip_prefix("$SELECTIONEND$"))
+        {
+            selection_markers.push(cleaned.chars().count());
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("${") {
+            if let Some(close) = after.find('}') {
+                let inside = &after[..close];
+                let default = inside
+                    .split_once(':')
+                    .map(|(_, value)| value)
+                    .unwrap_or(inside);
+                let start = cleaned.chars().count();
+                cleaned.push_str(default);
+                let end = cleaned.chars().count();
+                stops.push(SnippetStop { start, end });
+                rest = &after[close + 1..];
+            } else {
+                cleaned.push('$');
+                rest = &rest[1..];
+            }
+        } else if rest.starts_with('$') {
+            let bytes = rest.as_bytes();
+            let mut index = 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_alphanumeric() || bytes[index] == b'_')
+            {
+                index += 1;
+            }
+            if index > 1 && bytes.get(index) == Some(&b'$') {
+                let name = &rest[1..index];
+                let start = cleaned.chars().count();
+                cleaned.push_str(name);
+                let end = cleaned.chars().count();
+                stops.push(SnippetStop { start, end });
+                rest = &rest[index + 1..];
+            } else {
+                cleaned.push('$');
+                rest = &rest[1..];
+            }
+        } else {
+            let character = rest.chars().next().unwrap();
+            cleaned.push(character);
+            rest = &rest[character.len_utf8()..];
+        }
     }
-    cleaned.push_str(rest);
-    (cleaned, cursors)
+    let selection = if selection_markers.len() >= 2 {
+        let first = selection_markers[0];
+        let second = selection_markers[1];
+        (first != second).then_some((first.min(second), first.max(second)))
+    } else {
+        None
+    };
+    ExpandedSnippet {
+        text: cleaned,
+        stops,
+        selection,
+    }
+}
+
+fn expand_snippet(body: &str, selected: &str) -> (String, Vec<usize>) {
+    let expanded = expand_snippet_full(body, selected);
+    let starts = expanded.stops.iter().map(|stop| stop.start).collect();
+    (expanded.text, starts)
 }
 
 fn pos_to_char_index(text: &str, position: Pos) -> usize {
@@ -17970,24 +25986,78 @@ mod app_tests {
             kind: RoutineKind::Function,
         });
 
-        match find_definition(&metadata, "users") {
+        let kind = ConnectionKind::Mssql;
+        match find_definition(&metadata, kind, &["users".into()], None) {
             Some(DefinitionTarget::Table(table)) => {
                 assert_eq!(table.database.as_deref(), Some("db"));
             }
             _ => panic!("users should resolve to the current database table"),
         }
-        match find_definition(&metadata, "amount") {
+        match find_definition(&metadata, kind, &["amount".into()], None) {
             Some(DefinitionTarget::Table(table)) => assert_eq!(table.name, "orders"),
             _ => panic!("a unique column should resolve to its table"),
         }
-        match find_definition(&metadata, "fn_double") {
+        match find_definition(&metadata, kind, &["fn_double".into()], None) {
             Some(DefinitionTarget::Routine(routine)) => {
                 assert_eq!(routine.kind, RoutineKind::Function);
                 assert_eq!(routine.database.as_deref(), Some("db"));
             }
             _ => panic!("fn_double should resolve to a routine"),
         }
-        assert!(find_definition(&metadata, "missing").is_none());
+        assert!(find_definition(&metadata, kind, &["missing".into()], None).is_none());
+    }
+
+    #[test]
+    fn parses_qualified_definition_targets_with_context() {
+        let text = "exec dbo.sp_aaa";
+        let (parts, hint) = definition_target_at(text, Pos::new(0, text.len())).unwrap();
+        assert_eq!(parts, vec!["dbo", "sp_aaa"]);
+        assert_eq!(hint, Some(DefinitionHint::Routine));
+
+        let quoted = "SELECT * FROM [fanr].[dbo].[v_orders]";
+        let (parts, hint) =
+            definition_target_at(quoted, Pos::new(0, quoted.len())).unwrap();
+        assert_eq!(parts, vec!["fanr", "dbo", "v_orders"]);
+        assert_eq!(hint, Some(DefinitionHint::Relation));
+
+        let call = "SELECT dbo.fn_double(1)";
+        let (parts, hint) = definition_target_at(call, Pos::new(0, 16)).unwrap();
+        assert_eq!(parts, vec!["dbo", "fn_double"]);
+        assert_eq!(hint, Some(DefinitionHint::Function));
+
+        assert!(definition_target_at("SELECT @p1", Pos::new(0, 10)).is_none());
+        assert!(definition_target_at("SELECT 'users'", Pos::new(0, 10)).is_none());
+    }
+
+    #[test]
+    fn exec_prefers_routine_over_same_named_table() {
+        let metadata = Metadata {
+            current_database: Some("fanr".into()),
+            current_schema: Some("dbo".into()),
+            tables: vec![table_meta("fanr", Some("dbo"), "sp_aaa", &[("id", "int")])],
+            routines: vec![RoutineMeta {
+                database: Some("fanr".into()),
+                schema: Some("dbo".into()),
+                name: "sp_aaa".into(),
+                kind: RoutineKind::Procedure,
+            }],
+            ..Metadata::default()
+        };
+        let parts = vec!["dbo".to_string(), "sp_aaa".to_string()];
+        match find_definition(
+            &metadata,
+            ConnectionKind::Mssql,
+            &parts,
+            Some(DefinitionHint::Routine),
+        ) {
+            Some(DefinitionTarget::Routine(routine)) => {
+                assert_eq!(routine.name, "sp_aaa");
+                assert_eq!(routine.kind, RoutineKind::Procedure);
+                assert_eq!(routine.database.as_deref(), Some("fanr"));
+                assert_eq!(routine.schema.as_deref(), Some("dbo"));
+            }
+            _ => panic!("EXEC dbo.sp_aaa must resolve to the procedure"),
+        }
     }
 
     #[test]
@@ -19530,15 +27600,82 @@ mod app_tests {
 
     #[test]
     fn finds_builtin_and_custom_snippets() {
-        let custom = vec![CustomSnippet {
-            name: "my".into(),
-            body: "SELECT 1;".into(),
-        }];
+        let custom = vec![CustomSnippet::new("my", "SELECT 1;")];
         assert_eq!(
             find_snippet(&custom, Dialect::Sqlite, "my"),
             Some("SELECT 1;")
         );
         assert!(find_snippet(&custom, Dialect::Sqlite, "sel").is_some());
+
+        let scoped = vec![
+            CustomSnippet {
+                id: "a".into(),
+                prefix: "st100".into(),
+                name: String::new(),
+                group: String::new(),
+                sql: "SELECT TOP 100 * FROM ".into(),
+                dialect: SnippetDialect::MsSql,
+                enabled: true,
+            },
+            CustomSnippet {
+                id: "b".into(),
+                prefix: "st100".into(),
+                name: String::new(),
+                group: String::new(),
+                sql: "SELECT * FROM ".into(),
+                dialect: SnippetDialect::Sqlite,
+                enabled: true,
+            },
+            CustomSnippet {
+                id: "c".into(),
+                prefix: "off".into(),
+                name: String::new(),
+                group: String::new(),
+                sql: "SELECT 2;".into(),
+                dialect: SnippetDialect::All,
+                enabled: false,
+            },
+        ];
+        assert_eq!(
+            find_snippet(&scoped, Dialect::Sqlite, "st100"),
+            Some("SELECT * FROM ")
+        );
+        assert_eq!(
+            find_snippet(&scoped, Dialect::MsSql, "st100"),
+            Some("SELECT TOP 100 * FROM ")
+        );
+        assert_eq!(find_snippet(&scoped, Dialect::Sqlite, "off"), None);
+    }
+
+    #[test]
+    fn expands_reference_snippet_markers() {
+        let (text, stops) = expand_snippet(
+            "SELECT $SELECTEDTEXT$ FROM $table_name$ WHERE id = ${1:0}$CURSOR$",
+            "name",
+        );
+        assert_eq!(text, "SELECT name FROM table_name WHERE id = 0");
+        assert_eq!(
+            stops,
+            vec![
+                "SELECT name FROM ".chars().count(),
+                "SELECT name FROM table_name WHERE id = ".chars().count(),
+                text.chars().count(),
+            ]
+        );
+
+        let expanded = expand_snippet_full(
+            "SELECT $SELECTIONSTART$name$SELECTIONEND$ FROM ${1:table}",
+            "",
+        );
+        assert_eq!(expanded.text, "SELECT name FROM table");
+        assert_eq!(expanded.selection, Some((7, 11)));
+        assert_eq!(
+            expanded.stops,
+            vec![SnippetStop {
+                start: 17,
+                end: 22
+            }]
+        );
     }
 
     #[test]

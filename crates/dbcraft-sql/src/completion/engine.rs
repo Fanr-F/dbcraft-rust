@@ -1,0 +1,1620 @@
+use std::collections::{BTreeMap, HashSet};
+
+use crate::dialect::Dialect;
+
+use super::core::*;
+use super::dialects::{DialectEnvironment, DialectFamily, DialectProfile};
+use super::{
+    Catalog, Completion, CompletionCandidate, CompletionColumn, CompletionContext,
+    CompletionForeignKey, CompletionGroups, CompletionKind, CompletionMetadataProvider,
+    CompletionObject, CompletionObjectKind, GroupObject, MetadataTarget,
+    RoutineKind, SnippetInfo, SystemScope, TableInfo, TableReference, VirtualTable,
+};
+
+/// Options passed per completion request.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CompletionConfig {
+    /// FROM/JOIN selected tables automatically get `AS alias`.
+    pub table_alias: bool,
+}
+
+/// Environment for one completion request (mirrors the reference
+/// `CompletionEnvironment`).
+#[derive(Clone, Debug, Default)]
+pub struct CompletionEnvironment {
+    pub database: String,
+    pub databases: Vec<String>,
+    pub active_schema: Vec<CompletionObject>,
+    pub lower_case_table_names: Option<u8>,
+    pub completion_table_alias: bool,
+    /// Extra virtual tables (temporary tables / table variables) computed by
+    /// the host from the script.
+    pub extra_virtual_tables: Vec<VirtualTable>,
+}
+
+struct CatalogProvider<'a> {
+    engine: &'a CompletionEngine,
+    dialect: Dialect,
+    profile: DialectProfile,
+}
+
+fn object_from_table(table: &TableInfo, kind: CompletionObjectKind, profile: DialectProfile) -> CompletionObject {
+    let schema = table.schema.clone().or_else(|| {
+        if profile.family() == DialectFamily::MySql {
+            table.database.clone()
+        } else {
+            None
+        }
+    });
+    CompletionObject {
+        name: table.name.clone(),
+        kind,
+        schema,
+        extended: false,
+    }
+}
+
+fn table_matches_database(
+    table_database: Option<&str>,
+    requested: &str,
+    active_database: Option<&str>,
+    dialect: Dialect,
+) -> bool {
+    match table_database {
+        Some(database) => database.eq_ignore_ascii_case(requested),
+        None => {
+            active_database.is_none()
+                || active_database.is_some_and(|active| active.eq_ignore_ascii_case(requested))
+                || (dialect == Dialect::Sqlite && requested.eq_ignore_ascii_case("main"))
+        }
+    }
+}
+
+impl CatalogProvider<'_> {
+    fn catalog_objects_for_database(&self, database: &str) -> Vec<CompletionObject> {
+        let catalog = &self.engine.catalog;
+        let active = catalog.active_database.as_deref();
+        let mut objects = Vec::new();
+        for table in &catalog.tables {
+            if table_matches_database(table.database.as_deref(), database, active, self.dialect) {
+                objects.push(object_from_table(
+                    table,
+                    CompletionObjectKind::Table,
+                    self.profile,
+                ));
+            }
+        }
+        for view in &catalog.views {
+            if table_matches_database(view.database.as_deref(), database, active, self.dialect) {
+                objects.push(object_from_table(
+                    view,
+                    CompletionObjectKind::View,
+                    self.profile,
+                ));
+            }
+        }
+        for routine in &catalog.routines {
+            if table_matches_database(
+                routine.database.as_deref(),
+                database,
+                active,
+                self.dialect,
+            ) {
+                let schema = routine.schema.clone().or_else(|| {
+                    if self.profile.family() == DialectFamily::MySql {
+                        routine.database.clone()
+                    } else {
+                        None
+                    }
+                });
+                objects.push(CompletionObject {
+                    name: routine.name.clone(),
+                    kind: match routine.kind {
+                        RoutineKind::Procedure => CompletionObjectKind::Procedure,
+                        RoutineKind::Function => CompletionObjectKind::Function,
+                    },
+                    schema,
+                    extended: false,
+                });
+            }
+        }
+        for system_object in &catalog.system_objects {
+            if table_matches_database(
+                system_object.database.as_deref(),
+                database,
+                active,
+                self.dialect,
+            ) {
+                objects.push(CompletionObject {
+                    name: system_object.name.clone(),
+                    kind: system_object.kind,
+                    schema: system_object.schema.clone(),
+                    extended: system_object.extended,
+                });
+            }
+        }
+        if self.dialect.is_mssql() {
+            for object in super::system_objects::mssql_static_system_objects() {
+                objects.push(CompletionObject {
+                    name: object.name.to_string(),
+                    kind: object.kind,
+                    schema: Some(object.schema.to_string()),
+                    extended: object.extended,
+                });
+            }
+        } else if self.profile.family() == DialectFamily::MySql
+            && self.profile.is_system_database(database)
+        {
+            for object in super::system_objects::mysql_static_system_objects() {
+                objects.push(CompletionObject {
+                    name: object.name.to_string(),
+                    kind: object.kind,
+                    schema: Some(database.to_string()),
+                    extended: false,
+                });
+            }
+        }
+        objects
+    }
+
+    fn find_catalog_table(&self, target: &MetadataTarget) -> Option<&TableInfo> {
+        let catalog = &self.engine.catalog;
+        let all = || catalog.tables.iter().chain(catalog.views.iter());
+        let by_name: Vec<&TableInfo> = all()
+            .filter(|table| table.name.eq_ignore_ascii_case(&target.table))
+            .collect();
+        if by_name.is_empty() {
+            return None;
+        }
+        if let Some(found) = by_name.iter().find(|table| {
+            let database_ok = table
+                .database
+                .as_deref()
+                .map(|database| database.eq_ignore_ascii_case(&target.database))
+                .unwrap_or(true);
+            let schema_ok = match target.schema.as_deref() {
+                Some(schema) => table
+                    .schema
+                    .as_deref()
+                    .map(|value| value.eq_ignore_ascii_case(schema))
+                    .unwrap_or(false),
+                None => true,
+            };
+            database_ok && schema_ok
+        }) {
+            return Some(found);
+        }
+        by_name.into_iter().next()
+    }
+}
+
+impl CompletionMetadataProvider for CatalogProvider<'_> {
+    fn load_user_objects(&self, database: &str) -> Vec<CompletionObject> {
+        self.catalog_objects_for_database(database)
+            .into_iter()
+            .filter(|object| {
+                !self.profile.is_system_schema_object(object)
+                    && !self.profile.is_system_database(database)
+            })
+            .collect()
+    }
+
+    fn load_system_objects(&self, database: &str) -> Vec<CompletionObject> {
+        self.catalog_objects_for_database(database)
+            .into_iter()
+            .filter(|object| {
+                self.profile.is_system_schema_object(object)
+                    || self.profile.is_system_database(database)
+            })
+            .collect()
+    }
+
+    fn load_columns(
+        &self,
+        target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<CompletionColumn> {
+        let dynamic_system: Vec<CompletionColumn> = self
+            .engine
+            .catalog
+            .system_objects
+            .iter()
+            .find(|object| {
+                object.name.eq_ignore_ascii_case(&target.table)
+                    && target
+                        .schema
+                        .as_deref()
+                        .map(|schema| {
+                            object
+                                .schema
+                                .as_deref()
+                                .is_some_and(|value| value.eq_ignore_ascii_case(schema))
+                        })
+                        .unwrap_or(true)
+                    && !object.columns.is_empty()
+            })
+            .map(|object| {
+                object
+                    .columns
+                    .iter()
+                    .map(|column| CompletionColumn {
+                        name: column.name.clone(),
+                        data_type: (!column.data_type.is_empty()).then(|| column.data_type.clone()),
+                        primary_key: column.primary_key,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !dynamic_system.is_empty() {
+            return dynamic_system;
+        }
+        if self.profile.family() == DialectFamily::MySql {
+            if let Some(columns) = super::system_objects::mysql_static_columns(&target.table) {
+                return columns
+                    .iter()
+                    .map(|name| CompletionColumn {
+                        name: (*name).to_string(),
+                        data_type: None,
+                        primary_key: false,
+                    })
+                    .collect();
+            }
+        }
+        if self.dialect.is_mssql()
+            && let Some(schema) = target.schema.as_deref()
+            && let Some(columns) =
+                super::system_objects::mssql_static_columns(schema, &target.table)
+        {
+            return columns
+                .iter()
+                .map(|name| CompletionColumn {
+                    name: (*name).to_string(),
+                    data_type: None,
+                    primary_key: false,
+                })
+                .collect();
+        }
+        let Some(table) = self.find_catalog_table(target) else {
+            return Vec::new();
+        };
+        table
+            .columns
+            .iter()
+            .map(|column| CompletionColumn {
+                name: column.name.clone(),
+                data_type: (!column.data_type.is_empty()).then(|| column.data_type.clone()),
+                primary_key: column.primary_key,
+            })
+            .collect()
+    }
+
+    fn load_foreign_keys(
+        &self,
+        target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<CompletionForeignKey> {
+        let Some(table) = self.find_catalog_table(target) else {
+            return Vec::new();
+        };
+        table
+            .foreign_keys
+            .iter()
+            .map(|foreign_key| CompletionForeignKey {
+                table: target.table.clone(),
+                columns: foreign_key.columns.clone(),
+                referenced_table: foreign_key.referenced_table.clone(),
+                referenced_columns: foreign_key.referenced_columns.clone(),
+            })
+            .collect()
+    }
+}
+
+fn object_relation_kind(kind: CompletionObjectKind) -> CompletionKind {
+    match kind {
+        CompletionObjectKind::Table => CompletionKind::Table,
+        CompletionObjectKind::View | CompletionObjectKind::Function => CompletionKind::View,
+        CompletionObjectKind::Procedure => CompletionKind::Procedure,
+    }
+}
+
+fn merge_objects(lists: Vec<Vec<CompletionObject>>) -> Vec<CompletionObject> {
+    let mut seen = HashSet::new();
+    let mut objects = Vec::new();
+    for list in lists {
+        for object in list {
+            let key = format!(
+                "{}:{:?}",
+                object.name.to_lowercase(),
+                object.kind
+            );
+            if seen.insert(key) {
+                objects.push(object);
+            }
+        }
+    }
+    objects
+}
+
+fn quote_object_name(dialect: Dialect, profile: DialectProfile, label: &str) -> String {
+    quote_completion_identifier(
+        Some(dialect),
+        &profile.normalize_table_name(label, None),
+    )
+}
+
+fn quote_column_name(dialect: Dialect, label: &str) -> String {
+    quote_completion_identifier(Some(dialect), label)
+}
+
+fn column_candidates(
+    columns: &[CompletionColumn],
+    priority: i32,
+    table: Option<&str>,
+    dialect: Dialect,
+) -> Vec<CompletionCandidate> {
+    columns
+        .iter()
+        .map(|column| {
+            let mut item = CompletionCandidate::new(column.name.clone(), CompletionKind::Column);
+            item.detail = column
+                .data_type
+                .clone()
+                .filter(|value| !value.is_empty());
+            item.insert_text = Some(quote_column_name(dialect, &column.name));
+            item.priority = Some(priority);
+            item.table = table.map(str::to_string);
+            item.primary_key = column.primary_key;
+            item
+        })
+        .collect()
+}
+
+fn object_candidates(
+    objects: &[CompletionObject],
+    qualify_schema: bool,
+    dialect: Dialect,
+    profile: DialectProfile,
+    lower_case_table_names: Option<u8>,
+) -> Vec<CompletionCandidate> {
+    objects
+        .iter()
+        .map(|object| {
+            let system = profile.is_system_schema_object(object);
+            let kind = object_relation_kind(object.kind);
+            let label = if qualify_schema && profile.family() == DialectFamily::MsSql {
+                qualified_object_name(&object.name, object.schema.as_deref())
+            } else {
+                object.name.clone()
+            };
+            let normalized = profile.normalize_table_name(&label, lower_case_table_names);
+            let mut item = CompletionCandidate::new(label, kind);
+            item.insert_text = Some(quote_completion_identifier(Some(dialect), &normalized));
+            item.priority = Some(
+                completion_kind_priority(kind) + if system { 10 } else { 0 },
+            );
+            item.boost = if system { -20 } else { 0 };
+            item.schema = object.schema.clone();
+            item
+        })
+        .collect()
+}
+
+fn schema_candidates(schemas: &[String], dialect: Dialect) -> Vec<CompletionCandidate> {
+    schemas
+        .iter()
+        .map(|label| {
+            let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Schema);
+            item.insert_text = Some(quote_object_name(dialect, DialectProfile::new(dialect), label));
+            item
+        })
+        .collect()
+}
+
+fn database_candidates(databases: &[String], dialect: Dialect) -> Vec<CompletionCandidate> {
+    databases
+        .iter()
+        .map(|label| {
+            let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Database);
+            item.insert_text = Some(quote_object_name(dialect, DialectProfile::new(dialect), label));
+            item
+        })
+        .collect()
+}
+
+fn virtual_columns_for(
+    virtual_tables: &[VirtualTable],
+    table_name: &str,
+) -> Option<Vec<String>> {
+    let last = table_name
+        .split('.')
+        .last()
+        .unwrap_or("")
+        .to_lowercase();
+    virtual_tables.iter().find_map(|table| {
+        let name = table.name.to_lowercase();
+        (name == last || name == table_name.to_lowercase()).then(|| table.columns.clone())
+    })
+}
+
+fn dialect_env(env: &CompletionEnvironment) -> DialectEnvironment {
+    DialectEnvironment {
+        database: env.database.clone(),
+        active_schema: env.active_schema.clone(),
+    }
+}
+
+fn load_columns_for<P: CompletionMetadataProvider + ?Sized>(
+    provider: &P,
+    dialect: Dialect,
+    profile: DialectProfile,
+    env: &CompletionEnvironment,
+    virtual_tables: &[VirtualTable],
+    table_name: &str,
+) -> Vec<CompletionCandidate> {
+    let owner = table_name
+        .split('.')
+        .last()
+        .unwrap_or(table_name)
+        .trim_matches(|character| matches!(character, '"' | '`' | '[' | ']'))
+        .to_lowercase();
+    if let Some(columns) = virtual_columns_for(virtual_tables, table_name) {
+        let typed: Vec<(String, String)> = virtual_tables
+            .iter()
+            .find(|table| {
+                table.name.eq_ignore_ascii_case(&owner)
+                    || table.name.eq_ignore_ascii_case(table_name)
+            })
+            .map(|table| table.column_types.clone())
+            .unwrap_or_default();
+        let virtual_columns: Vec<CompletionColumn> = columns
+            .into_iter()
+            .map(|name| {
+                let data_type = typed
+                    .iter()
+                    .find(|(column, _)| column.eq_ignore_ascii_case(&name))
+                    .map(|(_, data_type)| data_type.clone())
+                    .filter(|data_type| !data_type.is_empty());
+                CompletionColumn {
+                    name,
+                    data_type,
+                    primary_key: false,
+                }
+            })
+            .collect();
+        return column_candidates(&virtual_columns, 0, Some(&owner), dialect);
+    }
+    let identity = profile.table_identity(table_name, &dialect_env(env));
+    let columns = provider.load_columns(&identity, table_name);
+    column_candidates(&columns, 0, Some(&owner), dialect)
+}
+
+fn load_foreign_key_candidates<P: CompletionMetadataProvider + ?Sized>(
+    provider: &P,
+    profile: DialectProfile,
+    env: &CompletionEnvironment,
+    table_name: &str,
+) -> Vec<CompletionForeignKey> {
+    let identity = profile.table_identity(table_name, &dialect_env(env));
+    if identity.scope == SystemScope::System {
+        return Vec::new();
+    }
+    provider.load_foreign_keys(&identity, table_name)
+}
+
+fn load_foreign_key_references<P: CompletionMetadataProvider + ?Sized>(
+    provider: &P,
+    profile: DialectProfile,
+    env: &CompletionEnvironment,
+    context: &CompletionContext,
+) -> Vec<(TableReference, ForeignKeyJoinReference)> {
+    let env_dialect = dialect_env(env);
+    let mut result = Vec::new();
+    for reference in &context.tables {
+        let Some(name) = profile.foreign_key_table_name(reference, &env_dialect) else {
+            continue;
+        };
+        let foreign_keys = load_foreign_key_candidates(
+            provider,
+            profile,
+            env,
+            &name,
+        );
+        for foreign_key in foreign_keys {
+            result.push((
+                reference.clone(),
+                ForeignKeyJoinReference {
+                    table: reference.table.clone(),
+                    columns: foreign_key.columns.clone(),
+                    referenced_table: foreign_key.referenced_table.clone(),
+                    referenced_columns: foreign_key.referenced_columns.clone(),
+                },
+            ));
+        }
+    }
+    result
+}
+
+fn objects_in_schema(objects: &[CompletionObject], schema: &str) -> Vec<CompletionObject> {
+    objects
+        .iter()
+        .filter(|object| {
+            object
+                .schema
+                .as_deref()
+                .is_some_and(|value| value.eq_ignore_ascii_case(schema))
+        })
+        .cloned()
+        .collect()
+}
+
+fn unqualified_objects(objects: &[CompletionObject], schema: &str) -> Vec<CompletionObject> {
+    objects
+        .iter()
+        .map(|object| {
+            let mut object = object.clone();
+            object.name = strip_schema_prefix(&object.name, schema);
+            object
+        })
+        .collect()
+}
+
+fn contains_as_keyword(text: &str) -> bool {
+    text.split(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .any(|word| word.eq_ignore_ascii_case("AS"))
+}
+
+fn pick_for_clause(
+    candidates: Vec<CompletionCandidate>,
+    context_kinds: &[CompletionKind],
+    allow_schemas: bool,
+) -> Vec<CompletionCandidate> {
+    if context_kinds.is_empty() {
+        return candidates;
+    }
+    candidates
+        .into_iter()
+        .filter(|candidate| {
+            context_kinds.contains(&candidate.kind)
+                || (allow_schemas
+                    && matches!(
+                        candidate.kind,
+                        CompletionKind::Schema | CompletionKind::Database
+                    ))
+        })
+        .collect()
+}
+
+/// Port of the reference `CompletionService.complete` over a synchronous metadata
+/// provider.
+pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
+    provider: &P,
+    dialect: Dialect,
+    context: &CompletionContext,
+    env: &CompletionEnvironment,
+) -> Vec<CompletionCandidate> {
+    let profile = DialectProfile::new(dialect);
+    let database = env.database.clone();
+    let databases = env.databases.clone();
+    let lower_case = env.lower_case_table_names;
+    let context_kinds = relation_kinds_for_clause(&context.clause);
+    let allow_schemas = context_kinds.contains(&CompletionKind::Table);
+    let pick = |candidates: Vec<CompletionCandidate>| {
+        pick_for_clause(candidates, &context_kinds, allow_schemas)
+    };
+    let mut virtual_tables = extract_virtual_tables(&context.statement, Some(dialect));
+    if !env.extra_virtual_tables.is_empty() {
+        let mut names: HashSet<String> = virtual_tables
+            .iter()
+            .map(|table| table.name.to_lowercase())
+            .collect();
+        for table in &env.extra_virtual_tables {
+            if names.insert(table.name.to_lowercase()) {
+                virtual_tables.push(table.clone());
+            }
+        }
+    }
+
+    let load_user_objects = |target_database: &str| -> Vec<CompletionObject> {
+        provider
+            .load_user_objects(target_database)
+            .into_iter()
+            .filter(|object| {
+                !profile.is_system_schema_object(object)
+                    && !profile.is_system_database(target_database)
+            })
+            .collect()
+    };
+    let load_system_objects = |target_database: &str| -> Vec<CompletionObject> {
+        provider
+            .load_system_objects(target_database)
+            .into_iter()
+            .filter(|object| {
+                profile.is_system_schema_object(object)
+                    || profile.is_system_database(target_database)
+            })
+            .collect()
+    };
+    let load_all_objects = |target_database: &str| -> Vec<CompletionObject> {
+        merge_objects(vec![
+            load_user_objects(target_database),
+            load_system_objects(target_database),
+        ])
+    };
+    let load_columns = |table_name: &str| -> Vec<CompletionCandidate> {
+        load_columns_for(
+            provider,
+            dialect,
+            profile,
+            env,
+            &virtual_tables,
+            table_name,
+        )
+    };
+    let load_foreign_keys_refs = || -> Vec<(TableReference, ForeignKeyJoinReference)> {
+        load_foreign_key_references(provider, profile, env, context)
+    };
+    let resolve_table = |reference: &TableReference| -> Option<String> {
+        profile.resolve_table(reference, &dialect_env(env))
+    };
+
+    if context.wildcard {
+        let mut seen_tables = HashSet::new();
+        let mut table_names = Vec::new();
+        for reference in &context.tables {
+            if let Some(name) = resolve_table(reference)
+                && !name.is_empty()
+                && seen_tables.insert(name.to_lowercase())
+            {
+                table_names.push(name);
+            }
+        }
+        if table_names.is_empty() {
+            return Vec::new();
+        }
+        let mut seen_columns = HashSet::new();
+        let mut columns = Vec::new();
+        for name in &table_names {
+            for column in load_columns(name) {
+                let key = column.label.to_lowercase();
+                if seen_columns.insert(key) {
+                    columns.push(column);
+                }
+            }
+        }
+        if columns.is_empty() {
+            return Vec::new();
+        }
+        let insert_all = columns
+            .iter()
+            .map(|column| {
+                column
+                    .insert_text
+                    .clone()
+                    .unwrap_or_else(|| column.label.clone())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let preview = columns
+            .iter()
+            .map(|column| column.label.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let detail = if preview.chars().count() > 90 {
+            format!("{}…", preview.chars().take(90).collect::<String>())
+        } else {
+            preview
+        };
+        let mut expand = CompletionCandidate::new(
+            format!("展开为 {} 列", columns.len()),
+            CompletionKind::Column,
+        );
+        expand.detail = Some(detail);
+        expand.insert_text = Some(insert_all);
+        expand.priority = Some(-1);
+        expand.boost = 100;
+        let mut result = vec![expand];
+        result.extend(columns);
+        return result;
+    }
+
+    if context.insert_column_list
+        && let Some(insert_table) = &context.insert_table
+    {
+        return match resolve_table(insert_table) {
+            Some(table_name) => load_columns(&table_name),
+            None => Vec::new(),
+        };
+    }
+
+    if !context.qualifier.is_empty() {
+        let parts = split_qualifier(&context.qualifier);
+        let last = parts
+            .last()
+            .map(|part| part.to_lowercase())
+            .unwrap_or_default();
+        let qualifier = context.qualifier.to_lowercase();
+        let reference = context.tables.iter().find(|table| {
+            table
+                .alias
+                .as_deref()
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(&last))
+                || table.table.eq_ignore_ascii_case(&last)
+                || table.raw.eq_ignore_ascii_case(&qualifier)
+                || table.parts.join(".").eq_ignore_ascii_case(&qualifier)
+        });
+
+        if parts.len() == 1 {
+            let columns_for_reference = || -> Option<Vec<CompletionCandidate>> {
+                reference?;
+                reference
+                    .and_then(resolve_table)
+                    .map(|table_name| load_columns(&table_name))
+            };
+            let alias_reference = context.tables.iter().find(|table| {
+                table
+                    .alias
+                    .as_deref()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(&last))
+            });
+            if let Some(alias_reference) = alias_reference {
+                return alias_reference
+                    .clone()
+                    .pipe(|reference| resolve_table(&reference))
+                    .map(|table_name| load_columns(&table_name))
+                    .unwrap_or_default();
+            }
+            match profile.family() {
+                DialectFamily::Sqlite => {
+                    let database_match = databases
+                        .iter()
+                        .find(|item| item.eq_ignore_ascii_case(&last))
+                        .cloned();
+                    if database_match.is_some()
+                        || last == "main"
+                        || last == "temp"
+                    {
+                        return pick(object_candidates(
+                            &load_user_objects(&last),
+                            false,
+                            dialect,
+                            profile,
+                            lower_case,
+                        ));
+                    }
+                    return columns_for_reference().unwrap_or_else(|| load_columns(&last));
+                }
+                DialectFamily::MsSql => {
+                    let mut objects = env.active_schema.clone();
+                    let mut has_schema = objects.iter().any(|object| {
+                        object
+                            .schema
+                            .as_deref()
+                            .is_some_and(|schema| schema.eq_ignore_ascii_case(&last))
+                    });
+                    if !has_schema {
+                        objects = load_all_objects(&database);
+                        has_schema = objects.iter().any(|object| {
+                            object
+                                .schema
+                                .as_deref()
+                                .is_some_and(|schema| schema.eq_ignore_ascii_case(&last))
+                        });
+                    }
+                    if has_schema {
+                        let filtered = objects_in_schema(&objects, &last);
+                        let stripped = unqualified_objects(&filtered, &last);
+                        return pick(object_candidates(
+                            &stripped,
+                            false,
+                            dialect,
+                            profile,
+                            lower_case,
+                        ));
+                    }
+                    if let Some(database_match) = databases
+                        .iter()
+                        .find(|item| item.eq_ignore_ascii_case(&last))
+                        .cloned()
+                    {
+                        let objects = load_all_objects(&database_match);
+                        let mut names: Vec<String> = Vec::new();
+                        for object in &objects {
+                            if let Some(schema) = object.schema.as_deref()
+                                && !schema.is_empty()
+                                && !names
+                                    .iter()
+                                    .any(|existing| existing.eq_ignore_ascii_case(schema))
+                            {
+                                names.push(schema.to_string());
+                            }
+                        }
+                        return schema_candidates(&names, dialect);
+                    }
+                    return columns_for_reference().unwrap_or_else(|| load_columns(&last));
+                }
+                DialectFamily::MySql => {
+                    if let Some(database_match) = databases
+                        .iter()
+                        .find(|item| item.eq_ignore_ascii_case(&last))
+                        .cloned()
+                    {
+                        let objects = load_all_objects(&database_match);
+                        return pick(object_candidates(
+                            &objects,
+                            false,
+                            dialect,
+                            profile,
+                            lower_case,
+                        ));
+                    }
+                    return columns_for_reference().unwrap_or_else(|| load_columns(&last));
+                }
+            }
+        }
+
+        if parts.len() == 2 {
+            match profile.family() {
+                DialectFamily::MsSql => {
+                    if let Some(database_match) = databases
+                        .iter()
+                        .find(|item| item.eq_ignore_ascii_case(&parts[0]))
+                        .cloned()
+                    {
+                        let objects = load_all_objects(&database_match);
+                        let filtered = objects_in_schema(&objects, &parts[1]);
+                        let stripped = unqualified_objects(&filtered, &parts[1]);
+                        return pick(object_candidates(
+                            &stripped,
+                            false,
+                            dialect,
+                            profile,
+                            lower_case,
+                        ));
+                    }
+                    return load_columns(&format!("{}.{}", parts[0], parts[1]));
+                }
+                DialectFamily::MySql | DialectFamily::Sqlite => {
+                    return load_columns(&format!("{}.{}", parts[0], parts[1]));
+                }
+            }
+        }
+        if parts.len() >= 3 {
+            return load_columns(&parts.join("."));
+        }
+        return Vec::new();
+    }
+
+    let mut items: Vec<CompletionCandidate> = Vec::new();
+    if [
+        "select",
+        "where",
+        "on",
+        "set",
+        "order by",
+        "group by",
+        "having",
+    ]
+    .contains(&context.clause.as_str())
+    {
+        let mut seen_tables = HashSet::new();
+        let mut tables: Vec<String> = Vec::new();
+        for reference in &context.tables {
+            if let Some(name) = resolve_table(reference)
+                && !name.is_empty()
+                && seen_tables.insert(name.to_lowercase())
+            {
+                tables.push(name);
+            }
+        }
+        for (index, table_name) in tables.iter().enumerate() {
+            let mut columns = load_columns(table_name);
+            for column in &mut columns {
+                column.priority = Some(index as i32);
+            }
+            items.extend(columns);
+        }
+        for table in &context.tables {
+            if let Some(alias) = &table.alias {
+                let mut item = CompletionCandidate::new(alias.clone(), CompletionKind::Alias);
+                item.insert_text = Some(quote_column_name(dialect, alias));
+                item.priority = Some(completion_kind_priority(CompletionKind::Alias));
+                item.table = Some(table.table.to_lowercase());
+                items.push(item);
+            }
+        }
+        if context.clause == "on" && !context.tables.is_empty() {
+            let loaded = load_foreign_keys_refs();
+            let references: Vec<ForeignKeyJoinReference> = loaded
+                .iter()
+                .map(|(_, foreign_key)| foreign_key.clone())
+                .collect();
+            let referenced_tables: Vec<String> = context
+                .tables
+                .iter()
+                .map(|table| table.table.clone())
+                .collect();
+            let equalities = foreign_key_equalities(&references, &referenced_tables);
+            for foreign_key in equalities {
+                let source_reference = loaded
+                    .iter()
+                    .find(|(_, candidate)| *candidate == foreign_key)
+                    .map(|(reference, _)| reference.clone());
+                let target_name = foreign_key
+                    .referenced_table
+                    .split('.')
+                    .last()
+                    .unwrap_or("")
+                    .to_string();
+                let target_reference = context
+                    .tables
+                    .iter()
+                    .find(|table| table.table.eq_ignore_ascii_case(&target_name))
+                    .cloned();
+                let source_display = source_reference
+                    .as_ref()
+                    .and_then(|reference| reference.alias.clone())
+                    .unwrap_or_else(|| foreign_key.table.clone());
+                let target_display = target_reference
+                    .as_ref()
+                    .and_then(|reference| reference.alias.clone())
+                    .unwrap_or_else(|| foreign_key.referenced_table.clone());
+                let source_ref = match source_reference
+                    .as_ref()
+                    .and_then(|reference| reference.alias.clone())
+                {
+                    Some(alias) => quote_column_name(dialect, &alias),
+                    None => {
+                        let parts = source_reference
+                            .as_ref()
+                            .map(|reference| reference.parts.clone())
+                            .filter(|parts| !parts.is_empty())
+                            .unwrap_or_else(|| vec![foreign_key.table.clone()]);
+                        parts
+                            .iter()
+                            .map(|part| quote_object_name(dialect, profile, part))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    }
+                };
+                let target_ref = match target_reference
+                    .as_ref()
+                    .and_then(|reference| reference.alias.clone())
+                {
+                    Some(alias) => quote_column_name(dialect, &alias),
+                    None => {
+                        let parts: Vec<String> = target_reference
+                            .as_ref()
+                            .map(|reference| reference.parts.clone())
+                            .filter(|parts| !parts.is_empty())
+                            .unwrap_or_else(|| {
+                                foreign_key
+                                    .referenced_table
+                                    .split('.')
+                                    .map(str::to_string)
+                                    .collect()
+                            });
+                        parts
+                            .iter()
+                            .map(|part| quote_object_name(dialect, profile, part))
+                            .collect::<Vec<_>>()
+                            .join(".")
+                    }
+                };
+                let label = build_join_condition(
+                    &source_display,
+                    &target_display,
+                    &foreign_key.columns,
+                    &foreign_key.referenced_columns,
+                );
+                let insert = build_join_condition(
+                    &source_ref,
+                    &target_ref,
+                    &foreign_key
+                        .columns
+                        .iter()
+                        .map(|column| quote_column_name(dialect, column))
+                        .collect::<Vec<_>>(),
+                    &foreign_key
+                        .referenced_columns
+                        .iter()
+                        .map(|column| quote_column_name(dialect, column))
+                        .collect::<Vec<_>>(),
+                );
+                let mut item = CompletionCandidate::new(label, CompletionKind::Column);
+                item.insert_text = Some(insert);
+                item.detail = Some(format!(
+                    "FOREIGN KEY {}({}) → {}({})",
+                    foreign_key.table,
+                    foreign_key.columns.join(", "),
+                    foreign_key.referenced_table,
+                    foreign_key.referenced_columns.join(", ")
+                ));
+                item.priority = Some(completion_kind_priority(CompletionKind::Column));
+                item.boost = 80;
+                items.push(item);
+            }
+        }
+    } else if [
+        "from", "join", "into", "update", "table", "view", "exec", "execute",
+    ]
+    .contains(&context.clause.as_str())
+    {
+        let is_exec = context.clause == "exec" || context.clause == "execute";
+        let loaded = if is_exec {
+            load_all_objects(&database)
+        } else {
+            load_user_objects(&database)
+        };
+        let user_schema: Vec<CompletionObject> = env
+            .active_schema
+            .iter()
+            .filter(|object| !profile.is_system_schema_object(object))
+            .cloned()
+            .collect();
+        let mut objects = merge_objects(vec![user_schema, loaded]);
+        if is_exec
+            && let Some(fallback_database) = profile.exec_fallback_database()
+        {
+            let master_objects = load_system_objects(fallback_database);
+            let procedures: Vec<CompletionObject> = master_objects
+                .into_iter()
+                .filter(|object| object.kind == CompletionObjectKind::Procedure)
+                .collect();
+            objects = merge_objects(vec![objects, procedures]);
+        }
+        items.extend(pick(object_candidates(
+            &objects,
+            true,
+            dialect,
+            profile,
+            lower_case,
+        )));
+        if context.clause == "join" && !context.tables.is_empty() {
+            let loaded_references = load_foreign_keys_refs();
+            if !loaded_references.is_empty() {
+                let references: Vec<ForeignKeyJoinReference> = loaded_references
+                    .iter()
+                    .map(|(_, foreign_key)| foreign_key.clone())
+                    .collect();
+                let referenced_tables: Vec<String> = context
+                    .tables
+                    .iter()
+                    .map(|table| table.table.clone())
+                    .collect();
+                let targets = foreign_key_join_targets(&references, &referenced_tables);
+                let mut used_aliases: Vec<String> = context
+                    .tables
+                    .iter()
+                    .flat_map(|table| {
+                        [table.alias.clone(), Some(table.table.clone())]
+                            .into_iter()
+                            .flatten()
+                    })
+                    .collect();
+                for foreign_key in targets {
+                    let target = foreign_key.referenced_table.clone();
+                    let parts: Vec<&str> = target.split('.').collect();
+                    let schema = (parts.len() >= 2).then(|| parts[parts.len() - 2].to_string());
+                    let detail = format!(
+                        "FOREIGN KEY {}({}) → {}({})",
+                        foreign_key.table,
+                        foreign_key.columns.join(", "),
+                        target,
+                        foreign_key.referenced_columns.join(", ")
+                    );
+                    let source_reference = loaded_references
+                        .iter()
+                        .find(|(_, candidate)| *candidate == foreign_key)
+                        .map(|(reference, _)| reference.clone());
+                    let source_display = source_reference
+                        .as_ref()
+                        .and_then(|reference| reference.alias.clone())
+                        .unwrap_or_else(|| foreign_key.table.clone());
+                    let source_ref = match source_reference
+                        .as_ref()
+                        .and_then(|reference| reference.alias.clone())
+                    {
+                        Some(alias) => quote_column_name(dialect, &alias),
+                        None => {
+                            let parts = source_reference
+                                .as_ref()
+                                .map(|reference| reference.parts.clone())
+                                .filter(|parts| !parts.is_empty())
+                                .unwrap_or_else(|| vec![foreign_key.table.clone()]);
+                            parts
+                                .iter()
+                                .map(|part| quote_object_name(dialect, profile, part))
+                                .collect::<Vec<_>>()
+                                .join(".")
+                        }
+                    };
+                    let target_alias = suggest_join_alias(&target, &used_aliases);
+                    used_aliases.push(target_alias.clone());
+                    let display_condition = build_join_condition(
+                        &source_display,
+                        &target_alias,
+                        &foreign_key.columns,
+                        &foreign_key.referenced_columns,
+                    );
+                    let insert_condition = build_join_condition(
+                        &source_ref,
+                        &target_alias,
+                        &foreign_key
+                            .columns
+                            .iter()
+                            .map(|column| quote_column_name(dialect, column))
+                            .collect::<Vec<_>>(),
+                        &foreign_key
+                            .referenced_columns
+                            .iter()
+                            .map(|column| quote_column_name(dialect, column))
+                            .collect::<Vec<_>>(),
+                    );
+                    let quoted_target = parts
+                        .iter()
+                        .map(|part| quote_object_name(dialect, profile, part))
+                        .collect::<Vec<_>>()
+                        .join(".");
+                    let mut join_item = CompletionCandidate::new(
+                        format!("{target} {target_alias} ON {display_condition}"),
+                        CompletionKind::Table,
+                    );
+                    join_item.insert_text =
+                        Some(format!("{quoted_target} {target_alias} ON {insert_condition}"));
+                    join_item.detail = Some(format!("{detail} · JOIN ON"));
+                    join_item.priority = Some(completion_kind_priority(CompletionKind::Table));
+                    join_item.boost = 60;
+                    join_item.schema = schema.clone();
+                    items.push(join_item);
+                    let mut target_item =
+                        CompletionCandidate::new(target.clone(), CompletionKind::Table);
+                    target_item.insert_text = Some(quoted_target);
+                    target_item.detail = Some(detail);
+                    target_item.priority =
+                        Some(completion_kind_priority(CompletionKind::Table));
+                    target_item.boost = 40;
+                    target_item.schema = schema;
+                    items.push(target_item);
+                }
+            }
+        }
+        if env.completion_table_alias
+            && (context.clause == "from" || context.clause == "join")
+        {
+            let mut used_aliases: Vec<String> = context
+                .tables
+                .iter()
+                .flat_map(|table| {
+                    [table.alias.clone(), Some(table.table.clone())]
+                        .into_iter()
+                        .flatten()
+                })
+                .collect();
+            for item in &mut items {
+                if !matches!(item.kind, CompletionKind::Table | CompletionKind::View) {
+                    continue;
+                }
+                let Some(insert) = item.insert_text.clone() else {
+                    continue;
+                };
+                if insert.contains(" ON ") || contains_as_keyword(&insert) {
+                    continue;
+                }
+                let alias = suggest_join_alias(&item.label, &used_aliases);
+                used_aliases.push(alias.clone());
+                item.insert_text = Some(format!("{insert} AS {alias}"));
+            }
+        }
+        if allow_schemas {
+            for table in &virtual_tables {
+                let mut item =
+                    CompletionCandidate::new(table.name.clone(), CompletionKind::Table);
+                item.insert_text = Some(if table.name.starts_with('@') {
+                    table.name.clone()
+                } else {
+                    quote_object_name(dialect, profile, &table.name)
+                });
+                item.detail = table.detail.clone();
+                item.priority = Some(completion_kind_priority(CompletionKind::Table));
+                items.push(item);
+            }
+            let mut schema_names: Vec<String> = Vec::new();
+            for object in &objects {
+                if let Some(schema) = object.schema.as_deref()
+                    && !schema.is_empty()
+                    && !schema_names
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(schema))
+                {
+                    schema_names.push(schema.to_string());
+                }
+            }
+            for schema in profile.extra_schemas() {
+                if !schema_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(schema))
+                {
+                    schema_names.push(schema.to_string());
+                }
+            }
+            items.extend(schema_candidates(&schema_names, dialect));
+            items.extend(database_candidates(&databases, dialect));
+        }
+    }
+    pick(items)
+}
+
+trait Pipe: Sized {
+    fn pipe<T>(self, f: impl FnOnce(Self) -> T) -> T {
+        f(self)
+    }
+}
+impl<T: Sized> Pipe for T {}
+
+fn usage_of(usage: &BTreeMap<String, u64>, label: &str) -> u64 {
+    let lower = label.to_lowercase();
+    let legacy = format!("{lower} (snippet)");
+    usage
+        .get(&lower)
+        .or_else(|| usage.get(&legacy))
+        .copied()
+        .unwrap_or(0)
+}
+
+pub struct CompletionEngine {
+    dialect: Dialect,
+    catalog: Catalog,
+    usage: BTreeMap<String, u64>,
+    pinned: HashSet<String>,
+}
+
+impl CompletionEngine {
+    pub fn new(dialect: Dialect) -> Self {
+        Self {
+            dialect,
+            catalog: Catalog::default(),
+            usage: BTreeMap::new(),
+            pinned: HashSet::new(),
+        }
+    }
+
+    pub fn set_usage(&mut self, usage: BTreeMap<String, u64>) {
+        self.usage = usage;
+    }
+
+    pub fn set_pinned(&mut self, pinned: Vec<String>) {
+        self.pinned = pinned
+            .into_iter()
+            .map(|label| label.trim().to_lowercase())
+            .filter(|label| !label.is_empty())
+            .collect();
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn catalog_mut(&mut self) -> &mut Catalog {
+        &mut self.catalog
+    }
+
+    pub fn set_catalog(&mut self, catalog: Catalog) {
+        self.catalog = catalog;
+    }
+
+    fn profile(&self) -> DialectProfile {
+        DialectProfile::new(self.dialect)
+    }
+
+    fn environment_for(&self, sql: &str, config: CompletionConfig) -> CompletionEnvironment {
+        let profile = self.profile();
+        let database = self.catalog.active_database.clone().unwrap_or_else(|| {
+            if self.dialect == Dialect::Sqlite {
+                "main".to_string()
+            } else {
+                String::new()
+            }
+        });
+        let mut databases = self.catalog.databases.clone();
+        if self.dialect == Dialect::Sqlite {
+            for name in ["main", "temp"] {
+                if !databases
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(name))
+                {
+                    databases.push(name.to_string());
+                }
+            }
+            for alias in extract_attached_databases(sql) {
+                if !databases
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&alias))
+                {
+                    databases.push(alias);
+                }
+            }
+        } else if !database.is_empty()
+            && !databases
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&database))
+        {
+            databases.push(database.clone());
+        }
+        if self.dialect.is_mysql_family() {
+            for name in ["information_schema", "mysql", "performance_schema", "sys"] {
+                if !databases
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(name))
+                {
+                    databases.push(name.to_string());
+                }
+            }
+        }
+        let provider = CatalogProvider {
+            engine: self,
+            dialect: self.dialect,
+            profile,
+        };
+        let mut active_schema = provider.load_user_objects(&database);
+        if active_schema.is_empty() && !database.is_empty() {
+            active_schema = provider.load_user_objects("");
+        }
+        CompletionEnvironment {
+            database,
+            databases,
+            active_schema,
+            lower_case_table_names: self.catalog.lower_case_table_names,
+            completion_table_alias: config.table_alias,
+            extra_virtual_tables: self.extra_virtual_tables(sql),
+        }
+    }
+
+    fn extra_virtual_tables(&self, sql: &str) -> Vec<VirtualTable> {
+        super::extras::extra_virtual_tables(sql, self.dialect, &self.catalog)
+    }
+
+    fn base_groups(&self, env: &CompletionEnvironment) -> CompletionGroups {
+        let profile = self.profile();
+        let user_schema: Vec<&CompletionObject> = env
+            .active_schema
+            .iter()
+            .filter(|object| !profile.is_system_schema_object(object))
+            .collect();
+        let mut schema_names: Vec<String> = Vec::new();
+        for object in &user_schema {
+            if let Some(schema) = object.schema.as_deref()
+                && !schema.is_empty()
+                && !schema_names
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(schema))
+            {
+                schema_names.push(schema.to_string());
+            }
+        }
+        if self.dialect == Dialect::MsSql {
+            for schema in ["sys", "INFORMATION_SCHEMA"] {
+                if !schema_names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(schema))
+                {
+                    schema_names.push(schema.to_string());
+                }
+            }
+        }
+        let keywords = keyword_completions(
+            Some(self.dialect),
+            self.catalog.server_version.as_deref(),
+        );
+        let functions: Vec<String> = function_completions(self.dialect)
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect();
+        let objects = user_schema
+            .iter()
+            .map(|object| {
+                let kind = match object.kind {
+                    CompletionObjectKind::Table => CompletionKind::Table,
+                    CompletionObjectKind::View | CompletionObjectKind::Function => {
+                        CompletionKind::View
+                    }
+                    CompletionObjectKind::Procedure => CompletionKind::Procedure,
+                };
+                let name = if self.dialect == Dialect::MsSql {
+                    qualified_object_name(&object.name, object.schema.as_deref())
+                } else {
+                    object.name.clone()
+                };
+                GroupObject {
+                    name,
+                    kind,
+                    schema: object.schema.clone(),
+                }
+            })
+            .collect();
+        CompletionGroups {
+            keywords,
+            functions,
+            objects,
+            databases: env.databases.clone(),
+            schemas: schema_names,
+        }
+    }
+
+    fn all_snippets(&self) -> Vec<SnippetInfo> {
+        let mut snippets = self.catalog.snippets.clone();
+        for (short, body) in snippets_for_dialect(self.dialect) {
+            snippets.push(SnippetInfo::new(*short, "", *body));
+        }
+        snippets
+    }
+
+    /// Completions for the word before `cursor_byte`.
+    pub fn complete(&self, sql: &str, cursor_byte: usize) -> Vec<Completion> {
+        self.complete_with_config(sql, cursor_byte, CompletionConfig::default())
+    }
+
+    pub fn complete_with_config(
+        &self,
+        sql: &str,
+        cursor_byte: usize,
+        config: CompletionConfig,
+    ) -> Vec<Completion> {
+        let cursor = floor_char_boundary(sql, cursor_byte.min(sql.len()));
+        let context = extract_completion_context(sql, cursor, Some(self.dialect));
+        if context.in_literal {
+            return Vec::new();
+        }
+        let env = self.environment_for(sql, config);
+        let provider = CatalogProvider {
+            engine: self,
+            dialect: self.dialect,
+            profile: self.profile(),
+        };
+        let extra = complete_with_provider(&provider, self.dialect, &context, &env);
+        let groups = self.base_groups(&env);
+        let base = completion_candidates_for_context(&context, &groups);
+        let snippets = self.all_snippets();
+        let snippet_candidates = completion_snippet_candidates(&snippets, &context, Some(self.dialect));
+
+        let mut merged = Vec::new();
+        merged.extend(extra);
+        merged.extend(snippet_candidates);
+        merged.extend(base);
+        let mut merged = exclude_referenced_tables(merged, &context);
+        for item in &mut merged {
+            if self.pinned.contains(&item.label.to_lowercase()) {
+                item.boost = item.boost.saturating_add(1_000_000);
+            }
+            item.usage = usage_of(&self.usage, &item.label);
+        }
+        let limit = completion_result_limit(&context);
+        let ranked = rank_completions(merged, &context.needle, Some(&context), limit);
+        ranked
+            .into_iter()
+            .map(|item| {
+                let kind = item.kind;
+                let matched_label = match_completion_case(&item.label, &context.needle);
+                let mut insert = item
+                    .insert_text
+                    .clone()
+                    .unwrap_or_else(|| matched_label.clone());
+                let mut cursor_offset = None;
+                let mut replace_end = context.replace_end;
+                if kind == CompletionKind::Function && item.insert_text.is_none() {
+                    if !insert.ends_with('(') && !insert.ends_with(')') {
+                        if sql
+                            .get(context.replace_end..)
+                            .is_some_and(|rest| rest.starts_with('('))
+                        {
+                            // Consume the existing '(' into the replacement so the
+                            // caret lands after a pair of parentheses.
+                            insert.push_str("()");
+                            cursor_offset = Some(insert.len() - 1);
+                            replace_end += 1;
+                        } else {
+                            insert.push_str("()");
+                            cursor_offset = Some(insert.len() - 1);
+                        }
+                    }
+                }
+                let detail = item
+                    .detail
+                    .unwrap_or_else(|| completion_kind_label(kind).to_string());
+                Completion {
+                    label: item.label,
+                    insert,
+                    detail,
+                    kind,
+                    replace_start: context.replace_start,
+                    replace_end,
+                    cursor_offset,
+                    matches: item.matches,
+                    snippet_id: item.snippet_id,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Returns the body of a built-in snippet by short name.
+pub fn builtin_snippet(dialect: Dialect, name: &str) -> Option<&'static str> {
+    snippets_for_dialect(dialect)
+        .iter()
+        .find(|(short, _)| short.eq_ignore_ascii_case(name))
+        .map(|(_, body)| *body)
+}
+
+fn snippets_for_dialect(dialect: Dialect) -> &'static [(&'static str, &'static str)] {
+    match dialect {
+        Dialect::MsSql => &[
+            ("sel", "SELECT TOP (100) *\nFROM {{cursor}}{{cursor}}"),
+            ("selc", "SELECT COUNT(*)\nFROM {{cursor}}\nWHERE {{cursor}};"),
+            ("ins", "INSERT INTO {{cursor}} ()\nVALUES ({{cursor}});"),
+            ("insel", "INSERT INTO  ()\nSELECT \nFROM ;"),
+            ("upd", "UPDATE {{cursor}} SET \nWHERE {{cursor}};"),
+            ("del", "DELETE FROM {{cursor}}\nWHERE {{cursor}};"),
+            ("join", "SELECT *\nFROM a\nJOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
+            ("leftjoin", "SELECT *\nFROM a\nLEFT JOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
+            (
+                "cte",
+                "WITH cte AS (\n    SELECT *\n    FROM \n)\nSELECT * FROM cte;",
+            ),
+            ("case", "CASE\n    WHEN  THEN \n    ELSE \nEND"),
+            ("idx", "CREATE INDEX {{cursor}} ON {{cursor}} ();"),
+            ("view", "CREATE VIEW {{cursor}} AS\nSELECT *\nFROM {{cursor}};"),
+            (
+                "upsert",
+                "MERGE INTO  AS target\nUSING  AS source ON target.id = source.id\nWHEN MATCHED THEN UPDATE SET \nWHEN NOT MATCHED THEN INSERT () VALUES ();",
+            ),
+            ("tran", "BEGIN TRANSACTION;\n\nCOMMIT TRANSACTION;"),
+        ],
+        Dialect::MySql | Dialect::MariaDb => &[
+            ("sel", "SELECT *\nFROM {{cursor}}\nLIMIT 100;"),
+            ("selc", "SELECT COUNT(*)\nFROM {{cursor}}\nWHERE {{cursor}};"),
+            ("ins", "INSERT INTO {{cursor}} ()\nVALUES ({{cursor}});"),
+            ("insel", "INSERT INTO  ()\nSELECT \nFROM ;"),
+            ("upd", "UPDATE {{cursor}} SET \nWHERE {{cursor}};"),
+            ("del", "DELETE FROM {{cursor}}\nWHERE {{cursor}};"),
+            ("join", "SELECT *\nFROM a\nJOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
+            ("leftjoin", "SELECT *\nFROM a\nLEFT JOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
+            (
+                "cte",
+                "WITH cte AS (\n    SELECT *\n    FROM \n)\nSELECT * FROM cte;",
+            ),
+            ("case", "CASE\n    WHEN  THEN \n    ELSE \nEND"),
+            ("idx", "CREATE INDEX {{cursor}} ON {{cursor}} ();"),
+            ("view", "CREATE VIEW {{cursor}} AS\nSELECT *\nFROM {{cursor}};"),
+            (
+                "upsert",
+                "INSERT INTO  ()\nVALUES ()\nON DUPLICATE KEY UPDATE ;",
+            ),
+            ("tran", "START TRANSACTION;\n\nCOMMIT;"),
+        ],
+        Dialect::Sqlite => &[
+            ("sel", "SELECT *\nFROM {{cursor}}\nLIMIT 100;"),
+            ("selc", "SELECT COUNT(*)\nFROM {{cursor}}\nWHERE {{cursor}};"),
+            ("ins", "INSERT INTO {{cursor}} ()\nVALUES ({{cursor}});"),
+            ("insel", "INSERT INTO  ()\nSELECT \nFROM ;"),
+            ("upd", "UPDATE {{cursor}} SET \nWHERE {{cursor}};"),
+            ("del", "DELETE FROM {{cursor}}\nWHERE {{cursor}};"),
+            ("join", "SELECT *\nFROM a\nJOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
+            ("leftjoin", "SELECT *\nFROM a\nLEFT JOIN b ON a.id = b.a_id\nWHERE {{cursor}};"),
+            (
+                "cte",
+                "WITH cte AS (\n    SELECT *\n    FROM \n)\nSELECT * FROM cte;",
+            ),
+            ("case", "CASE\n    WHEN  THEN \n    ELSE \nEND"),
+            ("idx", "CREATE INDEX {{cursor}} ON {{cursor}} ();"),
+            ("view", "CREATE VIEW {{cursor}} AS\nSELECT *\nFROM {{cursor}};"),
+            (
+                "upsert",
+                "INSERT INTO  ()\nVALUES ()\nON CONFLICT (id) DO UPDATE SET ;",
+            ),
+            ("tran", "BEGIN;\n\nCOMMIT;"),
+        ],
+    }
+}

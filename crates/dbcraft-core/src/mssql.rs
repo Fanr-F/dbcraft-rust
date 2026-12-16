@@ -46,7 +46,16 @@ impl MssqlSession {
             .enable_all()
             .build()
             .map_err(|error| DbError::Other(format!("MSSQL runtime: {error}")))?;
-        let mut client = runtime.block_on(connect_client(&config))?;
+        let timeout = crate::connect_timeout();
+        let connect = runtime.block_on(async {
+            tokio::time::timeout(timeout, connect_client(&config)).await
+        });
+        let mut client = connect.map_err(|_| {
+            DbError::Other(format!(
+                "连接超时（{} 秒）",
+                timeout.as_secs_f32().max(1.0)
+            ))
+        })??;
         let spid = runtime
             .block_on(async {
                 let row = client
