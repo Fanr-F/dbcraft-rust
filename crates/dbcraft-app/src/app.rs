@@ -40,6 +40,8 @@ use crate::result_grid::{ResultGrid, SortSpec};
 use crate::sql_assist::{CompletionRuntime, SqlAssist};
 use crate::update;
 
+mod sidebar;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,6 +159,18 @@ pub struct DbCraftApp {
     connections: ConnectionStore,
     server_configs: HashMap<u64, ServerConfig>,
     metadata: HashMap<u64, Metadata>,
+    tree_states: HashMap<u64, sidebar::ConnectionTreeState>,
+    tree_jobs: Vec<sidebar::TreeJob>,
+    next_tree_job_id: u64,
+    pending_connection_collapse: Option<(u64, Instant)>,
+    group_rename: Option<sidebar::GroupRenameState>,
+    pending_connection_remove: Option<u64>,
+    pending_group_delete: Option<String>,
+    pending_agent_confirm: Option<(u64, String, AgentAction)>,
+    table_structure: Option<(u64, TableRef)>,
+    export_connection_picker: bool,
+    browse_connection_id: Option<u64>,
+    object_search_connection_id: Option<u64>,
     tabs: Vec<QueryTab>,
     active_tab: Option<usize>,
     next_tab_id: u64,
@@ -306,6 +320,132 @@ enum UpdateJob {
     Downloading(std::sync::mpsc::Receiver<Result<PathBuf, String>>),
 }
 
+/// Wraps a tab's session for connections marked "只读": only query keywords
+/// mirroring the reference app's `READ_ONLY_KEYWORDS` are allowed through.
+/// Internal `USE` is permitted so switching databases keeps working.
+struct ReadOnlySession {
+    inner: Arc<dyn Session>,
+}
+
+fn first_sql_keyword(sql: &str) -> String {
+    let mut text = sql;
+    loop {
+        let trimmed = text.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("--") {
+            text = rest.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            text = rest.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("/*") {
+            text = rest.find("*/").map_or("", |end| &rest[end + 2..]);
+            continue;
+        }
+        text = trimmed;
+        break;
+    }
+    text.split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn is_read_only_statement(sql: &str) -> bool {
+    matches!(
+        first_sql_keyword(sql).as_str(),
+        "select" | "with" | "show" | "describe" | "desc" | "explain" | "values" | "table" | "use"
+    )
+}
+
+fn read_only_denied() -> DbError {
+    DbError::Other(
+        "当前为只读连接：只允许 SELECT/SHOW/DESCRIBE/EXPLAIN 等查询语句。".into(),
+    )
+}
+
+impl ReadOnlySession {
+    fn new(inner: Arc<dyn Session>) -> Self {
+        Self { inner }
+    }
+
+    fn guard(sql: &str) -> Result<(), DbError> {
+        if is_read_only_statement(sql) {
+            Ok(())
+        } else {
+            Err(read_only_denied())
+        }
+    }
+}
+
+impl Session for ReadOnlySession {
+    fn execute(&self, sql: &str, max_rows: usize) -> Result<dbcraft_core::QueryResult, DbError> {
+        Self::guard(sql)?;
+        self.inner.execute(sql, max_rows)
+    }
+
+    fn execute_params(
+        &self,
+        sql: &str,
+        params: &[DbValue],
+    ) -> Result<dbcraft_core::QueryResult, DbError> {
+        Self::guard(sql)?;
+        self.inner.execute_params(sql, params)
+    }
+
+    fn query_params(
+        &self,
+        sql: &str,
+        params: &[DbValue],
+        max_rows: usize,
+    ) -> Result<dbcraft_core::QueryResult, DbError> {
+        Self::guard(sql)?;
+        self.inner.query_params(sql, params, max_rows)
+    }
+
+    fn for_each_row(
+        &self,
+        sql: &str,
+        max_rows: usize,
+        visit: &mut dyn FnMut(&[DbValue]) -> Result<(), DbError>,
+    ) -> Result<usize, DbError> {
+        Self::guard(sql)?;
+        self.inner.for_each_row(sql, max_rows, visit)
+    }
+
+    fn actual_plan(&self, _sql: &str) -> Result<String, DbError> {
+        Err(DbError::Other(
+            "当前为只读连接，不支持实际执行计划。".into(),
+        ))
+    }
+
+    fn estimated_plans(&self, sql: &str) -> Result<Vec<String>, DbError> {
+        Self::guard(sql)?;
+        self.inner.estimated_plans(sql)
+    }
+
+    fn actual_plans(&self, _sql: &str) -> Result<Vec<String>, DbError> {
+        Err(DbError::Other(
+            "当前为只读连接，不支持实际执行计划。".into(),
+        ))
+    }
+
+    fn execute_params_batch(
+        &self,
+        statements: &[dbcraft_core::ParamStatement],
+    ) -> Result<u64, DbError> {
+        for statement in statements {
+            Self::guard(&statement.sql)?;
+        }
+        self.inner.execute_params_batch(statements)
+    }
+
+    fn interrupt(&self) {
+        self.inner.interrupt();
+    }
+}
+
 struct QueryTab {
     id: u64,
     title: String,
@@ -314,7 +454,7 @@ struct QueryTab {
     connection_name: String,
     kind: ConnectionKind,
     dialect: Dialect,
-    session: Arc<dyn Session>,
+    session: Option<Arc<dyn Session>>,
     editor: EditorState,
     job: Option<QueryJob>,
     results: Vec<ResultGrid>,
@@ -325,6 +465,10 @@ struct QueryTab {
     statement_total: usize,
     last_run_ms: f64,
     table: Option<TableData>,
+    /// Set for SQL Server Agent job detail tabs.
+    agent_job: Option<AgentJobTabState>,
+    /// Set for table-design tabs.
+    table_design: Option<TableDesignTabState>,
     plans: Vec<PlanView>,
     plan_labels: Vec<String>,
     plan_selected: usize,
@@ -445,6 +589,12 @@ struct AgentJob {
     name: String,
     enabled: bool,
     description: String,
+    /// Job targets multiple servers (MSX / multiple target servers).
+    multi_server: bool,
+    /// Last run start time formatted by SQL Server, when known.
+    last_run_at: Option<String>,
+    /// Whether the latest job activity is currently executing.
+    running: bool,
 }
 
 struct AgentWindowState {
@@ -455,6 +605,28 @@ struct AgentWindowState {
     history: Vec<String>,
     message: Option<String>,
     error: Option<String>,
+}
+
+/// State carried by an "作业 · name" detail tab (reference app opens Agent
+/// job details as a tab instead of a modal window).
+#[derive(Clone, Debug)]
+struct AgentJobTabState {
+    connection_id: u64,
+    job: String,
+    snapshot: Option<AgentJob>,
+    history: Option<Result<Vec<String>, String>>,
+    message: Option<String>,
+}
+
+/// State carried by a "表设计 · name" tab. Column/index/constraint editing
+/// reuses the existing focused dialogs; the tab keeps the structure overview
+/// and entry points in one workspace like the reference table-design view.
+#[derive(Clone, Debug)]
+struct TableDesignTabState {
+    connection_id: u64,
+    table: TableRef,
+    selected_column: Option<String>,
+    message: Option<String>,
 }
 
 struct DropColumnDraft {
@@ -662,6 +834,7 @@ enum DefinitionTarget {
     Routine(RoutineRef),
 }
 
+#[derive(Clone)]
 enum TreeAction {
     OpenFile,
     OpenServer(ConnectionKind),
@@ -714,6 +887,81 @@ enum TreeAction {
     OpenObjectSearch(String),
     ToggleSystemObjects(bool),
     DropObject(u64, TableRef, bool),
+    NewConnection,
+    OpenExportConnectionPicker,
+    ExportConnection(u64),
+    OpenTree(u64),
+    OpenObjectSearchFor {
+        connection_id: u64,
+        query: Option<String>,
+        database: Option<String>,
+    },
+    SearchInDatabase(u64, String),
+    NewQueryInDatabase {
+        connection_id: u64,
+        database: Option<String>,
+    },
+    NewTableIn {
+        connection_id: u64,
+        database: Option<String>,
+        schema: Option<String>,
+    },
+    NewViewIn {
+        connection_id: u64,
+        database: Option<String>,
+    },
+    NewRoutineIn {
+        connection_id: u64,
+        database: Option<String>,
+        schema: Option<String>,
+        kind: RoutineKind,
+    },
+    ToggleSystemObjectsFor(u64, bool),
+    SetCurrentDatabase(u64, String),
+    RefreshDatabase(u64, String),
+    RefreshTableExtras(u64, TableRef),
+    NewTableExtra(u64, TableRef, TableExtraFolder),
+    ShowDetailSql(u64, TableRef, TableExtraKind, String),
+    ShowTableStructure(u64, TableRef),
+    CopyTableDdl(u64, TableRef),
+    CopyRoutineDdl(u64, RoutineRef),
+    ToggleTrigger(u64, TableRef, String, bool),
+    RenameGroup {
+        old: String,
+        new: String,
+    },
+    RequestDeleteGroup(String),
+    RequestDeleteConnection(u64),
+    EditConnection(u64),
+    DuplicateConnection(u64),
+    DisconnectConnection(u64),
+    LoadAgentJobs(u64),
+    OpenAgentJob(u64, String),
+    RunAgentAction {
+        connection_id: u64,
+        job: String,
+        action: AgentAction,
+    },
+    ToggleTreeKey {
+        key: String,
+        default_open: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableExtraFolder {
+    Constraints,
+    Triggers,
+    Indexes,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TableExtraKind {
+    Constraint,
+    ForeignKey,
+    Check,
+    Trigger,
+    Index,
 }
 
 #[derive(Clone)]
@@ -734,6 +982,8 @@ struct TableData {
     /// the grid.
     rowid: Option<String>,
     editing: bool,
+    /// Connection was marked read-only; inline editing stays disabled.
+    read_only: bool,
     /// Inline filter builder draft shown in the table-data toolbar.
     filter_column: String,
     filter_op: FilterOp,
@@ -863,6 +1113,7 @@ struct ServerDraft {
     kind: ConnectionKind,
     name: String,
     group: String,
+    environment: String,
     host: String,
     port: String,
     instance: String,
@@ -870,6 +1121,8 @@ struct ServerDraft {
     password: String,
     database: String,
     tls: bool,
+    read_only: bool,
+    server_name: String,
     save_password: bool,
     error: Option<String>,
 }
@@ -882,6 +1135,7 @@ struct ConnectionDraft {
     kind: ConnectionKind,
     name: String,
     group: String,
+    environment: String,
     file_path: String,
     host: String,
     port: String,
@@ -890,7 +1144,10 @@ struct ConnectionDraft {
     password: String,
     database: String,
     tls: bool,
+    read_only: bool,
+    server_name: String,
     save_password: bool,
+    allow_duplicate_target: bool,
     error: Option<String>,
     test_result: Option<(bool, String)>,
 }
@@ -946,6 +1203,7 @@ impl ConnectionDraft {
             kind,
             name,
             group: String::new(),
+            environment: "dev".into(),
             file_path,
             host,
             port,
@@ -954,7 +1212,10 @@ impl ConnectionDraft {
             password,
             database,
             tls,
+            read_only: false,
+            server_name: String::new(),
             save_password: true,
+            allow_duplicate_target: false,
             error: None,
             test_result: None,
         }
@@ -966,6 +1227,7 @@ impl ConnectionDraft {
             kind: draft.kind,
             name: draft.name,
             group: draft.group,
+            environment: draft.environment,
             file_path: String::new(),
             host: draft.host,
             port: draft.port,
@@ -974,7 +1236,10 @@ impl ConnectionDraft {
             password: draft.password,
             database: draft.database,
             tls: draft.tls,
+            read_only: draft.read_only,
+            server_name: draft.server_name,
             save_password: draft.save_password,
+            allow_duplicate_target: false,
             error: draft.error,
             test_result: None,
         }
@@ -986,6 +1251,7 @@ impl ConnectionDraft {
             kind: self.kind,
             name: self.name.clone(),
             group: self.group.clone(),
+            environment: self.environment.clone(),
             host: self.host.clone(),
             port: self.port.clone(),
             instance: self.instance.clone(),
@@ -993,6 +1259,8 @@ impl ConnectionDraft {
             password: self.password.clone(),
             database: self.database.clone(),
             tls: self.tls,
+            read_only: self.read_only,
+            server_name: self.server_name.clone(),
             save_password: self.save_password,
             error: self.error.clone(),
         }
@@ -1197,6 +1465,18 @@ impl DbCraftApp {
             connections,
             server_configs: HashMap::new(),
             metadata: HashMap::new(),
+            tree_states: HashMap::new(),
+            tree_jobs: Vec::new(),
+            next_tree_job_id: 0,
+            pending_connection_collapse: None,
+            group_rename: None,
+            pending_connection_remove: None,
+            pending_group_delete: None,
+            pending_agent_confirm: None,
+            table_structure: None,
+            export_connection_picker: false,
+            browse_connection_id: None,
+            object_search_connection_id: None,
             tabs: Vec::new(),
             active_tab: None,
             next_tab_id: 0,
@@ -1809,59 +2089,8 @@ impl DbCraftApp {
         self.server_dialog = None;
     }
 
-    fn open_server_for_profile(&mut self, id: u64) {
-        let Some(profile) = self.connections.get(id).cloned() else {
-            return;
-        };
-        let mut draft = ConnectionDraft::for_kind(profile.kind);
-        draft.connection_id = Some(id);
-        draft.name = profile.name.clone();
-        draft.group = profile.group.clone().unwrap_or_default();
-        match profile.kind {
-            ConnectionKind::Sqlite => {
-                draft.file_path = profile.target.clone();
-                draft.save_password = true;
-            }
-            ConnectionKind::Mysql | ConnectionKind::Mssql => {
-                let default_port = match profile.kind {
-                    ConnectionKind::Mysql => 3306,
-                    _ => 1433,
-                };
-                let (host, port) = split_server_target(&profile.target, default_port);
-                let default_user = match profile.kind {
-                    ConnectionKind::Mysql => "root",
-                    _ => "sa",
-                };
-                let password = self
-                    .server_configs
-                    .get(&id)
-                    .map(|config| match config {
-                        ServerConfig::Mysql(config) => config.password.clone(),
-                        ServerConfig::Mssql(config) => config.password.clone(),
-                    })
-                    .or_else(|| {
-                        profile
-                            .encrypted_password
-                            .as_deref()
-                            .and_then(|token| crate::secrets::unprotect(token).ok())
-                    })
-                    .unwrap_or_default();
-                draft.host = host;
-                draft.port = port;
-                draft.instance = profile.instance.clone().unwrap_or_default();
-                draft.user = profile.user.clone().unwrap_or_else(|| default_user.into());
-                draft.password = password;
-                draft.database = profile.database.clone().unwrap_or_default();
-                draft.tls = profile.tls;
-                draft.save_password = profile.encrypted_password.is_some();
-            }
-        }
-        self.new_connection_draft = Some(draft);
-        self.show_new_connection_dialog = true;
-        self.server_dialog = None;
-    }
-
     fn connect_server_draft(&mut self, mut draft: ServerDraft) {
+        let editing = draft.connection_id.is_some();
         let name = draft.name.trim().to_string();
         let host = draft.host.trim().to_string();
         let user = draft.user.trim().to_string();
@@ -1893,6 +2122,10 @@ impl DbCraftApp {
             } else {
                 Some(value.to_string())
             }
+        };
+        let server_name = {
+            let value = draft.server_name.trim();
+            (!value.is_empty()).then(|| value.to_string())
         };
         let group = {
             let value = draft.group.trim();
@@ -1938,6 +2171,10 @@ impl DbCraftApp {
                         profile.database = database.clone();
                         profile.tls = draft.kind == ConnectionKind::Mysql && draft.tls;
                         profile.group = group.clone();
+                        profile.environment = Some(draft.environment.clone());
+                        profile.production = draft.environment == "prod";
+                        profile.read_only = draft.read_only;
+                        profile.server_name = server_name.clone();
                     }
                     for tab in &mut self.tabs {
                         if tab.connection_id == id {
@@ -1957,6 +2194,10 @@ impl DbCraftApp {
                         profile.database = database.clone();
                         profile.tls = draft.kind == ConnectionKind::Mysql && draft.tls;
                         profile.group = group.clone();
+                        profile.environment = Some(draft.environment.clone());
+                        profile.production = draft.environment == "prod";
+                        profile.read_only = draft.read_only;
+                        profile.server_name = server_name.clone();
                     }
                     id
                 };
@@ -1970,10 +2211,21 @@ impl DbCraftApp {
                 }
                 self.server_configs.insert(id, config);
                 self.metadata.remove(&id);
+                self.tree_states.remove(&id);
+                if self.browse_connection_id == Some(id) {
+                    self.browse_connection_id = None;
+                }
                 self.save_connections();
                 self.server_dialog = None;
-                self.status = format!("已连接 {display_name}");
-                self.create_tab(id);
+                if editing {
+                    self.status = format!(
+                        "连接「{display_name}」已更新；已打开的标签保持原会话，左侧树已关闭。"
+                    );
+                } else {
+                    self.status = format!(
+                        "连接「{display_name}」已保存；双击连接打开对象树，右击选择「查询」创建标签。"
+                    );
+                }
             }
             Err(error) => {
                 draft.error = Some(format!("连接失败：{error}"));
@@ -2116,7 +2368,11 @@ impl DbCraftApp {
             .find(|profile| profile.target.eq_ignore_ascii_case(&target))
         {
             let id = profile.id;
-            self.create_tab(id);
+            self.status = format!(
+                "连接「{}」已存在；双击连接打开对象树，右击选择「查询」创建标签。",
+                profile.name
+            );
+            let _ = id;
             return;
         }
 
@@ -2126,11 +2382,13 @@ impl DbCraftApp {
                 .and_then(|stem| stem.to_str())
                 .unwrap_or("SQLite"),
         );
+        let display_name = name.clone();
         let id = self.connections.add(name, ConnectionKind::Sqlite, &target);
         self.metadata.insert(id, Metadata::load(&target));
         self.save_connections();
-        self.create_tab(id);
-        self.status = format!("已打开 {target}");
+        self.status = format!(
+            "已保存 SQLite 连接「{display_name}」；双击连接打开对象树，右击选择「查询」创建标签。"
+        );
     }
 
     fn make_editor(
@@ -2155,11 +2413,10 @@ impl DbCraftApp {
                 snippet.enabled && snippet_dialect_matches_kind(snippet.dialect, kind)
             })
             .map(|snippet| {
-                let (body, _) = expand_snippet(&snippet.sql, "");
                 dbcraft_sql::SnippetInfo {
                     prefix: snippet.prefix.clone(),
                     name: snippet.name.clone(),
-                    body,
+                    body: snippet.sql.clone(),
                     scope: match snippet.dialect {
                         dbcraft_storage::SnippetDialect::All => dbcraft_sql::SnippetScope::All,
                         dbcraft_storage::SnippetDialect::MsSql => dbcraft_sql::SnippetScope::MsSql,
@@ -2167,7 +2424,11 @@ impl DbCraftApp {
                         dbcraft_storage::SnippetDialect::Sqlite => dbcraft_sql::SnippetScope::Sqlite,
                     },
                     enabled: snippet.enabled,
-                    boost: 0,
+                    boost: dbcraft_storage::snippet_usage_boost(
+                        &self.settings.snippet_usage,
+                        &snippet.id,
+                        now_millis(),
+                    ),
                     id: Some(snippet.id.clone()),
                 }
             })
@@ -2231,7 +2492,35 @@ impl DbCraftApp {
     }
 
     fn create_tab(&mut self, connection_id: u64) -> Option<usize> {
+        self.create_tab_with_options(connection_id, None, true)
+    }
+
+    /// Opens a blank query tab bound to `connection_id` (matching the
+    /// reference double-click / "查询" behavior), optionally connecting to a
+    /// specific database.
+    fn create_empty_query_tab(
+        &mut self,
+        connection_id: u64,
+        database: Option<&str>,
+    ) -> Option<usize> {
+        self.create_tab_with_options(connection_id, database, false)
+    }
+
+    fn create_tab_with_options(
+        &mut self,
+        connection_id: u64,
+        database_override: Option<&str>,
+        template: bool,
+    ) -> Option<usize> {
         let profile = self.connections.get(connection_id)?.clone();
+        let show_system = self
+            .tree_states
+            .get(&connection_id)
+            .map(|state| state.show_system_objects)
+            .unwrap_or(self.settings.show_system_objects);
+        let database_override = database_override
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
         let session: Arc<dyn Session> = match profile.kind {
             ConnectionKind::Sqlite => match SqliteSession::open(&profile.target) {
                 Ok(session) => Arc::new(session),
@@ -2241,12 +2530,15 @@ impl DbCraftApp {
                 }
             },
             ConnectionKind::Mysql => {
-                let Some(ServerConfig::Mysql(config)) =
+                let Some(ServerConfig::Mysql(mut config)) =
                     self.server_configs.get(&connection_id).cloned()
                 else {
                     self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
                     return None;
                 };
+                if let Some(database) = database_override {
+                    config.database = Some(database.to_string());
+                }
                 match MysqlSession::connect(config) {
                     Ok(session) => Arc::new(session),
                     Err(error) => {
@@ -2256,12 +2548,15 @@ impl DbCraftApp {
                 }
             }
             ConnectionKind::Mssql => {
-                let Some(ServerConfig::Mssql(config)) =
+                let Some(ServerConfig::Mssql(mut config)) =
                     self.server_configs.get(&connection_id).cloned()
                 else {
                     self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
                     return None;
                 };
+                if let Some(database) = database_override {
+                    config.database = Some(database.to_string());
+                }
                 match MssqlSession::connect(config) {
                     Ok(session) => Arc::new(session),
                     Err(error) => {
@@ -2272,19 +2567,20 @@ impl DbCraftApp {
             }
         };
 
-        if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
-            && !self.metadata.contains_key(&connection_id)
-        {
+        if !self.metadata.contains_key(&connection_id) {
             let metadata = match profile.kind {
-                ConnectionKind::Mysql => {
-                    Metadata::load_mysql(session.as_ref(), self.settings.show_system_objects)
+                ConnectionKind::Mysql => Metadata::load_mysql(session.as_ref(), show_system),
+                ConnectionKind::Mssql => Metadata::load_mssql(session.as_ref(), show_system),
+                ConnectionKind::Sqlite => {
+                    Metadata::load_with_system(&profile.target, show_system)
                 }
-                ConnectionKind::Mssql => {
-                    Metadata::load_mssql(session.as_ref(), self.settings.show_system_objects)
-                }
-                ConnectionKind::Sqlite => Metadata::default(),
             };
             self.metadata.insert(connection_id, metadata);
+        }
+        if let Some(state) = self.tree_states.get_mut(&connection_id)
+            && state.status == sidebar::TreeStatus::Idle
+        {
+            state.status = sidebar::TreeStatus::Ready;
         }
 
         self.connections.mark_used(connection_id, now_millis());
@@ -2295,23 +2591,27 @@ impl DbCraftApp {
             ConnectionKind::Mysql => Dialect::MySql,
             ConnectionKind::Mssql => Dialect::MsSql,
         };
-        let default_table = self
-            .metadata
-            .get(&connection_id)
-            .and_then(|metadata| metadata.tables.first())
-            .map(|table| TableRef {
-                database: table.database.clone(),
-                schema: table.schema.clone(),
-                name: table.name.clone(),
-            });
-        let sql = std::env::var("DBCRAFT_SQL").unwrap_or_else(|_| match default_table {
-            Some(table) => format!(
-                "-- {} · Ctrl+Space 补全，F5 执行\n{}",
-                profile.name,
-                select_preview_sql(profile.kind, &table)
-            ),
-            None => format!("-- {} · 还没有表\nSELECT 1;\n", profile.name),
-        });
+        let sql = if template {
+            let default_table = self
+                .metadata
+                .get(&connection_id)
+                .and_then(|metadata| metadata.tables.first())
+                .map(|table| TableRef {
+                    database: table.database.clone(),
+                    schema: table.schema.clone(),
+                    name: table.name.clone(),
+                });
+            std::env::var("DBCRAFT_SQL").unwrap_or_else(|_| match default_table {
+                Some(table) => format!(
+                    "-- {} · Ctrl+Space 补全，F5 执行\n{}",
+                    profile.name,
+                    select_preview_sql(profile.kind, &table)
+                ),
+                None => format!("-- {} · 还没有表\nSELECT 1;\n", profile.name),
+            })
+        } else {
+            String::new()
+        };
 
         self.next_tab_id += 1;
         let id = self.next_tab_id;
@@ -2322,6 +2622,11 @@ impl DbCraftApp {
             dialect,
             &sql,
         );
+        let session: Arc<dyn Session> = if profile.read_only {
+            Arc::new(ReadOnlySession::new(session))
+        } else {
+            session
+        };
         self.tabs.push(QueryTab {
             id,
             title: format!("查询 {id}"),
@@ -2330,7 +2635,7 @@ impl DbCraftApp {
             connection_name: profile.name,
             kind: profile.kind,
             dialect,
-            session,
+            session: Some(session),
             editor,
             job: None,
             results: Vec::new(),
@@ -2341,6 +2646,8 @@ impl DbCraftApp {
             statement_total: 0,
             last_run_ms: 0.0,
             table: None,
+            agent_job: None,
+            table_design: None,
             plans: Vec::new(),
             plan_labels: Vec::new(),
             plan_selected: 0,
@@ -2353,6 +2660,74 @@ impl DbCraftApp {
         });
         self.active_tab = Some(self.tabs.len() - 1);
         Some(self.tabs.len() - 1)
+    }
+
+    /// Reconnects a tab's session on demand after "断开连接" or a session
+    /// failure. Returns the shared session for query/transaction operations.
+    fn ensure_tab_session(&mut self, index: usize) -> Option<Arc<dyn Session>> {
+        if let Some(session) = self.tabs.get(index).and_then(|tab| tab.session.clone()) {
+            return Some(session);
+        }
+        let Some(tab) = self.tabs.get(index) else {
+            return None;
+        };
+        let connection_id = tab.connection_id;
+        let database_hint = tab
+            .table
+            .as_ref()
+            .and_then(|table| table.database.clone());
+        let Some(profile) = self.connections.get(connection_id).cloned() else {
+            self.status = "保存连接已删除，无法重连".into();
+            return None;
+        };
+        let result: Result<Arc<dyn Session>, String> = match profile.kind {
+            ConnectionKind::Sqlite => SqliteSession::open(&profile.target)
+                .map(|session| Arc::new(session) as Arc<dyn Session>)
+                .map_err(|error| format!("无法打开 {}：{error}", profile.target)),
+            ConnectionKind::Mysql => match self.server_configs.get(&connection_id).cloned() {
+                Some(ServerConfig::Mysql(mut config)) => {
+                    if let Some(database) = database_hint {
+                        config.database = Some(database);
+                    }
+                    MysqlSession::connect(config)
+                        .map(|session| Arc::new(session) as Arc<dyn Session>)
+                        .map_err(|error| format!("无法连接 {}：{error}", profile.name))
+                }
+                _ => Err("该 MySQL 连接缺少密码，请重新编辑连接".into()),
+            },
+            ConnectionKind::Mssql => match self.server_configs.get(&connection_id).cloned() {
+                Some(ServerConfig::Mssql(mut config)) => {
+                    if let Some(database) = database_hint {
+                        config.database = Some(database);
+                    }
+                    MssqlSession::connect(config)
+                        .map(|session| Arc::new(session) as Arc<dyn Session>)
+                        .map_err(|error| format!("无法连接 {}：{error}", profile.name))
+                }
+                _ => Err("该 MSSQL 连接缺少密码，请重新编辑连接".into()),
+            },
+        };
+        match result {
+            Ok(session) => {
+                let session: Arc<dyn Session> = if profile.read_only {
+                    Arc::new(ReadOnlySession::new(session))
+                } else {
+                    session
+                };
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.session = Some(session.clone());
+                    tab.error = None;
+                }
+                Some(session)
+            }
+            Err(error) => {
+                self.status = error.clone();
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.error = Some(error);
+                }
+                None
+            }
+        }
     }
 
     fn table_ref(&self, connection_id: u64, name: &str) -> TableRef {
@@ -2420,6 +2795,10 @@ impl DbCraftApp {
         let sort = sort_from_env();
         let filters = filters_from_env(&columns);
         let label = table.label();
+        let read_only = self
+            .connections
+            .get(connection_id)
+            .is_some_and(|profile| profile.read_only);
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.title = format!("表 {label}");
             tab.table = Some(TableData {
@@ -2435,7 +2814,8 @@ impl DbCraftApp {
                 columns,
                 pk_columns,
                 rowid,
-                editing: std::env::var_os("DBCRAFT_AUTO_EDIT").is_some(),
+                editing: !read_only && std::env::var_os("DBCRAFT_AUTO_EDIT").is_some(),
+                read_only,
                 filter_column: String::new(),
                 filter_op: FilterOp::Contains,
                 filter_value: String::new(),
@@ -2621,7 +3001,9 @@ impl DbCraftApp {
             .iter()
             .map(|edit| ParamStatement::expect_one(edit.sql(), edit.params()))
             .collect();
-        let session = self.tabs[index].session.clone();
+        let Some(session) = self.ensure_tab_session(index) else {
+            return;
+        };
 
         match session.execute_params_batch(&statements) {
             Ok(_) => {
@@ -4310,7 +4692,9 @@ impl DbCraftApp {
         let Some(index) = self.tabs.iter().position(|tab| tab.id == draft.tab_id) else {
             return;
         };
-        let session = self.tabs[index].session.clone();
+        let Some(session) = self.ensure_tab_session(index) else {
+            return;
+        };
         let kind = self.tabs[index].kind;
         let table = quote_qualified_table(
             kind,
@@ -4416,7 +4800,9 @@ impl DbCraftApp {
                 ParamStatement::expect_one(sql, params)
             })
             .collect();
-        let session = self.tabs[index].session.clone();
+        let Some(session) = self.ensure_tab_session(index) else {
+            return;
+        };
 
         match session.execute_params_batch(&statements) {
             Ok(deleted) => {
@@ -4650,6 +5036,14 @@ impl DbCraftApp {
             self.status = "表数据标签不能复制".into();
             return;
         }
+        if source.agent_job.is_some() {
+            self.status = "作业详情标签不能复制".into();
+            return;
+        }
+        if source.table_design.is_some() {
+            self.status = "表设计标签不能复制".into();
+            return;
+        }
         let connection_id = source.connection_id;
         let sql = source.editor.text();
         let title = source.title.clone();
@@ -4668,19 +5062,32 @@ impl DbCraftApp {
     }
 
     fn remove_connection(&mut self, id: u64) {
-        if self.connections.remove(id).is_none() {
+        let Some(profile) = self.connections.remove(id) else {
             return;
-        }
+        };
+        let tab_count = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.connection_id == id)
+            .count();
         self.metadata.remove(&id);
         self.server_configs.remove(&id);
+        self.tree_states.remove(&id);
+        self.tree_jobs.retain(|job| job.connection_id != id);
+        if self.browse_connection_id == Some(id) {
+            self.browse_connection_id = None;
+        }
+        if self.pending_connection_collapse.is_some_and(|(pending, _)| pending == id) {
+            self.pending_connection_collapse = None;
+        }
         self.save_connections();
-
-        let mut index = self.tabs.len();
-        while index > 0 {
-            index -= 1;
-            if self.tabs[index].connection_id == id {
-                self.close_tab(index);
-            }
+        if tab_count > 0 {
+            self.status = format!(
+                "连接「{}」已删除；{tab_count} 个标签保留原会话，关闭后不可重连。",
+                profile.name
+            );
+        } else {
+            self.status = format!("连接「{}」已删除", profile.name);
         }
     }
 
@@ -4827,35 +5234,6 @@ impl DbCraftApp {
         self.save_connections();
         self.status = format!("已重命名为 {name}");
         self.rename_dialog = None;
-    }
-
-    fn duplicate_connection(&mut self, id: u64) {
-        let Some(profile) = self.connections.get(id).cloned() else {
-            return;
-        };
-        let name =
-            unique_connection_name(self.connections.list(), &format!("{} 副本", profile.name));
-        let new_id = self
-            .connections
-            .add(name.clone(), profile.kind, profile.target.clone());
-        if let Some(copy) = self.connections.get_mut(new_id) {
-            copy.production = profile.production;
-            copy.instance = profile.instance.clone();
-            copy.encrypted_password = profile.encrypted_password.clone();
-            copy.user = profile.user.clone();
-            copy.database = profile.database.clone();
-            copy.tls = profile.tls;
-            copy.group = profile.group.clone();
-        }
-        if let Some(config) = self.server_configs.get(&id).cloned() {
-            self.server_configs.insert(new_id, config);
-        }
-        if matches!(profile.kind, ConnectionKind::Sqlite) {
-            self.metadata
-                .insert(new_id, Metadata::load(&profile.target));
-        }
-        self.save_connections();
-        self.status = format!("已复制连接为 {name}");
     }
 
     fn test_connection(&mut self, id: u64) {
@@ -5088,13 +5466,15 @@ impl DbCraftApp {
     }
 
     fn begin_run_inner(&mut self, index: usize, sql: String, params: Option<Vec<DbValue>>) {
+        if self.tabs.get(index).is_none_or(|tab| tab.job.is_some()) {
+            return;
+        }
+        let Some(session) = self.ensure_tab_session(index) else {
+            return;
+        };
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
-        if tab.job.is_some() {
-            return;
-        }
-        let session: Arc<dyn Session> = tab.session.clone();
         let max_rows = self.settings.max_result_rows;
         let ctx = self.ctx.clone();
         let dialect = tab.dialect;
@@ -5186,6 +5566,7 @@ impl DbCraftApp {
                             let mut grid = ResultGrid::default();
                             if let Some(table) = &tab.table
                                 && supports_inline_edit(table.kind)
+                                && !table.read_only
                             {
                                 grid.set_editable(
                                     table.table.clone(),
@@ -5284,19 +5665,25 @@ impl DbCraftApp {
     }
 
     fn switch_tab_database(&mut self, index: usize, database: String) {
-        let Some(tab) = self.tabs.get(index) else {
+        let Some((kind, connection_id, busy)) = self
+            .tabs
+            .get(index)
+            .map(|tab| (tab.kind, tab.connection_id, tab.job.is_some()))
+        else {
             return;
         };
-        if tab.job.is_some() || tab.kind == ConnectionKind::Sqlite {
+        if busy || kind == ConnectionKind::Sqlite {
             return;
         }
-        let use_sql = match tab.kind {
+        let Some(session) = self.ensure_tab_session(index) else {
+            return;
+        };
+        let use_sql = match kind {
             ConnectionKind::Mssql => format!("USE [{}];", database.replace(']', "]]")),
             _ => format!("USE `{}`;", database.replace('`', "``")),
         };
-        match tab.session.execute(&use_sql, 1) {
+        match session.execute(&use_sql, 1) {
             Ok(_) => {
-                let connection_id = tab.connection_id;
                 self.apply_current_database(connection_id, database);
             }
             Err(error) => {
@@ -6157,397 +6544,6 @@ impl DbCraftApp {
         }
     }
 
-    fn show_object_tree(&mut self, ui: &mut egui::Ui) {
-        let mut action = None;
-        let tokens = Tokens::of(ui.ctx());
-        let faint = faint_color(self.dark);
-
-        egui::Frame::new()
-            .fill(tokens.surface.panel)
-            .inner_margin(egui::Margin {
-                left: 12,
-                right: 10,
-                top: 0,
-                bottom: 0,
-            })
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 36.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.label(
-                            egui::RichText::new("连接")
-                                .strong()
-                                .size(10.0)
-                                .color(tokens.text.muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 2.0;
-                            let plus = toolbar_icon_button(ui, "新建连接", false, |painter, rect, color| {
-                                Icon::Plus.paint(painter, rect, color);
-                            });
-                            egui::Popup::menu(&plus).show(|ui| {
-                                if ui.button("SQLite 数据库…").clicked() {
-                                    action = Some(TreeAction::OpenFile);
-                                    ui.close();
-                                }
-                                if ui.button("MySQL 连接…").clicked() {
-                                    action = Some(TreeAction::OpenServer(ConnectionKind::Mysql));
-                                    ui.close();
-                                }
-                                if ui.button("MSSQL 连接…").clicked() {
-                                    action = Some(TreeAction::OpenServer(ConnectionKind::Mssql));
-                                    ui.close();
-                                }
-                            });
-                            let transfer = toolbar_icon_button(
-                                ui,
-                                "导入 / 导出连接配置",
-                                false,
-                                paint_transfer_icon,
-                            );
-                            egui::Popup::menu(&transfer).show(|ui| {
-                                if ui.button("导出连接配置…").clicked() {
-                                    action = Some(TreeAction::ExportConnections);
-                                    ui.close();
-                                }
-                                if ui.button("导入连接配置…").clicked() {
-                                    action = Some(TreeAction::ImportConnections);
-                                    ui.close();
-                                }
-                            });
-                        });
-                    },
-                );
-            });
-        let (header_line, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
-        ui.painter()
-            .rect_filled(header_line, 0.0, tokens.border.default);
-
-        egui::Frame::new()
-            .fill(tokens.surface.overlay)
-            .stroke(egui::Stroke::new(1.0, tokens.border.default))
-            .corner_radius(7.0)
-            .inner_margin(egui::Margin::symmetric(8, 0))
-            .outer_margin(egui::Margin::symmetric(8, 6))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.allocate_ui_with_layout(
-                    egui::vec2(ui.available_width(), 28.0),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let (icon_rect, _) =
-                            ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
-                        Icon::Search.paint(ui.painter(), icon_rect, tokens.text.muted);
-                        let response = ui.add(
-                            egui::TextEdit::singleline(&mut self.connection_search)
-                                .frame(egui::Frame::NONE)
-                                .hint_text(
-                                    egui::RichText::new("搜索连接 / 表 / 视图…（Enter 搜定义）")
-                                        .size(11.0)
-                                        .color(faint),
-                                )
-                                .desired_width(ui.available_width().max(20.0))
-                                .margin(egui::Margin::symmetric(0, 5)),
-                        );
-                        if response.has_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Escape))
-                        {
-                            self.connection_search.clear();
-                        }
-                        if response.has_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                        {
-                            let query = self.connection_search.trim().to_string();
-                            if !query.is_empty() {
-                                action = Some(TreeAction::OpenObjectSearch(query));
-                            }
-                        }
-                    },
-                );
-            });
-
-        let needle = self.connection_search.trim().to_lowercase();
-        let mut profiles = self
-            .connections
-            .list()
-            .iter()
-            .filter(|profile| {
-                needle.is_empty()
-                    || profile.name.to_lowercase().contains(&needle)
-                    || profile.target.to_lowercase().contains(&needle)
-                    || profile.kind.label().to_lowercase().contains(&needle)
-                    || profile
-                        .group
-                        .as_deref()
-                        .is_some_and(|group| group.to_lowercase().contains(&needle))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        profiles.sort_by(|left, right| {
-            right
-                .last_used
-                .cmp(&left.last_used)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        let groups = group_connections(&profiles);
-        let metadata = &self.metadata;
-        let collapsed_nodes = &mut self.settings.collapsed_tree_nodes;
-        let mut tree_changed = false;
-        let active_connection_id = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| tab.connection_id);
-        let show_system_objects = self.settings.show_system_objects;
-        egui::ScrollArea::vertical()
-            .id_salt("sidebar-tree-scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-        if profiles.is_empty() && !needle.is_empty() {
-            ui.weak("没有匹配的连接");
-        }
-        for (group, members) in groups {
-            match group {
-                Some(name) => {
-                    let group_key = format!("group:{name}");
-                    let default_open = true;
-                    let open = collapsing_is_open(collapsed_nodes, &group_key, default_open);
-                    let group_response =
-                        egui::CollapsingHeader::new(format!("{name} ({})", members.len()))
-                            .id_salt(("connection-group", &name))
-                            .default_open(open)
-                            .show(ui, |ui| {
-                                for profile in members {
-                                    show_connection_entry(
-                                        ui,
-                                        profile,
-                                        metadata.get(&profile.id),
-                                        active_connection_id,
-                                        show_system_objects,
-                                        &mut action,
-                                        collapsed_nodes,
-                                        &mut tree_changed,
-                                    );
-                                }
-                            });
-                    if group_response.header_response.clicked() {
-                        tree_changed |=
-                            record_collapsing_click(collapsed_nodes, &group_key, default_open);
-                    }
-                    if let Some(id) =
-                        group_response.header_response.dnd_release_payload::<u64>()
-                    {
-                        action = Some(TreeAction::MoveToGroup(*id, Some(name.clone())));
-                    }
-                }
-                None => {
-                    for profile in members {
-                        show_connection_entry(
-                            ui,
-                            profile,
-                            metadata.get(&profile.id),
-                            active_connection_id,
-                            show_system_objects,
-                            &mut action,
-                            collapsed_nodes,
-                            &mut tree_changed,
-                        );
-                    }
-                }
-            }
-        }
-            });
-        if tree_changed {
-            self.save_settings();
-        }
-
-        match action {
-            Some(TreeAction::OpenFile) => self.open_sqlite_dialog(),
-            Some(TreeAction::OpenServer(kind)) => self.open_server_dialog(kind),
-            Some(TreeAction::NewTab(id)) => {
-                self.create_tab(id);
-            }
-            Some(TreeAction::Refresh(id)) => self.refresh_metadata(id),
-            Some(TreeAction::Remove(id)) => self.remove_connection(id),
-            Some(TreeAction::ToggleProduction(id)) => self.toggle_production(id),
-            Some(TreeAction::QueryTable(id, table)) => {
-                let kind = self
-                    .connections
-                    .get(id)
-                    .map(|profile| profile.kind)
-                    .unwrap_or(ConnectionKind::Sqlite);
-                let sql = select_preview_sql(kind, &table);
-                self.create_tab_with_sql(id, sql, true);
-            }
-            Some(TreeAction::TableData(id, table)) => {
-                self.open_table(id, table);
-            }
-            Some(TreeAction::ShowDdl(id, name)) => {
-                let key = format!("ddl:{id}:{}", name.label());
-                if self.allow_definition_open(key) {
-                    self.show_ddl(id, &name);
-                    self.open_ddl_tab(id, format!("定义 · {}", name.name));
-                }
-            }
-            Some(TreeAction::ExportDatabase(id, database)) => {
-                self.open_export_dialog(id, database);
-            }
-            Some(TreeAction::ExportMysqlUsers(id)) => {
-                self.export_mysql_users(id);
-            }
-            Some(TreeAction::CreateTable(id)) => {
-                self.open_create_table_dialog(id);
-            }
-            Some(TreeAction::CreateIndex(id, table)) => {
-                self.open_index_dialog(id, table);
-            }
-            Some(TreeAction::EditIndex(id, table, index)) => {
-                self.open_index_edit_dialog(id, table, index);
-            }
-            Some(TreeAction::DropIndex(id, table, index)) => {
-                self.pending_index_drop = Some(PendingIndexDrop {
-                    connection_id: id,
-                    table,
-                    index,
-                });
-            }
-            Some(TreeAction::AddColumn(id, table)) => {
-                self.open_add_column_dialog(id, table);
-            }
-            Some(TreeAction::DropColumn(id, table)) => {
-                self.open_drop_column_dialog(id, table);
-            }
-            Some(TreeAction::RenameColumn(id, table)) => {
-                self.open_rename_column_dialog(id, table);
-            }
-            Some(TreeAction::ModifyColumn(id, table)) => {
-                self.open_modify_column_dialog(id, table);
-            }
-            Some(TreeAction::EditColumn(id, table, column)) => {
-                self.open_column_attr_dialog(id, table, column);
-            }
-            Some(TreeAction::AddForeignKey(id, table)) => {
-                self.open_foreign_key_dialog(id, table);
-            }
-            Some(TreeAction::EditForeignKey(id, table, foreign_key)) => {
-                self.open_foreign_key_edit_dialog(id, table, foreign_key);
-            }
-            Some(TreeAction::DropForeignKey(id, table, name)) => {
-                self.pending_foreign_key_drop = Some(PendingForeignKeyDrop {
-                    connection_id: id,
-                    table,
-                    name,
-                });
-            }
-            Some(TreeAction::AddCheck(id, table)) => {
-                self.open_check_dialog(id, table);
-            }
-            Some(TreeAction::DropCheck(id, table, name)) => {
-                self.pending_check_drop = Some(PendingCheckDrop {
-                    connection_id: id,
-                    table,
-                    name,
-                });
-            }
-            Some(TreeAction::CreateView(id, database)) => {
-                self.open_view_dialog(id, database);
-            }
-            Some(TreeAction::EditView(id, table)) => {
-                self.open_view_edit_dialog(id, table);
-            }
-            Some(TreeAction::CreateRoutine(id, database, schema, kind)) => {
-                self.open_routine_dialog(id, database, schema, kind);
-            }
-            Some(TreeAction::CallRoutine(id, routine)) => {
-                self.open_routine_call(id, &routine);
-            }
-            Some(TreeAction::RenameRoutine(id, routine)) => {
-                self.open_rename_routine_dialog(id, routine);
-            }
-            Some(TreeAction::DropRoutine(id, routine)) => {
-                self.pending_routine_drop = Some((id, routine));
-            }
-            Some(TreeAction::MoveToGroup(id, group)) => {
-                self.move_to_group(id, group);
-            }
-            Some(TreeAction::ShowTrigger(id, table, trigger)) => {
-                let key = format!("trigger:{id}:{}:{}", table.label(), trigger);
-                if self.allow_definition_open(key) {
-                    self.show_trigger_sql(id, &table, &trigger);
-                    self.open_ddl_tab(id, format!("触发器 · {trigger}"));
-                }
-            }
-            Some(TreeAction::ShowRoutine(id, routine)) => {
-                let key = format!(
-                    "routine:{id}:{}:{}:{}",
-                    routine.kind.label(),
-                    routine.database.as_deref().unwrap_or(""),
-                    routine.label()
-                );
-                if self.allow_definition_open(key) {
-                    self.show_routine_sql(id, &routine);
-                    self.open_ddl_tab(id, format!("定义 · {}", routine.name));
-                }
-            }
-            Some(TreeAction::ShowAgent(id)) => {
-                self.open_agent_window(id);
-            }
-            Some(TreeAction::RenameTable(id, table)) => {
-                self.open_rename_table_dialog(id, table);
-            }
-            Some(TreeAction::RebuildTable(id, table)) => {
-                self.open_rebuild_table_dialog(id, table);
-            }
-            Some(TreeAction::TruncateTable(id, table)) => {
-                self.pending_truncate = Some(PendingTruncate {
-                    connection_id: id,
-                    table,
-                });
-            }
-            Some(TreeAction::CreateTrigger(id, table)) => {
-                self.open_trigger_dialog(id, table);
-            }
-            Some(TreeAction::DropTrigger(id, table, trigger)) => {
-                self.pending_trigger_drop = Some(PendingTriggerDrop {
-                    connection_id: id,
-                    table,
-                    name: trigger,
-                });
-            }
-            Some(TreeAction::EditTableComment(id, table)) => {
-                self.open_table_comment_dialog(id, table);
-            }
-            Some(TreeAction::Rename(id)) => self.rename_connection(id),
-            Some(TreeAction::Group(id)) => self.group_connection(id),
-            Some(TreeAction::EditServer(id)) => self.open_server_for_profile(id),
-            Some(TreeAction::Duplicate(id)) => self.duplicate_connection(id),
-            Some(TreeAction::TestConnection(id)) => self.test_connection(id),
-            Some(TreeAction::ExportConnections) => self.export_connections_dialog(),
-            Some(TreeAction::ImportConnections) => self.import_connections_dialog(),
-            Some(TreeAction::OpenObjectSearch(query)) => {
-                self.object_search = query;
-                self.show_object_search = true;
-                self.focus_object_search = true;
-            }
-            Some(TreeAction::ToggleSystemObjects(value)) => {
-                self.settings.show_system_objects = value;
-                self.save_settings();
-                self.refresh_all_metadata();
-            }
-            Some(TreeAction::DropObject(id, table, is_view)) => {
-                self.pending_drop = Some(PendingDrop {
-                    connection_id: id,
-                    table,
-                    is_view,
-                });
-            }
-            None => {}
-        }
-    }
-
     fn show_tabs(&mut self, ui: &mut egui::Ui) {
         #[derive(Clone, Copy)]
         enum TabMenuAction {
@@ -6597,7 +6593,9 @@ impl DbCraftApp {
                                         .results
                                         .iter()
                                         .any(|grid| grid.pending_edits() > 0);
-                                let is_table = tab.table.is_some();
+                                let is_table = tab.table.is_some()
+                                    || tab.agent_job.is_some()
+                                    || tab.table_design.is_some();
                                 let tab_id = tab.id;
                                 let tab_name = tab.title.clone();
                                 let font = egui::FontId::new(
@@ -7669,7 +7667,9 @@ impl DbCraftApp {
         if tab.kind != ConnectionKind::Mssql || tab.job.is_some() {
             return;
         }
-        let session = tab.session.clone();
+        let Some(session) = self.ensure_tab_session(index) else {
+            return;
+        };
         match session.execute(mssql_tx_sql(action), 1) {
             Ok(_) => {
                 if let Some(tab) = self.tabs.get_mut(index) {
@@ -7689,6 +7689,9 @@ impl DbCraftApp {
     }
 
     fn build_plan(&mut self, index: usize) {
+        let Some(session) = self.ensure_tab_session(index) else {
+            return;
+        };
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
@@ -7734,7 +7737,7 @@ impl DbCraftApp {
                 });
                 continue;
             }
-            match explain_statement(tab.session.as_ref(), tab.kind, statement) {
+            match explain_statement(session.as_ref(), tab.kind, statement) {
                 Ok(mut plan) => {
                     let comparison = tab
                         .previous_plans
@@ -7771,6 +7774,9 @@ impl DbCraftApp {
     /// Runs the statement for real and builds a plan from the engine's
     /// actual-execution output. The caller confirms with the user first.
     fn build_actual_plan(&mut self, index: usize) {
+        let Some(session) = self.ensure_tab_session(index) else {
+            return;
+        };
         let Some(tab) = self.tabs.get_mut(index) else {
             return;
         };
@@ -7808,8 +7814,7 @@ impl DbCraftApp {
                 });
                 continue;
             }
-            let plan = tab
-                .session
+            let plan = session
                 .actual_plan(statement)
                 .and_then(|text| {
                     let view = match tab.kind {
@@ -7965,7 +7970,9 @@ impl DbCraftApp {
                 let show_columns_hint = !editable && has_result;
                 let export_title = tab.title.clone();
                 let export_count = tab.results.len();
-                let read_only_hint = if !supports_inline_edit(table.kind) {
+                let read_only_hint = if table.read_only {
+                    "当前为只读连接：禁止编辑数据与结构".to_string()
+                } else if !supports_inline_edit(table.kind) {
                     format!("{} 表数据目前为只读", table.kind.label())
                 } else {
                     "该表没有主键，暂不支持内联编辑".to_string()
@@ -9045,49 +9052,67 @@ impl DbCraftApp {
             };
             if let Some(existing_id) = draft.connection_id {
                 if let Some(profile) = self.connections.get_mut(existing_id) {
-                    profile.name = name;
+                    profile.name = name.clone();
                     profile.group = group;
                     profile.target = target.clone();
+                    profile.environment = Some(draft.environment.clone());
+                    profile.production = draft.environment == "prod";
+                    profile.read_only = draft.read_only;
+                    profile.server_name = Some(draft.server_name.trim().to_string()).filter(|value| !value.is_empty());
                 }
                 self.metadata.insert(existing_id, Metadata::load(&target));
+                self.tree_states.remove(&existing_id);
                 self.save_connections();
-                self.create_tab(existing_id);
-                self.status = format!("已更新连接 {target}");
+                self.status = format!(
+                    "连接「{name}」已更新；已打开的标签保持原会话，左侧树已关闭。"
+                );
                 self.new_connection_draft = None;
                 self.show_new_connection_dialog = false;
                 return true;
             }
-            if let Some(existing_id) = self
-                .connections
-                .list()
-                .iter()
-                .find(|profile| {
-                    profile.kind == ConnectionKind::Sqlite
-                        && profile.target.eq_ignore_ascii_case(&target)
-                })
-                .map(|profile| profile.id)
+            if !draft.allow_duplicate_target
+                && let Some(existing_id) = self
+                    .connections
+                    .list()
+                    .iter()
+                    .find(|profile| {
+                        profile.kind == ConnectionKind::Sqlite
+                            && profile.target.eq_ignore_ascii_case(&target)
+                    })
+                    .map(|profile| profile.id)
             {
                 if let Some(profile) = self.connections.get_mut(existing_id) {
-                    profile.name = name;
+                    profile.name = name.clone();
                     profile.group = group;
+                    profile.environment = Some(draft.environment.clone());
+                    profile.production = draft.environment == "prod";
+                    profile.read_only = draft.read_only;
+                    profile.server_name = Some(draft.server_name.trim().to_string()).filter(|value| !value.is_empty());
                 }
                 self.metadata.insert(existing_id, Metadata::load(&target));
+                self.tree_states.remove(&existing_id);
                 self.save_connections();
-                self.create_tab(existing_id);
-                self.status = format!("已打开 {target}");
+                self.status = format!(
+                    "连接「{name}」已保存；双击连接打开对象树，右击选择「查询」创建标签。"
+                );
             } else {
                 let display_name =
                     unique_connection_name(self.connections.list(), &name);
                 let id = self
                     .connections
-                    .add(display_name, ConnectionKind::Sqlite, &target);
+                    .add(display_name.clone(), ConnectionKind::Sqlite, &target);
                 if let Some(profile) = self.connections.get_mut(id) {
                     profile.group = group;
+                    profile.environment = Some(draft.environment.clone());
+                    profile.production = draft.environment == "prod";
+                    profile.read_only = draft.read_only;
+                    profile.server_name = Some(draft.server_name.trim().to_string()).filter(|value| !value.is_empty());
                 }
                 self.metadata.insert(id, Metadata::load(&target));
                 self.save_connections();
-                self.create_tab(id);
-                self.status = format!("已打开 {target}");
+                self.status = format!(
+                    "连接「{display_name}」已保存；双击连接打开对象树，右击选择「查询」创建标签。"
+                );
             }
             self.new_connection_draft = None;
             self.show_new_connection_dialog = false;
@@ -9218,6 +9243,29 @@ impl DbCraftApp {
                                     });
                                     ui.end_row();
 
+                                    ui.vertical(|ui| {
+                                        modal_field_label(ui, "环境", &tokens);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            for (value, label) in [
+                                                ("dev", "开发"),
+                                                ("test", "测试"),
+                                                ("prod", "生产"),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        draft.environment == value,
+                                                        label,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    draft.environment = value.into();
+                                                }
+                                            }
+                                        });
+                                    });
+                                    ui.end_row();
+
                                     if draft.kind == ConnectionKind::Sqlite {
                                         ui.vertical(|ui| {
                                             modal_field_label(ui, "数据库文件", &tokens);
@@ -9248,6 +9296,13 @@ impl DbCraftApp {
                                                     browse = true;
                                                 }
                                             });
+                                        });
+                                        ui.vertical(|ui| {
+                                            modal_field_label(ui, "访问模式", &tokens);
+                                            ui.checkbox(
+                                                &mut draft.read_only,
+                                                "只读连接（禁止编辑 / DDL）",
+                                            );
                                         });
                                         ui.end_row();
                                     } else {
@@ -9345,6 +9400,25 @@ impl DbCraftApp {
                                             ui.checkbox(&mut draft.save_password, "保存到本地");
                                         });
                                         ui.end_row();
+
+                                        ui.vertical(|ui| {
+                                            modal_field_label(ui, "服务器显示名（可选）", &tokens);
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut draft.server_name,
+                                                )
+                                                .desired_width(field_width)
+                                                .hint_text("例如：生产主库"),
+                                            );
+                                        });
+                                        ui.vertical(|ui| {
+                                            modal_field_label(ui, "访问模式", &tokens);
+                                            ui.checkbox(
+                                                &mut draft.read_only,
+                                                "只读连接（禁止编辑 / DDL）",
+                                            );
+                                        });
+                                        ui.end_row();
                                     }
                                 });
                             ui.add_space(10.0);
@@ -9427,6 +9501,7 @@ impl DbCraftApp {
                 next.name = draft.name.clone();
             }
             next.group = draft.group.clone();
+            next.environment = draft.environment.clone();
             if !draft.file_path.is_empty() {
                 next.file_path = draft.file_path.clone();
             }
@@ -12618,6 +12693,15 @@ impl DbCraftApp {
                         };
                         ui.strong(&job.name);
                         ui.label(if job.enabled { "已启用" } else { "已禁用" });
+                        if job.running {
+                            ui.colored_label(egui::Color32::from_rgb(56, 189, 248), "运行中");
+                        }
+                        if job.multi_server {
+                            ui.weak("多服务器作业（MSX）");
+                        }
+                        if let Some(last) = &job.last_run_at {
+                            ui.weak(format!("上次运行：{last}"));
+                        }
                         if !job.description.trim().is_empty() {
                             ui.weak(job.description.trim());
                         }
@@ -13981,6 +14065,9 @@ impl DbCraftApp {
             ctx.copy_text(text);
         }
         self.show_object_search = open;
+        if !open {
+            self.object_search_connection_id = None;
+        }
         self.object_search = query;
         if context_changed {
             selected = 0;
@@ -14093,6 +14180,7 @@ impl DbCraftApp {
         }
         if performed {
             self.show_object_search = false;
+            self.object_search_connection_id = None;
         }
     }
 
@@ -14149,6 +14237,11 @@ impl DbCraftApp {
     }
 
     fn object_search_profile(&self) -> Option<ConnectionProfile> {
+        if let Some(connection_id) = self.object_search_connection_id
+            && let Some(profile) = self.connections.get(connection_id)
+        {
+            return Some(profile.clone());
+        }
         self.active_tab
             .and_then(|index| self.tabs.get(index))
             .and_then(|tab| self.connections.get(tab.connection_id))
@@ -17874,6 +17967,8 @@ fn paint_refresh_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Co
 impl eframe::App for DbCraftApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_jobs(ctx);
+        self.poll_tree_jobs(ctx);
+        self.tick_sidebar_state(ctx);
         self.poll_auto_commit(ctx);
         self.poll_export();
         self.poll_update();
@@ -18138,6 +18233,24 @@ impl eframe::App for DbCraftApp {
                     let _ = ui.allocate_rect(area, egui::Sense::hover());
                     return;
                 }
+                let is_agent_tab = self
+                    .active_tab
+                    .and_then(|index| self.tabs.get(index))
+                    .is_some_and(|tab| tab.agent_job.is_some());
+                if is_agent_tab {
+                    self.show_agent_detail_tab(ui);
+                    let _ = ui.allocate_rect(area, egui::Sense::hover());
+                    return;
+                }
+                let is_design_tab = self
+                    .active_tab
+                    .and_then(|index| self.tabs.get(index))
+                    .is_some_and(|tab| tab.table_design.is_some());
+                if is_design_tab {
+                    self.show_table_design_tab(ui);
+                    let _ = ui.allocate_rect(area, egui::Sense::hover());
+                    return;
+                }
                 if self.hidden_results {
                     self.show_active_editor(ui);
                     let _ = ui.allocate_rect(area, egui::Sense::hover());
@@ -18287,6 +18400,7 @@ impl eframe::App for DbCraftApp {
         self.show_clear_history_modal(ui.ctx());
         self.show_commit_confirm_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
+        self.show_sidebar_modals(ui.ctx());
 
         if !self.auto_update_checked && self.frame_count >= 30 {
             self.auto_update_checked = true;
@@ -20932,27 +21046,6 @@ fn sql_preview(sql: &str, max_chars: usize) -> String {
 /// Groups connections by their optional group name. Named groups sort
 /// alphabetically before the ungrouped section, and members keep their input
 /// order (recently used first).
-fn group_connections(
-    profiles: &[ConnectionProfile],
-) -> Vec<(Option<String>, Vec<&ConnectionProfile>)> {
-    let mut groups: Vec<(Option<String>, Vec<&ConnectionProfile>)> = Vec::new();
-    for profile in profiles {
-        let key = profile.group.clone().filter(|group| !group.is_empty());
-        if let Some((_, members)) = groups.iter_mut().find(|(group, _)| *group == key) {
-            members.push(profile);
-        } else {
-            groups.push((key, vec![profile]));
-        }
-    }
-    groups.sort_by(|(left, _), (right, _)| match (left, right) {
-        (Some(left), Some(right)) => left.to_lowercase().cmp(&right.to_lowercase()),
-        (Some(_), None) => std::cmp::Ordering::Less,
-        (None, Some(_)) => std::cmp::Ordering::Greater,
-        (None, None) => std::cmp::Ordering::Equal,
-    });
-    groups
-}
-
 /// Searches object definition bodies for the selected database(s) of one
 /// connection. Runs on a background thread because it opens a short-lived
 /// session and queries one database at a time.
@@ -21461,1093 +21554,6 @@ fn paint_transfer_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::C
     painter.line(vec![at(4.0, 9.0), at(8.0, 5.0), at(12.0, 9.0)], stroke);
     painter.line(vec![at(16.0, 5.0), at(16.0, 19.0)], stroke);
     painter.line(vec![at(12.0, 15.0), at(16.0, 19.0), at(20.0, 15.0)], stroke);
-}
-
-fn show_connection_header(
-    ui: &mut egui::Ui,
-    profile: &ConnectionProfile,
-    metadata: Option<&Metadata>,
-    active: bool,
-    open: bool,
-) -> egui::Response {
-    let tokens = Tokens::of(ui.ctx());
-    let dark = ui.visuals().dark_mode;
-    let faint = faint_color(dark);
-    let width = ui.available_width();
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(width, 42.0), egui::Sense::click());
-    let hovered = response.hovered();
-    let painter = ui.painter();
-    let card = egui::Rect::from_min_max(
-        egui::pos2(rect.left(), rect.top() + 1.0),
-        egui::pos2(rect.right(), rect.bottom() - 2.0),
-    );
-    if active {
-        painter.rect_filled(
-            card,
-            8.0,
-            mix_color(tokens.surface.panel, tokens.accent.default, 0.08),
-        );
-        painter.rect_stroke(
-            card,
-            8.0,
-            egui::Stroke::new(
-                1.0,
-                mix_color(tokens.border.default, tokens.accent.default, 0.28),
-            ),
-            egui::StrokeKind::Inside,
-        );
-    } else if hovered {
-        painter.rect_filled(card, 8.0, tokens.surface.raised);
-    }
-    let bar = egui::Rect::from_min_size(
-        egui::pos2(card.left() + 4.0, card.top() + 6.0),
-        egui::vec2(3.0, card.height() - 12.0),
-    );
-    painter.rect_filled(bar, 1.5, dialect_color(profile.kind, dark));
-    let chevron_rect = egui::Rect::from_min_size(
-        egui::pos2(card.left() + 13.0, card.center().y - 5.0),
-        egui::vec2(10.0, 10.0),
-    );
-    if open {
-        Icon::ChevronDown.paint(
-            painter,
-            chevron_rect,
-            if hovered || active {
-                tokens.text.default
-            } else {
-                tokens.text.muted
-            },
-        );
-    } else {
-        Icon::ChevronRight.paint(
-            painter,
-            chevron_rect,
-            if hovered || active {
-                tokens.text.default
-            } else {
-                tokens.text.muted
-            },
-        );
-    }
-    let text_x = card.left() + 28.0;
-    let right_reserved = if profile.production { 58.0 } else { 22.0 };
-    let name_max = (card.right() - right_reserved - text_x).max(40.0);
-    paint_elided(
-        painter,
-        egui::pos2(text_x, card.top() + 6.0),
-        &profile.name,
-        egui::FontId::new(12.0, egui::FontFamily::Proportional),
-        if active {
-            tokens.text.strong
-        } else {
-            tokens.text.default
-        },
-        name_max,
-    );
-    let subtitle = format!(
-        "{} · {}",
-        profile.kind.label(),
-        connection_target_label(profile)
-    );
-    paint_elided(
-        painter,
-        egui::pos2(text_x, card.top() + 23.0),
-        &subtitle,
-        egui::FontId::new(10.0, egui::FontFamily::Proportional),
-        faint,
-        (card.right() - text_x - 8.0).max(40.0),
-    );
-    let state_color = match metadata {
-        Some(metadata) if metadata.error.is_some() => tokens.status.danger,
-        Some(_) => tokens.status.success,
-        None => faint,
-    };
-    painter.circle_filled(egui::pos2(card.right() - 14.0, card.center().y), 3.5, state_color);
-    if profile.production {
-        let badge_rect = egui::Rect::from_center_size(
-            egui::pos2(card.right() - 42.0, card.center().y),
-            egui::vec2(40.0, 16.0),
-        );
-        painter.rect_filled(
-            badge_rect,
-            4.0,
-            mix_color(tokens.surface.panel, tokens.status.warning, 0.14),
-        );
-        painter.text(
-            badge_rect.center(),
-            egui::Align2::CENTER_CENTER,
-            "生产",
-            egui::FontId::new(9.5, egui::FontFamily::Proportional),
-            tokens.status.warning,
-        );
-    }
-    response
-}
-
-fn show_connection_entry(
-    ui: &mut egui::Ui,
-    profile: &ConnectionProfile,
-    metadata: Option<&Metadata>,
-    active_connection_id: Option<u64>,
-    show_system_objects: bool,
-    action: &mut Option<TreeAction>,
-    collapsed_nodes: &mut Vec<String>,
-    tree_changed: &mut bool,
-) {
-    let connection_key = format!("connection:{}", profile.id);
-    let connection_open = collapsing_is_open(collapsed_nodes, &connection_key, true);
-    let tokens = egui_pop_core::theme::Tokens::of(ui.ctx());
-    let header_response = show_connection_header(
-        ui,
-        profile,
-        metadata,
-        active_connection_id == Some(profile.id),
-        connection_open,
-    );
-    if connection_open {
-        egui::Frame::new()
-            .inner_margin(egui::Margin {
-                left: 14,
-                right: 4,
-                top: 2,
-                bottom: 6,
-            })
-            .show(ui, |ui| {
-            let system_supported = matches!(
-                profile.kind,
-                ConnectionKind::Sqlite | ConnectionKind::Mssql
-            );
-            let mut system_enabled = show_system_objects;
-            if ui
-                .add_enabled(
-                    system_supported,
-                    egui::Checkbox::new(&mut system_enabled, "显示系统对象"),
-                )
-                .on_hover_text(if system_supported {
-                    "显示或隐藏数据库系统对象（如 sqlite_*、sys.*、master/msdb 系统表）"
-                } else {
-                    "当前连接类型没有可显示的系统对象"
-                })
-                .changed()
-            {
-                *action = Some(TreeAction::ToggleSystemObjects(system_enabled));
-            }
-            ui.add_space(2.0);
-
-            match metadata {
-                Some(metadata) => {
-                    if let Some(error) = &metadata.error {
-                        ui.colored_label(tokens.status.danger, error);
-                    }
-                    if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
-                        && !metadata.databases.is_empty()
-                    {
-                        for database in &metadata.databases {
-                            let database = database.as_str();
-                            let in_database =
-                                |database_name: Option<&str>| database_name == Some(database);
-                            let tables = metadata
-                                .tables
-                                .iter()
-                                .filter(|table| in_database(table.database.as_deref()));
-                            let views = metadata
-                                .views
-                                .iter()
-                                .filter(|view| in_database(view.database.as_deref()));
-                            let header = match metadata.database_status.get(database) {
-                                Some(status) if !status.is_empty() => {
-                                    format!("{database}  ·  {status}")
-                                }
-                                _ => database.to_string(),
-                            };
-                            let database_key = format!("database:{}:{}", profile.id, database);
-                            let database_default_open =
-                                metadata.current_database.as_deref() == Some(database);
-                            let database_open = collapsing_is_open(
-                                collapsed_nodes,
-                                &database_key,
-                                database_default_open,
-                            );
-                            let group = egui::CollapsingHeader::new(header)
-                                .id_salt(("database-group", profile.id, database))
-                                .default_open(database_open)
-                                .show(ui, |ui| {
-                                    if profile.kind == ConnectionKind::Mssql {
-                                        let mut schemas = std::collections::BTreeSet::new();
-                                        for table in metadata
-                                            .tables
-                                            .iter()
-                                            .chain(metadata.views.iter())
-                                            .filter(|table| {
-                                                in_database(table.database.as_deref())
-                                            })
-                                        {
-                                            if let Some(schema) = &table.schema {
-                                                schemas.insert(schema.clone());
-                                            }
-                                        }
-                                        for routine in metadata.routines.iter().filter(|routine| {
-                                            in_database(routine.database.as_deref())
-                                        }) {
-                                            if let Some(schema) = &routine.schema {
-                                                schemas.insert(schema.clone());
-                                            }
-                                        }
-                                        let can_edit =
-                                            metadata.current_database.as_deref()
-                                                == Some(database);
-                                        for schema in schemas {
-                                            let schema_key = format!(
-                                                "schema:{}:{}:{}",
-                                                profile.id, database, schema
-                                            );
-                                            let schema_open = collapsing_is_open(
-                                                collapsed_nodes,
-                                                &schema_key,
-                                                can_edit,
-                                            );
-                                            let schema_response =
-                                                egui::CollapsingHeader::new(&schema)
-                                                .id_salt((
-                                                    "schema-group",
-                                                    profile.id,
-                                                    database,
-                                                    &schema,
-                                                ))
-                                                .default_open(schema_open)
-                                                .show(ui, |ui| {
-                                                    show_table_group(
-                                                        ui,
-                                                        &TableGroup {
-                                                            connection_id: profile.id,
-                                                            kind: profile.kind,
-                                                            database: Some(database),
-                                                            schema: Some(&schema),
-                                                            can_edit,
-                                                            label: "表",
-                                                            is_view: false,
-                                                        },
-                                                        metadata
-                                                            .tables
-                                                            .iter()
-                                                            .filter(|table| {
-                                                                in_database(
-                                                                    table.database.as_deref(),
-                                                                ) && table.schema.as_deref()
-                                                                    == Some(schema.as_str())
-                                                            }),
-                                                        action,
-                                                    );
-                                                    show_table_group(
-                                                        ui,
-                                                        &TableGroup {
-                                                            connection_id: profile.id,
-                                                            kind: profile.kind,
-                                                            database: Some(database),
-                                                            schema: Some(&schema),
-                                                            can_edit,
-                                                            label: "视图",
-                                                            is_view: true,
-                                                        },
-                                                        metadata
-                                                            .views
-                                                            .iter()
-                                                            .filter(|view| {
-                                                                in_database(
-                                                                    view.database.as_deref(),
-                                                                ) && view.schema.as_deref()
-                                                                    == Some(schema.as_str())
-                                                            }),
-                                                        action,
-                                                    );
-                                                    show_routine_groups(
-                                                        ui,
-                                                        profile.id,
-                                                        profile.kind,
-                                                        Some(database),
-                                                        Some(&schema),
-                                                        metadata.routines.iter(),
-                                                        action,
-                                                    );
-                                                });
-                                            if schema_response.header_response.clicked() {
-                                                *tree_changed |= record_collapsing_click(
-                                                    collapsed_nodes,
-                                                    &schema_key,
-                                                    can_edit,
-                                                );
-                                            }
-                                        }
-                                        if metadata.tables.iter().all(|table| {
-                                            !in_database(table.database.as_deref())
-                                        }) && metadata.views.iter().all(|view| {
-                                            !in_database(view.database.as_deref())
-                                        }) && metadata.routines.iter().all(|routine| {
-                                            !in_database(routine.database.as_deref())
-                                        }) {
-                                            ui.weak("没有表或视图");
-                                        }
-                                    } else {
-                                        show_table_group(
-                                            ui,
-                                            &TableGroup {
-                                                connection_id: profile.id,
-                                                kind: profile.kind,
-                                                database: Some(database),
-                                                schema: None,
-                                                can_edit: true,
-                                                label: "表",
-                                                is_view: false,
-                                            },
-                                            tables,
-                                            action,
-                                        );
-                                        show_table_group(
-                                            ui,
-                                            &TableGroup {
-                                                connection_id: profile.id,
-                                                kind: profile.kind,
-                                                database: Some(database),
-                                                schema: None,
-                                                can_edit: true,
-                                                label: "视图",
-                                                is_view: true,
-                                            },
-                                            views,
-                                            action,
-                                        );
-                                        show_routine_groups(
-                                            ui,
-                                            profile.id,
-                                            profile.kind,
-                                            Some(database),
-                                            None,
-                                            metadata.routines.iter(),
-                                            action,
-                                        );
-                                    }
-                                });
-                            if group.header_response.clicked() {
-                                *tree_changed |= record_collapsing_click(
-                                    collapsed_nodes,
-                                    &database_key,
-                                    database_default_open,
-                                );
-                            }
-                            group.header_response.context_menu(|ui| {
-                                if profile.kind == ConnectionKind::Mysql
-                                    && ui.button("新建视图…").clicked()
-                                {
-                                    *action = Some(TreeAction::CreateView(
-                                        profile.id,
-                                        Some(database.to_string()),
-                                    ));
-                                    ui.close();
-                                }
-                                if profile.kind == ConnectionKind::Mysql
-                                    && ui.button("新建存储过程…").clicked()
-                                {
-                                    *action = Some(TreeAction::CreateRoutine(
-                                        profile.id,
-                                        Some(database.to_string()),
-                                        None,
-                                        RoutineKind::Procedure,
-                                    ));
-                                    ui.close();
-                                }
-                                if profile.kind == ConnectionKind::Mysql
-                                    && ui.button("新建函数…").clicked()
-                                {
-                                    *action = Some(TreeAction::CreateRoutine(
-                                        profile.id,
-                                        Some(database.to_string()),
-                                        None,
-                                        RoutineKind::Function,
-                                    ));
-                                    ui.close();
-                                }
-                                if ui.button("导出此库 SQL…").clicked() {
-                                    *action = Some(TreeAction::ExportDatabase(
-                                        profile.id,
-                                        Some(database.to_string()),
-                                    ));
-                                    ui.close();
-                                }
-                            });
-                        }
-                    } else {
-                        show_table_group(
-                            ui,
-                            &TableGroup {
-                                connection_id: profile.id,
-                                kind: profile.kind,
-                                database: None,
-                                schema: None,
-                                can_edit: true,
-                                label: "表",
-                                is_view: false,
-                            },
-                            metadata.tables.iter(),
-                            action,
-                        );
-                        show_table_group(
-                            ui,
-                            &TableGroup {
-                                connection_id: profile.id,
-                                kind: profile.kind,
-                                database: None,
-                                schema: None,
-                                can_edit: true,
-                                label: "视图",
-                                is_view: true,
-                            },
-                            metadata.views.iter(),
-                            action,
-                        );
-                        if metadata.tables.is_empty()
-                            && metadata.views.is_empty()
-                            && metadata.error.is_none()
-                        {
-                            ui.weak("没有表或视图");
-                        }
-                    }
-                }
-                None if matches!(
-                    profile.kind,
-                    ConnectionKind::Mysql | ConnectionKind::Mssql
-                ) =>
-                {
-                    ui.weak(format!("{} 查询已可用；对象树待接入", profile.kind.label()));
-                }
-                None => {
-                    ui.weak("元数据加载中…");
-                }
-            }
-            });
-    }
-    if header_response.clicked() {
-        *tree_changed |= record_collapsing_click(collapsed_nodes, &connection_key, true);
-    }
-    if header_response.double_clicked() {
-        *action = Some(TreeAction::NewTab(profile.id));
-    }
-    let header_response = header_response.on_hover_cursor(egui::CursorIcon::PointingHand);
-
-    header_response.context_menu(|ui| {
-        if ui.button("新建查询").clicked() {
-            *action = Some(TreeAction::NewTab(profile.id));
-            ui.close();
-        }
-        if ui.button("新建表…").clicked() {
-            *action = Some(TreeAction::CreateTable(profile.id));
-            ui.close();
-        }
-        if ui.button("新建视图…").clicked() {
-            let database = metadata.and_then(|metadata| metadata.current_database.clone());
-            *action = Some(TreeAction::CreateView(profile.id, database));
-            ui.close();
-        }
-        if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql) {
-            if ui.button("新建存储过程…").clicked() {
-                let database = metadata.and_then(|metadata| metadata.current_database.clone());
-                let schema = metadata.and_then(|metadata| metadata.current_schema.clone());
-                *action = Some(TreeAction::CreateRoutine(
-                    profile.id,
-                    database,
-                    schema,
-                    RoutineKind::Procedure,
-                ));
-                ui.close();
-            }
-            if ui.button("新建函数…").clicked() {
-                let database = metadata.and_then(|metadata| metadata.current_database.clone());
-                let schema = metadata.and_then(|metadata| metadata.current_schema.clone());
-                *action = Some(TreeAction::CreateRoutine(
-                    profile.id,
-                    database,
-                    schema,
-                    RoutineKind::Function,
-                ));
-                ui.close();
-            }
-        }
-        if ui.button("刷新对象树").clicked() {
-            *action = Some(TreeAction::Refresh(profile.id));
-            ui.close();
-        }
-        if ui.button("导出数据库 SQL…").clicked() {
-            *action = Some(TreeAction::ExportDatabase(profile.id, None));
-            ui.close();
-        }
-        if profile.kind == ConnectionKind::Mysql && ui.button("导出用户与权限…").clicked() {
-            *action = Some(TreeAction::ExportMysqlUsers(profile.id));
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("重命名…").clicked() {
-            *action = Some(TreeAction::Rename(profile.id));
-            ui.close();
-        }
-        if ui.button("分组…").clicked() {
-            *action = Some(TreeAction::Group(profile.id));
-            ui.close();
-        }
-        if matches!(profile.kind, ConnectionKind::Mysql | ConnectionKind::Mssql)
-            && ui.button("连接设置…").clicked()
-        {
-            *action = Some(TreeAction::EditServer(profile.id));
-            ui.close();
-        }
-        if profile.kind == ConnectionKind::Mssql && ui.button("SQL Server Agent…").clicked() {
-            *action = Some(TreeAction::ShowAgent(profile.id));
-            ui.close();
-        }
-        if ui.button("复制连接").clicked() {
-            *action = Some(TreeAction::Duplicate(profile.id));
-            ui.close();
-        }
-        if ui.button("复制地址").clicked() {
-            ui.ctx().copy_text(connection_target_label(profile));
-            ui.close();
-        }
-        if ui.button("测试连接").clicked() {
-            *action = Some(TreeAction::TestConnection(profile.id));
-            ui.close();
-        }
-        if ui.button("导出连接配置…").clicked() {
-            *action = Some(TreeAction::ExportConnections);
-            ui.close();
-        }
-        ui.separator();
-        if ui
-            .button(if profile.production {
-                "取消生产标记"
-            } else {
-                "标记为生产连接"
-            })
-            .clicked()
-        {
-            *action = Some(TreeAction::ToggleProduction(profile.id));
-            ui.close();
-        }
-        if ui.button("移除连接").clicked() {
-            *action = Some(TreeAction::Remove(profile.id));
-            ui.close();
-        }
-    });
-
-    header_response.dnd_set_drag_payload(profile.id);
-    if let Some(id) = header_response.dnd_release_payload::<u64>() {
-        *action = Some(TreeAction::MoveToGroup(*id, profile.group.clone()));
-    }
-}
-
-struct TableGroup<'a> {
-    connection_id: u64,
-    kind: ConnectionKind,
-    database: Option<&'a str>,
-    schema: Option<&'a str>,
-    /// MSSQL structural actions are limited to the current database.
-    can_edit: bool,
-    label: &'a str,
-    is_view: bool,
-}
-
-fn show_table_group<'a, I>(
-    ui: &mut egui::Ui,
-    group: &TableGroup<'_>,
-    tables: I,
-    action: &mut Option<TreeAction>,
-) where
-    I: IntoIterator<Item = &'a TableMeta>,
-{
-    let tables = tables.into_iter().collect::<Vec<_>>();
-    if tables.is_empty() {
-        return;
-    }
-    let TableGroup {
-        connection_id,
-        kind,
-        database,
-        schema,
-        can_edit,
-        label,
-        is_view,
-    } = *group;
-    egui::CollapsingHeader::new(format!("{label} ({})", tables.len()))
-        .id_salt((connection_id, database, schema, label))
-        .default_open(true)
-        .show(ui, |ui| {
-            for table in tables {
-                let table_ref = TableRef {
-                    database: table.database.clone(),
-                    schema: table.schema.clone(),
-                    name: table.name.clone(),
-                };
-                let table_id = ui.make_persistent_id((
-                    connection_id,
-                    database,
-                    schema,
-                    label,
-                    &table.name,
-                ));
-                let (_, label_response, _) =
-                    egui::collapsing_header::CollapsingState::load_with_default_open(
-                        ui.ctx(),
-                        table_id,
-                        std::env::var_os("DBCRAFT_EXPAND_TABLES").is_some(),
-                    )
-                    .show_header(ui, |ui| {
-                        ui.add(egui::Label::new(&table.name).sense(egui::Sense::click()))
-                    })
-                    .body(|ui| {
-                        for column in &table.columns {
-                            let column_row = ui.horizontal(|ui| {
-                                if column.primary_key {
-                                    ui.weak("PK");
-                                }
-                                if column.auto_increment {
-                                    ui.weak("AUTO");
-                                }
-                                ui.label(&column.name);
-                                ui.weak(&column.data_type);
-                                if let Some(comment) = &column.comment {
-                                    ui.weak(format!("· {comment}"));
-                                }
-                            });
-                            if can_edit {
-                                column_row.response.context_menu(|ui| {
-                                    if ui.button("编辑列属性…").clicked() {
-                                        *action = Some(TreeAction::EditColumn(
-                                            connection_id,
-                                            table_ref.clone(),
-                                            column.clone(),
-                                        ));
-                                        ui.close();
-                                    }
-                                });
-                            }
-                        }
-                        if !table.indexes.is_empty() {
-                            egui::CollapsingHeader::new(format!("索引 ({})", table.indexes.len()))
-                                .id_salt((
-                                    connection_id,
-                                    database,
-                                    schema,
-                                    label,
-                                    &table.name,
-                                    "indexes",
-                                ))
-                                .show(ui, |ui| {
-                                    for index in &table.indexes {
-                                        let row = ui.horizontal(|ui| {
-                                            if index.unique {
-                                                ui.weak("UNIQUE");
-                                            }
-                                            ui.label(&index.name);
-                                            ui.weak(index.columns.join(", "));
-                                            if index.primary {
-                                                ui.weak("PK");
-                                            }
-                                        });
-                                        if can_edit && index.droppable {
-                                            row.response.context_menu(|ui| {
-                                                if ui.button("编辑索引…").clicked() {
-                                                    *action = Some(TreeAction::EditIndex(
-                                                        connection_id,
-                                                        table_ref.clone(),
-                                                        index.clone(),
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                if ui.button("删除索引…").clicked() {
-                                                    *action = Some(TreeAction::DropIndex(
-                                                        connection_id,
-                                                        table_ref.clone(),
-                                                        index.name.clone(),
-                                                    ));
-                                                    ui.close();
-                                                }
-                                            });
-                                        }
-                                    }
-                                });
-                        }
-                        if !table.foreign_keys.is_empty() {
-                            egui::CollapsingHeader::new(format!(
-                                "外键 ({})",
-                                table.foreign_keys.len()
-                            ))
-                            .id_salt((
-                                connection_id,
-                                database,
-                                schema,
-                                label,
-                                &table.name,
-                                "foreign-keys",
-                            ))
-                            .show(ui, |ui| {
-                                for foreign_key in &table.foreign_keys {
-                                    let row = ui.horizontal(|ui| {
-                                        ui.label(&foreign_key.name);
-                                        ui.weak(format!(
-                                            "({}) → {}({})",
-                                            foreign_key.columns.join(", "),
-                                            foreign_key.referenced_table,
-                                            foreign_key.referenced_columns.join(", ")
-                                        ));
-                                    });
-                                    if can_edit && kind != ConnectionKind::Sqlite {
-                                        row.response.context_menu(|ui| {
-                                            if ui.button("编辑外键…").clicked() {
-                                                *action = Some(TreeAction::EditForeignKey(
-                                                    connection_id,
-                                                    table_ref.clone(),
-                                                    foreign_key.clone(),
-                                                ));
-                                                ui.close();
-                                            }
-                                            if ui.button("删除外键…").clicked() {
-                                                *action = Some(TreeAction::DropForeignKey(
-                                                    connection_id,
-                                                    table_ref.clone(),
-                                                    foreign_key.name.clone(),
-                                                ));
-                                                ui.close();
-                                            }
-                                        });
-                                    }
-                                    ui.weak(format!(
-                                        "ON DELETE {} · ON UPDATE {}",
-                                        foreign_key.on_delete, foreign_key.on_update
-                                    ));
-                                }
-                            });
-                        }
-                        if !table.check_constraints.is_empty() {
-                            egui::CollapsingHeader::new(format!(
-                                "CHECK 约束 ({})",
-                                table.check_constraints.len()
-                            ))
-                            .id_salt((
-                                connection_id,
-                                database,
-                                schema,
-                                label,
-                                &table.name,
-                                "checks",
-                            ))
-                            .default_open(std::env::var_os("DBCRAFT_EXPAND_TABLES").is_some())
-                            .show(ui, |ui| {
-                                for check in &table.check_constraints {
-                                    let row = ui.horizontal(|ui| {
-                                        ui.label(&check.name);
-                                        ui.weak(&check.expression);
-                                    });
-                                    if can_edit && kind != ConnectionKind::Sqlite {
-                                        row.response.context_menu(|ui| {
-                                            if ui.button("删除 CHECK 约束…").clicked() {
-                                                *action = Some(TreeAction::DropCheck(
-                                                    connection_id,
-                                                    table_ref.clone(),
-                                                    check.name.clone(),
-                                                ));
-                                                ui.close();
-                                            }
-                                        });
-                                    }
-                                }
-                            });
-                        }
-                        if !table.triggers.is_empty() {
-                            egui::CollapsingHeader::new(format!(
-                                "触发器 ({})",
-                                table.triggers.len()
-                            ))
-                            .id_salt((
-                                connection_id,
-                                database,
-                                schema,
-                                label,
-                                &table.name,
-                                "triggers",
-                            ))
-                            .default_open(std::env::var_os("DBCRAFT_EXPAND_TABLES").is_some())
-                            .show(ui, |ui| {
-                                for trigger in &table.triggers {
-                                    let summary =
-                                        format!("{} {}", trigger.timing, trigger.events);
-                                    let response = ui.horizontal(|ui| {
-                                        let response = ui
-                                            .add(
-                                                egui::Label::new(&trigger.name)
-                                                    .sense(egui::Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .on_hover_text(format!(
-                                                "打开触发器 {} 的 SQL",
-                                                trigger.name
-                                            ));
-                                        ui.weak(summary.trim());
-                                        response
-                                    });
-                                    let trigger_row = response.inner;
-                                    trigger_row.clone().context_menu(|ui| {
-                                        if ui.button("查看定义").clicked() {
-                                            *action = Some(TreeAction::ShowTrigger(
-                                                connection_id,
-                                                table_ref.clone(),
-                                                trigger.name.clone(),
-                                            ));
-                                            ui.close();
-                                        }
-                                        if can_edit && ui.button("删除触发器…").clicked() {
-                                            *action = Some(TreeAction::DropTrigger(
-                                                connection_id,
-                                                table_ref.clone(),
-                                                trigger.name.clone(),
-                                            ));
-                                            ui.close();
-                                        }
-                                    });
-                                    if trigger_row.clicked() {
-                                        *action = Some(TreeAction::ShowTrigger(
-                                            connection_id,
-                                            table_ref.clone(),
-                                            trigger.name.clone(),
-                                        ));
-                                    }
-                                }
-                            });
-                        }
-                    });
-                let response = label_response.inner;
-                response.clone().context_menu(|ui| {
-                    if supports_table_page(kind) && ui.button("查看表数据").clicked() {
-                        *action = Some(TreeAction::TableData(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if ui.button("查询前 100 行").clicked() {
-                        *action = Some(TreeAction::QueryTable(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if supports_ddl(kind) && ui.button("查看 SQL").clicked() {
-                        *action = Some(TreeAction::ShowDdl(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if is_view && ui.button("编辑视图定义…").clicked() {
-                        *action = Some(TreeAction::EditView(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("新建索引…").clicked() {
-                        *action = Some(TreeAction::CreateIndex(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("添加列…").clicked() {
-                        *action = Some(TreeAction::AddColumn(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("删除列…").clicked() {
-                        *action = Some(TreeAction::DropColumn(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("重命名列…").clicked() {
-                        *action = Some(TreeAction::RenameColumn(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("修改列类型…").clicked() {
-                        *action = Some(TreeAction::ModifyColumn(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("新建外键…").clicked() {
-                        *action = Some(TreeAction::AddForeignKey(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("新建 CHECK 约束…").clicked() {
-                        *action = Some(TreeAction::AddCheck(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("新建触发器…").clicked() {
-                        *action = Some(TreeAction::CreateTrigger(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view
-                        && kind != ConnectionKind::Sqlite
-                        && ui.button("编辑表注释…").clicked()
-                    {
-                        *action = Some(TreeAction::EditTableComment(
-                            connection_id,
-                            table_ref.clone(),
-                        ));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("重命名表…").clicked() {
-                        *action = Some(TreeAction::RenameTable(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit
-                        && !is_view
-                        && kind == ConnectionKind::Sqlite
-                        && ui.button("重建表…").clicked()
-                    {
-                        *action = Some(TreeAction::RebuildTable(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if can_edit && !is_view && ui.button("清空表…").clicked() {
-                        *action = Some(TreeAction::TruncateTable(connection_id, table_ref.clone()));
-                        ui.close();
-                    }
-                    if ui.button("复制名称").clicked() {
-                        ui.ctx().copy_text(table.name.clone());
-                        ui.close();
-                    }
-                    if ui.button("复制限定名").clicked() {
-                        ui.ctx().copy_text(quote_qualified_table(
-                            kind,
-                            table.database.as_deref(),
-                            table.schema.as_deref(),
-                            &table.name,
-                        ));
-                        ui.close();
-                    }
-                    ui.separator();
-                    if ui
-                        .button(if is_view {
-                            "删除视图…"
-                        } else {
-                            "删除表…"
-                        })
-                        .clicked()
-                    {
-                        *action = Some(TreeAction::DropObject(
-                            connection_id,
-                            table_ref.clone(),
-                            is_view,
-                        ));
-                        ui.close();
-                    }
-                });
-                if response.double_clicked() {
-                    *action = Some(if is_view {
-                        TreeAction::ShowDdl(connection_id, table_ref.clone())
-                    } else if supports_table_page(kind) {
-                        TreeAction::TableData(connection_id, table_ref.clone())
-                    } else {
-                        TreeAction::QueryTable(connection_id, table_ref.clone())
-                    });
-                } else if response.clicked() {
-                    *action = Some(if is_view {
-                        TreeAction::ShowDdl(connection_id, table_ref.clone())
-                    } else {
-                        TreeAction::QueryTable(connection_id, table_ref.clone())
-                    });
-                }
-            }
-        });
-}
-
-fn show_routine_groups<'a, I>(
-    ui: &mut egui::Ui,
-    connection_id: u64,
-    kind: ConnectionKind,
-    database: Option<&str>,
-    schema: Option<&str>,
-    routines: I,
-    action: &mut Option<TreeAction>,
-) where
-    I: IntoIterator<Item = &'a RoutineMeta>,
-{
-    let routines: Vec<&RoutineMeta> = routines
-        .into_iter()
-        .filter(|routine| {
-            routine.database.as_deref() == database && routine.schema.as_deref() == schema
-        })
-        .collect();
-    for routine_kind in [RoutineKind::Procedure, RoutineKind::Function] {
-        let entries: Vec<&RoutineMeta> = routines
-            .iter()
-            .copied()
-            .filter(|routine| routine.kind == routine_kind)
-            .collect();
-        if entries.is_empty() {
-            continue;
-        }
-        egui::CollapsingHeader::new(format!("{} ({})", routine_kind.label(), entries.len()))
-            .id_salt((connection_id, database, schema, "routines", routine_kind.label()))
-            .default_open(std::env::var_os("DBCRAFT_EXPAND_ROUTINES").is_some())
-            .show(ui, |ui| {
-                for routine in entries {
-                    let routine_ref = RoutineRef {
-                        database: routine.database.clone(),
-                        schema: routine.schema.clone(),
-                        name: routine.name.clone(),
-                        kind: routine.kind,
-                    };
-                    let response = ui
-                        .add(egui::Label::new(&routine.name).sense(egui::Sense::click()))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!(
-                            "打开{} {} 的定义",
-                            routine_kind.label(),
-                            routine.name
-                        ));
-                    response.clone().context_menu(|ui| {
-                        if ui.button("查看定义").clicked() {
-                            *action = Some(TreeAction::ShowRoutine(
-                                connection_id,
-                                routine_ref.clone(),
-                            ));
-                            ui.close();
-                        }
-                        if ui.button("生成调用 SQL").clicked() {
-                            *action = Some(TreeAction::CallRoutine(
-                                connection_id,
-                                routine_ref.clone(),
-                            ));
-                            ui.close();
-                        }
-                        if ui.button("重命名…").clicked() {
-                            *action = Some(TreeAction::RenameRoutine(
-                                connection_id,
-                                routine_ref.clone(),
-                            ));
-                            ui.close();
-                        }
-                        if ui.button("复制名称").clicked() {
-                            ui.ctx().copy_text(routine.name.clone());
-                            ui.close();
-                        }
-                        if ui.button("复制限定名").clicked() {
-                            ui.ctx().copy_text(quote_qualified_table(
-                                kind,
-                                routine.database.as_deref(),
-                                routine.schema.as_deref(),
-                                &routine.name,
-                            ));
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui
-                            .button(egui::RichText::new("删除…").color(egui::Color32::from_rgb(230, 120, 120)))
-                            .clicked()
-                        {
-                            *action = Some(TreeAction::DropRoutine(
-                                connection_id,
-                                routine_ref.clone(),
-                            ));
-                            ui.close();
-                        }
-                    });
-                    if response.clicked() {
-                        *action = Some(TreeAction::ShowRoutine(
-                            connection_id,
-                            routine_ref,
-                        ));
-                    }
-                }
-            });
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25232,8 +24238,23 @@ impl AgentAction {
 }
 
 fn mssql_agent_jobs_sql() -> &'static str {
-    "SELECT j.name, j.enabled, ISNULL(j.description, N'') \
+    "SELECT j.name, j.enabled, ISNULL(j.description, N''), \
+            CASE WHEN (SELECT COUNT(*) FROM msdb.dbo.sysjobservers s \
+                       WHERE s.job_id = j.job_id) > 1 THEN 1 ELSE 0 END, \
+            ISNULL(CONVERT(varchar(19), msdb.dbo.agent_datetime( \
+                a.last_run_date, a.last_run_time), 120), ''), \
+            CASE WHEN a.start_execution_date IS NOT NULL \
+                  AND a.stop_execution_date IS NULL THEN 1 ELSE 0 END \
      FROM msdb.dbo.sysjobs j \
+     OUTER APPLY ( \
+         SELECT TOP (1) ja.last_run_date, ja.last_run_time, \
+                ja.start_execution_date, ja.stop_execution_date \
+         FROM msdb.dbo.sysjobactivity ja \
+         WHERE ja.job_id = j.job_id \
+           AND ja.session_id = (SELECT MAX(session_id) \
+                                FROM msdb.dbo.sysjobactivity) \
+         ORDER BY ja.start_execution_date DESC \
+     ) a \
      ORDER BY j.name"
 }
 
@@ -25288,10 +24309,25 @@ fn parse_agent_jobs(result: &dbcraft_core::QueryResult) -> Vec<AgentJob> {
                 _ => false,
             };
             let description = row.get(2).map(DbValue::display).unwrap_or_default();
+            let bool_at = |index: usize| match row.get(index) {
+                Some(DbValue::Integer(value)) => *value != 0,
+                Some(DbValue::Text(value)) => {
+                    value == "1" || value.eq_ignore_ascii_case("true")
+                }
+                _ => false,
+            };
+            let last_run_at = row
+                .get(4)
+                .map(DbValue::display)
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
             Some(AgentJob {
                 name,
                 enabled,
                 description,
+                multi_server: bool_at(3),
+                last_run_at,
+                running: bool_at(5),
             })
         })
         .collect()
@@ -25403,10 +24439,14 @@ mod app_tests {
             instance: None,
             encrypted_password: None,
             production: false,
+            environment: None,
             user: None,
             database: None,
             tls: false,
             group: group.map(str::to_string),
+            read_only: false,
+            server_name: None,
+            show_system_objects: None,
             last_used: 0,
         }
     }
@@ -25488,37 +24528,6 @@ mod app_tests {
         assert!(record_collapsing_click(&mut nodes, "database:1:sales", false));
         assert!(collapsing_is_open(&nodes, "database:1:sales", false));
         assert!(nodes.contains(&"+database:1:sales".to_string()));
-    }
-
-    #[test]
-    fn groups_connections_by_name() {
-        let profiles = vec![
-            profile(1, "a", None),
-            profile(2, "b", Some("工作")),
-            profile(3, "c", Some("本地")),
-            profile(4, "d", Some("工作")),
-        ];
-        let groups = group_connections(&profiles);
-        let summary = groups
-            .iter()
-            .map(|(group, members)| {
-                (
-                    group.as_deref(),
-                    members
-                        .iter()
-                        .map(|profile| profile.name.as_str())
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(
-            summary,
-            vec![
-                (Some("工作"), vec!["b", "d"]),
-                (Some("本地"), vec!["c"]),
-                (None, vec!["a"]),
-            ]
-        );
     }
 
     #[test]
@@ -25984,6 +24993,7 @@ mod app_tests {
             schema: None,
             name: "fn_double".into(),
             kind: RoutineKind::Function,
+            table_valued: false,
         });
 
         let kind = ConnectionKind::Mssql;
@@ -26040,6 +25050,7 @@ mod app_tests {
                 schema: Some("dbo".into()),
                 name: "sp_aaa".into(),
                 kind: RoutineKind::Procedure,
+                table_valued: false,
             }],
             ..Metadata::default()
         };
@@ -26620,6 +25631,7 @@ mod app_tests {
                 name: "trg_users".into(),
                 timing: "AFTER".into(),
                 events: "INSERT".into(),
+                disabled: false,
             }],
         };
         let ddl = mssql_table_view_ddl(
@@ -26877,11 +25889,17 @@ mod app_tests {
                     DbValue::Text("backup".into()),
                     DbValue::Integer(1),
                     DbValue::Text("每日备份".into()),
+                    DbValue::Integer(1),
+                    DbValue::Text("2026-12-16 02:00:00".into()),
+                    DbValue::Integer(1),
                 ],
                 vec![
                     DbValue::Text("cleanup".into()),
                     DbValue::Integer(0),
                     DbValue::Text(String::new()),
+                    DbValue::Integer(0),
+                    DbValue::Text(String::new()),
+                    DbValue::Integer(0),
                 ],
             ],
             affected_rows: None,
@@ -26893,7 +25911,13 @@ mod app_tests {
         assert_eq!(jobs[0].name, "backup");
         assert!(jobs[0].enabled);
         assert_eq!(jobs[0].description, "每日备份");
+        assert!(jobs[0].multi_server);
+        assert_eq!(jobs[0].last_run_at.as_deref(), Some("2026-12-16 02:00:00"));
+        assert!(jobs[0].running);
         assert!(!jobs[1].enabled);
+        assert!(!jobs[1].multi_server);
+        assert_eq!(jobs[1].last_run_at, None);
+        assert!(!jobs[1].running);
 
         let history = dbcraft_core::QueryResult {
             columns: Vec::new(),

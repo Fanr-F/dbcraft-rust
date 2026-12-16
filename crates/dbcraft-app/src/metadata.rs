@@ -15,6 +15,21 @@ fn schema_filter(column: &str, include_system: bool) -> String {
     }
 }
 
+fn schema_scope_filter(column: &str, include_system: bool, database: Option<&str>) -> String {
+    let base = schema_filter(column, include_system);
+    match database {
+        Some(database) => format!(
+            "{base} AND {column} = {}",
+            mysql_literal(database)
+        ),
+        None => base,
+    }
+}
+
+fn mysql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
+}
+
 fn scalar_text(session: &dyn Session, sql: &str) -> Option<String> {
     session.execute(sql, 1).ok().and_then(|result| {
         result.rows.first().and_then(|row| match row.first() {
@@ -52,7 +67,7 @@ fn load_mssql_system_objects(session: &dyn Session) -> Vec<SystemObjectInfo> {
         let kind = match type_code {
             "U" => CompletionObjectKind::Table,
             "V" => CompletionObjectKind::View,
-            "IF" | "TF" | "FT" => CompletionObjectKind::Function,
+            "IF" | "TF" | "FT" => CompletionObjectKind::TableFunction,
             "P" | "PC" | "X" => CompletionObjectKind::Procedure,
             _ => continue,
         };
@@ -184,10 +199,57 @@ fn append_error(target: &mut Option<String>, error: String) {
     }
 }
 
+/// Per-database state shown in the object tree. The reference app keeps
+/// structured `accessible / state / mirroring` data so offline, restoring or
+/// inaccessible databases stay visible but disabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatabaseInfo {
+    pub name: String,
+    pub accessible: bool,
+    /// Catalog state text (`ONLINE`, `RESTORING`, `OFFLINE`, ...).
+    pub state: String,
+    pub read_only: bool,
+    /// Mirroring / availability-group summary label.
+    pub status: String,
+    /// Structured mirroring / availability-group details for the tooltip.
+    pub mirror_role: String,
+    pub mirror_state: String,
+    pub availability_group: String,
+    pub sync_state: String,
+}
+
+impl DatabaseInfo {
+    pub fn accessible(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            accessible: true,
+            state: String::new(),
+            read_only: false,
+            status: String::new(),
+            mirror_role: String::new(),
+            mirror_state: String::new(),
+            availability_group: String::new(),
+            sync_state: String::new(),
+        }
+    }
+
+    pub fn state_label(&self) -> &str {
+        let state = self.state.trim();
+        if state.is_empty() || state.eq_ignore_ascii_case("ONLINE") {
+            ""
+        } else {
+            state
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Metadata {
-    /// MySQL databases, or MSSQL databases.
+    /// MySQL databases, or MSSQL accessible databases.
     pub databases: Vec<String>,
+    /// Structured per-database catalog info (including inaccessible databases
+    /// so the tree can show them disabled with their state).
+    pub database_infos: Vec<DatabaseInfo>,
     pub current_database: Option<String>,
     /// MSSQL current schema, used for unqualified DDL.
     pub current_schema: Option<String>,
@@ -258,6 +320,18 @@ pub struct TriggerMeta {
     /// Firing events, several joined with `/` when a trigger listens to more
     /// than one (`INSERT/UPDATE`).
     pub events: String,
+    /// Whether the trigger is currently disabled (SQL Server `sys.triggers`).
+    pub disabled: bool,
+}
+
+/// Table child objects loaded on demand when a table row is expanded in the
+/// object tree (reference `TableExtras`: constraints / triggers / indexes).
+#[derive(Clone, Debug, Default)]
+pub struct TableExtras {
+    pub indexes: Vec<IndexMeta>,
+    pub foreign_keys: Vec<ForeignKeyMeta>,
+    pub check_constraints: Vec<CheckMeta>,
+    pub triggers: Vec<TriggerMeta>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,6 +364,8 @@ pub struct RoutineMeta {
     pub schema: Option<String>,
     pub name: String,
     pub kind: RoutineKind,
+    /// Table-valued function (`IF`/`TF`/`FT` in MSSQL).
+    pub table_valued: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -311,8 +387,14 @@ pub struct ColumnMeta {
 
 impl Metadata {
     pub fn load(path: &str) -> Self {
+        Self::load_with_system(path, false)
+    }
+
+    /// Loads a SQLite database, optionally including `sqlite_*` internal
+    /// tables (system objects toggle in the object tree).
+    pub fn load_with_system(path: &str, include_system: bool) -> Self {
         match SqliteSession::open(path) {
-            Ok(session) => Self::from_session(&session),
+            Ok(session) => Self::from_session(&session, include_system),
             Err(error) => Self {
                 error: Some(error.to_string()),
                 ..Self::default()
@@ -320,11 +402,32 @@ impl Metadata {
         }
     }
 
-    fn from_session(session: &SqliteSession) -> Self {
+    pub(crate) fn from_session(session: &SqliteSession, include_system: bool) -> Self {
+        Self::from_session_impl(session, include_system, true)
+    }
+
+    /// SQLite tree loader that defers table indexes / foreign keys / triggers
+    /// until the table row is expanded.
+    pub(crate) fn from_session_lazy(session: &SqliteSession, include_system: bool) -> Self {
+        Self::from_session_impl(session, include_system, false)
+    }
+
+    fn from_session_impl(
+        session: &SqliteSession,
+        include_system: bool,
+        include_extras: bool,
+    ) -> Self {
+        let system_filter = if include_system {
+            ""
+        } else {
+            " AND name NOT LIKE 'sqlite_%'"
+        };
         let objects = match session.execute(
-            "SELECT type, name FROM sqlite_schema \
-             WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' \
-             ORDER BY type, name",
+            &format!(
+                "SELECT type, name FROM sqlite_schema \
+                 WHERE type IN ('table', 'view'){system_filter} \
+                 ORDER BY type, name"
+            ),
             10_000,
         ) {
             Ok(result) => result,
@@ -353,15 +456,15 @@ impl Metadata {
                 name: name.clone(),
                 comment: None,
                 columns: load_columns(session, name),
-                indexes: if kind == "view" {
-                    Vec::new()
-                } else {
+                indexes: if include_extras && kind != "view" {
                     load_sqlite_indexes(session, name)
-                },
-                foreign_keys: if kind == "view" {
-                    Vec::new()
                 } else {
+                    Vec::new()
+                },
+                foreign_keys: if include_extras && kind != "view" {
                     load_sqlite_foreign_keys(session, name)
+                } else {
+                    Vec::new()
                 },
                 check_constraints: Vec::new(),
             triggers: Vec::new(),
@@ -373,10 +476,13 @@ impl Metadata {
             }
         }
 
+        if include_extras {
         match session.execute(
-            "SELECT tbl_name, name, sql FROM sqlite_schema \
-             WHERE type = 'trigger' AND name NOT LIKE 'sqlite_%' \
-             ORDER BY tbl_name, name",
+            &format!(
+                "SELECT tbl_name, name, sql FROM sqlite_schema \
+                 WHERE type = 'trigger'{system_filter} \
+                 ORDER BY tbl_name, name"
+            ),
             100_000,
         ) {
             Ok(result) => {
@@ -396,6 +502,7 @@ impl Metadata {
                             name: name.clone(),
                             timing,
                             events,
+                            disabled: false,
                         });
                 }
                 for table in &mut metadata.tables {
@@ -408,12 +515,125 @@ impl Metadata {
                 metadata.error = Some(format!("读取 SQLite 触发器失败：{error}"));
             }
         }
+        }
         metadata
+    }
+
+    /// Loads SQLite indexes, foreign keys and triggers for one table on demand.
+    pub(crate) fn load_sqlite_table_extras(
+        session: &SqliteSession,
+        table: &str,
+        is_view: bool,
+    ) -> Result<TableExtras, String> {
+        let mut extras = TableExtras::default();
+        if !is_view {
+            extras.indexes = load_sqlite_indexes(session, table);
+            extras.foreign_keys = load_sqlite_foreign_keys(session, table);
+        }
+        let literal = table.replace('\'', "''");
+        let result = session
+            .execute(
+                &format!(
+                    "SELECT name, sql FROM sqlite_schema \
+                     WHERE type = 'trigger' AND tbl_name = '{literal}' \
+                     ORDER BY name"
+                ),
+                10_000,
+            )
+            .map_err(|error| error.to_string())?;
+        for row in result.rows {
+            let (Some(DbValue::Text(name)), Some(DbValue::Text(sql))) =
+                (row.first(), row.get(1))
+            else {
+                continue;
+            };
+            let sql = sql.clone();
+            let (timing, events) = sqlite_trigger_header(&sql);
+            extras.triggers.push(TriggerMeta {
+                name: name.clone(),
+                timing,
+                events,
+                disabled: false,
+            });
+        }
+        Ok(extras)
+    }
+
+    /// Loads MySQL database names only (object tree opens database objects on
+    /// demand so expanding a connection does not read every schema).
+    pub fn load_mysql_databases(session: &dyn Session, include_system: bool) -> Self {
+        let databases = match session.execute(
+            &format!(
+                "SELECT SCHEMA_NAME \
+                 FROM information_schema.SCHEMATA \
+                 WHERE {} \
+                 ORDER BY SCHEMA_NAME",
+                schema_filter("SCHEMA_NAME", include_system)
+            ),
+            100_000,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                return Self {
+                    error: Some(format!("读取 MySQL 数据库失败：{error}")),
+                    ..Self::default()
+                };
+            }
+        };
+        let mut metadata = Self {
+            server_version: scalar_text(session, "SELECT VERSION()"),
+            lower_case_table_names: scalar_text(session, "SELECT @@lower_case_table_names")
+                .and_then(|value| value.trim().parse::<u8>().ok()),
+            current_database: session
+                .execute("SELECT DATABASE()", 1)
+                .ok()
+                .and_then(|result| {
+                    result.rows.first().and_then(|row| match row.first() {
+                        Some(DbValue::Text(database)) if !database.is_empty() => {
+                            Some(database.clone())
+                        }
+                        _ => None,
+                    })
+                }),
+            ..Self::default()
+        };
+        for row in databases.rows {
+            if let Some(DbValue::Text(database)) = row.first() {
+                metadata.databases.push(database.clone());
+                metadata
+                    .database_infos
+                    .push(DatabaseInfo::accessible(database));
+            }
+        }
+        metadata
+    }
+
+    /// Loads objects for one MySQL database on demand (used when a database
+    /// tree row is expanded). Table indexes / foreign keys / CHECKs / triggers
+    /// are deferred to `load_mysql_table_extras` when a table is expanded.
+    pub fn load_mysql_database(
+        session: &dyn Session,
+        database: &str,
+        include_system: bool,
+    ) -> Self {
+        Self::load_mysql_impl(session, include_system, Some(database), false)
     }
 
     /// Loads MySQL databases, their tables, views and columns. System
     /// databases are included only when `include_system` is true.
     pub fn load_mysql(session: &dyn Session, include_system: bool) -> Self {
+        Self::load_mysql_impl(session, include_system, None, true)
+    }
+
+    fn load_mysql_impl(
+        session: &dyn Session,
+        include_system: bool,
+        database_filter: Option<&str>,
+        include_extras: bool,
+    ) -> Self {
+        let schema_filter = |column: &str, include_system: bool| {
+            schema_scope_filter(column, include_system, database_filter)
+        };
         let databases = match session.execute(
             &format!(
                 "SELECT SCHEMA_NAME \
@@ -442,6 +662,9 @@ impl Metadata {
         for row in databases.rows {
             if let Some(DbValue::Text(database)) = row.first() {
                 metadata.databases.push(database.clone());
+                metadata
+                    .database_infos
+                    .push(DatabaseInfo::accessible(database));
             }
         }
         metadata.current_database =
@@ -577,6 +800,7 @@ impl Metadata {
             }
         }
 
+        if include_extras {
         match session.execute(
             &format!(
                 "SELECT TABLE_SCHEMA, TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
@@ -810,6 +1034,7 @@ impl Metadata {
                             name: name.clone(),
                             timing,
                             events: event,
+                            disabled: false,
                         });
                     }
                 }
@@ -826,6 +1051,7 @@ impl Metadata {
             Err(error) => {
                 metadata.error = Some(format!("读取 MySQL 触发器失败：{error}"));
             }
+        }
         }
 
         match session.execute(
@@ -860,6 +1086,7 @@ impl Metadata {
                         schema: None,
                         name: name.clone(),
                         kind,
+                        table_valued: false,
                     });
                 }
             }
@@ -875,6 +1102,124 @@ impl Metadata {
     }
 
     /// Loads the current MSSQL database's tables, views, columns and primary keys.
+    /// Loads MSSQL database names and state only (object tree loads objects
+    /// for the current database immediately and others on expansion).
+    pub fn load_mssql_databases(session: &dyn Session, include_system: bool) -> Self {
+        let filter = if include_system {
+            "1 = 1"
+        } else {
+            "database_id > 4"
+        };
+        let mut metadata = Self {
+            current_database: scalar_text(session, "SELECT DB_NAME()"),
+            current_schema: scalar_text(session, "SELECT SCHEMA_NAME()"),
+            server_version: scalar_text(session, "SELECT @@VERSION"),
+            database_infos: load_mssql_database_infos(session, filter),
+            database_status: load_mssql_database_status(session, filter),
+            ..Self::default()
+        };
+        let databases = match session.execute(
+            &format!(
+                "SELECT name FROM sys.databases \
+                 WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND {filter} \
+                 ORDER BY database_id"
+            ),
+            10_000,
+        ) {
+            Ok(result) => result
+                .rows
+                .into_iter()
+                .filter_map(|row| match row.first() {
+                    Some(DbValue::Text(name)) => Some(name.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            Err(error) => {
+                metadata.error = Some(format!("读取 MSSQL 数据库列表失败：{error}"));
+                return metadata;
+            }
+        };
+        metadata.databases = databases;
+        metadata
+    }
+
+    /// Loads objects for one MSSQL database on demand. The session is
+    /// switched with `USE` so the catalog queries stay unqualified.
+    pub fn load_mssql_database(
+        session: &dyn Session,
+        database: &str,
+        include_system: bool,
+    ) -> Self {
+        let original_database = scalar_text(session, "SELECT DB_NAME()");
+        let mut metadata = Self {
+            current_database: Some(database.to_string()),
+            ..Self::default()
+        };
+        if let Err(error) = session.execute(&format!("USE {}", quote_mssql(database)), 1) {
+            metadata.error = Some(format!("切换到数据库 {database} 失败：{error}"));
+            return metadata;
+        }
+        let mut current = Self::load_mssql_current_lazy(session, include_system);
+        let mut system_objects = load_mssql_system_objects(session);
+        if original_database.as_deref() == Some(database) {
+            let columns = load_mssql_system_columns(session);
+            for object in &mut system_objects {
+                if let Some(schema) = object.schema.as_deref()
+                    && let Some(list) = columns.get(&(
+                        schema.to_lowercase(),
+                        object.name.to_lowercase(),
+                    ))
+                {
+                    object.columns = list.clone();
+                }
+            }
+        }
+        for object in &mut system_objects {
+            object.database = Some(database.to_string());
+        }
+        metadata.system_objects = system_objects;
+        if original_database.as_deref() == Some(database) {
+            metadata.current_schema = current.current_database.clone();
+        }
+        for table in current.tables.iter_mut().chain(current.views.iter_mut()) {
+            table.schema = table.database.take();
+            table.database = Some(database.to_string());
+        }
+        for routine in &mut current.routines {
+            routine.schema = routine.database.take();
+            routine.database = Some(database.to_string());
+        }
+        metadata.tables = current.tables;
+        metadata.views = current.views;
+        metadata.routines = current.routines;
+        if let Some(error) = current.error {
+            metadata.error = Some(error);
+        }
+        metadata
+    }
+
+    /// Merges objects loaded for a single database into an existing metadata
+    /// snapshot, replacing only that database's cached objects.
+    pub fn merge_database_objects(&mut self, database: &str, addition: Metadata) {
+        let matches = |value: Option<&str>| {
+            value.is_some_and(|value| value.eq_ignore_ascii_case(database))
+        };
+        self.tables
+            .retain(|table| !matches(table.database.as_deref()));
+        self.views.retain(|view| !matches(view.database.as_deref()));
+        self.routines
+            .retain(|routine| !matches(routine.database.as_deref()));
+        self.system_objects
+            .retain(|object| !matches(object.database.as_deref()));
+        self.tables.extend(addition.tables);
+        self.views.extend(addition.views);
+        self.routines.extend(addition.routines);
+        self.system_objects.extend(addition.system_objects);
+        if let Some(error) = addition.error {
+            append_error(&mut self.error, error);
+        }
+    }
+
     /// Loads all accessible MSSQL databases. The dedicated metadata session is
     /// switched with `USE` before each database so the catalog queries stay
     /// unqualified.
@@ -959,6 +1304,7 @@ impl Metadata {
             }
         }
 
+        metadata.database_infos = load_mssql_database_infos(session, filter);
         metadata.databases = databases;
         metadata.database_status = load_mssql_database_status(session, filter);
         // Master system procedures are visible from every database; load them
@@ -979,6 +1325,18 @@ impl Metadata {
     }
 
     fn load_mssql_current(session: &dyn Session, include_system: bool) -> Self {
+        Self::load_mssql_current_ext(session, include_system, true)
+    }
+
+    fn load_mssql_current_lazy(session: &dyn Session, include_system: bool) -> Self {
+        Self::load_mssql_current_ext(session, include_system, false)
+    }
+
+    fn load_mssql_current_ext(
+        session: &dyn Session,
+        include_system: bool,
+        include_extras: bool,
+    ) -> Self {
         let mut metadata = Self {
             current_database: session
                 .execute("SELECT SCHEMA_NAME()", 1)
@@ -1156,6 +1514,7 @@ impl Metadata {
             }
         }
 
+        if include_extras {
         match session.execute(
             "SELECT s.name, t.name, i.name, i.is_unique, c.name, i.is_primary_key, \
                     i.is_unique_constraint, ic.is_included_column, i.filter_definition \
@@ -1366,6 +1725,7 @@ impl Metadata {
                 metadata.error = Some(format!("读取 MSSQL CHECK 约束失败：{error}"));
             }
         }
+        }
 
         if let Ok(result) = session.execute(
             "SELECT s.name, t.name, CAST(ep.value AS NVARCHAR(MAX)) \
@@ -1435,8 +1795,9 @@ impl Metadata {
             }
         }
 
+        if include_extras {
         match session.execute(
-            "SELECT s.name, t.name, tr.name, tr.is_instead_of_trigger, te.type_desc \
+            "SELECT s.name, t.name, tr.name, tr.is_instead_of_trigger, te.type_desc, tr.is_disabled \
              FROM sys.triggers tr \
              JOIN sys.tables t ON t.object_id = tr.parent_id \
              JOIN sys.schemas s ON s.schema_id = t.schema_id \
@@ -1465,6 +1826,10 @@ impl Metadata {
                         .map(DbValue::display)
                         .filter(|event| !event.is_empty())
                         .unwrap_or_default();
+                    let disabled = matches!(
+                        row.get(5),
+                        Some(DbValue::Integer(value)) if *value != 0
+                    );
                     let list = triggers
                         .entry((schema.clone(), table.clone()))
                         .or_default();
@@ -1480,6 +1845,7 @@ impl Metadata {
                             name: name.clone(),
                             timing: timing.to_string(),
                             events: event,
+                            disabled,
                         });
                     }
                 }
@@ -1496,6 +1862,7 @@ impl Metadata {
             Err(error) => {
                 metadata.error = Some(format!("读取 MSSQL 触发器失败：{error}"));
             }
+        }
         }
 
         // `sys.objects` omits shipped system routines; use `sys.all_objects`
@@ -1528,9 +1895,10 @@ impl Metadata {
                         continue;
                     };
                     let type_code = row.get(2).map(DbValue::display).unwrap_or_default();
-                    let kind = match type_code.trim() {
-                        "P" | "PC" => RoutineKind::Procedure,
-                        "FN" | "IF" | "TF" | "FS" | "FT" => RoutineKind::Function,
+                    let (kind, table_valued) = match type_code.trim() {
+                        "P" | "PC" => (RoutineKind::Procedure, false),
+                        "IF" | "TF" | "FT" => (RoutineKind::Function, true),
+                        "FN" | "FS" => (RoutineKind::Function, false),
                         _ => continue,
                     };
                     metadata.routines.push(RoutineMeta {
@@ -1538,6 +1906,7 @@ impl Metadata {
                         schema: None,
                         name: name.clone(),
                         kind,
+                        table_valued,
                     });
                 }
             }
@@ -1567,6 +1936,28 @@ impl Metadata {
                 && table.database.as_deref() == database
                 && table.schema.as_deref() == schema
         })
+    }
+
+    /// Attaches table child objects loaded on demand to the cached table.
+    pub fn apply_table_extras(
+        &mut self,
+        database: Option<&str>,
+        schema: Option<&str>,
+        name: &str,
+        extras: TableExtras,
+    ) -> bool {
+        let Some(table) = self.tables.iter_mut().chain(self.views.iter_mut()).find(|table| {
+            table.name.eq_ignore_ascii_case(name)
+                && table.database.as_deref() == database
+                && table.schema.as_deref() == schema
+        }) else {
+            return false;
+        };
+        table.indexes = extras.indexes;
+        table.foreign_keys = extras.foreign_keys;
+        table.check_constraints = extras.check_constraints;
+        table.triggers = extras.triggers;
+        true
     }
 
     #[allow(dead_code)]
@@ -1624,6 +2015,7 @@ impl Metadata {
                         RoutineKind::Procedure => dbcraft_sql::RoutineKind::Procedure,
                         RoutineKind::Function => dbcraft_sql::RoutineKind::Function,
                     },
+                    table_valued: routine.table_valued,
                 })
                 .collect(),
             databases: self.databases.clone(),
@@ -1635,6 +2027,462 @@ impl Metadata {
             lower_case_table_names: self.lower_case_table_names,
         }
     }
+}
+
+fn mssql_nliteral(value: &str) -> String {
+    format!("N'{}'", value.replace('\'', "''"))
+}
+
+/// Loads MySQL indexes, foreign keys, CHECK constraints and triggers for one
+/// table when it is expanded in the object tree.
+pub(crate) fn load_mysql_table_extras(
+    session: &dyn Session,
+    database: &str,
+    table: &str,
+) -> Result<TableExtras, String> {
+    let db = mysql_literal(database);
+    let tb = mysql_literal(table);
+    let mut extras = TableExtras::default();
+
+    let result = session
+        .execute(
+            &format!(
+                "SELECT INDEX_NAME, NON_UNIQUE, COLUMN_NAME \
+                 FROM information_schema.STATISTICS \
+                 WHERE TABLE_SCHEMA = {db} AND TABLE_NAME = {tb} \
+                 ORDER BY INDEX_NAME, SEQ_IN_INDEX"
+            ),
+            100_000,
+        )
+        .map_err(|error| format!("读取 MySQL 索引失败：{error}"))?;
+    for row in result.rows {
+        let (Some(DbValue::Text(index)), Some(column)) = (row.first(), row.get(2)) else {
+            continue;
+        };
+        let unique = match row.get(1) {
+            Some(DbValue::Integer(value)) => *value == 0,
+            Some(DbValue::Text(value)) => value == "0",
+            _ => false,
+        };
+        let primary = index.eq_ignore_ascii_case("PRIMARY");
+        let column = column.display();
+        if let Some(last) = extras
+            .indexes
+            .last_mut()
+            .filter(|item| item.name == *index)
+        {
+            last.columns.push(column);
+        } else {
+            extras.indexes.push(IndexMeta {
+                name: index.clone(),
+                unique,
+                primary,
+                droppable: !primary,
+                columns: vec![column],
+                included: Vec::new(),
+                filter: None,
+            });
+        }
+    }
+    extras.indexes.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let result = session
+        .execute(
+            &format!(
+                "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME, \
+                        k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE \
+                 FROM information_schema.KEY_COLUMN_USAGE k \
+                 JOIN information_schema.REFERENTIAL_CONSTRAINTS r \
+                   ON r.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA \
+                  AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+                  AND r.TABLE_NAME = k.TABLE_NAME \
+                 WHERE k.TABLE_SCHEMA = {db} AND k.TABLE_NAME = {tb} \
+                   AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+                 ORDER BY k.CONSTRAINT_NAME, k.ORDINAL_POSITION"
+            ),
+            100_000,
+        )
+        .map_err(|error| format!("读取 MySQL 外键失败：{error}"))?;
+    for row in result.rows {
+        let (
+            Some(DbValue::Text(constraint)),
+            Some(column),
+            Some(referenced_table),
+            Some(referenced_column),
+        ) = (row.first(), row.get(1), row.get(2), row.get(3))
+        else {
+            continue;
+        };
+        let on_delete = row.get(4).map(DbValue::display).unwrap_or_default();
+        let on_update = row.get(5).map(DbValue::display).unwrap_or_default();
+        if let Some(last) = extras
+            .foreign_keys
+            .last_mut()
+            .filter(|item| item.name == *constraint)
+        {
+            last.columns.push(column.display());
+            last.referenced_columns.push(referenced_column.display());
+        } else {
+            extras.foreign_keys.push(ForeignKeyMeta {
+                name: constraint.clone(),
+                columns: vec![column.display()],
+                referenced_table: referenced_table.display(),
+                referenced_columns: vec![referenced_column.display()],
+                on_delete,
+                on_update,
+            });
+        }
+    }
+    extras
+        .foreign_keys
+        .sort_by(|left, right| left.name.cmp(&right.name));
+
+    let result = session
+        .execute(
+            &format!(
+                "SELECT tc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
+                 FROM information_schema.TABLE_CONSTRAINTS tc \
+                 JOIN information_schema.CHECK_CONSTRAINTS cc \
+                   ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA \
+                  AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+                 WHERE tc.CONSTRAINT_TYPE = 'CHECK' \
+                   AND tc.TABLE_SCHEMA = {db} AND tc.TABLE_NAME = {tb} \
+                 ORDER BY tc.CONSTRAINT_NAME"
+            ),
+            100_000,
+        )
+        .map_err(|error| format!("读取 MySQL CHECK 约束失败：{error}"))?;
+    for row in result.rows {
+        let Some(DbValue::Text(name)) = row.first() else {
+            continue;
+        };
+        extras.check_constraints.push(CheckMeta {
+            name: name.clone(),
+            expression: row.get(1).map(DbValue::display).unwrap_or_default(),
+        });
+    }
+
+    let result = session
+        .execute(
+            &format!(
+                "SELECT TRIGGER_NAME, ACTION_TIMING, EVENT_MANIPULATION \
+                 FROM information_schema.TRIGGERS \
+                 WHERE TRIGGER_SCHEMA = {db} AND EVENT_OBJECT_TABLE = {tb} \
+                 ORDER BY TRIGGER_NAME, EVENT_MANIPULATION"
+            ),
+            100_000,
+        )
+        .map_err(|error| format!("读取 MySQL 触发器失败：{error}"))?;
+    for row in result.rows {
+        let Some(DbValue::Text(name)) = row.first() else {
+            continue;
+        };
+        let timing = row.get(1).map(DbValue::display).unwrap_or_default();
+        let event = row.get(2).map(DbValue::display).unwrap_or_default();
+        if let Some(last) = extras.triggers.last_mut().filter(|item| item.name == *name) {
+            if !event.is_empty() && !last.events.split('/').any(|item| item == event.as_str())
+            {
+                if !last.events.is_empty() {
+                    last.events.push('/');
+                }
+                last.events.push_str(&event);
+            }
+            if last.timing.is_empty() {
+                last.timing = timing;
+            }
+        } else {
+            extras.triggers.push(TriggerMeta {
+                name: name.clone(),
+                timing,
+                events: event,
+                disabled: false,
+            });
+        }
+    }
+    Ok(extras)
+}
+
+/// Loads MSSQL indexes, foreign keys, CHECK constraints and triggers for one
+/// table when it is expanded in the object tree.
+pub(crate) fn load_mssql_table_extras(
+    session: &dyn Session,
+    database: &str,
+    schema: Option<&str>,
+    table: &str,
+) -> Result<TableExtras, String> {
+    session
+        .execute(&format!("USE {}", quote_mssql(database)), 1)
+        .map_err(|error| format!("切换到数据库 {database} 失败：{error}"))?;
+    let schema = schema.unwrap_or("dbo");
+    let schema_lit = mssql_nliteral(schema);
+    let table_lit = mssql_nliteral(table);
+    let mut extras = TableExtras::default();
+
+    let result = session
+        .execute(
+            &format!(
+                "SELECT s.name, t.name, i.name, i.is_unique, c.name, i.is_primary_key, \
+                        i.is_unique_constraint, ic.is_included_column, i.filter_definition \
+                 FROM sys.tables t \
+                 JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 JOIN sys.indexes i ON i.object_id = t.object_id \
+                 JOIN sys.index_columns ic \
+                   ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                 JOIN sys.columns c \
+                   ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+                 WHERE s.name = {schema_lit} AND t.name = {table_lit} \
+                   AND i.name IS NOT NULL \
+                 ORDER BY i.name, ic.is_included_column, ic.key_ordinal, ic.index_column_id"
+            ),
+            100_000,
+        )
+        .map_err(|error| format!("读取 MSSQL 索引失败：{error}"))?;
+    for row in result.rows {
+        let (Some(DbValue::Text(_)), Some(DbValue::Text(_)), Some(DbValue::Text(index)), Some(column)) =
+            (row.first(), row.get(1), row.get(2), row.get(4))
+        else {
+            continue;
+        };
+        let unique = matches!(row.get(3), Some(DbValue::Integer(value)) if *value != 0);
+        let primary = matches!(row.get(5), Some(DbValue::Integer(value)) if *value != 0);
+        let unique_constraint =
+            matches!(row.get(6), Some(DbValue::Integer(value)) if *value != 0);
+        let included = matches!(row.get(7), Some(DbValue::Integer(value)) if *value != 0);
+        let filter = row
+            .get(8)
+            .map(DbValue::display)
+            .filter(|value| !value.trim().is_empty());
+        let column = column.display();
+        if let Some(last) = extras.indexes.last_mut().filter(|item| item.name == *index) {
+            if included {
+                last.included.push(column);
+            } else {
+                last.columns.push(column);
+            }
+            if last.filter.is_none() {
+                last.filter = filter;
+            }
+        } else {
+            extras.indexes.push(IndexMeta {
+                name: index.clone(),
+                unique,
+                primary,
+                droppable: !primary && !unique_constraint,
+                columns: if included { Vec::new() } else { vec![column.clone()] },
+                included: if included { vec![column] } else { Vec::new() },
+                filter,
+            });
+        }
+    }
+    extras.indexes.sort_by(|left, right| left.name.cmp(&right.name));
+
+    let result = session
+        .execute(
+            &format!(
+                "SELECT fk.name, pc.name, rs.name, rt.name, rc.name, \
+                        fk.delete_referential_action_desc, fk.update_referential_action_desc \
+                 FROM sys.foreign_keys fk \
+                 JOIN sys.tables pt ON pt.object_id = fk.parent_object_id \
+                 JOIN sys.schemas ps ON ps.schema_id = pt.schema_id \
+                 JOIN sys.foreign_key_columns fkc ON fkc.constraint_object_id = fk.object_id \
+                 JOIN sys.columns pc \
+                   ON pc.object_id = fkc.parent_object_id AND pc.column_id = fkc.parent_column_id \
+                 JOIN sys.tables rt ON rt.object_id = fk.referenced_object_id \
+                 JOIN sys.schemas rs ON rs.schema_id = rt.schema_id \
+                 JOIN sys.columns rc \
+                   ON rc.object_id = fkc.referenced_object_id AND rc.column_id = fkc.referenced_column_id \
+                 WHERE ps.name = {schema_lit} AND pt.name = {table_lit} \
+                 ORDER BY fk.name, fkc.constraint_column_id"
+            ),
+            100_000,
+        )
+        .map_err(|error| format!("读取 MSSQL 外键失败：{error}"))?;
+    for row in result.rows {
+        let (
+            Some(DbValue::Text(constraint)),
+            Some(column),
+            Some(referenced_schema),
+            Some(referenced_table),
+            Some(referenced_column),
+        ) = (row.first(), row.get(1), row.get(2), row.get(3), row.get(4))
+        else {
+            continue;
+        };
+        let on_delete = row.get(5).map(DbValue::display).unwrap_or_default();
+        let on_update = row.get(6).map(DbValue::display).unwrap_or_default();
+        let referenced_table = format!(
+            "{}.{}",
+            referenced_schema.display(),
+            referenced_table.display()
+        );
+        if let Some(last) = extras
+            .foreign_keys
+            .last_mut()
+            .filter(|item| item.name == *constraint)
+        {
+            last.columns.push(column.display());
+            last.referenced_columns.push(referenced_column.display());
+        } else {
+            extras.foreign_keys.push(ForeignKeyMeta {
+                name: constraint.clone(),
+                columns: vec![column.display()],
+                referenced_table,
+                referenced_columns: vec![referenced_column.display()],
+                on_delete,
+                on_update,
+            });
+        }
+    }
+    extras
+        .foreign_keys
+        .sort_by(|left, right| left.name.cmp(&right.name));
+
+    let result = session
+        .execute(
+            &format!(
+                "SELECT ck.name, ck.definition \
+                 FROM sys.check_constraints ck \
+                 JOIN sys.tables t ON t.object_id = ck.parent_object_id \
+                 JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 WHERE s.name = {schema_lit} AND t.name = {table_lit} \
+                 ORDER BY ck.name"
+            ),
+            100_000,
+        )
+        .map_err(|error| format!("读取 MSSQL CHECK 约束失败：{error}"))?;
+    for row in result.rows {
+        let Some(DbValue::Text(name)) = row.first() else {
+            continue;
+        };
+        extras.check_constraints.push(CheckMeta {
+            name: name.clone(),
+            expression: row.get(1).map(DbValue::display).unwrap_or_default(),
+        });
+    }
+
+    let result = session
+        .execute(
+            &format!(
+                "SELECT tr.name, tr.is_instead_of_trigger, te.type_desc, tr.is_disabled \
+                 FROM sys.triggers tr \
+                 JOIN sys.tables t ON t.object_id = tr.parent_id \
+                 JOIN sys.schemas s ON s.schema_id = t.schema_id \
+                 LEFT JOIN sys.trigger_events te ON te.object_id = tr.object_id \
+                 WHERE s.name = {schema_lit} AND t.name = {table_lit} \
+                 ORDER BY tr.name, te.type_desc"
+            ),
+            100_000,
+        )
+        .map_err(|error| format!("读取 MSSQL 触发器失败：{error}"))?;
+    for row in result.rows {
+        let Some(DbValue::Text(name)) = row.first() else {
+            continue;
+        };
+        let instead_of = matches!(row.get(1), Some(DbValue::Integer(value)) if *value != 0);
+        let timing = if instead_of { "INSTEAD OF" } else { "AFTER" };
+        let event = row
+            .get(2)
+            .map(DbValue::display)
+            .filter(|event| !event.is_empty())
+            .unwrap_or_default();
+        let disabled = matches!(row.get(3), Some(DbValue::Integer(value)) if *value != 0);
+        if let Some(last) = extras.triggers.last_mut().filter(|item| item.name == *name) {
+            if !event.is_empty() {
+                if !last.events.is_empty() {
+                    last.events.push('/');
+                }
+                last.events.push_str(&event);
+            }
+        } else {
+            extras.triggers.push(TriggerMeta {
+                name: name.clone(),
+                timing: timing.to_string(),
+                events: event,
+                disabled,
+            });
+        }
+    }
+    Ok(extras)
+}
+
+fn load_mssql_database_infos(
+    session: &dyn Session,
+    filter: &str,
+) -> Vec<DatabaseInfo> {
+    let query = format!(
+        "SELECT d.name, d.state_desc, HAS_DBACCESS(d.name), d.is_read_only, \
+                COALESCE(m.mirroring_role_desc, ''), COALESCE(m.mirroring_state_desc, ''), \
+                COALESCE(ag.name, ''), COALESCE(ars.synchronization_state_desc, '') \
+         FROM sys.databases d \
+         LEFT JOIN sys.database_mirroring m ON m.database_id = d.database_id \
+         LEFT JOIN sys.dm_hadr_database_replica_states ars \
+           ON ars.database_id = d.database_id AND ars.is_local = 1 \
+         LEFT JOIN sys.availability_replicas ar ON ar.replica_id = ars.replica_id \
+         LEFT JOIN sys.availability_groups ag ON ag.group_id = ar.group_id \
+         WHERE {filter} \
+         ORDER BY d.database_id"
+    );
+    let result = session.execute(&query, 10_000).or_else(|_| {
+        session.execute(
+            &format!(
+                "SELECT name, state_desc, HAS_DBACCESS(name), is_read_only, '', '', '', '' \
+                 FROM sys.databases \
+                 WHERE {filter} \
+                 ORDER BY database_id"
+            ),
+            10_000,
+        )
+    });
+    let Ok(result) = result else {
+        return Vec::new();
+    };
+    let mut infos = Vec::new();
+    for row in result.rows {
+        let Some(name) = row.first().map(DbValue::display) else {
+            continue;
+        };
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            continue;
+        }
+        let state = row.get(1).map(DbValue::display).unwrap_or_default();
+        let accessible = match row.get(2) {
+            Some(DbValue::Integer(value)) => *value != 0,
+            Some(DbValue::Text(value)) => {
+                value == "1" || value.eq_ignore_ascii_case("true")
+            }
+            _ => true,
+        };
+        let read_only = matches!(row.get(3), Some(DbValue::Integer(value)) if *value != 0)
+            || row
+                .get(3)
+                .map(DbValue::display)
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
+        let mirror_role = mssql_text_or_empty(row.get(4));
+        let mirror_state = mssql_text_or_empty(row.get(5));
+        let availability_group = mssql_text_or_empty(row.get(6));
+        let sync_state = mssql_text_or_empty(row.get(7));
+        let label = mssql_database_status_label(
+            &state,
+            read_only,
+            &mirror_role,
+            &mirror_state,
+            &availability_group,
+            &sync_state,
+        );
+        infos.push(DatabaseInfo {
+            name,
+            accessible,
+            state: state.trim().to_string(),
+            read_only,
+            status: label,
+            mirror_role,
+            mirror_state,
+            availability_group,
+            sync_state,
+        });
+    }
+    infos
 }
 
 fn load_mssql_database_status(
@@ -2313,6 +3161,54 @@ mod tests {
         );
     }
 
+    #[test]
+    fn lazy_mysql_database_loading_lists_then_merges_one_database() {
+        let mut metadata = Metadata::load_mysql_databases(&FakeMysql, false);
+        assert_eq!(metadata.databases, vec!["analytics", "dbcraft_test"]);
+        assert_eq!(metadata.database_infos.len(), 2);
+        assert!(metadata.database_infos.iter().all(|info| info.accessible));
+        assert!(metadata.tables.is_empty());
+        assert!(metadata.views.is_empty());
+        let current = metadata.current_database.clone().unwrap();
+        assert_eq!(current, "dbcraft_test");
+        let objects = Metadata::load_mysql_database(&FakeMysql, &current, false);
+        assert_eq!(objects.tables.len(), 2);
+        assert_eq!(objects.views.len(), 1);
+        metadata.merge_database_objects(&current, objects);
+        assert_eq!(metadata.tables.len(), 2);
+        assert_eq!(metadata.views.len(), 1);
+        assert_eq!(metadata.current_database.as_deref(), Some("dbcraft_test"));
+    }
+
+    #[test]
+    fn lazy_mssql_database_loading_reports_inaccessible_state() {
+        let mut metadata = Metadata::load_mssql_databases(&FakeMssql, false);
+        assert_eq!(metadata.databases, vec!["fanr", "sales"]);
+        assert!(metadata.tables.is_empty());
+        assert_eq!(metadata.database_infos.len(), 3);
+        let restoring = metadata
+            .database_infos
+            .iter()
+            .find(|info| info.name == "restoring_db")
+            .expect("inaccessible database stays visible");
+        assert!(!restoring.accessible);
+        assert_eq!(restoring.state_label(), "RESTORING");
+        let fanr = metadata
+            .database_infos
+            .iter()
+            .find(|info| info.name == "fanr")
+            .unwrap();
+        assert!(fanr.accessible);
+        assert!(fanr.status.contains("主体"));
+        let objects = Metadata::load_mssql_database(&FakeMssql, "fanr", false);
+        assert_eq!(objects.tables.len(), 1);
+        metadata.merge_database_objects("fanr", objects);
+        assert_eq!(metadata.tables.len(), 1);
+        assert!(metadata.tables.iter().all(|table| {
+            table.database.as_deref() == Some("fanr")
+        }));
+    }
+
     struct FakeMssql;
 
     impl Session for FakeMssql {
@@ -2323,6 +3219,39 @@ mod tests {
                 vec![
                     vec![DbValue::Text("fanr".into())],
                     vec![DbValue::Text("sales".into())],
+                ]
+            } else if sql.starts_with("SELECT d.name, d.state_desc, HAS_DBACCESS") {
+                vec![
+                    vec![
+                        DbValue::Text("fanr".into()),
+                        DbValue::Text("ONLINE".into()),
+                        DbValue::Integer(1),
+                        DbValue::Integer(0),
+                        DbValue::Text("PRINCIPAL".into()),
+                        DbValue::Text("SYNCHRONIZED".into()),
+                        DbValue::Null,
+                        DbValue::Null,
+                    ],
+                    vec![
+                        DbValue::Text("sales".into()),
+                        DbValue::Text("ONLINE".into()),
+                        DbValue::Integer(1),
+                        DbValue::Integer(0),
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Text("AG1".into()),
+                        DbValue::Text("SYNCHRONIZING".into()),
+                    ],
+                    vec![
+                        DbValue::Text("restoring_db".into()),
+                        DbValue::Text("RESTORING".into()),
+                        DbValue::Integer(0),
+                        DbValue::Integer(0),
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Null,
+                        DbValue::Null,
+                    ],
                 ]
             } else if sql.starts_with("SELECT d.name, d.state_desc") {
                 vec![
@@ -2658,7 +3587,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let metadata = Metadata::from_session(&session);
+        let metadata = Metadata::from_session(&session, false);
         assert_eq!(metadata.tables.len(), 1);
         assert_eq!(metadata.tables[0].name, "users");
         assert_eq!(metadata.tables[0].columns.len(), 2);
@@ -2690,12 +3619,44 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let metadata = Metadata::from_session(&session);
+        let metadata = Metadata::from_session(&session, false);
         let orders = metadata.find_table(None, None, "orders").unwrap();
         assert_eq!(orders.foreign_keys.len(), 1);
         assert_eq!(orders.foreign_keys[0].columns, vec!["user_id"]);
         assert_eq!(orders.foreign_keys[0].referenced_table, "users");
         assert_eq!(orders.foreign_keys[0].referenced_columns, vec!["id"]);
         assert_eq!(orders.foreign_keys[0].on_delete, "CASCADE");
+    }
+
+    #[test]
+    fn lazy_sqlite_loader_defers_table_extras_until_requested() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .with_connection(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);\
+                     CREATE INDEX idx_users_name ON users(name);\
+                     CREATE TRIGGER trg_users_ai AFTER INSERT ON users \
+                         BEGIN SELECT 1; END;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mut metadata = Metadata::from_session_lazy(&session, false);
+        let users = metadata.find_table(None, None, "users").unwrap();
+        assert_eq!(users.columns.len(), 2);
+        assert!(users.indexes.is_empty());
+        assert!(users.triggers.is_empty());
+        let extras = Metadata::load_sqlite_table_extras(&session, "users", false).unwrap();
+        assert_eq!(extras.indexes.len(), 1);
+        assert_eq!(extras.indexes[0].name, "idx_users_name");
+        assert_eq!(extras.triggers.len(), 1);
+        assert_eq!(extras.triggers[0].name, "trg_users_ai");
+        assert!(
+            metadata.apply_table_extras(None, None, "users", extras)
+        );
+        let users = metadata.find_table(None, None, "users").unwrap();
+        assert_eq!(users.indexes.len(), 1);
+        assert_eq!(users.triggers.len(), 1);
     }
 }

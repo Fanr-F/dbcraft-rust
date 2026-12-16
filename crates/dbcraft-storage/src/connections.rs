@@ -36,6 +36,9 @@ pub struct ConnectionProfile {
     pub encrypted_password: Option<String>,
     #[serde(default)]
     pub production: bool,
+    /// Reference-compatible environment tag: `dev`, `test` or `prod`.
+    #[serde(default)]
+    pub environment: Option<String>,
     #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
@@ -46,6 +49,15 @@ pub struct ConnectionProfile {
     /// Optional object-tree group name.
     #[serde(default)]
     pub group: Option<String>,
+    /// Whether the connection rejects write operations / edits in the UI.
+    #[serde(default)]
+    pub read_only: bool,
+    /// Optional friendly server name shown in the tree subtitle.
+    #[serde(default)]
+    pub server_name: Option<String>,
+    /// Per-connection "show system objects" tree toggle.
+    #[serde(default)]
+    pub show_system_objects: Option<bool>,
     /// Milliseconds since the Unix epoch for the last opened tab.
     #[serde(default)]
     pub last_used: u64,
@@ -69,6 +81,8 @@ pub struct ConnectionExport {
     #[serde(default)]
     pub production: bool,
     #[serde(default)]
+    pub environment: Option<String>,
+    #[serde(default)]
     pub user: Option<String>,
     #[serde(default)]
     pub database: Option<String>,
@@ -76,6 +90,12 @@ pub struct ConnectionExport {
     pub tls: bool,
     #[serde(default)]
     pub group: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub server_name: Option<String>,
+    #[serde(default)]
+    pub show_system_objects: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,10 +127,14 @@ impl ConnectionStore {
             instance: None,
             encrypted_password: None,
             production: false,
+            environment: None,
             user: None,
             database: None,
             tls: false,
             group: None,
+            read_only: false,
+            server_name: None,
+            show_system_objects: None,
             last_used: 0,
         });
         id
@@ -150,25 +174,43 @@ impl ConnectionStore {
             .find(|item| item.target.eq_ignore_ascii_case(target))
     }
 
+    fn export_entry(profile: &ConnectionProfile) -> ConnectionExport {
+        ConnectionExport {
+            name: profile.name.clone(),
+            kind: profile.kind,
+            target: profile.target.clone(),
+            instance: profile.instance.clone(),
+            production: profile.production,
+            environment: profile.environment.clone(),
+            user: profile.user.clone(),
+            database: profile.database.clone(),
+            tls: profile.tls,
+            group: profile.group.clone(),
+            read_only: profile.read_only,
+            server_name: profile.server_name.clone(),
+            show_system_objects: profile.show_system_objects,
+        }
+    }
+
     /// Serializes connection settings without passwords (there are none for
     /// SQLite) or local IDs.
     pub fn export_json(&self) -> Result<String, serde_json::Error> {
         let items: Vec<ConnectionExport> = self
             .connections
             .iter()
-            .map(|profile| ConnectionExport {
-                name: profile.name.clone(),
-                kind: profile.kind,
-                target: profile.target.clone(),
-                instance: profile.instance.clone(),
-                production: profile.production,
-                user: profile.user.clone(),
-                database: profile.database.clone(),
-                tls: profile.tls,
-                group: profile.group.clone(),
-            })
+            .map(Self::export_entry)
             .collect();
         serde_json::to_string_pretty(&items)
+    }
+
+    /// Serializes a single connection's portable settings, or `None` when the
+    /// connection no longer exists.
+    pub fn export_connection_json(&self, id: u64) -> Result<Option<String>, serde_json::Error> {
+        let Some(profile) = self.get(id) else {
+            return Ok(None);
+        };
+        let items = [Self::export_entry(profile)];
+        serde_json::to_string_pretty(&items).map(Some)
     }
 
     /// Imports exported profiles, skipping duplicates by name + target.
@@ -185,7 +227,11 @@ impl ConnectionStore {
             let id = self.add(item.name, item.kind, item.target);
             if let Some(profile) = self.get_mut(id) {
                 profile.production = item.production;
+                profile.environment = item.environment;
                 profile.instance = item.instance;
+                profile.read_only = item.read_only;
+                profile.server_name = item.server_name;
+                profile.show_system_objects = item.show_system_objects;
                 profile.user = item.user;
                 profile.database = item.database;
                 profile.tls = item.tls;
@@ -246,6 +292,9 @@ mod tests {
         source.get_mut(id).unwrap().tls = true;
         source.get_mut(id).unwrap().group = Some("本地".into());
         source.get_mut(id).unwrap().instance = Some("SQLEXPRESS".into());
+        source.get_mut(id).unwrap().read_only = true;
+        source.get_mut(id).unwrap().server_name = Some("主库".into());
+        source.get_mut(id).unwrap().show_system_objects = Some(true);
         source.get_mut(id).unwrap().encrypted_password = Some("deadbeef".into());
         let json = source.export_json().unwrap();
         assert!(!json.contains("\"id\""));
@@ -260,6 +309,9 @@ mod tests {
         assert!(target.list()[0].tls);
         assert_eq!(target.list()[0].group.as_deref(), Some("本地"));
         assert_eq!(target.list()[0].instance.as_deref(), Some("SQLEXPRESS"));
+        assert!(target.list()[0].read_only);
+        assert_eq!(target.list()[0].server_name.as_deref(), Some("主库"));
+        assert_eq!(target.list()[0].show_system_objects, Some(true));
         assert!(target.list()[0].encrypted_password.is_none());
 
         let summary = target.import_json(&json).unwrap();
