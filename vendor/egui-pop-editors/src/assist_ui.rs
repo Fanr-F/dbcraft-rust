@@ -732,7 +732,7 @@ pub(crate) fn surfaces(
             let items = c.items.clone();
             drop(m);
             let row_height = (font.size + 12.0).max(ui.spacing().interact_size.y).max(24.0);
-            let max_height = row_height * 14.0;
+            let max_height = row_height * 7.0;
             let screen = ctx.content_rect();
             let area_pos = if below.y + max_height + 12.0 > screen.bottom() {
                 cursor.left_top() - vec2(0.0, max_height + 2.0)
