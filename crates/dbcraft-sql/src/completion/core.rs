@@ -69,8 +69,9 @@ pub fn relation_kinds_for_clause(clause: &str) -> Vec<CompletionKind> {
                 | "mysql-truncate-table"
                 | "mysql-alter-table-name"
                 | "mysql-show-database"
-                | "mysql-drop-database-name"
                 | "mysql-rename-table-name"
+                | "mysql-optimizer-hint-table"
+                | "mysql-flush-tables-tail"
         )
     {
         vec![CompletionKind::Table, CompletionKind::View]
@@ -145,8 +146,9 @@ pub fn completion_expectation(context: &CompletionContext) -> CompletionExpectat
                 | "mysql-truncate-table"
                 | "mysql-alter-table-name"
                 | "mysql-show-database"
-                | "mysql-drop-database-name"
                 | "mysql-rename-table-name"
+                | "mysql-optimizer-hint-table"
+                | "mysql-flush-tables-tail"
         );
     CompletionExpectation {
         columns: context.insert_column_list
@@ -155,7 +157,9 @@ pub fn completion_expectation(context: &CompletionContext) -> CompletionExpectat
         tables: table_position,
         procedures: clause == "exec" || clause == "execute",
         schemas: table_position,
-        databases: table_position || clause == "use",
+        databases: table_position
+            || clause == "use"
+            || clause == "mysql-drop-database-name",
         join_on: clause == "on",
         column_names: context.insert_column_list,
     }
@@ -424,6 +428,19 @@ fn keyword_clause_boost(clause: &str, label: &str) -> i32 {
             "LOW_PRIORITY",
             "DELAYED",
             "HIGH_PRIORITY",
+        ],
+        "select" => &[
+            "DISTINCT",
+            "DISTINCTROW",
+            "ALL",
+            "HIGH_PRIORITY",
+            "STRAIGHT_JOIN",
+            "SQL_SMALL_RESULT",
+            "SQL_BIG_RESULT",
+            "SQL_BUFFER_RESULT",
+            "SQL_NO_CACHE",
+            "SQL_CALC_FOUND_ROWS",
+            "INTO",
         ],
         "replace" => &["INTO", "LOW_PRIORITY", "DELAYED"],
         "delete" => &["FROM", "IGNORE", "LOW_PRIORITY", "QUICK"],
@@ -756,6 +773,7 @@ pub fn completion_candidates_for_context(
     for label in &groups.keywords {
         let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Keyword);
         item.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+        item.boost = keyword_clause_boost(&context.clause, label);
         items.push(item);
     }
     for label in &groups.functions {
@@ -1055,52 +1073,62 @@ pub const SQL_FUNCTIONS_SQLITE: &[&str] = &[
     "ABS", "RANDOM", "TYPEOF", "JSON_EXTRACT",
 ];
 pub const SQL_FUNCTIONS_MYSQL: &[&str] = &[
-    "COUNT",
-    "SUM",
-    "AVG",
-    "MIN",
-    "MAX",
-    "COALESCE",
-    "IFNULL",
-    "NULLIF",
-    "CONCAT",
-    "GROUP_CONCAT",
-    "NOW",
-    "CURDATE",
-    "CURTIME",
-    "DATE_FORMAT",
-    "STR_TO_DATE",
-    "DATEDIFF",
-    "DATE_ADD",
-    "DATE_SUB",
-    "JSON_EXTRACT",
-    "JSON_UNQUOTE",
-    "ROUND",
-    "ABS",
-    "LENGTH",
-    "SUBSTRING",
-    "UPPER",
-    "LOWER",
+    // aggregate
+    "COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT", "STD", "STDDEV", "STDDEV_POP",
+    "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP", "BIT_AND", "BIT_OR", "BIT_XOR",
+    "JSON_ARRAYAGG", "JSON_OBJECTAGG", "ANY_VALUE",
+    // window
+    "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "LAG", "LEAD", "FIRST_VALUE", "LAST_VALUE",
+    "NTH_VALUE", "CUME_DIST", "PERCENT_RANK",
+    // string
+    "CONCAT", "CONCAT_WS", "SUBSTRING", "SUBSTR", "LEFT", "RIGHT", "LENGTH", "CHAR_LENGTH",
+    "UPPER", "LOWER", "TRIM", "LTRIM", "RTRIM", "REPLACE", "LOCATE", "INSTR", "LPAD", "RPAD",
+    "REPEAT", "REVERSE", "FORMAT", "REGEXP_LIKE", "REGEXP_REPLACE", "REGEXP_SUBSTR",
+    "REGEXP_INSTR", "FIND_IN_SET", "FIELD", "ELT", "QUOTE",
+    // date/time
+    "NOW", "CURDATE", "CURTIME", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME",
+    "DATE_ADD", "ADDDATE", "DATE_SUB", "SUBDATE", "DATEDIFF", "TIMESTAMPDIFF", "TIMESTAMPADD",
+    "DATE_FORMAT", "STR_TO_DATE", "UNIX_TIMESTAMP", "FROM_UNIXTIME", "YEAR", "MONTH", "DAY",
+    "HOUR", "MINUTE", "SECOND", "EXTRACT", "LAST_DAY", "MAKEDATE", "ADDTIME", "SUBTIME",
+    // math
+    "ABS", "CEIL", "CEILING", "FLOOR", "ROUND", "TRUNCATE", "MOD", "POW", "POWER", "SQRT",
+    "RAND", "SIGN", "LOG", "LOG10", "LN", "EXP", "PI",
+    // conditional / control flow
+    "IF", "IFNULL", "NULLIF", "COALESCE", "CASE", "CAST", "CONVERT",
+    // JSON
+    "JSON_EXTRACT", "JSON_UNQUOTE", "JSON_OBJECT", "JSON_ARRAY", "JSON_CONTAINS",
+    "JSON_CONTAINS_PATH", "JSON_KEYS", "JSON_LENGTH", "JSON_SET", "JSON_INSERT", "JSON_REPLACE",
+    "JSON_REMOVE", "JSON_TYPE", "JSON_VALID", "JSON_SEARCH", "JSON_TABLE", "JSON_PRETTY",
+    // system / information
+    "DATABASE", "SCHEMA", "USER", "CURRENT_USER", "VERSION", "CONNECTION_ID",
+    "LAST_INSERT_ID", "ROW_COUNT", "FOUND_ROWS", "BENCHMARK", "SLEEP", "GET_LOCK",
+    "RELEASE_LOCK", "UUID", "MD5", "SHA1", "SHA2", "AES_ENCRYPT", "AES_DECRYPT",
+    // spatial
+    "ST_GeomFromText", "ST_AsText", "ST_Distance", "ST_Contains", "ST_Within", "ST_Intersects",
+    "ST_Buffer", "POINT", "MBRContains",
 ];
 pub const SQL_FUNCTIONS_MARIADB: &[&str] = &[
-    "COUNT",
-    "SUM",
-    "AVG",
-    "MIN",
-    "MAX",
-    "COALESCE",
-    "IFNULL",
-    "NULLIF",
-    "CONCAT",
-    "GROUP_CONCAT",
-    "NOW",
-    "CURDATE",
-    "DATE_FORMAT",
-    "STR_TO_DATE",
-    "JSON_EXTRACT",
-    "JSON_UNQUOTE",
-    "ROUND",
-    "ABS",
+    "COUNT", "SUM", "AVG", "MIN", "MAX", "GROUP_CONCAT", "STD", "STDDEV", "STDDEV_POP",
+    "STDDEV_SAMP", "VARIANCE", "VAR_POP", "VAR_SAMP", "BIT_AND", "BIT_OR", "BIT_XOR",
+    "JSON_ARRAYAGG", "JSON_OBJECTAGG", "ROW_NUMBER", "RANK", "DENSE_RANK", "NTILE", "LAG",
+    "LEAD", "FIRST_VALUE", "LAST_VALUE", "NTH_VALUE", "CUME_DIST", "PERCENT_RANK",
+    "PERCENTILE_CONT", "PERCENTILE_DISC", "CONCAT", "CONCAT_WS", "SUBSTRING", "SUBSTR", "LEFT",
+    "RIGHT", "LENGTH", "CHAR_LENGTH", "UPPER", "LOWER", "TRIM", "LTRIM", "RTRIM", "REPLACE",
+    "LOCATE", "INSTR", "LPAD", "RPAD", "REPEAT", "REVERSE", "FORMAT", "REGEXP_LIKE",
+    "REGEXP_REPLACE", "REGEXP_SUBSTR", "REGEXP_INSTR", "FIND_IN_SET", "FIELD", "ELT", "QUOTE",
+    "NOW", "CURDATE", "CURTIME", "CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME",
+    "DATE_ADD", "ADDDATE", "DATE_SUB", "SUBDATE", "DATEDIFF", "TIMESTAMPDIFF", "TIMESTAMPADD",
+    "DATE_FORMAT", "STR_TO_DATE", "UNIX_TIMESTAMP", "FROM_UNIXTIME", "YEAR", "MONTH", "DAY",
+    "HOUR", "MINUTE", "SECOND", "EXTRACT", "LAST_DAY", "MAKEDATE", "ABS", "CEIL", "CEILING",
+    "FLOOR", "ROUND", "TRUNCATE", "MOD", "POW", "POWER", "SQRT", "RAND", "SIGN", "LOG", "LOG10",
+    "LN", "EXP", "PI", "IF", "IFNULL", "NULLIF", "COALESCE", "CASE", "CAST", "CONVERT",
+    "JSON_EXTRACT", "JSON_UNQUOTE", "JSON_OBJECT", "JSON_ARRAY", "JSON_CONTAINS",
+    "JSON_CONTAINS_PATH", "JSON_KEYS", "JSON_LENGTH", "JSON_SET", "JSON_INSERT", "JSON_REPLACE",
+    "JSON_REMOVE", "JSON_TYPE", "JSON_VALID", "JSON_SEARCH", "JSON_TABLE", "DATABASE", "SCHEMA",
+    "USER", "CURRENT_USER", "VERSION", "CONNECTION_ID", "LAST_INSERT_ID", "ROW_COUNT",
+    "FOUND_ROWS", "BENCHMARK", "SLEEP", "GET_LOCK", "RELEASE_LOCK", "UUID", "MD5", "SHA1",
+    "SHA2", "AES_ENCRYPT", "AES_DECRYPT", "ST_GeomFromText", "ST_AsText", "ST_Distance",
+    "ST_Contains", "ST_Within", "ST_Intersects", "ST_Buffer", "POINT", "MBRContains", "SETVAL",
 ];
 pub const SQL_FUNCTIONS_MSSQL: &[&str] = &[
     "COUNT",
@@ -1442,7 +1470,7 @@ static DERIVED_ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:as\s+)?([A-Za-z_][A-Za-z0-9_$]*)").expect("derived alias regex")
 });
 static FROM_JOIN_COMMA_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)(?:from|join|,)\s*$").expect("derived before regex"));
+    LazyLock::new(|| Regex::new(r"(?i)(?:from|join|,)\s*(?:lateral\s*)?$").expect("derived before regex"));
 
 /// Extract CTE and derived-table output columns for column completion.
 pub fn extract_virtual_tables(statement: &str, dialect: Option<Dialect>) -> Vec<VirtualTable> {
@@ -1482,7 +1510,9 @@ pub fn extract_virtual_tables(statement: &str, dialect: Option<Dialect>) -> Vec<
         return analysis.ctes;
     }
     let lower = statement.to_lowercase();
-    if !lower.contains("with") && !DERIVED_RE.is_match(statement) {
+    let has_json_table = matches!(dialect, Some(Dialect::MySql | Dialect::MariaDb))
+        && lower.contains("json_table");
+    if !lower.contains("with") && !DERIVED_RE.is_match(statement) && !has_json_table {
         return Vec::new();
     }
     let masked = scan_sql(statement, statement.len()).masked;
@@ -1558,6 +1588,178 @@ pub fn extract_virtual_tables(statement: &str, dialect: Option<Dialect>) -> Vec<
             select_list_columns(&masked[open + 1..close]),
             &mut tables,
         );
+    }
+    if matches!(dialect, Some(Dialect::MySql | Dialect::MariaDb)) {
+        for table in extract_json_table_tables(statement) {
+            push(table.name, table.columns, &mut tables);
+        }
+    }
+    tables
+}
+
+static JSON_TABLE_ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^\s*(?:as\s+)?([A-Za-z_`][A-Za-z0-9_$`]*)").expect("json_table alias regex")
+});
+
+fn json_table_first_identifier(item: &str) -> String {
+    let trimmed = item.trim_start();
+    let Some(first) = trimmed.chars().next() else {
+        return String::new();
+    };
+    if first == '`' {
+        let mut name = String::new();
+        let mut chars = trimmed[1..].chars().peekable();
+        while let Some(character) = chars.next() {
+            if character == '`' {
+                if chars.peek() == Some(&'`') {
+                    chars.next();
+                    name.push('`');
+                    continue;
+                }
+                break;
+            }
+            name.push(character);
+        }
+        return name;
+    }
+    if !(first.is_alphanumeric() || first == '_' || first == '$') {
+        return String::new();
+    }
+    trimmed
+        .chars()
+        .take_while(|character| character.is_alphanumeric() || matches!(character, '_' | '$'))
+        .collect()
+}
+
+fn json_table_columns(inner: &str) -> Vec<String> {
+    let mut depth = 0i32;
+    let mut columns_open = None;
+    for (index, character) in inner.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            _ => {}
+        }
+        if depth == 0
+            && inner
+                .get(index..)
+                .and_then(|rest| rest.get(..7))
+                .is_some_and(|word| word.eq_ignore_ascii_case("columns"))
+        {
+            let before_ok = inner[..index]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+            let after_ok = inner
+                .get(index + 7..)
+                .and_then(|rest| rest.chars().next())
+                .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+            if before_ok && after_ok {
+                let rest = &inner[index + 7..];
+                if let Some(rel) = rest.find('(') {
+                    if rest[..rel].trim().is_empty() {
+                        columns_open = Some(index + 7 + rel);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let Some(columns_open) = columns_open else {
+        return Vec::new();
+    };
+    let Some(columns_close) = matching_paren(inner, columns_open) else {
+        return Vec::new();
+    };
+    let body = &inner[columns_open + 1..columns_close];
+    let mut columns = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    let mut push_item = |item: &str| {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        if upper.starts_with("NESTED")
+            && upper
+                .get(6..)
+                .and_then(|rest| rest.chars().next())
+                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+        {
+            return;
+        }
+        let name = json_table_first_identifier(trimmed);
+        if !name.is_empty() {
+            columns.push(name);
+        }
+    };
+    for (index, character) in body.char_indices() {
+        match character {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                push_item(&body[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    push_item(&body[start..]);
+    columns
+}
+
+fn extract_json_table_tables(statement: &str) -> Vec<VirtualTable> {
+    let masked = super::mysql::mysql_mask_text(statement);
+    let lower = masked.to_ascii_lowercase();
+    let mut tables = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(relative) = lower[cursor..].find("json_table") {
+        let start = cursor + relative;
+        let end_keyword = start + "json_table".len();
+        cursor = end_keyword;
+        let before_ok = masked[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+        let after_ok = masked[end_keyword..]
+            .chars()
+            .next()
+            .is_none_or(|c| !(c.is_alphanumeric() || matches!(c, '_' | '$')));
+        if !before_ok || !after_ok {
+            continue;
+        }
+        let rest = &masked[end_keyword..];
+        let Some(rel_open) = rest.find('(') else {
+            continue;
+        };
+        if !rest[..rel_open].trim().is_empty() {
+            continue;
+        }
+        let open = end_keyword + rel_open;
+        let Some(close) = matching_paren(&masked, open) else {
+            continue;
+        };
+        let columns = json_table_columns(&masked[open + 1..close]);
+        if columns.is_empty() {
+            continue;
+        }
+        let tail = &masked[close + 1..];
+        let Some(captures) = JSON_TABLE_ALIAS_RE.captures(tail) else {
+            continue;
+        };
+        let alias = captures
+            .get(1)
+            .map(|value| unquote_identifier(value.as_str()))
+            .unwrap_or_default();
+        if alias.is_empty() {
+            continue;
+        }
+        tables.push(VirtualTable {
+            name: alias,
+            columns,
+            ..VirtualTable::default()
+        });
     }
     tables
 }
@@ -3152,6 +3354,17 @@ pub fn extract_completion_context(
         .unwrap_or("");
     let raw_before = text.get(scan.statement_start..safe_cursor).unwrap_or("");
     let is_mysql_family = matches!(dialect, Some(Dialect::MySql) | Some(Dialect::MariaDb));
+    let mysql_system_variable = if is_mysql_family {
+        super::mysql::mysql_system_variable_prefix(text, start, safe_cursor)
+    } else {
+        None
+    };
+    if let Some((variable_start, variable_needle)) = &mysql_system_variable {
+        prefix = variable_needle.clone();
+        needle = variable_needle.clone();
+        qualifier.clear();
+        replace_start = *variable_start;
+    }
     let (masked_statement, masked_before) = if is_mysql_family {
         (
             super::mysql::mysql_mask_text(raw_statement),
@@ -3174,13 +3387,24 @@ pub fn extract_completion_context(
     } else {
         None
     };
+    let executable_comment_open = is_mysql_family
+        && super::mysql::mysql_in_executable_comment(raw_before);
     let mut in_literal = matches!(
         scan.mode,
         ScanMode::Single | ScanMode::Double | ScanMode::Line | ScanMode::Block
     );
-    if optimizer_hint.is_some() {
+    if is_mysql_family {
+        in_literal = match scan.mode {
+            ScanMode::Single | ScanMode::Double => true,
+            ScanMode::Line => super::mysql::mysql_in_line_comment(raw_before),
+            ScanMode::Block => !executable_comment_open,
+            _ => false,
+        };
+    }
+    if optimizer_hint.is_some() || executable_comment_open {
         in_literal = false;
-    } else if is_mysql_family && super::mysql::mysql_in_hash_comment(raw_before) {
+    }
+    if is_mysql_family && super::mysql::mysql_in_line_comment(raw_before) {
         in_literal = true;
     }
     let star = wildcard_star_index(text, safe_cursor, scan.depth);
@@ -3228,7 +3452,9 @@ pub fn extract_completion_context(
         || DBCC_PARTIAL_CONTEXT_RE.is_match(&masked_before);
     let dbcc_with_context = DBCC_WITH_CONTEXT_RE.is_match(&masked_before)
         || DBCC_WITH_PARTIAL_RE.is_match(&masked_before);
-    let clause = if let Some(hint) = optimizer_hint {
+    let clause = if mysql_system_variable.is_some() {
+        "mysql-system-variable".to_string()
+    } else if let Some(hint) = optimizer_hint {
         hint.to_string()
     } else if dbcc_context {
         "dbcc".to_string()
@@ -3246,7 +3472,9 @@ pub fn extract_completion_context(
             .unwrap_or(masked_before.as_str());
         if is_mysql_family {
             let raw_clause_source = raw_before.get(..fragment_end).unwrap_or(raw_before);
-            if let Some(mysql) = super::mysql::mysql_clause(raw_clause_source, dialect) {
+            if let Some(expr) = super::mysql::mysql_expression_clause(raw_clause_source) {
+                expr.to_string()
+            } else if let Some(mysql) = super::mysql::mysql_clause(raw_clause_source, dialect) {
                 mysql.to_string()
             } else {
                 clause_at(clause_source)

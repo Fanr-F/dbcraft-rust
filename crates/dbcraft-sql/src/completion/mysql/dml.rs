@@ -1026,8 +1026,9 @@ pub(super) fn call_clause(tokens: &[Tok]) -> Option<&'static str> {
 }
 
 pub(super) fn handler_clause(tokens: &[Tok]) -> Option<&'static str> {
-    // HANDLER tbl_name OPEN [AS alias] | READ index ... | CLOSE
-    // Note: MySQL `HANDLER tbl` table is not a standard FROM relation; offer table names.
+    // HANDLER tbl OPEN [AS alias]
+    // HANDLER tbl READ index_name { FIRST | NEXT | PREV | LAST | = | <= | >= | < | > } (values) [WHERE ...] [LIMIT ...]
+    // HANDLER tbl CLOSE
     let after = &tokens[1..];
     if after.is_empty() {
         return Some("mysql-handler-start");
@@ -1039,27 +1040,90 @@ pub(super) fn handler_clause(tokens: &[Tok]) -> Option<&'static str> {
     if rest.is_empty() {
         return Some("mysql-handler-action");
     }
-    match last_word(rest) {
-        Some("OPEN") => {
-            if rest.len() == 1 {
-                Some("mysql-handler-as")
-            } else {
-                Some(NO_SUGGEST)
-            }
+    if is_word(&rest[0], "OPEN") {
+        let tail = &rest[1..];
+        if tail.is_empty() {
+            return Some("mysql-handler-as");
         }
-        Some("READ") => {
-            if rest.len() == 1 {
-                Some("mysql-handler-read-mode")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        Some("FROM") => Some("mysql-handler-values"),
-        Some("WHERE") => None,
-        Some("LIMIT") => Some("mysql-limit-tail"),
-        Some("CLOSE") => Some(NO_SUGGEST),
-        _ => Some("mysql-handler-read-mode"),
+        return Some(NO_SUGGEST);
     }
+    if is_word(&rest[0], "CLOSE") {
+        return Some(NO_SUGGEST);
+    }
+    if !is_word(&rest[0], "READ") {
+        return Some("mysql-handler-action");
+    }
+    let tail = &rest[1..];
+    if tail.is_empty() {
+        return Some("mysql-handler-index-name");
+    }
+    let Some(index_end) = skip_identifier(tail, 0) else {
+        return Some("mysql-handler-index-name");
+    };
+    let after_index = &tail[index_end..];
+    if after_index.is_empty() {
+        return Some("mysql-handler-read-mode");
+    }
+    let mode_len = match &after_index[0] {
+        Tok::Word(word) if matches!(word.as_str(), "FIRST" | "NEXT" | "PREV" | "LAST") => 1,
+        Tok::Eq => 1,
+        Tok::Other('<' | '>') => {
+            if matches!(after_index.get(1), Some(Tok::Eq)) {
+                2
+            } else {
+                1
+            }
+        }
+        _ => return Some("mysql-handler-read-mode"),
+    };
+    let mode = &after_index[0];
+    let after_mode = &after_index[mode_len..];
+    let is_operator = matches!(mode, Tok::Eq | Tok::Other('<' | '>'));
+    if is_operator {
+        if after_mode.is_empty() {
+            return Some("mysql-handler-values-open");
+        }
+        if !matches!(after_mode[0], Tok::Open) {
+            return Some("mysql-handler-values-open");
+        }
+        let Some(close) = skip_closed_group(after_mode, 0) else {
+            return Some("mysql-expression");
+        };
+        return handler_tail_clause(&after_mode[close..]);
+    }
+    if after_mode.is_empty() {
+        return Some("mysql-handler-tail-keywords");
+    }
+    handler_tail_clause(after_mode)
+}
+
+fn handler_tail_clause(tail: &[Tok]) -> Option<&'static str> {
+    if tail.is_empty() {
+        return Some("mysql-handler-tail-keywords");
+    }
+    let words = top_level_word_positions(tail);
+    let last = words.last().map(|(_, word)| *word).unwrap_or("");
+    if last == "LIMIT" {
+        return Some(NO_SUGGEST);
+    }
+    if let Some(where_index) = words.iter().position(|(_, word)| *word == "WHERE") {
+        let where_pos = words[where_index].0;
+        let after_where = &tail[where_pos + 1..];
+        if top_level_word_index(after_where, "LIMIT").is_some() {
+            return Some(NO_SUGGEST);
+        }
+        return Some("mysql-handler-where");
+    }
+    if last == "WHERE" {
+        return Some("mysql-handler-where");
+    }
+    if is_word(&tail[0], "WHERE") {
+        return Some("mysql-handler-where");
+    }
+    if is_word(&tail[0], "LIMIT") {
+        return Some(NO_SUGGEST);
+    }
+    Some("mysql-handler-tail-keywords")
 }
 
 // Re-export helper used by ddl?

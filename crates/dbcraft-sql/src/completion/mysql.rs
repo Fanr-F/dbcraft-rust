@@ -17,23 +17,24 @@ mod states;
 
 pub(crate) use states::{
     is_mysql_column_clause, is_mysql_table_clause, mysql_alter_target_table, mysql_clause,
-    mysql_create_table_columns, mysql_describe_target_table, mysql_index_target_table,
-    mysql_load_target_table, mysql_opens_on_comma, mysql_opens_on_equals,
-    mysql_opens_on_open_paren, mysql_opens_on_space, mysql_referenced_table,
-    mysql_table_statement_target, mysql_trigger_target_table,
+    mysql_create_table_columns, mysql_describe_target_table, mysql_handler_target_table,
+    mysql_index_target_table, mysql_load_target_table, mysql_opens_on_comma,
+    mysql_opens_on_equals, mysql_opens_on_open_paren, mysql_opens_on_space,
+    mysql_referenced_table, mysql_table_statement_target, mysql_trigger_target_table,
 };
 pub(crate) use mysql_candidates as candidates;
 
-/// True when `before` ends inside a `#` line comment.
-pub(crate) fn mysql_in_hash_comment(before: &str) -> bool {
+/// True when `before` ends inside a MySQL line comment (`# ...` or `-- ...`
+/// where `--` is followed by whitespace/control/end).
+pub(crate) fn mysql_in_line_comment(before: &str) -> bool {
     let chars: Vec<char> = before.chars().collect();
     let mut i = 0usize;
-    let mut in_hash = false;
+    let mut in_line = false;
     while i < chars.len() {
         let c = chars[i];
-        if in_hash {
+        if in_line {
             if c == '\n' {
-                in_hash = false;
+                in_line = false;
             }
             i += 1;
             continue;
@@ -72,11 +73,15 @@ pub(crate) fn mysql_in_hash_comment(before: &str) -> bool {
                     i += 1;
                 }
             }
-            '-' if i + 1 < chars.len() && chars[i + 1] == '-' => {
+            '-' if i + 1 < chars.len()
+                && chars[i + 1] == '-'
+                && chars
+                    .get(i + 2)
+                    .map(|next| next.is_whitespace() || next.is_control())
+                    .unwrap_or(true) =>
+            {
+                in_line = true;
                 i += 2;
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
             }
             '/' if i + 1 < chars.len() && chars[i + 1] == '*' => {
                 i += 2;
@@ -86,18 +91,20 @@ pub(crate) fn mysql_in_hash_comment(before: &str) -> bool {
                 i = (i + 2).min(chars.len());
             }
             '#' => {
-                in_hash = true;
+                in_line = true;
                 i += 1;
             }
             _ => i += 1,
         }
     }
-    in_hash
+    in_line
 }
 
 /// Replace MySQL string literals and comments with spaces while preserving
-/// byte offsets and backtick identifiers. Used for the fallback clause scanner
-/// and table-name extraction, where double-quoted MySQL strings must be ignored.
+/// byte offsets and backtick identifiers. Executable comments (`/*! ... */`)
+/// keep their body because MySQL executes it. Used for the fallback clause
+/// scanner and table-name extraction, where double-quoted MySQL strings must
+/// be ignored.
 pub(crate) fn mysql_mask_text(input: &str) -> String {
     let mut bytes = input.as_bytes().to_vec();
     let chars: Vec<(usize, char)> = input.char_indices().collect();
@@ -109,8 +116,15 @@ pub(crate) fn mysql_mask_text(input: &str) -> String {
         }
     };
     let mut i = 0usize;
+    let mut in_exec_comment = false;
     while i < chars.len() {
         let (byte, c) = chars[i];
+        if in_exec_comment && c == '*' && chars.get(i + 1).is_some_and(|(_, next)| *next == '/') {
+            blank(&mut bytes, byte, chars[i + 1].0 + 1);
+            in_exec_comment = false;
+            i += 2;
+            continue;
+        }
         match c {
             '\'' | '"' => {
                 let quote = c;
@@ -162,7 +176,13 @@ pub(crate) fn mysql_mask_text(input: &str) -> String {
                 let end = if i < chars.len() { chars[i].0 } else { input.len() };
                 blank(&mut bytes, start, end);
             }
-            '-' if i + 1 < chars.len() && chars[i + 1].1 == '-' => {
+            '-' if i + 1 < chars.len()
+                && chars[i + 1].1 == '-'
+                && chars
+                    .get(i + 2)
+                    .map(|(_, next)| next.is_whitespace() || next.is_control())
+                    .unwrap_or(true) =>
+            {
                 let start = byte;
                 i += 2;
                 while i < chars.len() && chars[i].1 != '\n' {
@@ -172,6 +192,23 @@ pub(crate) fn mysql_mask_text(input: &str) -> String {
                 blank(&mut bytes, start, end);
             }
             '/' if i + 1 < chars.len() && chars[i + 1].1 == '*' => {
+                if chars.get(i + 2).map(|(_, next)| *next) == Some('!') {
+                    // `/*!80000 ... */` executable comment: blank only the
+                    // marker and version digits, keep the SQL body.
+                    let mut marker_end = i + 3;
+                    while marker_end < chars.len() && chars[marker_end].1.is_ascii_digit() {
+                        marker_end += 1;
+                    }
+                    let marker_end_byte = if marker_end < chars.len() {
+                        chars[marker_end].0
+                    } else {
+                        input.len()
+                    };
+                    blank(&mut bytes, byte, marker_end_byte);
+                    in_exec_comment = true;
+                    i = marker_end;
+                    continue;
+                }
                 let start = byte;
                 i += 2;
                 while i + 1 < chars.len() && !(chars[i].1 == '*' && chars[i + 1].1 == '/') {
@@ -187,6 +224,90 @@ pub(crate) fn mysql_mask_text(input: &str) -> String {
     String::from_utf8(bytes).unwrap_or_default()
 }
 
+/// True when `before` ends inside an unclosed executable comment `/*! ...`.
+pub(crate) fn mysql_in_executable_comment(before: &str) -> bool {
+    let chars: Vec<char> = before.chars().collect();
+    let mut i = 0usize;
+    let mut in_exec = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_exec && c == '*' && chars.get(i + 1) == Some(&'/') {
+            in_exec = false;
+            i += 2;
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                let quote = c;
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == quote {
+                        if chars.get(i + 1) == Some(&quote) {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '`' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '`' {
+                        if chars.get(i + 1) == Some(&'`') {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            '#' => {
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '-' if chars.get(i + 1) == Some(&'-')
+                && chars
+                    .get(i + 2)
+                    .map(|next| next.is_whitespace() || next.is_control())
+                    .unwrap_or(true) =>
+            {
+                i += 2;
+                while i < chars.len() && chars[i] != '\n' {
+                    i += 1;
+                }
+            }
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                if chars.get(i + 2) == Some(&'!') {
+                    let mut marker_end = i + 3;
+                    while marker_end < chars.len() && chars[marker_end].is_ascii_digit() {
+                        marker_end += 1;
+                    }
+                    in_exec = true;
+                    i = marker_end;
+                    continue;
+                }
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+            }
+            _ => i += 1,
+        }
+    }
+    in_exec
+}
+
 /// Detect completion inside an unclosed MySQL optimizer hint `/*+ ... */`.
 pub(crate) fn mysql_optimizer_hint(before: &str) -> Option<&'static str> {
     let open = before.rfind("/*+")?;
@@ -198,17 +319,100 @@ pub(crate) fn mysql_optimizer_hint(before: &str) -> Option<&'static str> {
     let last_close = content.rfind(')');
     let inside_paren = last_open.is_some_and(|open| last_close.is_none_or(|close| close < open));
     if inside_paren {
-        let before_paren = &content[..last_open.unwrap_or(0)];
-        if before_paren.to_ascii_uppercase().contains("SET_VAR") {
-            let arg = &content[last_open.unwrap_or(0) + 1..];
+        let open_pos = last_open.unwrap_or(0);
+        let hint_name = content[..open_pos]
+            .rsplit(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+            .find(|part| !part.is_empty())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let arg = &content[open_pos + 1..];
+        if hint_name == "SET_VAR" {
             if arg.contains('=') {
                 return Some("mysql-expression");
             }
+            if arg.trim().is_empty() {
+                return Some("mysql-set-variable");
+            }
+            if arg.ends_with(char::is_whitespace) {
+                return Some("mysql-set-var-eq");
+            }
             return Some("mysql-set-variable");
+        }
+        if matches!(hint_name.as_str(), "QB_NAME" | "RESOURCE_GROUP") {
+            return Some(NO_SUGGEST);
+        }
+        if matches!(
+            hint_name.as_str(),
+            "NO_MERGE"
+                | "MERGE"
+                | "SEMIJOIN"
+                | "NO_SEMIJOIN"
+                | "SUBQUERY"
+                | "NO_SUBQUERY"
+                | "BKA"
+                | "NO_BKA"
+                | "BNL"
+                | "NO_BNL"
+                | "HASH_JOIN"
+                | "NO_HASH_JOIN"
+                | "JOIN_ORDER"
+                | "JOIN_PREFIX"
+                | "JOIN_SUFFIX"
+                | "INDEX_MERGE"
+                | "NO_INDEX_MERGE"
+                | "SKIP_SCAN"
+                | "NO_SKIP_SCAN"
+                | "INDEX"
+                | "NO_INDEX"
+                | "GROUP_INDEX"
+                | "ORDER_INDEX"
+                | "JOIN_INDEX"
+                | "NO_ICP"
+                | "NO_RANGE_OPTIMIZATION"
+                | "NO_PREFETCH"
+                | "NO_DERIVED_CONDITION_PUSHDOWN"
+                | "DERIVED_CONDITION_PUSHDOWN"
+        ) {
+            return Some("mysql-optimizer-hint-table");
         }
         return Some("mysql-optimizer-hint-arg");
     }
     Some("mysql-optimizer-hint")
+}
+
+/// Detect a MySQL system-variable reference at the cursor
+/// (`@@`, `@@session.`, `@@global.`, `@@sql_...`) and return the replacement
+/// start plus the variable-name prefix to filter system variables.
+pub(crate) fn mysql_system_variable_prefix(
+    text: &str,
+    start: usize,
+    cursor: usize,
+) -> Option<(usize, String)> {
+    let prefix = text.get(start..cursor)?;
+    if !prefix.starts_with("@@") {
+        return None;
+    }
+    let after = &prefix[2..];
+    let lower = after.to_ascii_lowercase();
+    let value_offset = if lower.starts_with("session.") {
+        2 + "session.".len()
+    } else if lower.starts_with("global.") {
+        2 + "global.".len()
+    } else if lower.starts_with("local.") {
+        2 + "local.".len()
+    } else if after.contains('.') {
+        return None;
+    } else if matches!(lower.as_str(), "session" | "global" | "local") {
+        return None;
+    } else {
+        2
+    };
+    let value_start = start + value_offset;
+    if value_start > cursor || !text.is_char_boundary(value_start) {
+        return None;
+    }
+    let needle = text.get(value_start..cursor)?.to_string();
+    Some((value_start, needle))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,8 +432,14 @@ pub(crate) fn tokenize(text: &str) -> Vec<Tok> {
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     let mut index = 0usize;
     let mut line_comment = false;
+    let mut in_exec_comment = false;
     while index < chars.len() {
         let (_, character) = chars[index];
+        if in_exec_comment && character == '*' && chars.get(index + 1).is_some_and(|(_, next)| *next == '/') {
+            in_exec_comment = false;
+            index += 2;
+            continue;
+        }
         if line_comment {
             if character == '\n' {
                 line_comment = false;
@@ -261,6 +471,15 @@ pub(crate) fn tokenize(text: &str) -> Vec<Tok> {
         }
         // Block comments (`/* ... */`, `/*! ... */`, `/*+ ... */`).
         if character == '/' && chars.get(index + 1).is_some_and(|(_, next)| *next == '*') {
+            if chars.get(index + 2).is_some_and(|(_, next)| *next == '!') {
+                let mut cursor = index + 3;
+                while cursor < chars.len() && chars[cursor].1.is_ascii_digit() {
+                    cursor += 1;
+                }
+                in_exec_comment = true;
+                index = cursor;
+                continue;
+            }
             let mut cursor = index + 2;
             while cursor < chars.len() {
                 if chars[cursor].1 == '*' && chars.get(cursor + 1).is_some_and(|(_, next)| *next == '/') {
@@ -509,6 +728,211 @@ pub(crate) fn top_words(items: &[Vec<Tok>]) -> Vec<&str> {
     words
 }
 
+// ---------------------------------------------------------------------------
+// Expression-context completion (CAST / CONVERT / EXTRACT / INTERVAL / CASE)
+// ---------------------------------------------------------------------------
+
+fn is_interval_unit_word(word: &str) -> bool {
+    const UNITS: &[&str] = &[
+        "MICROSECOND", "SECOND", "MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "QUARTER", "YEAR",
+        "SECOND_MICROSECOND", "MINUTE_MICROSECOND", "MINUTE_SECOND", "HOUR_MICROSECOND",
+        "HOUR_SECOND", "HOUR_MINUTE", "DAY_MICROSECOND", "DAY_SECOND", "DAY_MINUTE", "DAY_HOUR",
+        "YEAR_MONTH",
+    ];
+    UNITS.contains(&word.to_ascii_uppercase().as_str())
+}
+
+fn expr_word_is_incomplete(word: &str) -> bool {
+    matches!(
+        word.to_ascii_uppercase().as_str(),
+        "AND" | "OR" | "XOR" | "NOT" | "IS" | "LIKE" | "REGEXP" | "RLIKE" | "IN" | "BETWEEN"
+            | "WHEN" | "THEN" | "ELSE" | "CASE" | "DIV" | "MOD" | "BINARY" | "INTERVAL"
+            | "COLLATE" | "AS" | "ON" | "USING" | "BY" | "SET" | "DISTINCT" | "ALL"
+            | "EXISTS" | "ANY" | "SOME" | "ESCAPE" | "SEPARATOR"
+    )
+}
+
+fn trailing_interval_clause(tokens: &[Tok]) -> Option<&'static str> {
+    let words = top_level_word_positions(tokens);
+    let interval_idx = words.iter().rposition(|(_, w)| *w == "INTERVAL")?;
+    let interval_pos = words[interval_idx].0;
+    let after = &tokens[interval_pos + 1..];
+    if after.is_empty() {
+        return None;
+    }
+    let last_word = after.iter().rev().find_map(word)?;
+    if is_interval_unit_word(last_word) {
+        return None;
+    }
+    let last = after.last()?;
+    let complete_value = matches!(last, Tok::Word(_) | Tok::String | Tok::Close);
+    if complete_value {
+        Some("mysql-interval-unit")
+    } else {
+        None
+    }
+}
+
+fn cast_paren_clause(inner: &[Tok]) -> Option<&'static str> {
+    let words = top_level_word_positions(inner);
+    let &(as_pos, _) = words.iter().rev().find(|(_, w)| *w == "AS")?;
+    let after = &inner[as_pos + 1..];
+    if after.is_empty() {
+        return Some("mysql-cast-type");
+    }
+    let after_words = top_level_word_positions(after);
+    let last_word = after_words.last().map(|(_, w)| *w).unwrap_or("");
+    if last_word == "SET" && after_words.iter().any(|(_, w)| *w == "CHARACTER") {
+        return Some("mysql-charset-name");
+    }
+    if last_word == "CHARACTER" {
+        return Some("mysql-database-character");
+    }
+    if matches!(last_word, "CHAR" | "BINARY" | "NCHAR")
+        && matches!(after.last(), Some(Tok::Word(_)))
+    {
+        return Some("mysql-cast-char");
+    }
+    Some(NO_SUGGEST)
+}
+
+fn convert_paren_clause(inner: &[Tok]) -> Option<&'static str> {
+    let words = top_level_word_positions(inner);
+    if let Some(&(using_pos, _)) = words.iter().find(|(_, w)| *w == "USING") {
+        let after = &inner[using_pos + 1..];
+        if after.is_empty() {
+            return Some("mysql-charset-name");
+        }
+        return None;
+    }
+    let items = split_top_items(inner);
+    if items.len() >= 2 {
+        let current = current_item(&items);
+        if current.is_empty() || matches!(current.last(), Some(Tok::Comma)) {
+            return Some("mysql-cast-type");
+        }
+    }
+    None
+}
+
+fn extract_paren_clause(inner: &[Tok]) -> Option<&'static str> {
+    if inner.is_empty() {
+        return Some("mysql-extract-unit");
+    }
+    let words = top_level_word_positions(inner);
+    if words.iter().any(|(_, w)| *w == "FROM") {
+        return Some("mysql-expression");
+    }
+    let first_word = words.first().map(|(_, w)| *w)?;
+    if is_interval_unit_word(first_word) {
+        return Some("mysql-extract-from");
+    }
+    Some(NO_SUGGEST)
+}
+
+fn case_clause(tokens: &[Tok]) -> Option<&'static str> {
+    let words = top_level_word_positions(tokens);
+    let mut active_cases: Vec<usize> = Vec::new();
+    for (index, &(_, word)) in words.iter().enumerate() {
+        match word {
+            "CASE" => active_cases.push(index),
+            "END" => {
+                active_cases.pop();
+            }
+            _ => {}
+        }
+    }
+    let &case_index = active_cases.last()?;
+    let case_pos = words[case_index].0;
+    let after = &tokens[case_pos + 1..];
+    if after.is_empty() {
+        return Some("mysql-case-when");
+    }
+    let after_words = top_level_word_positions(after);
+    let last_when = after_words.iter().rposition(|(_, w)| *w == "WHEN");
+    let last_then = after_words.iter().rposition(|(_, w)| *w == "THEN");
+    let last_else = after_words.iter().rposition(|(_, w)| *w == "ELSE");
+    let branch = match (last_then, last_else) {
+        (Some(then), Some(els)) if then > els => Some((then, "then")),
+        (Some(_), Some(els)) => Some((els, "else")),
+        (Some(then), None) => Some((then, "then")),
+        (None, Some(els)) => Some((els, "else")),
+        (None, None) => None,
+    };
+    match branch {
+        None => {
+            if last_when.is_none() {
+                let last = after.last()?;
+                return match last {
+                    Tok::Word(w) if expr_word_is_incomplete(w) => None,
+                    Tok::Word(_) | Tok::String | Tok::Close => Some("mysql-case-when"),
+                    _ => None,
+                };
+            }
+            let last = after.last()?;
+            match last {
+                Tok::Word(w) if expr_word_is_incomplete(w) => None,
+                Tok::Word(_) | Tok::String | Tok::Close => Some("mysql-case-then"),
+                _ => None,
+            }
+        }
+        Some((branch_index, _)) => {
+            let branch_pos = after_words[branch_index].0;
+            let body = &after[branch_pos + 1..];
+            if body.is_empty() {
+                return None;
+            }
+            let last = body.last()?;
+            if let Tok::Word(w) = last
+                && (expr_word_is_incomplete(w) || matches!(w.as_str(), "CASE" | "END"))
+            {
+                return None;
+            }
+            if matches!(
+                last,
+                Tok::Other('+' | '-' | '*' | '/' | '%' | '=' | '<' | '>' | '!' | '&' | '|' | '^' | ',')
+            ) {
+                return None;
+            }
+            Some("mysql-case-tail")
+        }
+    }
+}
+
+fn paren_expression_clause(tokens: &[Tok], stack: &[usize]) -> Option<&'static str> {
+    let open = *stack.last()?;
+    let before_open = &tokens[..open];
+    let func = last_word(before_open).unwrap_or("");
+    let inner = &tokens[open + 1..];
+    match func {
+        "CAST" => return cast_paren_clause(inner),
+        "CONVERT" => return convert_paren_clause(inner),
+        "EXTRACT" => return extract_paren_clause(inner),
+        "ANALYSE" if before_open.iter().any(|token| is_word(token, "PROCEDURE")) => {
+            return Some("mysql-expression");
+        }
+        _ => {}
+    }
+    trailing_interval_clause(inner)
+}
+
+/// Additional MySQL expression contexts that need dedicated completion states.
+/// Called when the dialect clause scanner falls back to generic expressions.
+pub(crate) fn mysql_expression_clause(before: &str) -> Option<&'static str> {
+    let tokens = tokenize(before);
+    if tokens.is_empty() {
+        return None;
+    }
+    let stack = unmatched_opens(&tokens);
+    if !stack.is_empty() {
+        return paren_expression_clause(&tokens, &stack);
+    }
+    if let Some(clause) = trailing_interval_clause(&tokens) {
+        return Some(clause);
+    }
+    case_clause(&tokens)
+}
+
 fn data_type_entries() -> Vec<CompletionCandidate> {
     candidate_list(DATA_TYPES, CompletionKind::Type)
 }
@@ -598,6 +1022,23 @@ const DATA_TYPES: &[(&str, &str)] = &[
     ("MULTIPOLYGON", "多边形集合"),
     ("GEOMETRYCOLLECTION", "几何集合"),
     ("VECTOR", "向量类型（MySQL 9.x）"),
+];
+
+const CAST_TYPES: &[(&str, &str)] = &[
+    ("BINARY", "BINARY[(N)] 二进制字符串"),
+    ("CHAR", "CHAR[(N)] [CHARACTER SET charset]"),
+    ("DATE", "DATE 日期"),
+    ("DATETIME", "DATETIME[(fsp)] 日期时间"),
+    ("DECIMAL", "DECIMAL[(M[,D])] 定点数"),
+    ("DOUBLE", "DOUBLE 双精度浮点"),
+    ("FLOAT", "FLOAT 单精度浮点"),
+    ("JSON", "JSON 类型（MySQL 8）"),
+    ("NCHAR", "NCHAR[(N)] 国家字符集字符串"),
+    ("REAL", "REAL 实数"),
+    ("SIGNED", "SIGNED [INTEGER] 有符号整数"),
+    ("TIME", "TIME[(fsp)] 时间"),
+    ("UNSIGNED", "UNSIGNED [INTEGER] 无符号整数"),
+    ("YEAR", "YEAR 年份"),
 ];
 
 const TABLE_ENGINES: &[(&str, &str)] = &[
@@ -691,6 +1132,7 @@ const SYSTEM_VARIABLES: &[(&str, &str)] = &[
     ("optimizer_switch", "优化器开关"),
     ("optimizer_search_depth", "优化器搜索深度"),
     ("optimizer_prune_level", "优化器剪枝级别"),
+    ("sort_buffer_size", "每个连接排序缓冲区大小（SET_VAR 示例）"),
     ("character_set_client", "客户端字符集"),
     ("character_set_connection", "连接字符集"),
     ("character_set_results", "结果字符集"),
@@ -719,6 +1161,17 @@ const SYSTEM_VARIABLES: &[(&str, &str)] = &[
     ("explicit_defaults_for_timestamp", "TIMESTAMP 显式默认值"),
     ("lower_case_table_names", "表名大小写策略"),
     ("max_connections", "最大连接数"),
+    ("version", "服务器版本"),
+    ("version_comment", "服务器版本说明"),
+    ("hostname", "服务器主机名"),
+    ("port", "监听端口"),
+    ("datadir", "数据目录"),
+    ("basedir", "安装目录"),
+    ("max_allowed_packet", "最大数据包大小"),
+    ("innodb_buffer_pool_size", "InnoDB 缓冲池大小"),
+    ("character_set_server", "服务器默认字符集"),
+    ("collation_server", "服务器默认排序规则"),
+    ("sql_require_primary_key", "要求表必须有主键"),
 ];
 
 const SET_KEYWORDS: &[(&str, &str)] = &[
@@ -1756,10 +2209,22 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-group-with" => keyword_entries(&["ROLLUP"]),
         "mysql-order-tail" => option_list(ORDER_TAIL),
         "mysql-having-tail" => option_list(HAVING_TAIL),
+        "mysql-query-tail" => keyword_entries(&[
+            "ORDER BY",
+            "LIMIT",
+            "FOR UPDATE",
+            "LOCK IN SHARE MODE",
+            "INTO",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+        ]),
         "mysql-limit-tail" => option_list(LIMIT_TAIL),
         "mysql-limit-offset" => keyword_entries(&["OFFSET"]),
         "mysql-for-lock" => keyword_entries(&["UPDATE", "SHARE"]),
         "mysql-for-lock-tail" => keyword_entries(&["OF", "NOWAIT", "SKIP LOCKED"]),
+        "mysql-for-lock-after-of" => keyword_entries(&["NOWAIT", "SKIP LOCKED"]),
+        "mysql-for-lock-skip" => keyword_entries(&["LOCKED"]),
         "mysql-for-of-table" => Vec::new(),
         "mysql-lock-in" => keyword_entries(&["IN"]),
         "mysql-lock-share" => keyword_entries(&["SHARE"]),
@@ -1771,15 +2236,24 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
             "BETWEEN",
             "UNBOUNDED PRECEDING",
             "CURRENT ROW",
-            "UNBOUNDED FOLLOWING",
         ]),
-        "mysql-window-frame-and" => keyword_entries(&["AND"]),
-        "mysql-window-frame-tail" => keyword_entries(&[
+        "mysql-window-frame-bound" => keyword_entries(&[
             "UNBOUNDED PRECEDING",
             "CURRENT ROW",
-            "UNBOUNDED FOLLOWING",
-            "EXCLUDE",
+            "<n> PRECEDING",
+            "<n> FOLLOWING",
         ]),
+        "mysql-window-frame-tail" => keyword_entries(&[
+            "UNBOUNDED FOLLOWING",
+            "CURRENT ROW",
+            "<n> PRECEDING",
+            "<n> FOLLOWING",
+        ]),
+        "mysql-window-frame-and" => keyword_entries(&["AND"]),
+        "mysql-window-frame-current" => keyword_entries(&["ROW"]),
+        "mysql-window-frame-unbounded" => keyword_entries(&["PRECEDING", "FOLLOWING"]),
+        "mysql-window-frame-offset" => keyword_entries(&["PRECEDING", "FOLLOWING"]),
+        "mysql-window-frame-complete" => keyword_entries(&["EXCLUDE"]),
         "mysql-window-exclude" => keyword_entries(&[
             "CURRENT ROW",
             "GROUP",
@@ -1808,8 +2282,19 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-with-tail" => keyword_entries(&["ROLLUP", "CHECK", "CASCADED", "LOCAL"]),
         "mysql-cte-name" => Vec::new(),
         "mysql-cte-as" => keyword_entries(&["AS"]),
+        "mysql-cte-open" => keyword_entries(&["("]),
         "mysql-cte-columns" => Vec::new(),
         "mysql-cte-tail" => keyword_entries(&["SELECT", "UPDATE", "DELETE", "INSERT", "REPLACE", "TABLE", "VALUES"]),
+        "mysql-case-when" => keyword_entries(&["WHEN"]),
+        "mysql-case-then" => keyword_entries(&["THEN"]),
+        "mysql-case-tail" => keyword_entries(&["ELSE", "END", "WHEN"]),
+        "mysql-cast-type" => candidate_list(CAST_TYPES, CompletionKind::Type),
+        "mysql-cast-char" => keyword_entries(&["CHARACTER SET"]),
+        "mysql-extract-unit" => option_list(INTERVAL_UNITS),
+        "mysql-extract-from" => keyword_entries(&["FROM"]),
+        "mysql-interval-unit" => option_list(INTERVAL_UNITS),
+        "mysql-set-var-eq" => keyword_entries(&["="]),
+        "mysql-optimizer-hint-table" => Vec::new(),
         // INSERT / REPLACE
         "mysql-insert-target" => keyword_entries(&["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE", "INTO"]),
         "mysql-insert-target-only" => Vec::new(),
@@ -1921,6 +2406,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-grant-table" => Vec::new(),
         "mysql-grant-tail" => keyword_entries(&["WITH GRANT OPTION", "WITH ADMIN OPTION", "AS", "CASCADE", "RESTRICT"]),
         "mysql-grant-with" => keyword_entries(&["GRANT", "ADMIN"]),
+        "mysql-grant-with-role" => keyword_entries(&["ROLE"]),
         "mysql-grant-with-option" => keyword_entries(&["OPTION"]),
         "mysql-grant-as" => Vec::new(),
         "mysql-create-user-target" => keyword_entries(&["IF"]),
@@ -1947,6 +2433,13 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
             "REQUIRE",
         ]),
         "mysql-user-password-expire" => keyword_entries(&["INTERVAL", "NEVER", "DEFAULT"]),
+        "mysql-user-require-tail" => keyword_entries(&[
+            "AND", "CIPHER", "ISSUER", "SUBJECT", "WITH", "PASSWORD", "ACCOUNT",
+        ]),
+        "mysql-user-require-and" => keyword_entries(&["CIPHER", "ISSUER", "SUBJECT"]),
+        "mysql-user-password-history" => keyword_entries(&["DEFAULT", "MAX"]),
+        "mysql-user-password-reuse" => keyword_entries(&["INTERVAL"]),
+        "mysql-user-password-require" => keyword_entries(&["CURRENT", "DEFAULT"]),
         "mysql-user-account" => keyword_entries(&["LOCK", "UNLOCK"]),
         "mysql-alter-user-after-name" => option_list(ALTER_USER_OPTIONS),
         "mysql-alter-user-tail" => option_list(ALTER_USER_TAIL),
@@ -1964,16 +2457,22 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
                 keyword_entries(&["VIEW"])
             }
         }
-        "mysql-create-unique" | "mysql-create-fulltext" | "mysql-create-spatial" => {
-            keyword_entries(&["INDEX"])
-        }
+        "mysql-create-unique" | "mysql-create-fulltext" => keyword_entries(&["INDEX"]),
+        "mysql-create-spatial" => keyword_entries(&["INDEX", "REFERENCE"]),
         "mysql-create-temporary" => keyword_entries(&["TABLE"]),
         "mysql-create-undo" => keyword_entries(&["TABLESPACE"]),
         "mysql-create-logfile" => keyword_entries(&["GROUP"]),
         "mysql-create-spatial-ref" => keyword_entries(&["REFERENCE"]),
+        "mysql-create-spatial-ref-system" => keyword_entries(&["SYSTEM"]),
         "mysql-create-definer" => keyword_entries(&["CURRENT_USER"]),
+        "mysql-create-sql-security" => keyword_entries(&["SECURITY"]),
         "mysql-create-security" => keyword_entries(&["DEFINER", "INVOKER"]),
         "mysql-create-algorithm" => option_list(ALGORITHM_VALUES),
+        "mysql-view-header-after-algorithm" => {
+            keyword_entries(&["DEFINER", "SQL SECURITY", "VIEW"])
+        }
+        "mysql-view-header-after-definer" => keyword_entries(&["SQL SECURITY", "VIEW"]),
+        "mysql-view-header-after-security" => keyword_entries(&["VIEW"]),
         "mysql-create-table-tail" => keyword_entries(&["(", "LIKE", "AS"]),
         "mysql-create-table-like" => Vec::new(),
         "mysql-create-table-options" => option_list(TABLE_OPTIONS),
@@ -2040,6 +2539,10 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-referenced-columns" => Vec::new(),
         "mysql-fk-tail" => keyword_entries(&["MATCH", "ON"]),
         "mysql-fk-next" => keyword_entries(&["ON"]),
+        "mysql-fk-references-keyword" => keyword_entries(&["REFERENCES"]),
+        "mysql-fk-set-action" => keyword_entries(&["NULL", "DEFAULT"]),
+        "mysql-fk-no-action" => keyword_entries(&["ACTION"]),
+        "mysql-column-after-unique" => option_list(COLUMN_OPTIONS),
         "mysql-column-first-after" => keyword_entries(&["FIRST", "AFTER"]),
         "mysql-after-column" => Vec::new(),
         "mysql-generated-always" => keyword_entries(&["ALWAYS"]),
@@ -2066,6 +2569,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-modify-column-name" => keyword_entries(&["COLUMN"]),
         "mysql-alter-after-alter" => option_list(ALTER_TABLE_ALTER_KINDS),
         "mysql-alter-column-set" => keyword_entries(&["DEFAULT", "VISIBLE", "INVISIBLE"]),
+        "mysql-alter-column-action" => keyword_entries(&["SET", "DROP"]),
         "mysql-alter-column-drop" => keyword_entries(&["DEFAULT"]),
         "mysql-alter-index-name" => Vec::new(),
         "mysql-alter-index-visibility" => keyword_entries(&["VISIBLE", "INVISIBLE"]),
@@ -2082,6 +2586,9 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-convert-to" => option_list(CONVERT_TARGET),
         "mysql-convert-character" => keyword_entries(&["CHARACTER"]),
         "mysql-convert-set" => keyword_entries(&["SET"]),
+        "mysql-convert-tail" => keyword_entries(&["COLLATE"]),
+        "mysql-alter-algorithm-lock-tail" => keyword_entries(&["ALGORITHM", "LOCK"]),
+        "mysql-alter-order-columns" => Vec::new(),
         "mysql-alter-table-tail" => option_list(ALTER_TABLE_ACTIONS),
         "mysql-alter-engine" => option_list(TABLE_ENGINES),
         "mysql-order-direction" => keyword_entries(&["ASC", "DESC"]),
@@ -2108,6 +2615,25 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-subpartition-by" => keyword_entries(&["BY"]),
         "mysql-subpartitions" => keyword_entries(&["SUBPARTITIONS"]),
         "mysql-partition-name" => Vec::new(),
+        "mysql-partition-item-start" => keyword_entries(&["PARTITION"]),
+        "mysql-partition-options" => keyword_entries(&[
+            "VALUES",
+            "ENGINE",
+            "STORAGE ENGINE",
+            "COMMENT",
+            "DATA DIRECTORY",
+            "INDEX DIRECTORY",
+            "MAX_ROWS",
+            "MIN_ROWS",
+            "TABLESPACE",
+        ]),
+        "mysql-partition-values-kind" => keyword_entries(&["LESS THAN", "IN"]),
+        "mysql-partition-values-than" => keyword_entries(&["THAN"]),
+        "mysql-partition-values-less-than" => keyword_entries(&["MAXVALUE", "("]),
+        "mysql-partition-values-open" => keyword_entries(&["("]),
+        "mysql-partition-engine-keyword" => keyword_entries(&["ENGINE"]),
+        "mysql-partition-directory-keyword" => keyword_entries(&["DIRECTORY"]),
+        "mysql-partition-into-keyword" => keyword_entries(&["INTO"]),
         "mysql-partition-list" => Vec::new(),
         "mysql-remove-partitioning" => keyword_entries(&["PARTITIONING"]),
         "mysql-partition-by-after-remove" => keyword_entries(&["BY"]),
@@ -2236,6 +2762,20 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-show-binlog" => keyword_entries(&["EVENTS"]),
         "mysql-show-relaylog" => keyword_entries(&["EVENTS"]),
         "mysql-show-profile" => Vec::new(),
+        "mysql-show-profile-options" => keyword_entries(&[
+            "ALL",
+            "BLOCK IO",
+            "CONTEXT SWITCHES",
+            "CPU",
+            "IPC",
+            "MEMORY",
+            "PAGE FAULTS",
+            "SOURCE",
+            "SWAPS",
+            "FOR",
+            "LIMIT",
+        ]),
+        "mysql-show-profile-query" => keyword_entries(&["QUERY"]),
         "mysql-show-charset-tail" => option_list(SHOW_LIKE_WHERE),
         "mysql-describe-target" => keyword_entries(&["SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "TABLE", "FORMAT", "ANALYZE", "FOR CONNECTION"]),
         "mysql-describe-table" => Vec::new(),
@@ -2245,6 +2785,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-explain-body" => option_list(EXPLAIN_STATEMENTS),
         "mysql-explain-analyze" => keyword_entries(&["SELECT", "TABLE", "WITH", "INSERT", "UPDATE", "DELETE", "REPLACE"]),
         "mysql-explain-connection" => keyword_entries(&["CONNECTION"]),
+        "mysql-explain-connection-tail" => keyword_entries(&["FORMAT"]),
         "mysql-describe-wildcard" => Vec::new(),
         // Maintenance / admin
         "mysql-maintenance-verb" => keyword_entries(&["NO_WRITE_TO_BINLOG", "LOCAL", "TABLE"]),
@@ -2254,6 +2795,10 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-repair-tail" => option_list(REPAIR_OPTIONS),
         "mysql-functional-tail" => option_list(CHECKSUM_OPTIONS),
         "mysql-flush-target" => option_list(FLUSH_OPTIONS),
+        "mysql-flush-logs" => keyword_entries(&["LOGS"]),
+        "mysql-flush-tables-tail" => keyword_entries(&["WITH"]),
+        "mysql-flush-with-read" => keyword_entries(&["READ"]),
+        "mysql-flush-read-lock" => keyword_entries(&["LOCK"]),
         "mysql-flush-data-tail" => Vec::new(),
         "mysql-kill-options" => option_list(KILL_OPTIONS),
         "mysql-kill-id" => Vec::new(),
@@ -2332,6 +2877,8 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-handler-start" => Vec::new(),
         "mysql-handler-action" => option_list(HANDLER_ACTIONS_TAIL),
         "mysql-handler-read-mode" => option_list(HANDLER_READ_MODES),
+        "mysql-handler-index-name" => Vec::new(),
+        "mysql-handler-values-open" => keyword_entries(&["("]),
         "mysql-handler-tail-keywords" => keyword_entries(&["WHERE", "LIMIT"]),
         "mysql-use-db" => Vec::new(),
         "mysql-truncate-table" => keyword_entries(&["TABLE"]),
@@ -2339,7 +2886,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-show-table-name" => Vec::new(),
         "mysql-drop-table-name" => Vec::new(),
         "mysql-drop-view-name" => Vec::new(),
-        "mysql-drop-database-name" => Vec::new(),
+        "mysql-drop-database-name" => keyword_entries(&["IF"]),
         "mysql-drop-trigger-name" => keyword_entries(&["IF"]),
         "mysql-drop-procedure-name" => keyword_entries(&["IF"]),
         "mysql-drop-function-name" => keyword_entries(&["IF"]),
@@ -2359,6 +2906,29 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-rename-table-name" => Vec::new(),
         "mysql-tablespace-name" => Vec::new(),
         "mysql-tablespace-tail" => keyword_entries(&["ADD DATAFILE", "ENGINE"]),
+        "mysql-alter-tablespace-options" => keyword_entries(&[
+            "ADD DATAFILE",
+            "DROP DATAFILE",
+            "RENAME TO",
+            "ENGINE",
+            "AUTOEXTEND_SIZE",
+            "ENCRYPTION",
+            "WAIT",
+            "NO_WAIT",
+        ]),
+        "mysql-tablespace-add" => keyword_entries(&["DATAFILE"]),
+        "mysql-tablespace-drop" => keyword_entries(&["DATAFILE"]),
+        "mysql-tablespace-rename" => keyword_entries(&["TO"]),
+        "mysql-alter-server-tail" => keyword_entries(&["OPTIONS", "ONLINE"]),
+        "mysql-server-option-name" => keyword_entries(&[
+            "HOST", "DATABASE", "USER", "PASSWORD", "SOCKET", "OWNER", "PORT",
+        ]),
+        "mysql-server-option-eq" => keyword_entries(&["="]),
+        "mysql-alter-logrp-options" => {
+            keyword_entries(&["ADD UNDOFILE", "ENGINE", "WAIT", "NO_WAIT"])
+        }
+        "mysql-logrp-add" => keyword_entries(&["UNDOFILE"]),
+        "mysql-logrp-initial-size" => keyword_entries(&["INITIAL_SIZE"]),
         "mysql-datafile-value" => Vec::new(),
         "mysql-engine-option" => option_list(TABLE_ENGINES),
         "mysql-instance-options" => keyword_entries(&[
@@ -2435,6 +3005,30 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-datafile-option" => keyword_entries(&["DATAFILE"]),
         "mysql-delete-target-only" | "mysql-replace-target-only" | "mysql-update-target-only" => Vec::new(),
         "mysql-diagnostics-items" => Vec::new(),
+        "mysql-diagnostics-target" => Vec::new(),
+        "mysql-diagnostics-eq" => keyword_entries(&["="]),
+        "mysql-diagnostics-item" => keyword_entries(&[
+            "NUMBER",
+            "MORE",
+            "ROW_COUNT",
+            "COMMAND_FUNCTION",
+            "COMMAND_FUNCTION_CODE",
+            "DYNAMIC_FUNCTION",
+            "DYNAMIC_FUNCTION_CODE",
+            "CLASS_ORIGIN",
+            "SUBCLASS_ORIGIN",
+            "RETURNED_SQLSTATE",
+            "MESSAGE_TEXT",
+            "MYSQL_ERRNO",
+            "CONSTRAINT_CATALOG",
+            "CONSTRAINT_SCHEMA",
+            "CONSTRAINT_NAME",
+            "CATALOG_NAME",
+            "SCHEMA_NAME",
+            "TABLE_NAME",
+            "COLUMN_NAME",
+            "CURSOR_NAME",
+        ]),
         "mysql-drop-check-name" => Vec::new(),
         "mysql-drop-object-keywords" => keyword_entries(&["TABLE"]),
         "mysql-drop-tablespace-name" => Vec::new(),
@@ -2484,6 +3078,13 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-then" => keyword_entries(&["THEN"]),
         "mysql-signal-tail" => keyword_entries(&["SET"]),
         "mysql-declare-variable-tail" => keyword_entries(&["DEFAULT", "COLLATE"]),
+        "mysql-declare-variable-kind" => {
+            let mut items = data_type_entries();
+            items.extend(keyword_entries(&["CURSOR", "CONDITION"]));
+            items
+        }
+        "mysql-declare-not-found" => keyword_entries(&["FOUND"]),
+        "mysql-system-variable" => option_list(SYSTEM_VARIABLES),
         "mysql-transaction-after-and" => keyword_entries(&["CHAIN", "NO"]),
         "mysql-update-join-on" => keyword_entries(&["ON", "USING"]),
         "mysql-window-spec-columns" => return None,

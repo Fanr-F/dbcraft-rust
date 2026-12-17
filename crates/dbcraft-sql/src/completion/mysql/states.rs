@@ -21,7 +21,15 @@ pub(crate) fn mysql_clause(before: &str, dialect: Option<Dialect>) -> Option<&'s
     }
     let stack = unmatched_opens(&tokens);
     if !stack.is_empty() {
-        return paren_state(&tokens, &stack, dialect);
+        if let Some(clause) = paren_state(&tokens, &stack, dialect) {
+            return Some(clause);
+        }
+        // Unmatched parentheses inside EXPLAIN/DESCRIBE statements should be
+        // delegated to the wrapped statement's clause handler.
+        if matches!(first_word(&tokens), Some("EXPLAIN" | "DESCRIBE" | "DESC")) {
+            return describe_clause(&tokens, dialect);
+        }
+        return None;
     }
     top_level_clause(&tokens, dialect)
 }
@@ -260,8 +268,7 @@ fn table_query_tail(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'static
 }
 
 fn with_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
-    let words = top_level_word_positions(tokens);
-    // Find the main statement after the CTE definitions.
+    // Main statement after the CTE list: `WITH ... SELECT/INSERT/UPDATE/...`.
     if let Some(body) = cte_body_start(tokens) {
         let tail = &tokens[body..];
         if tail.is_empty() {
@@ -279,34 +286,59 @@ fn with_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'static str>
     if tokens.len() == 1 {
         return Some("mysql-with-start");
     }
-    if last_token_is_word(tokens, "RECURSIVE") {
-        return Some("mysql-cte-name");
+    let mut i = 1usize;
+    if is_word(tokens.get(i).unwrap_or(&Tok::Comma), "RECURSIVE") {
+        i += 1;
+        if i >= tokens.len() {
+            return Some("mysql-cte-name");
+        }
     }
-    // Inside/after CTE name map.
-    let last = last_word(tokens)?;
-    if matches!(last, "WITH" | "RECURSIVE") {
-        return Some("mysql-cte-name");
-    }
-    // `WITH cte AS (` is handled by paren_state; after `)` we need a tail.
-    if matches!(tokens.last(), Some(Tok::Close)) {
+    // Parse `cte_name [(columns)] AS (body)` items one by one. The fallback
+    // scanner used to jump straight to `mysql-select-start` as soon as any AS
+    // existed, which broke multi-CTE and CTE column-list completion.
+    loop {
+        if i >= tokens.len() {
+            return Some("mysql-cte-name");
+        }
+        if !matches!(tokens[i], Tok::Word(_)) {
+            return Some("mysql-cte-name");
+        }
+        i += 1;
+        // Optional CTE column list.
+        if matches!(tokens.get(i), Some(Tok::Open)) {
+            match skip_closed_group(tokens, i) {
+                Some(end) => i = end,
+                None => return Some("mysql-cte-columns"),
+            }
+        }
+        if i >= tokens.len() {
+            return Some("mysql-cte-as");
+        }
+        if !is_word(&tokens[i], "AS") {
+            return Some("mysql-cte-as");
+        }
+        i += 1;
+        if i >= tokens.len() {
+            return Some("mysql-cte-open");
+        }
+        if !matches!(tokens[i], Tok::Open) {
+            return Some("mysql-cte-open");
+        }
+        match skip_closed_group(tokens, i) {
+            Some(end) => i = end,
+            None => return Some("mysql-select-start"),
+        }
+        if i >= tokens.len() {
+            return Some("mysql-cte-tail");
+        }
+        if matches!(tokens[i], Tok::Comma) {
+            i += 1;
+            if i >= tokens.len() {
+                return Some("mysql-cte-name");
+            }
+            continue;
+        }
         return Some("mysql-cte-tail");
-    }
-    if last_token_is_word(tokens, "AS") {
-        return Some("mysql-cte-as");
-    }
-    if tokens.iter().any(|t| is_word(t, "AS")) {
-        return Some("mysql-select-start");
-    }
-    // After a CTE name (possibly with column list) expect AS.
-    if tokens.len() >= 2 && is_word(&tokens[1], "RECURSIVE") && tokens.len() == 2 {
-        return Some("mysql-cte-name");
-    }
-    if words.iter().any(|(_, w)| *w == "AS") {
-        Some("mysql-select-start")
-    } else if tokens.len() >= 2 {
-        Some("mysql-cte-as")
-    } else {
-        Some("mysql-cte-name")
     }
 }
 
@@ -317,7 +349,7 @@ fn cte_body_start(tokens: &[Tok]) -> Option<usize> {
         match &tokens[index] {
             Tok::Open => depth += 1,
             Tok::Close => depth -= 1,
-            Tok::Word(word) if depth == 0 && matches!(word.as_str(), "SELECT" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "TABLE") => {
+            Tok::Word(word) if depth == 0 && matches!(word.as_str(), "SELECT" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "TABLE" | "VALUES") => {
                 return Some(index);
             }
             _ => {}
@@ -448,52 +480,94 @@ pub(crate) fn tail_contains_word(tail: &[Tok], words: &[&str]) -> bool {
 
 fn select_lock_clause(tokens: &[Tok]) -> Option<&'static str> {
     let words = top_level_word_positions(tokens);
-    let last = *words.last()?;
-    match last.1 {
-        "FOR" => Some("mysql-for-lock"),
-        "UPDATE" => {
-            if words.len() >= 2 && words[words.len() - 2].1 == "FOR" {
-                Some("mysql-for-lock-tail")
-            } else {
-                None
-            }
+    if words.is_empty() {
+        return None;
+    }
+    // Locking read: FOR [UPDATE | SHARE] [OF tbl [, ...]] [NOWAIT | SKIP LOCKED].
+    // `FOR` in `NEXT VALUE FOR` / index hints is not a locking clause.
+    let mut for_index = None;
+    for (index, &(_, word)) in words.iter().enumerate() {
+        if word != "FOR" {
+            continue;
         }
-        "SHARE" => {
-            if words.len() >= 2 && words[words.len() - 2].1 == "FOR" {
-                Some("mysql-for-lock-tail")
-            } else if words.len() >= 3
-                && words[words.len() - 2].1 == "IN"
-                && words[words.len() - 3].1 == "LOCK"
-            {
-                Some("mysql-lock-share-mode")
-            } else {
-                None
-            }
+        let prev = index.checked_sub(1).map(|i| words[i].1);
+        if matches!(prev, Some("VALUE" | "INDEX" | "KEY")) {
+            continue;
         }
-        "OF" => {
-            if words.iter().any(|(_, w)| *w == "FOR") {
-                Some("mysql-for-of-table")
-            } else {
-                None
-            }
+        let next = words.get(index + 1).map(|(_, word)| *word);
+        if next.is_none() || matches!(next, Some("UPDATE" | "SHARE")) {
+            for_index = Some(index);
         }
-        "NOWAIT" => None,
+    }
+    if let Some(index) = for_index {
+        let rest = &words[index + 1..];
+        if rest.is_empty() {
+            return Some("mysql-for-lock");
+        }
+        if !matches!(rest[0].1, "UPDATE" | "SHARE") {
+            return Some("mysql-for-lock");
+        }
+        if rest.len() == 1 {
+            return Some("mysql-for-lock-tail");
+        }
+        if rest[1].1 == "OF" {
+            let of_pos = rest[1].0;
+            let tail_tokens = &tokens[of_pos + 1..];
+            if tail_tokens.is_empty() {
+                return Some("mysql-for-of-table");
+            }
+            let after_of = &rest[2..];
+            if let Some(&(_, last)) = after_of.last() {
+                if last == "SKIP" {
+                    return Some("mysql-for-lock-skip");
+                }
+                if last == "NOWAIT" {
+                    return Some("mysql-no-suggest");
+                }
+                if last == "LOCKED"
+                    && after_of.len() >= 2
+                    && after_of[after_of.len() - 2].1 == "SKIP"
+                {
+                    return Some("mysql-no-suggest");
+                }
+            }
+            if matches!(tail_tokens.last(), Some(Tok::Comma)) {
+                return Some("mysql-for-of-table");
+            }
+            return Some("mysql-for-lock-after-of");
+        }
+        if rest[1].1 == "SKIP" {
+            if rest.len() == 2 {
+                return Some("mysql-for-lock-skip");
+            }
+            return Some("mysql-no-suggest");
+        }
+        if rest[1].1 == "NOWAIT" {
+            return Some("mysql-no-suggest");
+        }
+        return Some("mysql-no-suggest");
+    }
+    // LOCK IN SHARE MODE (legacy syntax).
+    let last = words.last().map(|(_, word)| *word)?;
+    match last {
         "LOCK" => Some("mysql-lock-in"),
-        "IN" => {
-            if words.len() >= 2 && words[words.len() - 2].1 == "LOCK" {
-                Some("mysql-lock-share")
-            } else {
-                None
-            }
+        "IN" if words.len() >= 2 && words[words.len() - 2].1 == "LOCK" => Some("mysql-lock-share"),
+        "SHARE"
+            if words.len() >= 3
+                && words[words.len() - 2].1 == "IN"
+                && words[words.len() - 3].1 == "LOCK" =>
+        {
+            Some("mysql-lock-share-mode")
         }
-        "MODE" => None,
-        _ => {
-            // SKIP LOCKED / LOCK IN SHARE MODE tail
-            if last.1 == "SKIP" {
-                return None;
-            }
-            None
+        "MODE"
+            if words.len() >= 4
+                && words[words.len() - 2].1 == "SHARE"
+                && words[words.len() - 3].1 == "IN"
+                && words[words.len() - 4].1 == "LOCK" =>
+        {
+            Some(NO_SUGGEST)
         }
+        _ => None,
     }
 }
 
@@ -516,7 +590,7 @@ fn window_clause(tokens: &[Tok]) -> Option<&'static str> {
         return Some("mysql-window-name");
     }
     if matches!(tail.last(), Some(Tok::Close)) {
-        return Some("mysql-set-tail");
+        return Some("mysql-query-tail");
     }
     if tail.iter().any(|t| is_word(t, "AS")) {
         Some("mysql-window-spec")
@@ -722,8 +796,7 @@ fn from_join_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'static
 
 fn from_tail_clause(tokens: &[Tok], from_pos: usize, dialect: Option<Dialect>) -> Option<&'static str> {
     let _ = dialect;
-    let tail = &tokens[from_pos + 1..];
-    if tail.is_empty() {
+    let tail = &tokens[from_pos + 1..];    if tail.is_empty() {
         return Some("from");
     }
     // Find the last join keyword in the FROM tail.
@@ -760,6 +833,14 @@ fn from_tail_clause(tokens: &[Tok], from_pos: usize, dialect: Option<Dialect>) -
     let consumed = skip_table_source(source_tail);
     if consumed >= source_tail.len() {
         if let Some(pos) = last_join_pos {
+            let using_complete = top_level_word_positions(source_tail).iter().any(|&(index, w)| {
+                w == "USING"
+                    && matches!(source_tail.get(index + 1), Some(Tok::Open))
+                    && skip_closed_group(source_tail, index + 1) == Some(source_tail.len())
+            });
+            if using_complete {
+                return Some("mysql-after-join-source");
+            }
             return Some(join_after_source_clause(tail, pos, &words));
         }
         return Some("mysql-from-after-source");
@@ -851,6 +932,12 @@ fn skip_table_source(tail: &[Tok]) -> usize {
                 Some(end) => end,
                 None => tail.len(),
             };
+        }
+    }
+    // Optional join condition `USING (col_list)` after the table source.
+    if i < tail.len() && is_word(&tail[i], "USING") && matches!(tail.get(i + 1), Some(Tok::Open)) {
+        if let Some(end) = skip_closed_group(tail, i + 1) {
+            i = end;
         }
     }
     i
@@ -949,6 +1036,25 @@ fn index_hint_clause(tail: &[Tok]) -> Option<&'static str> {
         return Some("mysql-index-hint-index");
     }
     if matches!(rest.last(), Some(Tok::Comma)) {
+        // A comma after a closed index-list group separates index hints
+        // (`USE INDEX (...) , USE INDEX (...)`).
+        let mut depth = 0i32;
+        let mut closed_group = false;
+        for token in rest {
+            match token {
+                Tok::Open => depth += 1,
+                Tok::Close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        closed_group = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if closed_group && depth == 0 {
+            return Some("mysql-index-hint-tail");
+        }
         return Some("mysql-index-hint-index");
     }
     let _ = last;
@@ -1015,9 +1121,15 @@ pub(crate) enum ParenOwner {
     PartitionDefinition,
     PartitionExpression,
     PartitionColumns,
+    PartitionValues,
     InsertValues,
     JoinUsingColumns,
     JsonTableColumns,
+    IndexExpressionColumns,
+    AlterColumnDef,
+    ServerOptions,
+    HandlerValues,
+    ReturnExpression,
     Subquery,
     Expression,
     NoSuggest,
@@ -1062,6 +1174,7 @@ pub(crate) fn paren_state(tokens: &[Tok], stack: &[usize], dialect: Option<Diale
             Some("mysql-create-index-columns")
         }
         ParenOwner::IndexExpression => Some("mysql-expression"),
+        ParenOwner::IndexExpressionColumns => Some("mysql-create-index-columns"),
         ParenOwner::IndexHint => Some("mysql-index-hint-index"),
         ParenOwner::ReferencedColumns => Some("mysql-referenced-columns"),
         ParenOwner::LoadColumns => Some("mysql-load-columns"),
@@ -1071,12 +1184,18 @@ pub(crate) fn paren_state(tokens: &[Tok], stack: &[usize], dialect: Option<Diale
         ParenOwner::WindowSpec => Some(window_spec_paren(inner)),
         ParenOwner::CheckExpression => Some("mysql-table-def-columns"),
         ParenOwner::GeneratedExpression => Some("mysql-table-def-columns"),
-        ParenOwner::PartitionList | ParenOwner::PartitionDefinition => Some(NO_SUGGEST),
-        ParenOwner::PartitionExpression => Some("mysql-expression"),
+        ParenOwner::PartitionList => Some(NO_SUGGEST),
+        ParenOwner::PartitionDefinition => Some(partition_definitions_clause(inner)),
+        ParenOwner::PartitionExpression => Some("mysql-partition-expression"),
         ParenOwner::PartitionColumns => Some("mysql-partition-columns"),
+        ParenOwner::PartitionValues => Some("mysql-expression"),
         ParenOwner::InsertValues => Some("mysql-value-expression"),
         ParenOwner::JoinUsingColumns => Some("mysql-join-using-columns"),
         ParenOwner::JsonTableColumns => Some(json_table_columns_clause(inner)),
+        ParenOwner::AlterColumnDef => Some(alter_column_definitions_clause(inner)),
+        ParenOwner::ServerOptions => Some(server_options_clause(inner)),
+        ParenOwner::HandlerValues => Some("mysql-expression"),
+        ParenOwner::ReturnExpression => Some("mysql-expression"),
         ParenOwner::Subquery => {
             let inner_first = first_word(inner);
             match inner_first {
@@ -1107,6 +1226,46 @@ fn paren_owner(
     let parent_open = depth.checked_sub(2).map(|i| stack[i]);
     let before = &tokens[..open];
     let prev_word = last_word(before);
+    // CTE column list `WITH cte (col, ...)` — names being defined, suggest nothing.
+    if is_cte_columns_open(tokens, open) {
+        return ParenOwner::NoSuggest;
+    }
+    // CTE body start `WITH cte AS (` — expect a query start.
+    if first_word(tokens) == Some("WITH")
+        && last_word(before) == Some("AS")
+        && tokens.get(open + 1).is_none()
+    {
+        return ParenOwner::Subquery;
+    }
+    // HANDLER tbl READ index_name = (value_list)
+    if first_word(tokens) == Some("HANDLER")
+        && matches!(
+            tokens.get(open.wrapping_sub(1)),
+            Some(Tok::Eq) | Some(Tok::Other('<' | '>'))
+        )
+    {
+        return ParenOwner::HandlerValues;
+    }
+    // Stored function body: RETURN (expr).
+    if prev_word == Some("RETURN")
+        && tokens
+            .first()
+            .is_some_and(|token| is_word(token, "CREATE") || is_word(token, "ALTER"))
+        && tokens
+            .iter()
+            .any(|token| is_word(token, "FUNCTION") || is_word(token, "PROCEDURE"))
+    {
+        return ParenOwner::ReturnExpression;
+    }
+    // CREATE/ALTER SERVER ... OPTIONS (option ...).
+    if prev_word == Some("OPTIONS")
+        && tokens
+            .first()
+            .is_some_and(|token| is_word(token, "CREATE") || is_word(token, "ALTER"))
+        && tokens.iter().any(|token| is_word(token, "SERVER"))
+    {
+        return ParenOwner::ServerOptions;
+    }
     // `REFERENCES tbl (col)` → referenced table columns
     if is_referenced_columns_open(before, open) {
         return ParenOwner::ReferencedColumns;
@@ -1193,6 +1352,9 @@ fn paren_owner(
                     return ParenOwner::IndexExpression;
                 }
                 return ParenOwner::NoSuggest;
+            }
+            ParenOwner::IndexExpression | ParenOwner::IndexExpressionColumns => {
+                return ParenOwner::IndexExpressionColumns;
             }
             _ => {}
         }
@@ -1353,10 +1515,13 @@ fn is_view_columns_open(tokens: &[Tok], open: usize) -> bool {
 }
 
 fn is_routine_params_open(tokens: &[Tok], open: usize) -> bool {
+    let Some(create_pos) = tokens.iter().position(|t| is_word(t, "CREATE")) else {
+        return false;
+    };
     let Some(kind_pos) = tokens.iter().position(|t| is_word(t, "PROCEDURE") || is_word(t, "FUNCTION")) else {
         return false;
     };
-    if kind_pos >= open {
+    if create_pos > kind_pos || kind_pos >= open {
         return false;
     }
     let after = &tokens[kind_pos + 1..open];
@@ -1467,7 +1632,40 @@ fn is_index_name_candidate(_word: &str) -> bool {
     true
 }
 
+fn is_cte_columns_open(tokens: &[Tok], open: usize) -> bool {
+    if first_word(tokens) != Some("WITH") {
+        return false;
+    }
+    let before = &tokens[..open];
+    let mut depth = 0i32;
+    let mut segment_start = 0usize;
+    for (index, token) in before.iter().enumerate() {
+        match token {
+            Tok::Open => depth += 1,
+            Tok::Close => depth -= 1,
+            Tok::Comma if depth == 0 => segment_start = index + 1,
+            _ => {}
+        }
+    }
+    let mut segment = &before[segment_start..];
+    if segment_start == 0 {
+        if segment.first().is_some_and(|token| is_word(token, "WITH")) {
+            segment = &segment[1..];
+        }
+        if segment.first().is_some_and(|token| is_word(token, "RECURSIVE")) {
+            segment = &segment[1..];
+        }
+    }
+    segment.len() == 1 && matches!(segment.first(), Some(Tok::Word(_)))
+}
+
 fn is_insert_values_open(before: &[Tok]) -> bool {
+    // `VALUES ROW(...), ROW(...)`: a ROW tuple after VALUES.
+    if matches!(before.last(), Some(Tok::Word(word)) if word == "ROW")
+        && before.iter().any(|token| is_word(token, "VALUES"))
+    {
+        return true;
+    }
     let words: Vec<&str> = before.iter().filter_map(word).collect();
     // Find the last VALUES/VALUE keyword at top level-ish.
     for (index, word) in words.iter().enumerate().rev() {
@@ -1494,9 +1692,9 @@ fn alter_paren_owner(before: &[Tok]) -> Option<ParenOwner> {
     if last == "CHECK" {
         return Some(ParenOwner::CheckExpression);
     }
-    if last == "COLUMN" {
-        // ALTER TABLE t ADD COLUMN (a INT, b VARCHAR(10))
-        return Some(ParenOwner::TableDef);
+    if last == "COLUMN" || last == "ADD" {
+        // ALTER TABLE t ADD [COLUMN] (a INT, b VARCHAR(10))
+        return Some(ParenOwner::AlterColumnDef);
     }
     if last == "FOREIGN" || last == "CONSTRAINT" {
         return Some(ParenOwner::NoSuggest);
@@ -1518,6 +1716,16 @@ fn partition_paren_owner(before: &[Tok]) -> Option<ParenOwner> {
     let words: Vec<&str> = before.iter().filter_map(word).collect();
     let last_partition = words.iter().rposition(|w| *w == "PARTITION")?;
     let after = &words[last_partition + 1..];
+    let last = words.last().copied().unwrap_or("");
+    let prev = words
+        .len()
+        .checked_sub(2)
+        .and_then(|index| words.get(index).copied())
+        .unwrap_or("");
+    // Partition value lists: `VALUES LESS THAN (expr, ...)` / `VALUES IN (...)`.
+    if (last == "THAN" && prev == "LESS") || (last == "IN" && words.contains(&"VALUES")) {
+        return Some(ParenOwner::PartitionValues);
+    }
     if after.first() == Some(&"BY") {
         if matches!(before.last(), Some(Tok::Close)) {
             // After `PARTITION BY kind (expr)` the next `(` is the partition
@@ -1534,6 +1742,12 @@ fn partition_paren_owner(before: &[Tok]) -> Option<ParenOwner> {
         return Some(ParenOwner::PartitionExpression);
     }
     if after.is_empty() || after.iter().all(|w| matches!(*w, "PARTITIONS" | "ALL" | "SUB" | "SUBPARTITION" | "BY" | "LINEAR" | "HASH" | "KEY")) {
+        if after.is_empty()
+            && words.len() >= 2
+            && matches!(words[words.len() - 2], "ADD" | "REORGANIZE" | "INTO")
+        {
+            return Some(ParenOwner::PartitionDefinition);
+        }
         // table factor PARTITION (names) / INSERT/LOAD PARTITION (names)
         return Some(ParenOwner::PartitionList);
     }
@@ -1604,20 +1818,49 @@ fn window_spec_paren(inner: &[Tok]) -> &'static str {
     if current.is_empty() {
         return "mysql-window-spec";
     }
-    let last = *words.last().unwrap_or(&"");
-    let last_tok = current.last();
-    if matches!(last_tok, Some(Tok::Open)) {
+    if matches!(current.last(), Some(Tok::Open)) {
         return "mysql-expression";
     }
+    let top = top_level_word_positions(current);
+    if let Some(frame_index) = top.iter().rposition(|(_, word)| matches!(*word, "ROWS" | "RANGE")) {
+        let frame_start = top[frame_index].0;
+        let frame_words: Vec<&str> = top[frame_index + 1..]
+            .iter()
+            .map(|(_, word)| *word)
+            .collect();
+        let frame_tokens = &current[frame_start + 1..];
+        match frame_words.last().copied() {
+            None => return "mysql-window-frame",
+            Some("BETWEEN") => return "mysql-window-frame-bound",
+            Some("AND") => return "mysql-window-frame-tail",
+            Some("EXCLUDE") => return "mysql-window-exclude",
+            Some("UNBOUNDED") => return "mysql-window-frame-unbounded",
+            Some("CURRENT") => return "mysql-window-frame-current",
+            Some("PRECEDING" | "FOLLOWING" | "ROW") => {
+                if frame_words.iter().any(|word| *word == "BETWEEN")
+                    && !frame_words.iter().any(|word| *word == "AND")
+                {
+                    return "mysql-window-frame-and";
+                }
+                return "mysql-window-frame-complete";
+            }
+            _ => {}
+        }
+        if let Some(Tok::Word(word)) = frame_tokens.last() {
+            if !word.is_empty()
+                && word
+                    .chars()
+                    .all(|character| character.is_ascii_digit() || character == '.')
+            {
+                return "mysql-window-frame-offset";
+            }
+        }
+        return "mysql-window-frame";
+    }
+    let last = *words.last().unwrap_or(&"");
+    let last_tok = current.last();
     if matches!(last_tok, Some(Tok::Word(_)) | Some(Tok::Close) | Some(Tok::String)) {
         match last {
-            "ROWS" | "RANGE" => return "mysql-window-frame",
-            "BETWEEN" => return "mysql-window-frame-tail",
-            "AND" => return "mysql-window-frame-tail",
-            "PRECEDING" | "FOLLOWING" | "CURRENT" | "ROW" | "UNBOUNDED" => {
-                return "mysql-window-frame-tail";
-            }
-            "EXCLUDE" => return "mysql-window-exclude",
             "PARTITION" | "ORDER" | "BY" => return "mysql-window-spec-columns",
             "COLUMNS" => return "mysql-window-spec-columns",
             _ => {}
@@ -1628,10 +1871,99 @@ fn window_spec_paren(inner: &[Tok]) -> &'static str {
     }
     // PARTITION BY / ORDER BY expression → columns/functions.
     if words.iter().any(|w| matches!(*w, "PARTITION" | "ORDER")) {
-        // If an ORDER BY is present and the last item is complete, tail frame keywords too.
         return "mysql-window-spec-columns";
     }
     "mysql-window-spec"
+}
+
+fn alter_column_definitions_clause(inner: &[Tok]) -> &'static str {
+    let items = split_top_items(inner);
+    let current = current_item(&items);
+    if current.is_empty() || matches!(current.last(), Some(Tok::Comma)) {
+        return NO_SUGGEST;
+    }
+    table_def_paren(inner)
+}
+
+fn server_options_clause(inner: &[Tok]) -> &'static str {
+    let items = split_top_items(inner);
+    let current = current_item(&items);
+    if current.is_empty() || matches!(current.last(), Some(Tok::Comma)) {
+        return "mysql-server-option-name";
+    }
+    let words = top_words(&items);
+    let last = *words.last().unwrap_or(&"");
+    if matches!(current.last(), Some(Tok::Eq)) {
+        return "mysql-string-value";
+    }
+    if matches!(current.last(), Some(Tok::String)) {
+        return NO_SUGGEST;
+    }
+    if words.len() == 1 && matches!(current.last(), Some(Tok::Word(_))) {
+        return if last == "PORT" {
+            NO_SUGGEST
+        } else {
+            "mysql-string-value"
+        };
+    }
+    if matches!(current.last(), Some(Tok::Word(_))) && words.len() >= 2 {
+        return NO_SUGGEST;
+    }
+    "mysql-server-option-name"
+}
+
+fn partition_definitions_clause(inner: &[Tok]) -> &'static str {
+    let items = split_top_items(inner);
+    let current = current_item(&items);
+    if current.is_empty() || matches!(current.last(), Some(Tok::Comma)) {
+        return "mysql-partition-item-start";
+    }
+    let top = top_level_word_positions(current);
+    let words: Vec<&str> = top.iter().map(|(_, word)| *word).collect();
+    if words.first() != Some(&"PARTITION") {
+        return "mysql-partition-item-start";
+    }
+    if words.len() == 1 {
+        return NO_SUGGEST;
+    }
+    if words.len() == 2 {
+        return if matches!(current.last(), Some(Tok::Word(_))) {
+            "mysql-partition-options"
+        } else {
+            NO_SUGGEST
+        };
+    }
+    let last_tok = current.last().unwrap_or(&Tok::Comma);
+    let last = *words.last().unwrap_or(&"");
+    let prev = if words.len() >= 2 {
+        words[words.len() - 2]
+    } else {
+        ""
+    };
+    if matches!(last_tok, Tok::Eq) {
+        return match last {
+            "ENGINE" => "mysql-table-engine",
+            "MAX_ROWS" | "MIN_ROWS" => "mysql-table-option-number",
+            "COMMENT" | "DIRECTORY" => "mysql-string-value",
+            _ => "mysql-partition-options",
+        };
+    }
+    if matches!(last_tok, Tok::String | Tok::Close) {
+        return "mysql-partition-options";
+    }
+    match last {
+        "VALUES" => "mysql-partition-values-kind",
+        "LESS" => "mysql-partition-values-than",
+        "THAN" => "mysql-partition-values-less-than",
+        "IN" if prev == "VALUES" => "mysql-partition-values-open",
+        "MAXVALUE" if prev == "THAN" => "mysql-partition-options",
+        "STORAGE" => "mysql-partition-engine-keyword",
+        "ENGINE" => "mysql-table-engine",
+        "COMMENT" | "DIRECTORY" => "mysql-string-value",
+        "DATA" | "INDEX" => "mysql-partition-directory-keyword",
+        "MAX_ROWS" | "MIN_ROWS" | "TABLESPACE" => "mysql-table-option-eq",
+        _ => "mysql-partition-options",
+    }
 }
 
 fn json_table_columns_clause(inner: &[Tok]) -> &'static str {
@@ -1691,8 +2023,9 @@ pub(crate) fn is_mysql_table_clause(clause: &str) -> bool {
             | "mysql-truncate-table"
             | "mysql-alter-table-name"
             | "mysql-show-database"
-            | "mysql-drop-database-name"
             | "mysql-rename-table-name"
+            | "mysql-optimizer-hint-table"
+            | "mysql-flush-tables-tail"
     )
 }
 
@@ -1721,6 +2054,8 @@ pub(crate) fn is_mysql_column_clause(clause: &str) -> bool {
             | "mysql-join-using-columns"
             | "mysql-describe-column"
             | "mysql-table-order-columns"
+            | "mysql-alter-order-columns"
+            | "mysql-handler-where"
     )
 }
 
@@ -1839,6 +2174,85 @@ pub(crate) fn mysql_opens_on_space(clause: &str) -> bool {
         | "mysql-explain-format-eq"
         | "mysql-explain-format"
         | "mysql-database-on-only"
+        | "mysql-for-lock-after-of"
+        | "mysql-for-lock-skip"
+        | "mysql-window-frame-and"
+        | "mysql-window-frame-tail"
+        | "mysql-window-frame-unbounded"
+        | "mysql-window-frame-offset"
+        | "mysql-window-frame-complete"
+        | "mysql-cte-as"
+        | "mysql-cte-tail"
+        | "mysql-case-then"
+        | "mysql-case-tail"
+        | "mysql-case-when"
+        | "mysql-convert-tail"
+        | "mysql-cast-char"
+        | "mysql-cast-type"
+        | "mysql-charset-name"
+        | "mysql-set-var-eq"
+        | "mysql-cte-open"
+        | "mysql-extract-from"
+        | "mysql-interval-unit"
+        | "mysql-index-hint-tail"
+        | "mysql-column-after-unique"
+        | "mysql-fk-references-keyword"
+        | "mysql-fk-set-action"
+        | "mysql-fk-no-action"
+        | "mysql-alter-column-action"
+        | "mysql-alter-algorithm-lock-tail"
+        | "mysql-alter-order-columns"
+        | "mysql-partition-into-keyword"
+        | "mysql-partition-with"
+        | "mysql-partition-reorganize-open"
+        | "mysql-partition-item-start"
+        | "mysql-partition-options"
+        | "mysql-partition-values-kind"
+        | "mysql-partition-values-than"
+        | "mysql-partition-values-less-than"
+        | "mysql-partition-values-open"
+        | "mysql-partition-engine-keyword"
+        | "mysql-partition-directory-keyword"
+        | "mysql-view-header-after-algorithm"
+        | "mysql-view-header-after-definer"
+        | "mysql-view-header-after-security"
+        | "mysql-create-sql-security"
+        | "mysql-create-spatial-ref-system"
+        | "mysql-alter-tablespace-options"
+        | "mysql-tablespace-add"
+        | "mysql-tablespace-drop"
+        | "mysql-tablespace-rename"
+        | "mysql-alter-server-tail"
+        | "mysql-server-options"
+        | "mysql-alter-logrp-options"
+        | "mysql-logrp-add"
+        | "mysql-drop-database-name"
+        | "mysql-declare-variable-kind"
+        | "mysql-declare-condition-value"
+        | "mysql-declare-not-found"
+        | "mysql-signal-tail"
+        | "mysql-signal-information"
+        | "mysql-diagnostics-eq"
+        | "mysql-diagnostics-item"
+        | "mysql-explain-connection-tail"
+        | "mysql-handler-action"
+        | "mysql-handler-read-mode"
+        | "mysql-handler-index-name"
+        | "mysql-handler-values-open"
+        | "mysql-handler-tail-keywords"
+        | "mysql-handler-where"
+        | "mysql-show-profile-options"
+        | "mysql-flush-logs"
+        | "mysql-flush-tables-tail"
+        | "mysql-flush-with-read"
+        | "mysql-flush-read-lock"
+        | "mysql-reset-persist"
+        | "mysql-user-require-tail"
+        | "mysql-user-require-and"
+        | "mysql-user-password-history"
+        | "mysql-user-password-reuse"
+        | "mysql-user-password-require"
+        | "mysql-grant-with-role"
     )
 }
 
@@ -1858,6 +2272,7 @@ pub(crate) fn mysql_opens_on_open_paren(clause: &str) -> bool {
         | "mysql-join-using-columns"
         | "mysql-partition-columns"
         | "mysql-load-columns"
+        | "mysql-extract-unit"
     )
 }
 
@@ -1894,6 +2309,11 @@ pub(crate) fn mysql_opens_on_comma(clause: &str) -> bool {
         | "mysql-insert-columns"
         | "mysql-index-options"
         | "mysql-column-options"
+        | "mysql-for-of-table"
+        | "mysql-optimizer-hint-table"
+        | "mysql-index-hint-tail"
+        | "mysql-alter-order-columns"
+        | "mysql-diagnostics-target"
     )
 }
 
@@ -1921,6 +2341,18 @@ pub(crate) fn mysql_alter_target_table(statement: &str) -> Option<String> {
         .expect("mysql alter target regex")
     });
     let captures = ALTER_RE.captures(statement)?;
+    let raw = captures.get(1)?.as_str();
+    Some(raw.chars().filter(|c| !c.is_whitespace()).collect())
+}
+
+pub(crate) fn mysql_handler_target_table(statement: &str) -> Option<String> {
+    static HANDLER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?is)\bHANDLER\s+([`\w.$]+(?:\s*\.\s*[`\w.$]+)*)"#,
+        )
+        .expect("mysql handler target regex")
+    });
+    let captures = HANDLER_RE.captures(statement)?;
     let raw = captures.get(1)?.as_str();
     Some(raw.chars().filter(|c| !c.is_whitespace()).collect())
 }

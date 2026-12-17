@@ -465,3 +465,59 @@
 - 自动弹出：`should_open_completion_on_input` 接入 MySQL 的括号/逗号/等号/空格状态（WHERE/ON/HAVING/SET 等号、索引提示括号、表定义/索引列括号、USING 括号、LEFT JOIN 等）。
 
 回归测试：`crates/dbcraft-sql/tests/mysql_syntax_completion.rs`（9 组用例，覆盖 PRD 第 1～12 节语法与边界位置）；原有测试按 PRD 调整了 MySQL 的 `CREATE INDEX idx `（`USING/ON`）、`CREATE VIEW ... AS`（`SELECT/WITH/TABLE/VALUES`）及 `DROP TABLE/VIEW/PROCEDURE`（支持 `IF EXISTS` 同时保留对象提示）预期。
+
+---
+
+## 17. MySQL P0 缺口修复（2026-12-17）
+
+按排查结果先修复 P0 核心查询与表达式缺口，回归测试新增 `mysql_p0_gaps_are_covered`：
+
+- CTE：重写 `with_clause` 顺序解析 `cte_name [(columns)] AS (body) [, ...]`，支持多 CTE、CTE 列清单、`AS (` 后续状态；`WITH cte (col, ...` 括号内保持安静。
+- 表达式：新增 `mysql_expression_clause` 在通用 clause 回退前识别：
+  - `CAST(expr AS type)` 补 CAST 类型 / `CHAR CHARACTER SET` 字符集；
+  - `CONVERT(expr USING charset)` 补字符集、`CONVERT(expr, type)` 补类型；
+  - `EXTRACT(unit FROM expr)` 补单位与 `FROM`；
+  - `INTERVAL expr unit`（表达式及 `DATE_ADD` 等函数参数内）补单位；
+  - `CASE [x] WHEN ... THEN ... ELSE ... END` 补 `WHEN/THEN/ELSE/END`；
+  - MySQL/MariaDB 函数表扩充到 PRD 10.2 的聚合/窗口/字符串/日期/数学/条件/JSON/系统/空间函数；SELECT 修饰词增加上下文加权，避免被长函数表挤出 200 条上限。
+- 窗口：`ROWS/RANGE` 帧状态拆分为 `BETWEEN`、帧起点、`AND`、帧终点、`EXCLUDE` 与偏移量单位；命名窗口 `WINDOW w AS (...)` 结束后改为查询尾部候选（不再混入集合运算关键字）。
+- 锁定读：`FOR [UPDATE|SHARE]` 状态机重写，支持 `OF tbl [, ...]` 列表、`NOWAIT`、`SKIP LOCKED`（`SKIP ` → `LOCKED`），且 `NEXT/PREVIOUS VALUE FOR` 不再误判为锁子句。
+- 索引提示：闭合括号后的逗号继续提示下一个 `USE/IGNORE/FORCE` 提示。
+- 优化器提示：按最近提示函数名区分参数类型，表参数（`NO_MERGE`/`BKA`/`JOIN_ORDER` 等）补表名；`SET_VAR(var ` 提示 `=`，`SET_VAR` 变量列表补充 `sort_buffer_size`。
+- 派生表/表值函数：`LATERAL (SELECT ...) alias` 识别虚拟表列；新增 `JSON_TABLE(... COLUMNS (...)) AS alias` 虚拟表列提取，`jt.` 可补 JSON_TABLE 列名；`JOIN ... USING (...)` 闭合后回到 JOIN 尾部。
+- 词法修正：
+  - `/*!80000 ... */` 可执行注释按 SQL 内容参与补全与表解析，未闭合时清除字面量状态；
+  - `mysql_mask_text` / tokenizer / 行注释检测统一遵循 MySQL `--` 后必须为空白/控制字符；
+  - `PROCEDURE ANALYSE (` 不再误判为存储过程参数；
+  - `VALUES ROW(...), ROW(` 第二组元组保持值表达式补全。
+
+测试：`mysql_syntax_completion.rs` 共 10 组用例；`dbcraft-sql` 全部测试通过。
+
+---
+
+## 18. MySQL P1 DDL 缺口修复（2026-12-17）
+
+新增回归测试 `mysql_p1_ddl_gaps_are_covered`：
+
+- CREATE TABLE 列定义：列级 `PRIMARY KEY` / `UNIQUE [KEY]` 结束约束后回到列选项（`mysql-column-after-unique`），`CHARACTER SET` 补字符集；`PRIMARY KEY USING` / `INDEX idx USING HASH` 补索引类型与 `(`；`DEFAULT CHARACTER SET =` 补字符集。
+- 外键：`FOREIGN KEY (cols) ` 补 `REFERENCES`；`FOREIGN KEY ... REFERENCES tbl (cols)` 后补 `MATCH/ON`；`ON DELETE/UPDATE` 补动作、`SET` → `NULL/DEFAULT`、`NO` → `ACTION`；DELETE 动作完成后补 `ON`（UPDATE），UPDATE 动作完成后安静。
+- 分区：新增分区定义状态机（`PARTITION p0 ` 选项、`VALUES` → `LESS THAN/IN`、`LESS` → `THAN`、`THAN` → `MAXVALUE/(`、`ENGINE`/`STORAGE ENGINE`/`COMMENT`/`MAX_ROWS`/`TABLESPACE`、逗号后下一个 `PARTITION`、`ENGINE =` 引擎列表）；`PARTITION BY HASH/RANGE (expr)` 补 CREATE/ALTER 目标表定义列 + 函数；`ALTER TABLE ADD PARTITION (`、`REORGANIZE ... INTO (` 复用分区定义状态；`REORGANIZE PARTITION p0 ` → `INTO`、`EXCHANGE PARTITION p0 ` → `WITH`。
+- ALTER TABLE：`ALTER COLUMN name ` → `SET/DROP`；`DROP DEFAULT` 后回 alter 尾部；`DEFAULT COLLATE` 补排序规则；`CONVERT TO CHARACTER SET charset ` → `COLLATE`（不再重复 `TO`），`COLLATE collation ` 后回尾部；`ALGORITHM = INPLACE LOCK = ` 补锁值、`ALGORITHM = INPLACE, ` → `ALGORITHM/LOCK`；`ORDER BY name ASC, ` 继续补列、后续列补 `ASC/DESC`；`ADD [COLUMN] (` 多列定义状态（列名后补数据类型）。
+- CREATE INDEX：函数索引表达式内 (`((LOWER(`) 补目标表列 + 函数。
+- 视图：新增视图头部解析 `[ALGORITHM] [DEFINER] [SQL SECURITY] VIEW`，`CREATE/ALTER ALGORITHM` 使用 `UNDEFINED/MERGE/TEMPTABLE`，支持头部各阶段后续关键字；`WITH CHECK ` 补 `OPTION`，完整 `WITH [CASCADED|LOCAL] CHECK OPTION` 后安静；完整视图查询回退到 SELECT 子句解析。
+- 其他 DDL：`DROP DATABASE ` 同时补 `IF` 与数据库名；`SPATIAL REFERENCE SYSTEM` 的 CREATE/DROP 状态修正；`CREATE/ALTER SERVER ... OPTIONS (` 补服务器选项名；`ALTER TABLESPACE`、`ALTER SERVER`、`ALTER/DROP LOGFILE GROUP` 基础选项状态（新增 `(DATAFILE|UNDOFILE|ENGINE|RENAME TO|WAIT|...`）。
+
+## 19. MySQL P2 存储程序 / HANDLER / 管理语句缺口修复（2026-12-17）
+
+新增回归测试 `mysql_p2_program_admin_gaps_are_covered` 与 `mysql_p2_auto_open_covers_new_states`：
+
+- DECLARE：变量名后补数据类型 + `CURSOR`/`CONDITION`；HANDLER `FOR` 条件列表支持多条件逗号续写、`NOT FOUND` 与 `SQLSTATE`，条件完成后把剩余 token 交给处理语句解析（`... FOR NOT FOUND SELECT ... WHERE ` 恢复列补全）。
+- SIGNAL/RESIGNAL：条件名后补 `SET`；`SET` 信息项列表支持逗号续写、`MESSAGE_TEXT ` 补 `=`、`= ` 补表达式。
+- GET DIAGNOSTICS：`GET CURRENT/STACKED DIAGNOSTICS CONDITION n ` 等待变量，变量后补 `=`，`= ` 补诊断项列表（`NUMBER/MORE/ROW_COUNT/.../MESSAGE_TEXT/MYSQL_ERRNO/...`），逗号后进入下一个目标变量。
+- 存储函数/过程：`RETURN ` 及 `RETURN (` 表达式补全（含 `DETERMINISTIC RETURN`、`BEGIN RETURN`）；`COMMENT '...' ` 后回到 routine/event 属性；程序体内带标签语句（`lbl: LOOP ...`）剥离标签后正常解析分支语句。
+- 事件：`ON SCHEDULE AT/STARTS/ENDS ` 补表达式；`COMMENT '...' ` 后回事件尾部；`DO ` 体统一委托存储程序解析（`DO BEGIN IF ... SELECT ... WHERE ` 恢复列补全）。
+- HANDLER：`READ ` 补目标表索引名（引擎按 HANDLER 目标表加载索引）；索引名后补读取模式；`= / <= / >= / < / > ` 补 `(`；值列表括号为表达式状态；闭合后 / `FIRST|NEXT|...` 后补 `WHERE/LIMIT`；`WHERE ` 按 HANDLER 目标表补列；`LIMIT ` 安静；`OPEN AS alias`/`CLOSE` 安静。
+- EXPLAIN/DESCRIBE：`DESC/DESCRIBE SELECT/INSERT/...` 与 `DESCRIBE FORMAT = ...` 走 EXPLAIN 解析；括号 delegate 给被包裹语句；`EXPLAIN INSERT/REPLACE INTO tbl (` 正确补列；`EXPLAIN FOR CONNECTION id ` 补 `FORMAT`；`FORMAT =` 补格式。
+- SET / 系统变量：核心上下文识别 `@@`、`@@session.`、`@@global.`、`@@local.` 与变量片段（`SELECT @@version` 等），生成系统变量候选（补充 version/hostname/port/datadir 等常用变量）；`SET @x := ` 正确进入表达式。
+- 事务/锁/管理：`LOCK TABLES tbl [AS] alias ` 补 `READ/WRITE`；`SHOW PROFILE ` 补分析类型/`FOR/LIMIT`；`FLUSH BINARY/ENGINE/ERROR/GENERAL/SLOW/RELAY ` 补 `LOGS`，`FLUSH TABLES ` 补 `WITH`+表名，`WITH READ ` 补 `LOCK`，`FLUSH TABLES users` 补表；`RESET PERSIST/PERSIST_ONLY` 补系统变量，`IF ` 补 `EXISTS`。
+- 账号/权限：`REQUIRE SSL/X509/NONE ` 续补 `AND/CIPHER/ISSUER/SUBJECT/...`，`REQUIRE CIPHER 'x' ` 回 require 尾部；`PASSWORD HISTORY`→`DEFAULT/MAX`、`PASSWORD REUSE`→`INTERVAL`、`PASSWORD REQUIRE`→`CURRENT/DEFAULT`（CREATE/ALTER USER）；`GRANT ... AS user WITH ` 补 `ROLE`。

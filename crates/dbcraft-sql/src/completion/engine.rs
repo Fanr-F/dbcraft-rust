@@ -940,6 +940,9 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
     }
 
     // --- MySQL / MariaDB special clauses -------------------------------
+    if context.clause == "mysql-drop-database-name" {
+        return database_candidates(&databases, dialect);
+    }
     if context.clause == "mysql-index-hint-index" {
         let mut items = Vec::new();
         if let Some(reference) = context.tables.last()
@@ -1038,6 +1041,34 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
             .map(|raw| load_columns(&raw.replace(' ', "")))
             .unwrap_or_default();
     }
+    if context.clause == "mysql-handler-index-name" {
+        let mut items = Vec::new();
+        if let Some(raw) = super::mysql::mysql_handler_target_table(&context.statement) {
+            let name = raw.replace(' ', "");
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            for index in provider.load_indexes(&identity, &name) {
+                if index.name.is_empty() {
+                    continue;
+                }
+                let mut item = CompletionCandidate::new(index.name, CompletionKind::Index);
+                item.detail = Some(if index.primary {
+                    "主键索引".to_string()
+                } else if index.unique {
+                    "唯一索引".to_string()
+                } else {
+                    "索引".to_string()
+                });
+                item.priority = Some(completion_kind_priority(CompletionKind::Index));
+                items.push(item);
+            }
+        }
+        return items;
+    }
+    if context.clause == "mysql-handler-where" {
+        return super::mysql::mysql_handler_target_table(&context.statement)
+            .map(|raw| load_columns(&raw.replace(' ', "")))
+            .unwrap_or_default();
+    }
     if context.clause == "mysql-describe-column" {
         return super::mysql::mysql_describe_target_table(&context.statement)
             .map(|raw| load_columns(&raw.replace(' ', "")))
@@ -1052,6 +1083,8 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
             | "mysql-change-old-column"
             | "mysql-modify-column-name"
             | "mysql-partition-columns"
+            | "mysql-partition-expression"
+            | "mysql-alter-order-columns"
     ) {
         let mut items = Vec::new();
         let upper = context.statement.trim_start().to_ascii_uppercase();

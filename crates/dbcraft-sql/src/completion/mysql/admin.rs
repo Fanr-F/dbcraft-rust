@@ -12,6 +12,9 @@ pub(super) fn set_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'s
     }
     let after = &tokens[1..];
     let first = first_word(after)?;
+    if first.starts_with("@@") {
+        return set_system_variable_clause(after);
+    }
     match first {
         "NAMES" => {
             let rest = &after[1..];
@@ -212,6 +215,28 @@ pub(super) fn set_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'s
     }
 }
 
+fn set_system_variable_clause(after: &[Tok]) -> Option<&'static str> {
+    let dot_index = after.iter().position(|token| matches!(token, Tok::Dot));
+    let variable_tokens = if let Some(dot_index) = dot_index {
+        &after[dot_index + 1..]
+    } else {
+        &after[1..]
+    };
+    if variable_tokens.is_empty() {
+        return Some("mysql-set-variable");
+    }
+    if variable_tokens.iter().any(|token| matches!(token, Tok::Eq)) {
+        return set_variable_tail(after);
+    }
+    if matches!(variable_tokens.last(), Some(Tok::Comma)) {
+        return Some("mysql-set-variable");
+    }
+    if matches!(variable_tokens.last(), Some(Tok::Word(_))) {
+        return Some("mysql-set-operator");
+    }
+    Some("mysql-set-variable")
+}
+
 fn set_operator_tail(after: &[Tok]) -> Option<&'static str> {
     // `SET @x := expr` / `SET @x = ...`; tokens may have `:` or `+` etc before Eq.
     for (index, token) in after.iter().enumerate() {
@@ -259,7 +284,10 @@ fn set_variable_tail(rest: &[Tok]) -> Option<&'static str> {
             return Some("mysql-set-assignment-tail");
         }
         if let Tok::Other(c) = token {
-            if matches!(c, ':' | '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^') {
+            if *c == ':' {
+                continue;
+            }
+            if matches!(c, '+' | '-' | '*' | '/' | '%' | '&' | '|' | '^') {
                 return Some("mysql-set-assignment-operator-tail");
             }
         }
@@ -430,7 +458,13 @@ fn grant_principal_clause(tail: &[Tok], _verb: &str) -> Option<&'static str> {
         ""
     };
     match last {
-        "WITH" => Some("mysql-grant-with"),
+        "WITH" => {
+            if words.iter().any(|(_, word)| *word == "AS") {
+                Some("mysql-grant-with-role")
+            } else {
+                Some("mysql-grant-with")
+            }
+        }
         "GRANT" | "ADMIN" if prev == "WITH" => Some("mysql-grant-with-option"),
         "OPTION" if prev == "GRANT" || prev == "ADMIN" => Some("mysql-grant-tail"),
         "AS" => Some("mysql-grant-as"),
@@ -548,7 +582,22 @@ pub(super) fn show_clause(tokens: &[Tok]) -> Option<&'static str> {
         "BINLOG" => show_word_then(&after[1..], "EVENTS"),
         "RELAYLOG" => show_word_then(&after[1..], "EVENTS"),
         "REPLICA" => show_word_then(&after[1..], "STATUS"),
-        "PROFILE" => Some(NO_SUGGEST),
+        "PROFILE" => {
+            let rest = &after[1..];
+            if rest.is_empty() {
+                return Some("mysql-show-profile-options");
+            }
+            let words = top_level_word_positions(rest);
+            let last = words.last().map(|(_, w)| *w).unwrap_or("");
+            if matches!(rest.last(), Some(Tok::Comma)) {
+                return Some("mysql-show-profile-options");
+            }
+            match last {
+                "FOR" => Some("mysql-show-profile-query"),
+                "QUERY" | "LIMIT" => Some("mysql-limit-number"),
+                _ => Some("mysql-show-profile-options"),
+            }
+        }
         "LIKE" => Some("mysql-string-value"),
         "WHERE" => Some(NO_SUGGEST),
         _ => Some("mysql-show-tail"),
@@ -745,8 +794,27 @@ pub(super) fn describe_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Optio
         if tokens.len() == 1 {
             return Some("table");
         }
-        // DESCRIBE tbl [col | wild]
+        // DESCRIBE tbl [col | wild] or the EXPLAIN compatibility form
+        // `DESCRIBE/DESC SELECT ...` / `DESCRIBE FORMAT = JSON SELECT ...`.
         let after = &tokens[1..];
+        if let Some(first) = first_word(after) {
+            if matches!(
+                first,
+                "SELECT"
+                    | "WITH"
+                    | "TABLE"
+                    | "VALUES"
+                    | "INSERT"
+                    | "REPLACE"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "FORMAT"
+                    | "ANALYZE"
+                    | "FOR"
+            ) {
+                return explain_clause(after, dialect);
+            }
+        }
         if let Some(end) = skip_identifier(after, 0) {
             if end >= after.len() {
                 return Some("mysql-describe-column");
@@ -801,15 +869,42 @@ fn explain_clause(after: &[Tok], dialect: Option<Dialect>) -> Option<&'static st
                 return Some("mysql-explain-connection");
             }
             if is_word(&rest[0], "CONNECTION") {
-                if rest.len() == 1 {
+                let after_connection = &rest[1..];
+                if after_connection.is_empty() {
                     return Some("mysql-limit-number");
                 }
-                // optional FORMAT after connection id
-                let tail = &rest[2..];
+                // Connection id consumed; optional FORMAT follows.
+                let tail = &after_connection[1..];
                 if tail.is_empty() {
-                    return Some("mysql-explain-format-eq");
+                    return Some("mysql-explain-connection-tail");
                 }
-                return Some("mysql-explain-format");
+                if is_word(&tail[0], "FORMAT") {
+                    let after_format = &tail[1..];
+                    if after_format.is_empty() {
+                        return Some("mysql-explain-format-eq");
+                    }
+                    let after_format = match after_format.first() {
+                        Some(Tok::Eq) => &after_format[1..],
+                        _ => after_format,
+                    };
+                    if after_format.is_empty() {
+                        return Some("mysql-explain-format");
+                    }
+                    let consumed = after_format
+                        .iter()
+                        .position(|token| {
+                            !matches!(
+                                token,
+                                Tok::Word(w) if matches!(w.as_str(), "TRADITIONAL" | "JSON" | "TREE")
+                            )
+                        })
+                        .unwrap_or(after_format.len());
+                    if consumed == after_format.len() {
+                        return Some(NO_SUGGEST);
+                    }
+                    return Some(NO_SUGGEST);
+                }
+                return Some(NO_SUGGEST);
             }
             return Some("mysql-explain-connection");
         }
@@ -911,15 +1006,53 @@ pub(super) fn flush_clause(tokens: &[Tok]) -> Option<&'static str> {
     if after.is_empty() {
         return Some("mysql-flush-target");
     }
-    let words = top_level_word_positions(after);
-    if matches!(after.last(), Some(Tok::Comma)) {
+    let mut start = 0usize;
+    while is_word(after.get(start).unwrap_or(&Tok::Comma), "NO_WRITE_TO_BINLOG")
+        || is_word(after.get(start).unwrap_or(&Tok::Comma), "LOCAL")
+    {
+        start += 1;
+    }
+    if start >= after.len() {
         return Some("mysql-flush-target");
     }
-    let last = words.last().map(|(_, w)| *w).unwrap_or("");
-    if matches!(last, "NO_WRITE_TO_BINLOG" | "LOCAL") {
+    let rest = &after[start..];
+    let words = top_level_word_positions(rest);
+    let last = words.last().map(|(_, word)| *word)?;
+    if let Some(&(tables_pos, _)) = words.iter().find(|(_, word)| *word == "TABLES") {
+        let tail = &rest[tables_pos + 1..];
+        if tail.is_empty() {
+            return Some("mysql-flush-tables-tail");
+        }
+        if is_word(&tail[0], "WITH") {
+            let after_with = &tail[1..];
+            if after_with.is_empty() {
+                return Some("mysql-flush-with-read");
+            }
+            if is_word(&after_with[0], "READ") {
+                let after_read = &after_with[1..];
+                if after_read.is_empty() {
+                    return Some("mysql-flush-read-lock");
+                }
+                return Some(NO_SUGGEST);
+            }
+            return Some("mysql-flush-with-read");
+        }
+        // Table list: FLUSH TABLES tbl [, tbl ...].
+        return Some("mysql-flush-tables-tail");
+    }
+    if matches!(rest.last(), Some(Tok::Comma)) {
         return Some("mysql-flush-target");
     }
-    // If we have a complete option, expect comma or end. Offer options again.
+    if matches!(
+        last,
+        "BINARY" | "ENGINE" | "ERROR" | "GENERAL" | "SLOW" | "RELAY"
+    ) && matches!(rest.last(), Some(Tok::Word(_)))
+    {
+        return Some("mysql-flush-logs");
+    }
+    if matches!(last, "LOGS" | "PRIVILEGES" | "HOSTS" | "STATUS" | "USER_RESOURCES" | "OPTIMIZER_COSTS") {
+        return Some("mysql-flush-target");
+    }
     Some("mysql-flush-target")
 }
 
@@ -949,10 +1082,23 @@ pub(super) fn reset_clause(tokens: &[Tok]) -> Option<&'static str> {
                 Some(NO_SUGGEST)
             }
         }
-        "PERSIST" => {
-            if after.len() == 1 {
+        "PERSIST" | "PERSIST_ONLY" => {
+            let rest = &after[1..];
+            if rest.is_empty() {
                 Some("mysql-reset-persist")
-            } else if matches!(after.last(), Some(Tok::Comma)) {
+            } else if is_word(&rest[0], "IF") {
+                if rest.len() == 1 {
+                    Some("mysql-if-exists")
+                } else if is_word(&rest[1], "EXISTS") {
+                    if rest.len() == 2 {
+                        Some("mysql-reset-persist")
+                    } else {
+                        Some(NO_SUGGEST)
+                    }
+                } else {
+                    Some("mysql-if-exists")
+                }
+            } else if matches!(rest.last(), Some(Tok::Comma)) {
                 Some("mysql-reset-persist")
             } else {
                 Some(NO_SUGGEST)
@@ -1132,14 +1278,15 @@ fn lock_clause(after: &[Tok]) -> Option<&'static str> {
         let last = *words.last().unwrap_or(&"");
         match last {
             "READ" => Some("mysql-lock-read-local"),
-            "LOCAL" if prev_word_of(&words, "READ") => Some("mysql-lock-kind"),
+            "LOCAL" if prev_word_of(&words, "READ") => Some(NO_SUGGEST),
             "WRITE" => Some(NO_SUGGEST),
+            "AS" => Some(NO_SUGGEST),
             _ => {
                 if words.iter().any(|w| matches!(*w, "READ" | "WRITE" | "LOCAL")) {
                     return Some(NO_SUGGEST);
                 }
-                if matches!(current.last(), Some(Tok::Word(_))) && words.len() == 1 {
-                    // table name typed -> READ/WRITE (or alias AS)
+                if matches!(current.last(), Some(Tok::Word(_))) {
+                    // Table name (optionally followed by alias) typed -> READ/WRITE.
                     return Some("mysql-lock-kind");
                 }
                 Some("drop-table-name")
@@ -1243,19 +1390,7 @@ pub(super) fn declare_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
                 if cond.is_empty() {
                     return Some("mysql-declare-condition-value");
                 }
-                // Handler condition list; after condition complete, body starts.
-                let words = top_level_word_positions(cond);
-                let last = words.last().map(|(_, w)| *w).unwrap_or("");
-                if matches!(last, "SQLWARNING" | "SQLEXCEPTION" | "FOUND") {
-                    return Some("mysql-program-statement");
-                }
-                if matches!(last, "SQLSTATE") || (words.len() >= 2 && words[words.len() - 2].1 == "SQLSTATE") {
-                    return Some(NO_SUGGEST);
-                }
-                if matches!(cond.last(), Some(Tok::Word(_))) && words.len() == 1 {
-                    return Some("mysql-handler-condition-tail");
-                }
-                return Some("mysql-program-statement");
+                return declare_handler_condition_clause(cond, dialect);
             }
             return Some("mysql-declare-handler-for");
         }
@@ -1304,9 +1439,13 @@ pub(super) fn declare_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
         if matches!(cwords.last(), Some(&"DEFAULT")) {
             return Some("mysql-expression");
         }
-        // If one word (var name) -> data type
+        // If one word (var name) -> data type, CURSOR or CONDITION.
         if cwords.len() == 1 {
-            return Some("mysql-data-type");
+            return Some(if after.iter().any(|token| matches!(token, Tok::Comma)) {
+                "mysql-data-type"
+            } else {
+                "mysql-declare-variable-kind"
+            });
         }
         // If DEFAULT appears after type -> expression
         if cwords.iter().any(|w| *w == "DEFAULT") {
@@ -1322,6 +1461,74 @@ pub(super) fn declare_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
             }
         }
         Some("mysql-declare-variable-tail")
+    }
+}
+
+fn declare_handler_condition_clause(
+    cond: &[Tok],
+    dialect: Option<Dialect>,
+) -> Option<&'static str> {
+    let mut index = 0usize;
+    loop {
+        if index >= cond.len() {
+            return Some("mysql-declare-condition-value");
+        }
+        if matches!(cond[index], Tok::Comma) {
+            index += 1;
+            if index >= cond.len() {
+                return Some("mysql-declare-condition-value");
+            }
+            continue;
+        }
+        match &cond[index] {
+            Tok::Word(word) if word == "SQLSTATE" => {
+                index += 1;
+                if is_word(cond.get(index).unwrap_or(&Tok::Comma), "VALUE") {
+                    index += 1;
+                }
+                match cond.get(index) {
+                    Some(Tok::String) => index += 1,
+                    _ => return Some("mysql-string-value"),
+                }
+            }
+            Tok::Word(word) if word == "NOT" => {
+                index += 1;
+                if is_word(cond.get(index).unwrap_or(&Tok::Comma), "FOUND") {
+                    index += 1;
+                } else if cond.get(index).is_none() {
+                    return Some("mysql-declare-not-found");
+                } else {
+                    return Some("mysql-declare-condition-value");
+                }
+            }
+            Tok::Word(word)
+                if matches!(word.as_str(), "SQLWARNING" | "SQLEXCEPTION") =>
+            {
+                index += 1;
+            }
+            Tok::Word(_) => {
+                index += 1;
+            }
+            _ => break,
+        }
+        if matches!(cond.get(index), Some(Tok::Comma)) {
+            index += 1;
+            if index >= cond.len() {
+                return Some("mysql-declare-condition-value");
+            }
+            continue;
+        }
+        let statement = &cond[index..];
+        if statement.is_empty() {
+            return Some("mysql-program-statement");
+        }
+        return dispatch_program_body(statement, dialect);
+    }
+    let statement = &cond[index..];
+    if statement.is_empty() {
+        Some("mysql-program-statement")
+    } else {
+        dispatch_program_body(statement, dialect)
     }
 }
 
@@ -1517,7 +1724,22 @@ fn is_condition_complete(tokens: &[Tok]) -> bool {
     !is_incomplete_expression(last)
 }
 
+fn strip_statement_label(mut body: &[Tok]) -> &[Tok] {
+    loop {
+        if body.len() >= 2
+            && matches!(body[0], Tok::Word(_))
+            && matches!(body[1], Tok::Other(':'))
+        {
+            body = &body[2..];
+        } else {
+            break;
+        }
+    }
+    body
+}
+
 fn dispatch_program_body(body: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
+    let body = strip_statement_label(body);
     if body.is_empty() {
         return Some("mysql-program-statement");
     }
@@ -1539,74 +1761,126 @@ fn dispatch_program_body(body: &[Tok], dialect: Option<Dialect>) -> Option<&'sta
     }
 }
 
-fn signal_clause(tokens: &[Tok], resignal: bool, dialect: Option<Dialect>) -> Option<&'static str> {
-    let _ = dialect;
+fn signal_set_tail(tail: &[Tok]) -> Option<&'static str> {
+    if tail.is_empty() {
+        return Some("mysql-signal-information");
+    }
+    let items = split_top_items(tail);
+    let current = current_item(&items);
+    if current.is_empty() || matches!(current.last(), Some(Tok::Comma)) {
+        return Some("mysql-signal-information");
+    }
+    let words = top_words(&items);
+    if let Some(equal_index) = current.iter().position(|token| matches!(token, Tok::Eq)) {
+        let rhs = &current[equal_index + 1..];
+        if rhs.is_empty() {
+            return Some("mysql-expression");
+        }
+        let last = rhs.last().unwrap();
+        if is_incomplete_expression(last) || matches!(last, Tok::Other(_)) {
+            return Some("mysql-expression");
+        }
+        return Some(NO_SUGGEST);
+    }
+    if words.is_empty() {
+        return Some("mysql-signal-information");
+    }
+    if matches!(current.last(), Some(Tok::Word(_))) {
+        return Some("mysql-signal-operator");
+    }
+    Some("mysql-signal-information")
+}
+
+fn signal_clause(tokens: &[Tok], _resignal: bool, _dialect: Option<Dialect>) -> Option<&'static str> {
     if tokens.len() == 1 {
         return Some("mysql-signal-sqlstate");
     }
-    let first = first_word(&tokens[1..])?;
-    match first {
-        "SQLSTATE" => {
-            let rest = &tokens[2..];
-            if rest.is_empty() {
+    let after = &tokens[1..];
+    let words = top_level_word_positions(after);
+    if let Some(&(set_pos, _)) = words.iter().find(|(_, word)| *word == "SET") {
+        return signal_set_tail(&after[set_pos + 1..]);
+    }
+    let first = first_word(after)?;
+    if first == "SQLSTATE" {
+        let rest = &after[1..];
+        if rest.is_empty() {
+            return Some("mysql-string-value");
+        }
+        let mut index = 0usize;
+        if is_word(&rest[index], "VALUE") {
+            index += 1;
+            if index >= rest.len() {
                 return Some("mysql-string-value");
             }
-            let words = top_level_word_positions(rest);
-            let last = words.last().map(|(_, w)| *w).unwrap_or("");
-            if matches!(rest.last(), Some(Tok::String)) && !words.iter().any(|(_, w)| *w == "SET") {
-                return Some("mysql-signal-tail");
-            }
-            match last {
-                "SET" => Some("mysql-signal-information"),
-                "VALUE" => Some("mysql-string-value"),
-                _ => {
-                    if words.iter().any(|(_, w)| *w == "SET") {
-                        if rest.iter().any(|t| matches!(t, Tok::Eq)) {
-                            return Some("mysql-expression");
-                        }
-                        if matches!(rest.last(), Some(Tok::Comma)) {
-                            return Some("mysql-signal-information");
-                        }
-                        if matches!(last, "MESSAGE_TEXT" | "MYSQL_ERRNO" | "SCHEMA_NAME" | "TABLE_NAME" | "COLUMN_NAME" | "CONSTRAINT_NAME" | "CURSOR_NAME") && matches!(rest.last(), Some(Tok::Word(_))) {
-                            return Some("mysql-signal-operator");
-                        }
-                        return Some("mysql-signal-information");
-                    }
-                    Some(NO_SUGGEST)
-                }
-            }
         }
-        "SET" => {
-            let rest = &tokens[2..];
-            if rest.is_empty() {
-                Some("mysql-signal-information")
-            } else if rest.iter().any(|t| matches!(t, Tok::Eq)) {
-                Some("mysql-expression")
-            } else {
-                Some("mysql-signal-information")
-            }
+        if matches!(rest.get(index), Some(Tok::String)) {
+            return Some("mysql-signal-tail");
         }
-        _ => {
-            if resignal {
-                Some("mysql-signal-sqlstate")
-            } else {
-                Some("mysql-signal-sqlstate")
-            }
-        }
+        return Some("mysql-string-value");
     }
+    if first == "SET" {
+        return signal_set_tail(&after[1..]);
+    }
+    // SIGNAL/RESIGNAL condition_name: next is SET.
+    Some("mysql-signal-tail")
 }
 
 fn get_clause(tokens: &[Tok]) -> Option<&'static str> {
     if tokens.len() == 1 {
         return Some("mysql-get-diagnostics");
     }
-    let words = top_level_word_positions(tokens);
-    let last = words.last().map(|(_, w)| *w).unwrap_or("");
-    match last {
-        "CURRENT" | "STACKED" => Some("mysql-get-current-diagnostics"),
-        "DIAGNOSTICS" => Some("mysql-diagnostics-items"),
-        _ => Some(NO_SUGGEST),
+    let after = &tokens[1..];
+    let words = top_level_word_positions(after);
+    let Some(&(diagnostics_pos, _)) = words
+        .iter()
+        .find(|(_, word)| *word == "DIAGNOSTICS")
+    else {
+        return match last_word(after) {
+            Some("CURRENT" | "STACKED") => Some("mysql-get-current-diagnostics"),
+            _ => Some(NO_SUGGEST),
+        };
+    };
+    let rest = &after[diagnostics_pos + 1..];
+    if rest.is_empty() {
+        return Some("mysql-diagnostics-target");
     }
+    let items = split_top_items(rest);
+    let current = current_item(&items);
+    if current.is_empty() || matches!(current.last(), Some(Tok::Comma)) {
+        return Some("mysql-diagnostics-target");
+    }
+    let current_words: Vec<(usize, &str)> = top_level_word_positions(current);
+    let mut offset = 0usize;
+    if current_words
+        .first()
+        .is_some_and(|(_, word)| *word == "CONDITION")
+    {
+        let condition_pos = current_words[0].0;
+        let after_condition = &current[condition_pos + 1..];
+        if after_condition.is_empty() {
+            return Some("mysql-diagnostics-target");
+        }
+        // Condition number/name token consumed; target variable follows.
+        offset = condition_pos + 2;
+    }
+    let tail = &current[offset.min(current.len())..];
+    if let Some(equal_index) = tail.iter().position(|token| matches!(token, Tok::Eq)) {
+        let rhs = &tail[equal_index + 1..];
+        if rhs.is_empty() {
+            return Some("mysql-diagnostics-item");
+        }
+        if matches!(
+            rhs.last(),
+            Some(Tok::Other('+' | '-' | '*' | '/' | '%' | '&' | '|' | '^' | ','))
+        ) {
+            return Some("mysql-diagnostics-item");
+        }
+        return Some(NO_SUGGEST);
+    }
+    if !tail.is_empty() && matches!(tail.last(), Some(Tok::Word(_))) {
+        return Some("mysql-diagnostics-eq");
+    }
+    Some("mysql-diagnostics-target")
 }
 
 fn fetch_clause(tokens: &[Tok]) -> Option<&'static str> {
