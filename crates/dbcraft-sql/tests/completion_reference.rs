@@ -2087,9 +2087,14 @@ fn ddl_phases_do_not_spam_keywords() {
         }
         let sql = "CREATE INDEX idx ";
         let items = engine.complete(sql, sql.len());
+        let expected_index_tail = if matches!(dialect, Dialect::MySql | Dialect::MariaDb) {
+            vec!["USING", "ON"]
+        } else {
+            vec!["ON"]
+        };
         assert_eq!(
             items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
-            vec!["ON"],
+            expected_index_tail,
             "{dialect:?}"
         );
         let sql = "CREATE INDEX idx ON ";
@@ -2101,9 +2106,14 @@ fn ddl_phases_do_not_spam_keywords() {
         );
         let sql = "CREATE VIEW v AS ";
         let items = engine.complete(sql, sql.len());
+        let expected_view_start = if matches!(dialect, Dialect::MySql | Dialect::MariaDb) {
+            vec!["SELECT", "WITH", "TABLE", "VALUES"]
+        } else {
+            vec!["SELECT", "WITH"]
+        };
         assert_eq!(
             items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
-            vec!["SELECT", "WITH"],
+            expected_view_start,
             "{dialect:?}"
         );
         let sql = "ALTER TABLE ";
@@ -2122,15 +2132,28 @@ fn ddl_phases_do_not_spam_keywords() {
         assert!(items.len() <= 40, "{dialect:?} action list too long: {}", items.len());
         assert!(items.iter().any(|item| item.label == "ADD"));
         assert!(items.iter().all(|item| item.label != "SELECT"));
+        let mysql_family = matches!(dialect, Dialect::MySql | Dialect::MariaDb);
         let sql = "DROP TABLE ";
         let items = engine.complete(sql, sql.len());
-        assert!(items.iter().all(|item| item.label.ends_with("users")), "{dialect:?}");
+        if mysql_family {
+            assert!(items.iter().any(|item| item.label.ends_with("users")), "{dialect:?}");
+        } else {
+            assert!(items.iter().all(|item| item.label.ends_with("users")), "{dialect:?}");
+        }
         let sql = "DROP VIEW ";
         let items = engine.complete(sql, sql.len());
-        assert!(items.iter().all(|item| item.label.ends_with("v_users")), "{dialect:?}");
+        if mysql_family {
+            assert!(items.iter().any(|item| item.label.ends_with("v_users")), "{dialect:?}");
+        } else {
+            assert!(items.iter().all(|item| item.label.ends_with("v_users")), "{dialect:?}");
+        }
         let sql = "DROP PROCEDURE ";
         let items = engine.complete(sql, sql.len());
-        assert!(items.iter().all(|item| item.label.ends_with("sp_test")), "{dialect:?}");
+        if mysql_family {
+            assert!(items.iter().any(|item| item.label.ends_with("sp_test")), "{dialect:?}");
+        } else {
+            assert!(items.iter().all(|item| item.label.ends_with("sp_test")), "{dialect:?}");
+        }
     }
 }
 

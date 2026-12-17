@@ -15,6 +15,7 @@ mod engine;
 mod extras;
 mod keywords;
 mod mssql;
+mod mysql;
 mod system_objects;
 
 pub use analysis::{analyze_statement, clear_analysis_cache, StatementAnalysis};

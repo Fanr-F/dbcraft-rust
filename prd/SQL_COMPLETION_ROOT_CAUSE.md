@@ -449,3 +449,19 @@
 - `IF ` / `WHILE ` / `PRINT ` 等控制流表达式目前保留函数/关键字候选，未做列作用域推导。
 
 回归测试：`mssql_edge_positions_avoid_wrong_or_noisy_candidates`（24 个 MSSQL 语法用例全部通过）。
+
+---
+
+## 16. MySQL / MariaDB 补全（参考 prd/MySQL_SYNTAX.md，2026-12-17）
+
+做法与 MSSQL 相同：新增 `crates/dbcraft-sql/src/completion/mysql.rs` 与 `mysql/{states,ddl,dml,admin}.rs`，用独立的 MySQL 词法/状态机覆盖第 1～12 节语法，而不是继续依赖通用 `ddl_clause` 的少量关键字分支。
+
+- 词法：MySQL tokenizer 识别 `#` 行注释、`-- ` 注释、`/* */` / `/*! */` 可执行注释（跳过）、反引号标识符、单/双引号字符串；`/*+ ... */` 优化器提示单独识别并在未闭合时补全提示名（`SET_VAR(` 内补系统变量）。MySQL 回退 `clause_at` / `parse_tables` 使用 `mysql_mask_text` 屏蔽双引号字符串与注释，避免字符串中的关键字被误判。
+- 查询：SELECT 修饰词与列/函数；FROM/JOIN 关键字（INNER/CROSS/LEFT/RIGHT/NATURAL/STRAIGHT_JOIN，无 FULL OUTER / APPLY）、表源完成后补 `ON/USING`、`USING (` 补列；索引提示 `USE/IGNORE/FORCE INDEX|KEY [FOR JOIN|ORDER BY|GROUP BY] (...)` 补当前表索引名（`CompletionKind::Index`）；WHERE/GROUP BY/HAVING/ORDER BY/LIMIT/FOR UPDATE/FOR SHARE/OF/NOWAIT/SKIP LOCKED/LOCK IN SHARE MODE；`INTO OUTFILE|DUMPFILE` 与 FIELDS/LINES 选项；UNION/INTERSECT/EXCEPT、CTE/派生表限定名、窗口 `OVER (...)`/WINDOW 定义、`TABLE t`、`VALUES ROW(...)`。
+- DML：INSERT/REPLACE 修饰词、目标表、列清单、`VALUES` 元组、行别名、`ON DUPLICATE KEY UPDATE`、`INSERT ... SET/SELECT`；UPDATE 单表/多表 SET 赋值、复合运算符、WHERE/ORDER BY/LIMIT；DELETE 单表/多表 + USING；LOAD DATA/XML 全流程（INFILE、INTO TABLE、CHARACTER SET、FIELDS/COLUMNS、LINES、IGNORE n LINES、ROWS IDENTIFIED BY、列清单、SET）；CALL、HANDLER。
+- DDL：CREATE/ALTER/DROP/RENAME/TRUNCATE；CREATE TABLE 列定义/数据类型/列选项、约束与索引、外键引用表与列及 MATCH/ON DELETE/UPDATE、生成列、CHECK、表选项（ENGINE/CHARSET/COLLATE/ROW_FORMAT/ENCRYPTION/...）、`CREATE TABLE ... AS SELECT`、分区选项与分区操作；CREATE INDEX 名称安静、`USING BTREE|HASH ON`、表列/前缀长度/函数索引表达式、索引选项、`ALGORITHM/LOCK`、DROP INDEX；ALTER TABLE ADD/ALTER/CHANGE/MODIFY/DROP/RENAME/ENGINE/ALGORITHM/LOCK/ORDER BY/CONVERT/PARTITION 全部分支及目标表列/索引/约束补全；视图、存储过程/函数（参数、RETURNS、characteristics、复合语句体）、触发器（时机/事件/ON 表/FOR EACH ROW/FOLLOWS/PRECEDES/触发器体及 NEW./OLD. 列）、事件（ON SCHEDULE/AT/EVERY/间隔单位/ON COMPLETION/ENABLE/DISABLE ON REPLICA/DO）、用户/角色/GRANT/REVOKE。
+- 会话/权限/管理/存储程序：SET 作用域/变量/NAMES/CHARACTER SET/TRANSACTION 隔离级别/ROLE/PASSWORD/RESOURCE GROUP；START TRANSACTION/COMMIT/ROLLBACK/SAVEPOINT/RELEASE/LOCK TABLES/UNLOCK/XA；SHOW 全部对象与 SHOW CREATE/TABLES/COLUMNS/INDEX/GRANTS/ENGINE 等；DESCRIBE/DESC/EXPLAIN [FORMAT=|ANALYZE|FOR CONNECTION]；ANALYZE/CHECK/CHECKSUM/OPTIMIZE/REPAIR TABLE、FLUSH、KILL、RESET、PURGE；DECLARE 处理器/变量/条件/游标、IF/CASE/LOOP/REPEAT/WHILE/LEAVE/ITERATE/RETURN/SIGNAL/RESIGNAL/GET DIAGNOSTICS/FETCH/OPEN/CLOSE；MariaDB 的 RETURNING/SEQUENCE/CREATE OR REPLACE 等差异按方言开关处理。
+- 元数据：MySQL 懒加载数据库对象时同步加载索引/外键/CHECK/触发器（`load_mysql_database`），`Catalog` 中的索引、触发器、约束可用于补全；引擎新增 MySQL 专用分支解析索引目标表、ALTER 目标表、REFERENCES 表、LOAD 目标表、`NEW/OLD` 触发器限定名。
+- 自动弹出：`should_open_completion_on_input` 接入 MySQL 的括号/逗号/等号/空格状态（WHERE/ON/HAVING/SET 等号、索引提示括号、表定义/索引列括号、USING 括号、LEFT JOIN 等）。
+
+回归测试：`crates/dbcraft-sql/tests/mysql_syntax_completion.rs`（9 组用例，覆盖 PRD 第 1～12 节语法与边界位置）；原有测试按 PRD 调整了 MySQL 的 `CREATE INDEX idx `（`USING/ON`）、`CREATE VIEW ... AS`（`SELECT/WITH/TABLE/VALUES`）及 `DROP TABLE/VIEW/PROCEDURE`（支持 `IF EXISTS` 同时保留对象提示）预期。

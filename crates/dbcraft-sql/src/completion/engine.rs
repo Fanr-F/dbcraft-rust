@@ -648,7 +648,7 @@ fn is_column_clause(clause: &str) -> bool {
             | "values"
             | "mssql-create-index-columns"
             | "mssql-create-index-include-columns"
-    )
+    ) || super::mysql::is_mysql_column_clause(clause)
 }
 
 fn pick_for_clause(
@@ -939,6 +939,260 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         return items;
     }
 
+    // --- MySQL / MariaDB special clauses -------------------------------
+    if context.clause == "mysql-index-hint-index" {
+        let mut items = Vec::new();
+        if let Some(reference) = context.tables.last()
+            && let Some(name) = resolve_table(reference)
+        {
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            for index in provider.load_indexes(&identity, &name) {
+                if index.name.is_empty() {
+                    continue;
+                }
+                let kind = if index.primary {
+                    "主键索引"
+                } else if index.unique {
+                    "唯一索引"
+                } else {
+                    "索引"
+                };
+                let mut detail = kind.to_string();
+                if !index.columns.is_empty() {
+                    detail.push_str(&format!(" ({})", index.columns.join(", ")));
+                }
+                let mut item = CompletionCandidate::new(index.name, CompletionKind::Index);
+                item.detail = Some(detail);
+                item.priority = Some(completion_kind_priority(CompletionKind::Index));
+                item.table = Some(reference.table.to_lowercase());
+                items.push(item);
+            }
+        }
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-create-index-columns" | "mysql-index-columns"
+    ) {
+        let mut items = Vec::new();
+        let upper = context.statement.trim_start().to_ascii_uppercase();
+        if upper.starts_with("CREATE TABLE") || upper.starts_with("CREATE TEMPORARY TABLE") {
+            for column in super::mysql::mysql_create_table_columns(&context.statement) {
+                let mut item = CompletionCandidate::new(column, CompletionKind::Column);
+                item.priority = Some(completion_kind_priority(CompletionKind::Column));
+                items.push(item);
+            }
+            return items;
+        }
+        let target = if upper.starts_with("ALTER TABLE") {
+            super::mysql::mysql_alter_target_table(&context.statement)
+        } else {
+            super::mysql::mysql_index_target_table(&context.statement)
+                .or_else(|| super::mysql::mysql_alter_target_table(&context.statement))
+        };
+        if let Some(target) = target {
+            let name = target.replace(' ', "");
+            items = load_columns(&name);
+        } else if let Some(reference) = context.tables.last()
+            && let Some(name) = resolve_table(reference)
+        {
+            items = load_columns(&name);
+        }
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-referenced-columns" | "mysql-load-columns" | "mysql-load-set-columns"
+    ) {
+        let target = if context.clause == "mysql-referenced-columns" {
+            super::mysql::mysql_referenced_table(&context.statement)
+        } else {
+            super::mysql::mysql_load_target_table(&context.statement)
+        };
+        return target
+            .map(|raw| load_columns(&raw.replace(' ', "")))
+            .unwrap_or_default();
+    }
+    if context.clause == "mysql-for-of-table" {
+        let mut items = Vec::new();
+        for reference in &context.tables {
+            if matches!(
+                reference.table.to_ascii_uppercase().as_str(),
+                "FOR" | "UPDATE" | "SHARE" | "OF" | "LOCK" | "NOWAIT" | "SKIP"
+            ) {
+                continue;
+            }
+            let label = reference
+                .alias
+                .clone()
+                .unwrap_or_else(|| reference.table.clone());
+            let mut item = CompletionCandidate::new(label, CompletionKind::Table);
+            item.priority = Some(completion_kind_priority(CompletionKind::Table));
+            item.detail = Some("锁定表".to_string());
+            items.push(item);
+        }
+        return items;
+    }
+    if context.clause == "mysql-table-order-columns" {
+        return super::mysql::mysql_table_statement_target(&context.statement)
+            .map(|raw| load_columns(&raw.replace(' ', "")))
+            .unwrap_or_default();
+    }
+    if context.clause == "mysql-describe-column" {
+        return super::mysql::mysql_describe_target_table(&context.statement)
+            .map(|raw| load_columns(&raw.replace(' ', "")))
+            .unwrap_or_default();
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-table-def-columns"
+            | "mysql-computed-expression"
+            | "mysql-alter-table-column-name"
+            | "mysql-alter-column-name"
+            | "mysql-change-old-column"
+            | "mysql-modify-column-name"
+            | "mysql-partition-columns"
+    ) {
+        let mut items = Vec::new();
+        let upper = context.statement.trim_start().to_ascii_uppercase();
+        if upper.starts_with("ALTER TABLE")
+            && let Some(raw) = super::mysql::mysql_alter_target_table(&context.statement)
+        {
+            items = load_columns(&raw.replace(' ', ""));
+        }
+        if items.is_empty() {
+            for column in super::mysql::mysql_create_table_columns(&context.statement) {
+                let mut item = CompletionCandidate::new(column, CompletionKind::Column);
+                item.priority = Some(completion_kind_priority(CompletionKind::Column));
+                items.push(item);
+            }
+        }
+        return items;
+    }
+    if context.clause == "mysql-drop-index-name" {
+        let mut items = Vec::new();
+        for index in provider.load_all_indexes() {
+            if index.name.is_empty() {
+                continue;
+            }
+            let mut detail = if index.primary {
+                "主键索引".to_string()
+            } else if index.unique {
+                "唯一索引".to_string()
+            } else {
+                "索引".to_string()
+            };
+            if !index.columns.is_empty() {
+                detail.push_str(&format!(" ({})", index.columns.join(", ")));
+            }
+            let mut item = CompletionCandidate::new(index.name, CompletionKind::Index);
+            item.detail = Some(detail);
+            item.priority = Some(completion_kind_priority(CompletionKind::Index));
+            items.push(item);
+        }
+        return items;
+    }
+    if context.clause == "mysql-alter-table-index-name" {
+        let mut items = Vec::new();
+        if let Some(raw) = super::mysql::mysql_alter_target_table(&context.statement) {
+            let name = raw.replace(' ', "");
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            for index in provider.load_indexes(&identity, &name) {
+                if index.name.is_empty() {
+                    continue;
+                }
+                let mut detail = if index.primary {
+                    "主键索引".to_string()
+                } else if index.unique {
+                    "唯一索引".to_string()
+                } else {
+                    "索引".to_string()
+                };
+                if !index.columns.is_empty() {
+                    detail.push_str(&format!(" ({})", index.columns.join(", ")));
+                }
+                let mut item = CompletionCandidate::new(index.name, CompletionKind::Index);
+                item.detail = Some(detail);
+                item.priority = Some(completion_kind_priority(CompletionKind::Index));
+                items.push(item);
+            }
+        }
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-drop-constraint-name" | "mysql-drop-check-name" | "mysql-drop-foreign-key-name"
+    ) {
+        let mut items = Vec::new();
+        if let Some(raw) = super::mysql::mysql_alter_target_table(&context.statement) {
+            let name = raw.replace(' ', "");
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            for constraint in provider.load_constraints(&identity, &name) {
+                if constraint.is_empty() {
+                    continue;
+                }
+                let mut item = CompletionCandidate::new(constraint, CompletionKind::Table);
+                item.detail = Some("约束".to_string());
+                item.priority = Some(completion_kind_priority(CompletionKind::Table));
+                items.push(item);
+            }
+        }
+        return items;
+    }
+    if context.clause == "mysql-drop-trigger-name" || context.clause == "mysql-show-trigger-name" {
+        let mut items = Vec::new();
+        for trigger in provider.load_all_triggers() {
+            if trigger.name.is_empty() {
+                continue;
+            }
+            let mut item = CompletionCandidate::new(trigger.name, CompletionKind::Table);
+            item.detail = Some("触发器".to_string());
+            item.priority = Some(completion_kind_priority(CompletionKind::Table));
+            items.push(item);
+        }
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-drop-procedure-name" | "mysql-drop-function-name"
+    ) {
+        let mut items = Vec::new();
+        let want_procedure = context.clause == "mysql-drop-procedure-name";
+        for object in load_all_objects(&database) {
+            let matches_kind = if want_procedure {
+                object.kind == CompletionObjectKind::Procedure
+            } else {
+                object.kind == CompletionObjectKind::Function
+            };
+            if !matches_kind {
+                continue;
+            }
+            let kind = object_relation_kind(object.kind);
+            let mut item = CompletionCandidate::new(object.name.clone(), kind);
+            item.priority = Some(completion_kind_priority(kind));
+            item.schema = object.schema.clone();
+            items.push(item);
+        }
+        return items;
+    }
+    if context.clause == "mysql-trigger-other" {
+        let mut items = Vec::new();
+        if let Some(raw) = super::mysql::mysql_trigger_target_table(&context.statement) {
+            let name = raw.replace(' ', "");
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            for trigger in provider.load_triggers(&identity, &name) {
+                if trigger.name.is_empty() {
+                    continue;
+                }
+                let mut item = CompletionCandidate::new(trigger.name, CompletionKind::Table);
+                item.detail = Some("触发器".to_string());
+                item.priority = Some(completion_kind_priority(CompletionKind::Table));
+                items.push(item);
+            }
+        }
+        return items;
+    }
+
     if context.clause == "mssql-output"
         && matches!(
             context.qualifier.trim_matches(|c| matches!(c, '[' | ']' | '"')).to_ascii_uppercase().as_str(),
@@ -1133,6 +1387,11 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
             .last()
             .map(|part| part.to_lowercase())
             .unwrap_or_default();
+        if profile.family() == DialectFamily::MySql && matches!(last.as_str(), "new" | "old") {
+            if let Some(raw) = super::mysql::mysql_trigger_target_table(&context.statement) {
+                return load_columns(&raw.replace(' ', ""));
+            }
+        }
         let qualifier = context.qualifier.to_lowercase();
         let reference = context.tables.iter().find(|table| {
             table
@@ -1298,6 +1557,7 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         "mssql-create-index-include-columns",
     ]
     .contains(&context.clause.as_str())
+        || super::mysql::is_mysql_column_clause(&context.clause)
     {
         let mut seen_tables = HashSet::new();
         let mut tables: Vec<String> = Vec::new();
@@ -1457,6 +1717,7 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         "mssql-grant-on",
     ]
     .contains(&context.clause.as_str())
+        || super::mysql::is_mysql_table_clause(&context.clause)
     {
         let is_exec = matches!(context.clause.as_str(), "exec" | "execute" | "call");
         let loaded = if is_exec {

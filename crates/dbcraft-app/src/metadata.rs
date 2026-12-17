@@ -740,14 +740,15 @@ impl Metadata {
     }
 
     /// Loads objects for one MySQL database on demand (used when a database
-    /// tree row is expanded). Table indexes / foreign keys / CHECKs / triggers
-    /// are deferred to `load_mysql_table_extras` when a table is expanded.
+    /// tree row is expanded or the user switches databases). Indexes, foreign
+    /// keys, CHECKs and triggers are loaded eagerly so index hints, FK joins and
+    /// DDL/trigger completion work without expanding every table first.
     pub fn load_mysql_database(
         session: &dyn Session,
         database: &str,
         include_system: bool,
     ) -> Self {
-        Self::load_mysql_impl(session, include_system, Some(database), false)
+        Self::load_mysql_impl(session, include_system, Some(database), true)
     }
 
     /// Loads MySQL databases, their tables, views and columns. System

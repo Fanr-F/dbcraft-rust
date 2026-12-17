@@ -32,6 +32,46 @@ pub fn relation_kinds_for_clause(clause: &str) -> Vec<CompletionKind> {
         "mssql-merge-source",
     ]
     .contains(&clause)
+        || matches!(
+            clause,
+            "mysql-insert-target"
+                | "mysql-insert-target-only"
+                | "mysql-replace-target"
+                | "mysql-replace-target-only"
+                | "mysql-update-target"
+                | "mysql-update-target-only"
+                | "mysql-delete-target"
+                | "mysql-delete-target-only"
+                | "mysql-delete-from-target"
+                | "mysql-delete-using"
+                | "mysql-load-table"
+                | "mysql-create-table-like"
+                | "mysql-create-index-on"
+                | "mysql-create-trigger-on"
+                | "mysql-fk-references-table"
+                | "mysql-grant-table"
+                | "mysql-grant-on"
+                | "mysql-show-table"
+                | "mysql-show-table-name"
+                | "mysql-show-create-table"
+                | "mysql-show-create-view"
+                | "mysql-show-create-routine"
+                | "mysql-show-create-trigger"
+                | "mysql-describe-table"
+                | "mysql-maintenance-table"
+                | "mysql-lock-table"
+                | "mysql-drop-table-name"
+                | "mysql-drop-table-target"
+                | "mysql-drop-view-name"
+                | "mysql-drop-procedure-name"
+                | "mysql-drop-function-name"
+                | "mysql-drop-trigger-name"
+                | "mysql-truncate-table"
+                | "mysql-alter-table-name"
+                | "mysql-show-database"
+                | "mysql-drop-database-name"
+                | "mysql-rename-table-name"
+        )
     {
         vec![CompletionKind::Table, CompletionKind::View]
     } else {
@@ -67,9 +107,51 @@ pub struct CompletionExpectation {
 
 pub fn completion_expectation(context: &CompletionContext) -> CompletionExpectation {
     let clause = context.clause.as_str();
-    let table_position = TABLE_CLAUSES.contains(&clause);
+    let table_position = TABLE_CLAUSES.contains(&clause)
+        || matches!(
+            clause,
+            "mysql-insert-target"
+                | "mysql-insert-target-only"
+                | "mysql-replace-target"
+                | "mysql-replace-target-only"
+                | "mysql-update-target"
+                | "mysql-update-target-only"
+                | "mysql-delete-target"
+                | "mysql-delete-target-only"
+                | "mysql-delete-from-target"
+                | "mysql-delete-using"
+                | "mysql-load-table"
+                | "mysql-create-table-like"
+                | "mysql-create-index-on"
+                | "mysql-create-trigger-on"
+                | "mysql-fk-references-table"
+                | "mysql-grant-table"
+                | "mysql-grant-on"
+                | "mysql-show-table"
+                | "mysql-show-table-name"
+                | "mysql-show-create-table"
+                | "mysql-show-create-view"
+                | "mysql-show-create-routine"
+                | "mysql-show-create-trigger"
+                | "mysql-describe-table"
+                | "mysql-maintenance-table"
+                | "mysql-lock-table"
+                | "mysql-drop-table-name"
+                | "mysql-drop-table-target"
+                | "mysql-drop-view-name"
+                | "mysql-drop-procedure-name"
+                | "mysql-drop-function-name"
+                | "mysql-drop-trigger-name"
+                | "mysql-truncate-table"
+                | "mysql-alter-table-name"
+                | "mysql-show-database"
+                | "mysql-drop-database-name"
+                | "mysql-rename-table-name"
+        );
     CompletionExpectation {
-        columns: context.insert_column_list || COLUMN_CLAUSES.contains(&clause),
+        columns: context.insert_column_list
+            || COLUMN_CLAUSES.contains(&clause)
+            || super::mysql::is_mysql_column_clause(clause),
         tables: table_position,
         procedures: clause == "exec" || clause == "execute",
         schemas: table_position,
@@ -432,6 +514,9 @@ pub fn completion_candidates_for_context(
     }
     if !context.qualifier.is_empty() || context.wildcard {
         return Vec::new();
+    }
+    if let Some(items) = super::mysql::candidates(&context.clause, None) {
+        return items;
     }
     if let Some(items) = super::mssql::mssql_candidates(&context.clause) {
         return items;
@@ -2970,7 +3055,7 @@ fn prev_non_space(text: &str, index: usize) -> Option<(usize, char)> {
 }
 
 static INSERT_COLUMN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[;\n])\s*insert\s+(?:ignore\s+|or\s+(?:replace|ignore)\s+)?into\s+([`"\[\]A-Za-z0-9_$#.]+)\s*$"#)
+    Regex::new(r#"(?i)(?:^|[;\n])\s*(?:insert|replace)\s+(?:(?:low_priority|delayed|high_priority|ignore)\s+)*(?:into\s+)?([`"\[\]A-Za-z0-9_$#.]+)\s*$"#)
         .expect("insert column regex")
 });
 
@@ -3062,20 +3147,42 @@ pub fn extract_completion_context(
         .get(scan.statement_start..scan.statement_end)
         .unwrap_or("")
         .to_string();
-    let masked_statement = scan
-        .masked
+    let raw_statement = text
         .get(scan.statement_start..scan.statement_end)
-        .unwrap_or("")
-        .to_string();
-    let masked_before = scan
-        .masked
-        .get(scan.statement_start..safe_cursor)
-        .unwrap_or("")
-        .to_string();
-    let in_literal = matches!(
+        .unwrap_or("");
+    let raw_before = text.get(scan.statement_start..safe_cursor).unwrap_or("");
+    let is_mysql_family = matches!(dialect, Some(Dialect::MySql) | Some(Dialect::MariaDb));
+    let (masked_statement, masked_before) = if is_mysql_family {
+        (
+            super::mysql::mysql_mask_text(raw_statement),
+            super::mysql::mysql_mask_text(raw_before),
+        )
+    } else {
+        (
+            scan.masked
+                .get(scan.statement_start..scan.statement_end)
+                .unwrap_or("")
+                .to_string(),
+            scan.masked
+                .get(scan.statement_start..safe_cursor)
+                .unwrap_or("")
+                .to_string(),
+        )
+    };
+    let optimizer_hint = if is_mysql_family {
+        super::mysql::mysql_optimizer_hint(raw_before)
+    } else {
+        None
+    };
+    let mut in_literal = matches!(
         scan.mode,
         ScanMode::Single | ScanMode::Double | ScanMode::Line | ScanMode::Block
     );
+    if optimizer_hint.is_some() {
+        in_literal = false;
+    } else if is_mysql_family && super::mysql::mysql_in_hash_comment(raw_before) {
+        in_literal = true;
+    }
     let star = wildcard_star_index(text, safe_cursor, scan.depth);
     let mut replace_end = safe_cursor;
     if let Some(star_index) = star
@@ -3110,10 +3217,7 @@ pub fn extract_completion_context(
     let insert_table = if in_literal {
         None
     } else {
-        insert_column_table(
-            &masked_before,
-            text.get(scan.statement_start..safe_cursor).unwrap_or(""),
-        )
+        insert_column_table(&masked_before, raw_before)
     };
     let tables = dialect
         .and_then(|target| analyze_statement(&statement, Some(target)))
@@ -3124,7 +3228,9 @@ pub fn extract_completion_context(
         || DBCC_PARTIAL_CONTEXT_RE.is_match(&masked_before);
     let dbcc_with_context = DBCC_WITH_CONTEXT_RE.is_match(&masked_before)
         || DBCC_WITH_PARTIAL_RE.is_match(&masked_before);
-    let clause = if dbcc_context {
+    let clause = if let Some(hint) = optimizer_hint {
+        hint.to_string()
+    } else if dbcc_context {
         "dbcc".to_string()
     } else if dbcc_with_context {
         "dbcc-with".to_string()
@@ -3138,7 +3244,14 @@ pub fn extract_completion_context(
         let clause_source = masked_before
             .get(..fragment_end)
             .unwrap_or(masked_before.as_str());
-        if dialect == Some(Dialect::MsSql)
+        if is_mysql_family {
+            let raw_clause_source = raw_before.get(..fragment_end).unwrap_or(raw_before);
+            if let Some(mysql) = super::mysql::mysql_clause(raw_clause_source, dialect) {
+                mysql.to_string()
+            } else {
+                clause_at(clause_source)
+            }
+        } else if dialect == Some(Dialect::MsSql)
             && let Some(mssql) = super::mssql::mssql_clause(clause_source)
         {
             mssql.to_string()
@@ -3933,10 +4046,48 @@ pub fn should_open_completion_on_input(
     if typed == Some('=') && super::mssql::opens_on_equals(&context.clause) {
         return true;
     }
+    if typed == Some('=')
+        && matches!(dialect, Some(Dialect::MySql) | Some(Dialect::MariaDb))
+        && matches!(
+            context.clause.as_str(),
+            "where"
+                | "on"
+                | "having"
+                | "set"
+                | "mysql-set-operator"
+                | "mysql-assignment-operator"
+                | "mysql-index-option-eq"
+                | "mysql-table-option-eq"
+                | "mysql-explain-format"
+                | "mysql-explain-format-eq"
+                | "mysql-database-on-only"
+                | "mysql-signal-operator"
+        )
+    {
+        return true;
+    }
     if typed == Some(',') && super::mssql::opens_on_comma(&context.clause) {
         return true;
     }
     if typed.is_some_and(char::is_whitespace) && super::mssql::opens_on_space(&context.clause) {
+        return true;
+    }
+    if context.clause.starts_with("mysql-optimizer-hint")
+        && typed.is_some_and(|character| character == '(' || character.is_whitespace())
+    {
+        return true;
+    }
+    if typed == Some('=') && super::mysql::mysql_opens_on_equals(&context.clause) {
+        return true;
+    }
+    if typed == Some(',') && super::mysql::mysql_opens_on_comma(&context.clause) {
+        return true;
+    }
+    if typed.is_some_and(char::is_whitespace) && super::mysql::mysql_opens_on_space(&context.clause)
+    {
+        return true;
+    }
+    if typed == Some('(') && super::mysql::mysql_opens_on_open_paren(&context.clause) {
         return true;
     }
     if typed.is_some_and(char::is_whitespace)
