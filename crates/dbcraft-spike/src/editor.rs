@@ -308,7 +308,9 @@ impl AssistProvider for SqlAssist {
                         | CompletionKind::Procedure
                         | CompletionKind::Schema
                         | CompletionKind::Database => ItemKind::Module,
-                        CompletionKind::Column | CompletionKind::Alias => ItemKind::Field,
+                        CompletionKind::Column | CompletionKind::Alias | CompletionKind::Index => {
+                            ItemKind::Field
+                        }
                         CompletionKind::Snippet => ItemKind::Snippet,
                     })
             })

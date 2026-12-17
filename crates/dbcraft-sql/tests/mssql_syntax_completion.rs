@@ -1,6 +1,6 @@
 use dbcraft_sql::{
-    Catalog, ColumnInfo, CompletionEngine, Dialect, RoutineInfo, RoutineKind, TableInfo,
-    extract_completion_context, keyword_completions, should_open_completion_on_input,
+    Catalog, ColumnInfo, CompletionEngine, Dialect, IndexInfo, RoutineInfo, RoutineKind,
+    TableInfo, extract_completion_context, keyword_completions, should_open_completion_on_input,
 };
 
 fn catalog() -> Catalog {
@@ -15,6 +15,10 @@ fn catalog() -> Catalog {
                     ColumnInfo::new("name", "NVARCHAR(100)"),
                     ColumnInfo::new("email", "NVARCHAR(200)"),
                 ],
+                indexes: vec![
+                    IndexInfo::new("PK_users", vec!["id".into()]),
+                    IndexInfo::new("IX_users_email", vec!["email".into()]),
+                ],
                 ..TableInfo::default()
             },
             TableInfo {
@@ -24,6 +28,11 @@ fn catalog() -> Catalog {
                 columns: vec![
                     ColumnInfo::new("id", "INT"),
                     ColumnInfo::new("name", "NVARCHAR(50)"),
+                    ColumnInfo::new("addtime", "DATETIME"),
+                ],
+                indexes: vec![
+                    IndexInfo::new("PK_aaa_rename", vec!["id".into()]),
+                    IndexInfo::new("IX_aaa_rename_addtime", vec!["addtime".into()]),
                 ],
                 ..TableInfo::default()
             },
@@ -235,12 +244,24 @@ fn mssql_table_hints_complete_with_details() {
     );
     assert_eq!(
         clause("SELECT * FROM dbo.users WITH (INDEX ("),
-        "mssql-no-suggest"
+        "mssql-table-hint-index"
     );
-    assert_empty("SELECT * FROM dbo.users WITH (INDEX (");
-    assert_empty("SELECT * FROM dbo.users WITH (FORCESEEK (");
-    assert_empty("SELECT * FROM dbo.users WITH (INDEX = ");
-    assert_empty("SELECT * FROM dbo.users WITH (SPATIAL_WINDOW_MAX_CELLS = ");
+    assert_has(
+        "SELECT * FROM dbo.users WITH (INDEX (",
+        &["IX_users_email", "PK_users", "0"],
+    );
+    assert_has(
+        "SELECT * FROM dbo.users WITH (FORCESEEK (",
+        &["IX_users_email", "PK_users"],
+    );
+    assert_has(
+        "SELECT * FROM dbo.users WITH (INDEX = ",
+        &["IX_users_email", "PK_users", "0"],
+    );
+    assert_has(
+        "SELECT * FROM dbo.users WITH (SPATIAL_WINDOW_MAX_CELLS = ",
+        &["64", "256", "1024"],
+    );
     assert_has("UPDATE dbo.users WITH (", &["ROWLOCK", "NOLOCK", "TABLOCK"]);
     assert_has(
         "DELETE FROM dbo.users WITH (",
@@ -1308,6 +1329,102 @@ fn mssql_bracketed_identifiers_complete_index_columns() {
     assert_eq!(context.tables[0].parts, vec!["dbo", "aaa_rename"]);
     assert_eq!(context.tables[0].schema.as_deref(), Some("dbo"));
     assert_eq!(context.tables[0].alias.as_deref(), Some("u"));
+}
+
+#[test]
+fn mssql_where_columns_and_table_hint_index_complete() {
+    // `WHERE` column completion works with bracketed table names, table hints
+    // and typed prefixes.
+    for sql in [
+        "SELECT * FROM [dbo].[aaa_rename] WHERE ",
+        "SELECT * FROM [dbo].[aaa_rename] WHERE addtime",
+        "SELECT * FROM [dbo].[aaa_rename] WHERE add",
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK) WHERE addtime",
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index=IX_aaa_rename_addtime) WHERE addtime",
+    ] {
+        let ctx = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+        assert_eq!(ctx.clause, "where", "{sql:?}");
+        assert!(
+            should_open_completion_on_input(sql, sql.len(), true, Some(&ctx), Some(Dialect::MsSql)),
+            "auto open failed for {sql:?}"
+        );
+        let items = labels(sql);
+        assert!(
+            items.iter().any(|label| label == "addtime"),
+            "{sql:?}: {items:?}"
+        );
+    }
+    // After a complete column + space the condition can continue.
+    let sql = "SELECT * FROM [dbo].[aaa_rename] WHERE addtime ";
+    let ctx = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+    assert_eq!(ctx.clause, "where");
+    assert!(should_open_completion_on_input(
+        sql,
+        sql.len(),
+        true,
+        Some(&ctx),
+        Some(Dialect::MsSql)
+    ));
+    assert!(!labels(sql).is_empty());
+
+    // Table hint INDEX / FORCESEEK suggest real index metadata.
+    for sql in [
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index=",
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index= ",
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index(",
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index=IX_",
+    ] {
+        let ctx = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+        assert_eq!(ctx.clause, "mssql-table-hint-index", "{sql:?}");
+        assert!(
+            should_open_completion_on_input(sql, sql.len(), true, Some(&ctx), Some(Dialect::MsSql)),
+            "auto open failed for {sql:?}"
+        );
+        let items = labels(sql);
+        assert!(
+            items.iter().any(|label| label == "IX_aaa_rename_addtime"),
+            "{sql:?}: {items:?}"
+        );
+    }
+    assert_exact("SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index=", &[
+        "IX_aaa_rename_addtime",
+        "PK_aaa_rename",
+        "0",
+    ]);
+
+    // Typing a second hint after a comma keeps offering hint names.
+    assert_has(
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index",
+        &["INDEX"],
+    );
+    assert_has(
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK, ind",
+        &["INDEX"],
+    );
+    assert_has(
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index ",
+        &["=", "(", "IX_aaa_rename_addtime"],
+    );
+    // Space form inserts the `=` so accepting a suggestion stays valid T-SQL.
+    let items = engine().complete(
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index ",
+        "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index ".len(),
+    );
+    let index_item = items
+        .iter()
+        .find(|item| item.label == "IX_aaa_rename_addtime")
+        .expect("index suggestion");
+    assert_eq!(index_item.insert, "= IX_aaa_rename_addtime");
+    // FORCESEEK nested column list completes table columns.
+    assert_has(
+        "SELECT * FROM [dbo].[aaa_rename] WITH (FORCESEEK (IX_aaa_rename_addtime (",
+        &["addtime", "id", "name"],
+    );
+    // A completed hint can be followed by another hint after a comma.
+    assert_has(
+        "SELECT * FROM [dbo].[aaa_rename] WITH (NOLOCK, ",
+        &["INDEX", "FORCESEEK", "HOLDLOCK"],
+    );
 }
 
 #[test]

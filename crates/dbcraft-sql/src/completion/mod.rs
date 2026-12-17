@@ -35,6 +35,7 @@ pub enum CompletionKind {
     Procedure,
     Column,
     Alias,
+    Index,
     Schema,
     Database,
     Snippet,
@@ -169,6 +170,28 @@ pub struct TableInfo {
     pub name: String,
     pub columns: Vec<ColumnInfo>,
     pub foreign_keys: Vec<ForeignKeyInfo>,
+    /// Indexes defined on the table. Used by SQL Server table hints such as
+    /// `WITH (INDEX = ix_name)` and `FORCESEEK (ix_name (...))`.
+    pub indexes: Vec<IndexInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct IndexInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub included: Vec<String>,
+    pub unique: bool,
+    pub primary: bool,
+}
+
+impl IndexInfo {
+    pub fn new(name: impl Into<String>, columns: Vec<String>) -> Self {
+        Self {
+            name: name.into(),
+            columns,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -358,4 +381,11 @@ pub trait CompletionMetadataProvider {
         target: &MetadataTarget,
         qualified_name: &str,
     ) -> Vec<CompletionForeignKey>;
+    fn load_indexes(
+        &self,
+        _target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<IndexInfo> {
+        Vec::new()
+    }
 }

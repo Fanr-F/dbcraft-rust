@@ -2184,7 +2184,11 @@ fn select_extra_clause(tokens: &[Tok]) -> Option<&'static str> {
 pub(crate) fn opens_on_space(clause: &str) -> bool {
     matches!(
         clause,
-        "mssql-index-after-columns"
+        "mssql-table-hint-index"
+            | "mssql-table-hint-index-space"
+            | "mssql-table-hint-forceseek-columns"
+            | "mssql-table-hint-spatial"
+            | "mssql-index-after-columns"
             | "mssql-index-after-include"
             | "mssql-index-after-with"
             | "mssql-index-after-using"
@@ -2368,6 +2372,11 @@ pub(crate) fn opens_on_equals(clause: &str) -> bool {
         clause,
         "mssql-index-option-onoff"
             | "mssql-index-option-compression"
+            | "mssql-table-hint-index"
+            | "mssql-table-hint-spatial"
+            | "where"
+            | "on"
+            | "having"
             | "mssql-table-option-onoff"
             | "mssql-table-data-compression"
             | "mssql-table-durability"

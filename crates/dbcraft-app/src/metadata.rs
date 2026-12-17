@@ -1627,7 +1627,8 @@ impl Metadata {
             }
         }
 
-        if include_extras {
+        // Index names are needed by completion (`WITH (INDEX = ...)`,
+        // `FORCESEEK`) even before a table is expanded in the object tree.
         match session.execute(
             "SELECT s.name, t.name, i.name, i.is_unique, c.name, i.is_primary_key, \
                     i.is_unique_constraint, ic.is_included_column, i.filter_definition \
@@ -1714,6 +1715,7 @@ impl Metadata {
             }
         }
 
+        if include_extras {
         match session.execute(
             "SELECT ps.name, pt.name, fk.name, pc.name, rs.name, rt.name, rc.name, \
                     fk.delete_referential_action_desc, fk.update_referential_action_desc \
@@ -2108,6 +2110,17 @@ impl Metadata {
                     columns: foreign_key.columns.clone(),
                     referenced_table: foreign_key.referenced_table.clone(),
                     referenced_columns: foreign_key.referenced_columns.clone(),
+                })
+                .collect(),
+            indexes: table
+                .indexes
+                .iter()
+                .map(|index| dbcraft_sql::IndexInfo {
+                    name: index.name.clone(),
+                    columns: index.columns.clone(),
+                    included: index.included.clone(),
+                    unique: index.unique,
+                    primary: index.primary,
                 })
                 .collect(),
         };

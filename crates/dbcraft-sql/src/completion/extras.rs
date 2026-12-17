@@ -166,6 +166,7 @@ impl TempExtractor<'_> {
                 name,
                 columns: temp_columns(&list, self.dialect),
                             foreign_keys: Vec::new(),
+                indexes: Vec::new(),
             },
             close + 1,
         ))
@@ -200,6 +201,7 @@ impl TempExtractor<'_> {
                 name,
                 columns: temp_columns(&list, self.dialect),
                             foreign_keys: Vec::new(),
+                indexes: Vec::new(),
             },
             close + 1,
         ))
@@ -262,6 +264,7 @@ impl TempExtractor<'_> {
                         name,
                         columns,
                                     foreign_keys: Vec::new(),
+                indexes: Vec::new(),
             },
                     statement_end,
                 ));
@@ -292,7 +295,8 @@ impl TempExtractor<'_> {
                 schema: None,
                 name: cte.name,
                 columns,
-                            foreign_keys: Vec::new(),
+                foreign_keys: Vec::new(),
+                indexes: Vec::new(),
             });
         }
         let chars: Vec<char> = body.chars().collect();

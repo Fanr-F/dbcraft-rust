@@ -332,3 +332,37 @@
   - `tsql_parser_extracts_tables_ctes_and_derived_columns`：方括号/转义标识符词法、JOIN + 表提示、`MERGE ... USING`、`CREATE INDEX ... ON ... WITH (ONLINE = ON)`、`OPTION (RECOMPILE)` 别名清洗、CTE / 派生表列推导。
 
 至此，`create index ix on` / `create index ix on [dbo].[xxx] (id)` 这类补全的 SQL 词法、语句边界、Catalog 刷新与列候选链路均已覆盖。
+
+---
+
+## 12. 补充：`WHERE addtime` 与 `WITH (NOLOCK, INDEX = ...)` 补全（2026-12-17）
+
+### 12.1 `WHERE addtime` / 条件表达式补全
+
+- 引擎本身在 `SELECT * FROM [dbo].[aaa_rename] WHERE addtime`、带 `WITH (NOLOCK)`、多行 SQL、`GO` 分批等其他语句之后都能正确给出 `addtime`；问题集中在两个边界：
+  1. `WHERE/ON/HAVING` 后补全一个完整列名再输入空格时，`should_open_completion_on_input` 原本返回 false（`should_auto_trigger_completion_for` 只认关键字），弹窗被关闭；
+  2. 输入 `=` 不在可触发补全的字符集合里，`WHERE addtime=` / `INDEX=` 不会请求补全。
+- 修复：
+  - `core.rs::should_open_completion_on_input`：`where` / `on` / `having` 子句中空格后也允许打开补全；
+  - `mssql/states.rs::opens_on_equals` 允许 `where` / `on` / `having` 在输入 `=` 后打开补全；
+  - `sql_assist.rs::trigger_characters` 增加 `=`。
+
+### 12.2 表提示 `WITH (NOLOCK, INDEX = ...)` / `FORCESEEK`
+
+- 根因：
+  1. `mssql.rs::table_hint_paren` 之前只看当前项的首个关键字，且 `INDEX` / `FORCESEEK` / `SPATIAL_WINDOW_MAX_CELLS` 直接返回 `mssql-no-suggest`；
+  2. `Catalog` 的 `TableInfo` 未携带索引信息，`Metadata::catalog()` 丢弃了 `TableMeta.indexes`；
+  3. `load_mssql_database` 懒加载数据库对象时 `include_extras=false`，索引要等展开表后才加载，表提示补全拿不到索引名。
+- 修复：
+  - `TableInfo` 新增 `IndexInfo { name, columns, included, unique, primary }`；`Metadata::catalog()` 映射索引；`load_mssql_current_ext` 的索引查询不再受 `include_extras` 限制（列/索引随库对象加载即可用）；
+  - `CompletionMetadataProvider::load_indexes` 默认空实现，`CatalogProvider` 从 Catalog 表读取索引；
+  - `mssql.rs`/`states.rs` 完整处理表提示当前逗号项：
+    - `INDEX =` / `INDEX (` / `INDEX (` 多索引列表：提示表上的真实索引名 + `0`（旧写法 `INDEX = 0` 强制表扫描）；
+    - `INDEX ` 空格形式：提供 `=`、`(` 与带 `= 索引名` 插入文本的索引候选项，接受后保持 `INDEX = ix` 合法语法；
+    - `FORCESEEK (`：提示索引名；嵌套 `FORCESEEK (ix (`：提示表列；
+    - `SPATIAL_WINDOW_MAX_CELLS =`：提示常用网格值；
+    - `WITH (NOLOCK, ` 后继续提示下一个表提示，`NOLOCK, ind` 等前缀匹配 `INDEX`。
+  - `CompletionKind::Index` 渲染为“索引”并带 `(列)` / `INCLUDE (列)` 详情。
+- 回归测试：
+  - `mssql_where_columns_and_table_hint_index_complete`（`WHERE addtime` 前缀/空格/带表提示/多语句，`with(NOLOCK,index=`/`index=IX_`/`INDEX(`/`FORCESEEK(`/`FORCESEEK (ix (`、逗号后继续提示）；
+  - `sql_assist::tests::mssql_where_and_table_hint_index_complete`（App 层 `SqlAssist` + 自动触发字符验证）。

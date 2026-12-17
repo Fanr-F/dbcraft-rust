@@ -8,7 +8,7 @@ use super::{
     Catalog, Completion, CompletionCandidate, CompletionColumn, CompletionContext,
     CompletionForeignKey, CompletionGroups, CompletionKind, CompletionMetadataProvider,
     CompletionObject, CompletionObjectKind, GroupObject, MetadataTarget,
-    RoutineKind, SnippetInfo, SystemScope, TableInfo, TableReference, VirtualTable,
+    IndexInfo, RoutineKind, SnippetInfo, SystemScope, TableInfo, TableReference, VirtualTable,
 };
 
 /// Options passed per completion request.
@@ -312,6 +312,16 @@ impl CompletionMetadataProvider for CatalogProvider<'_> {
                 referenced_columns: foreign_key.referenced_columns.clone(),
             })
             .collect()
+    }
+
+    fn load_indexes(
+        &self,
+        target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<IndexInfo> {
+        self.find_catalog_table(target)
+            .map(|table| table.indexes.clone())
+            .unwrap_or_default()
     }
 }
 
@@ -809,6 +819,82 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
             Some(table_name) => load_columns(&table_name),
             None => Vec::new(),
         };
+    }
+
+    if matches!(
+        context.clause.as_str(),
+        "mssql-table-hint-index"
+            | "mssql-table-hint-index-space"
+            | "mssql-table-hint-forceseek"
+    ) {
+        let space_form = context.clause == "mssql-table-hint-index-space";
+        let mut items = Vec::new();
+        if space_form {
+            let mut eq = CompletionCandidate::new("=", CompletionKind::Keyword);
+            eq.detail = Some("INDEX = 索引名".to_string());
+            eq.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(eq);
+            let mut paren = CompletionCandidate::new("(", CompletionKind::Keyword);
+            paren.insert_text = Some("(".to_string());
+            paren.detail = Some("INDEX (索引名 [, ...n])".to_string());
+            paren.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(paren);
+        }
+        if let Some(reference) = context.tables.last()
+            && let Some(name) = resolve_table(reference)
+        {
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            for index in provider.load_indexes(&identity, &name) {
+                let label = index.name.clone();
+                if label.is_empty() {
+                    continue;
+                }
+                let kind = if index.primary {
+                    "主键索引"
+                } else if index.unique {
+                    "唯一索引"
+                } else {
+                    "索引"
+                };
+                let mut detail = kind.to_string();
+                if !index.columns.is_empty() {
+                    detail.push_str(&format!(" ({})", index.columns.join(", ")));
+                }
+                if !index.included.is_empty() {
+                    detail.push_str(&format!(" · INCLUDE ({})", index.included.join(", ")));
+                }
+                let mut item = CompletionCandidate::new(&label, CompletionKind::Index);
+                if space_form {
+                    item.insert_text = Some(format!("= {label}"));
+                }
+                item.detail = Some(detail);
+                item.priority = Some(completion_kind_priority(CompletionKind::Index));
+                item.table = Some(reference.table.to_lowercase());
+                items.push(item);
+            }
+        }
+        if context.clause == "mssql-table-hint-index" {
+            let mut scan = CompletionCandidate::new("0", CompletionKind::Keyword);
+            scan.detail = Some("强制表扫描（旧写法 INDEX = 0）".to_string());
+            scan.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(scan);
+        } else if space_form {
+            let mut scan = CompletionCandidate::new("0", CompletionKind::Keyword);
+            scan.insert_text = Some("= 0".to_string());
+            scan.detail = Some("强制表扫描（旧写法 INDEX = 0）".to_string());
+            scan.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(scan);
+        }
+        return items;
+    }
+    if context.clause == "mssql-table-hint-forceseek-columns" {
+        let mut items = Vec::new();
+        if let Some(reference) = context.tables.last()
+            && let Some(name) = resolve_table(reference)
+        {
+            items.extend(load_columns(&name));
+        }
+        return items;
     }
 
     if !context.qualifier.is_empty() {

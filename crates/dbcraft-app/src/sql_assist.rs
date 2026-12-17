@@ -188,7 +188,7 @@ impl AssistProvider for SqlAssist {
         let mut chars: Vec<char> = (b'a'..=b'z').map(char::from).collect();
         chars.extend((b'A'..=b'Z').map(char::from));
         chars.extend(('0'..='9').collect::<Vec<_>>());
-        chars.extend(['_', '$', '.', ',', ' ', '(']);
+        chars.extend(['_', '$', '.', ',', ' ', '(', '=']);
         chars
     }
 
@@ -489,7 +489,9 @@ fn completion_item(text: &str, completion: Completion, selected_text: &str) -> C
             | CompletionKind::Procedure
             | CompletionKind::Schema
             | CompletionKind::Database => ItemKind::Module,
-            CompletionKind::Column | CompletionKind::Alias => ItemKind::Field,
+            CompletionKind::Column | CompletionKind::Alias | CompletionKind::Index => {
+                ItemKind::Field
+            }
             CompletionKind::Snippet => ItemKind::Snippet,
         });
     item.replace = Some(Span::new(
@@ -681,6 +683,91 @@ mod tests {
                 items.iter().map(|item| &item.label).collect::<Vec<_>>()
             );
             assert!(items.iter().all(|item| item.kind != ItemKind::Keyword));
+        }
+    }
+
+    #[test]
+    fn mssql_where_and_table_hint_index_complete() {
+        let mut assist = SqlAssist::new_with_usage(
+            Catalog {
+                tables: vec![TableInfo {
+                    database: Some("app".into()),
+                    schema: Some("dbo".into()),
+                    name: "aaa_rename".into(),
+                    columns: vec![
+                        ColumnInfo::new("id", "INT"),
+                        ColumnInfo::new("addtime", "DATETIME"),
+                        ColumnInfo::new("name", "NVARCHAR(50)"),
+                    ],
+                    indexes: vec![dbcraft_sql::IndexInfo::new(
+                        "IX_aaa_rename_addtime",
+                        vec!["addtime".into()],
+                    )],
+                    ..TableInfo::default()
+                }],
+                databases: vec!["app".into()],
+                active_database: Some("app".into()),
+                active_schema: Some("dbo".into()),
+                ..Catalog::default()
+            },
+            BTreeMap::new(),
+            Vec::new(),
+            Dialect::MsSql,
+        );
+        for (sql, trigger, expected) in [
+            (
+                "SELECT * FROM [dbo].[aaa_rename] WHERE addtime",
+                Trigger::Character('e'),
+                "addtime",
+            ),
+            (
+                "SELECT * FROM [dbo].[aaa_rename] WHERE addtime ",
+                Trigger::Character(' '),
+                "addtime",
+            ),
+            (
+                "SELECT * FROM [dbo].[aaa_rename] WHERE addtime =",
+                Trigger::Character('='),
+                "addtime",
+            ),
+            (
+                "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index",
+                Trigger::Character('x'),
+                "INDEX",
+            ),
+            (
+                "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index=",
+                Trigger::Character('='),
+                "IX_aaa_rename_addtime",
+            ),
+            (
+                "SELECT * FROM [dbo].[aaa_rename] with(NOLOCK,index=IX_",
+                Trigger::Character('_'),
+                "IX_aaa_rename_addtime",
+            ),
+            (
+                "SELECT * FROM [dbo].[aaa_rename] WITH (FORCESEEK (",
+                Trigger::Character('('),
+                "IX_aaa_rename_addtime",
+            ),
+        ] {
+            let state = EditorState::new("test", sql);
+            let request = Request {
+                id: RequestId(1),
+                editor: "test".into(),
+                state,
+                version: 0,
+                at: Pos::new(0, sql.chars().count()),
+                trigger,
+            };
+            let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+            assist.complete(&request, reply);
+            let items = answer.take().expect("provider must answer");
+            assert!(
+                items.iter().any(|item| item.label == expected),
+                "{sql:?}: expected {expected}, got {:?}",
+                items.iter().map(|item| &item.label).collect::<Vec<_>>()
+            );
         }
     }
 

@@ -323,6 +323,12 @@ pub(crate) const TABLE_HINTS: &[(&str, &str)] = &[
     ),
 ];
 
+const TABLE_HINT_SPATIAL_VALUES: &[(&str, &str)] = &[
+    ("64", "空间索引网格常用值（整数 1–8192）"),
+    ("256", "空间索引网格常用值"),
+    ("1024", "空间索引网格常用值"),
+];
+
 pub(crate) const QUERY_HINTS: &[(&str, &str)] = &[
     ("RECOMPILE", "每次执行重新编译，不缓存执行计划"),
     (
@@ -1257,6 +1263,11 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
             list
         }
         "mssql-hint-argument" | "mssql-optimize-for" | NO_SUGGEST => Vec::new(),
+        "mssql-table-hint-index"
+        | "mssql-table-hint-index-space"
+        | "mssql-table-hint-forceseek"
+        | "mssql-table-hint-forceseek-columns" => Vec::new(),
+        "mssql-table-hint-spatial" => option_list(TABLE_HINT_SPATIAL_VALUES),
         "mssql-query-hint-read" => keyword_entries(&["COMMITTED", "UNCOMMITTED"]),
         "mssql-query-hint-repeatable" => keyword_entries(&["READ"]),
         "mssql-query-hint-optimize" => keyword_entries(&["FOR"]),
@@ -1662,6 +1673,7 @@ enum Owner {
     OptimizeFor,
     HintIndex,
     HintForceSeek,
+    HintForceSeekColumns,
     WaitAtLowPriority,
     PartitionList,
     TruncateWith,
@@ -1938,6 +1950,9 @@ fn base_owner(
             _ => {}
         }
     }
+    if parent == Some(Owner::HintForceSeek) {
+        return Some(Owner::HintForceSeekColumns);
+    }
     if depth == 0 && prev == Some("SET") {
         if is_index_statement(tokens) {
             return Some(Owner::IndexOptionSet);
@@ -2049,22 +2064,44 @@ fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static
     let open = stack[depth];
     let inner = &tokens[open + 1..];
     let owner = owner_for_open(tokens, stack, depth)?;
-    if matches!(
-        owner,
-        Owner::HintIndex | Owner::HintForceSeek | Owner::PartitionList | Owner::NoSuggest
-    ) {
-        return Some(if matches!(owner, Owner::NoSuggest) && inner.is_empty() {
-            NO_SUGGEST
-        } else {
-            NO_SUGGEST
-        });
+    if matches!(owner, Owner::PartitionList | Owner::NoSuggest) {
+        return Some(NO_SUGGEST);
+    }
+    let hint_item_tokens = hint_item(inner);
+    let hint_words: Vec<&str> = hint_item_tokens
+        .iter()
+        .filter_map(|token| word(token))
+        .collect();
+    match owner {
+        Owner::HintIndex => {
+            return Some(if hint_words.is_empty() {
+                "mssql-table-hint-index"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::HintForceSeek => {
+            return Some(if hint_words.is_empty() {
+                "mssql-table-hint-forceseek"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::HintForceSeekColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-table-hint-forceseek-columns"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        _ => {}
     }
     let items = split_top_items(inner);
     let words = top_words(&items);
     let ended_close = item_ended_with_close(inner);
     match owner {
         Owner::QueryHint => Some(query_hint_paren(&words, ended_close)),
-        Owner::TableHint => Some(table_hint_paren(&items, &words, ended_close)),
+        Owner::TableHint => Some(table_hint_paren(inner, ended_close)),
         Owner::UseHint => Some(if words.is_empty() {
             "mssql-use-hint"
         } else {
@@ -2188,21 +2225,64 @@ fn query_hint_paren(words: &[&str], ended_close: bool) -> &'static str {
     }
 }
 
-fn table_hint_paren(items: &[Vec<Tok>], words: &[&str], ended_close: bool) -> &'static str {
+/// Collect the current top-level table-hint item (the tokens after the last
+/// top-level comma). Nested parenthesised groups are represented by a single
+/// `Tok::Other('(')` marker so callers can tell `INDEX (...)` from a bare
+/// `INDEX`.
+fn hint_item(inner: &[Tok]) -> Vec<Tok> {
+    let mut item = Vec::new();
+    let mut depth = 0i32;
+    for token in inner {
+        match token {
+            Tok::Open if depth == 0 => {
+                depth = 1;
+                item.push(Tok::Other('('));
+            }
+            Tok::Open => depth += 1,
+            Tok::Close if depth > 0 => depth -= 1,
+            Tok::Comma if depth == 0 => item.clear(),
+            other if depth == 0 => item.push(other.clone()),
+            _ => {}
+        }
+    }
+    item
+}
+
+fn table_hint_paren(inner: &[Tok], ended_close: bool) -> &'static str {
+    let _ = ended_close;
+    let current = hint_item(inner);
+    let words: Vec<&str> = current.iter().filter_map(|token| word(token)).collect();
     if words.is_empty() {
         return "table-hint";
     }
-    let current = current_item(items);
     let ends_eq = matches!(current.last(), Some(Tok::Eq));
+    let has_group = current
+        .iter()
+        .any(|token| matches!(token, Tok::Other('(')));
     match words[0] {
-        "INDEX" => NO_SUGGEST,
-        "FORCESEEK" => NO_SUGGEST,
-        "SPATIAL_WINDOW_MAX_CELLS" => NO_SUGGEST,
-        _ => {
-            let _ = ends_eq;
-            let _ = ended_close;
-            NO_SUGGEST
+        "INDEX" => {
+            if words.len() > 1 || has_group {
+                NO_SUGGEST
+            } else if ends_eq {
+                "mssql-table-hint-index"
+            } else if current.len() == 1 {
+                "mssql-table-hint-index-space"
+            } else {
+                NO_SUGGEST
+            }
         }
+        "SPATIAL_WINDOW_MAX_CELLS" => {
+            if words.len() == 1 && !has_group && ends_eq {
+                "mssql-table-hint-spatial"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        // `FORCESEEK (...)` is handled by the nested paren owner. Bare
+        // `FORCESEEK` is complete by itself, and another comma opens the next
+        // hint through the empty current item path.
+        "FORCESEEK" => NO_SUGGEST,
+        _ => NO_SUGGEST,
     }
 }
 

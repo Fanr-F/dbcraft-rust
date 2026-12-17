@@ -83,6 +83,7 @@ pub fn completion_expectation(context: &CompletionContext) -> CompletionExpectat
 pub fn completion_kind_priority(kind: CompletionKind) -> i32 {
     match kind {
         CompletionKind::Snippet | CompletionKind::Column => 0,
+        CompletionKind::Index => 1,
         CompletionKind::Alias => 1,
         CompletionKind::Table => 2,
         CompletionKind::View => 3,
@@ -97,6 +98,7 @@ pub fn completion_kind_priority(kind: CompletionKind) -> i32 {
 fn kind_score(kind: CompletionKind) -> i64 {
     match kind {
         CompletionKind::Column => 120,
+        CompletionKind::Index => 115,
         CompletionKind::Alias => 110,
         CompletionKind::Snippet => 105,
         CompletionKind::Table => 100,
@@ -118,6 +120,7 @@ pub fn completion_kind_label(kind: CompletionKind) -> &'static str {
         CompletionKind::View => "视图",
         CompletionKind::Procedure => "存储过程",
         CompletionKind::Column => "列",
+        CompletionKind::Index => "索引",
         CompletionKind::Alias => "别名",
         CompletionKind::Schema => "Schema",
         CompletionKind::Database => "数据库",
@@ -3899,6 +3902,11 @@ pub fn should_open_completion_on_input(
         return true;
     }
     if typed.is_some_and(char::is_whitespace) && super::mssql::opens_on_space(&context.clause) {
+        return true;
+    }
+    if typed.is_some_and(char::is_whitespace)
+        && matches!(context.clause.as_str(), "where" | "on" | "having")
+    {
         return true;
     }
     if typed.is_some_and(char::is_whitespace)
