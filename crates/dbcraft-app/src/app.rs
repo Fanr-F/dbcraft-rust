@@ -195,6 +195,7 @@ pub struct DbCraftApp {
     snippet_editor: Option<SnippetEditState>,
     snippet_dialect_filter: Option<SnippetDialect>,
     snippet_group_filter: String,
+    snippet_search: String,
     snippet_pending_import: Option<ParsedSnippetFile>,
     snippet_message: String,
     hidden_results: bool,
@@ -1499,6 +1500,7 @@ impl DbCraftApp {
             snippet_editor: None,
             snippet_dialect_filter: None,
             snippet_group_filter: "any".into(),
+            snippet_search: String::new(),
             snippet_pending_import: None,
             snippet_message: String::new(),
             hidden_results: false,
@@ -9645,6 +9647,7 @@ impl DbCraftApp {
             self.snippet_editor = None;
             self.snippet_dialect_filter = None;
             self.snippet_group_filter = "any".into();
+            self.snippet_search.clear();
             self.snippet_pending_import = None;
             self.snippet_message.clear();
         }
@@ -9659,6 +9662,7 @@ impl DbCraftApp {
         let mut snippet_editor = self.snippet_editor.take();
         let mut snippet_dialect_filter = self.snippet_dialect_filter;
         let mut snippet_group_filter = std::mem::take(&mut self.snippet_group_filter);
+        let mut snippet_search = std::mem::take(&mut self.snippet_search);
         let mut snippet_pending_import = self.snippet_pending_import.take();
         let mut snippet_message = std::mem::take(&mut self.snippet_message);
         let mut check_update = false;
@@ -10011,6 +10015,7 @@ impl DbCraftApp {
                                         &mut snippet_editor,
                                         &mut snippet_dialect_filter,
                                         &mut snippet_group_filter,
+                                        &mut snippet_search,
                                         &mut snippet_pending_import,
                                         &mut snippet_message,
                                     );
@@ -10487,6 +10492,7 @@ impl DbCraftApp {
             self.settings_notice.clear();
             self.settings_error.clear();
             self.snippet_editor = None;
+            self.snippet_search.clear();
             self.snippet_pending_import = None;
             self.settings_category = category;
             self.show_settings = false;
@@ -10496,6 +10502,7 @@ impl DbCraftApp {
             self.settings_notice.clear();
             self.settings_error.clear();
             self.snippet_editor = None;
+            self.snippet_search.clear();
             self.snippet_pending_import = None;
             self.snippet_message.clear();
             self.show_settings = false;
@@ -10508,6 +10515,7 @@ impl DbCraftApp {
             self.snippet_editor = snippet_editor;
             self.snippet_dialect_filter = snippet_dialect_filter;
             self.snippet_group_filter = snippet_group_filter;
+            self.snippet_search = snippet_search;
             self.snippet_pending_import = snippet_pending_import;
             self.snippet_message = snippet_message;
         }
@@ -19101,6 +19109,22 @@ fn settings_select<T: Copy + PartialEq>(
         });
 }
 
+fn snippet_matches_search(snippet: &CustomSnippet, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let haystacks = [
+        snippet.prefix.to_lowercase(),
+        snippet.name.to_lowercase(),
+        snippet.group.to_lowercase(),
+        snippet.sql.to_lowercase(),
+        snippet.dialect.label().to_lowercase(),
+    ];
+    query
+        .split_whitespace()
+        .all(|term| haystacks.iter().any(|haystack| haystack.contains(term)))
+}
+
 fn snippet_summary(sql: &str) -> String {
     let first_line = sql
         .lines()
@@ -19160,6 +19184,7 @@ fn show_settings_snippets(
     editor: &mut Option<SnippetEditState>,
     dialect_filter: &mut Option<SnippetDialect>,
     group_filter: &mut String,
+    search: &mut String,
     pending_import: &mut Option<ParsedSnippetFile>,
     message: &mut String,
 ) {
@@ -19383,10 +19408,18 @@ fn show_settings_snippets(
                     ui.selectable_value(group_filter, group.clone(), group);
                 }
             });
+        ui.add(
+            egui::TextEdit::singleline(search)
+                .desired_width(240.0)
+                .hint_text("搜索短码 / 名称 / 分类 / SQL…"),
+        );
+        if !search.is_empty() && ui.small_button("清空").clicked() {
+            search.clear();
+        }
     });
     settings_note(
         ui,
-        "片段会出现在补全列表中；输入短码后按 Tab 或回车插入。默认片段来自内置转换集，可编辑、禁用或删除。",
+        "片段会出现在补全列表中；输入短码后按 Tab 或回车插入。默认片段来自内置转换集，可编辑、禁用或删除。另有少量编辑器内置短码（如 join / leftjoin / cte）不在此列表中。",
         tokens,
     );
 
@@ -19437,6 +19470,7 @@ fn show_settings_snippets(
         );
     }
 
+    let search_query = search.trim().to_lowercase();
     let mut visible: Vec<usize> = snippets
         .iter()
         .enumerate()
@@ -19449,7 +19483,7 @@ fn show_settings_snippets(
                 "__ungrouped__" => snippet.group.is_empty(),
                 group => snippet.group == group,
             };
-            dialect_ok && group_ok
+            dialect_ok && group_ok && snippet_matches_search(snippet, &search_query)
         })
         .map(|(index, _)| index)
         .collect();
@@ -19499,7 +19533,13 @@ fn show_settings_snippets(
             current_group = Some(group.clone());
             let count = snippets
                 .iter()
-                .filter(|candidate| candidate.group == group)
+                .filter(|candidate| {
+                    candidate.group == group
+                        && snippet_matches_search(candidate, &search_query)
+                        && dialect_filter
+                            .map(|dialect| candidate.dialect == dialect)
+                            .unwrap_or(true)
+                })
                 .count();
             ui.add_space(8.0);
             ui.label(
@@ -24529,6 +24569,20 @@ FROM n;
 #[cfg(test)]
 mod app_tests {
     use super::*;
+
+    #[test]
+    fn snippet_search_matches_prefix_name_group_sql_and_dialect() {
+        let mut snippet = CustomSnippet::new("j", "JOIN ");
+        snippet.name = "JOIN fragment".into();
+        snippet.group = "查询".into();
+        assert!(snippet_matches_search(&snippet, "j"));
+        assert!(snippet_matches_search(&snippet, "join"));
+        assert!(snippet_matches_search(&snippet, "查询"));
+        assert!(snippet_matches_search(&snippet, "join 查询"));
+        assert!(!snippet_matches_search(&snippet, "mssql"));
+        snippet.dialect = SnippetDialect::MsSql;
+        assert!(snippet_matches_search(&snippet, "mssql"));
+    }
 
     fn profile(id: u64, name: &str, group: Option<&str>) -> ConnectionProfile {
         ConnectionProfile {
