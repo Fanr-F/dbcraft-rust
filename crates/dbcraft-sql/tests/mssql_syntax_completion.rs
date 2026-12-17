@@ -1551,6 +1551,58 @@ fn mssql_query_clause_syntax_follows_prd() {
 }
 
 #[test]
+fn mssql_join_keyword_and_on_completion() {
+    assert_has(
+        "SELECT * FROM users INNER ",
+        &["JOIN", "LOOP", "HASH", "MERGE", "REMOTE"],
+    );
+    assert_auto("SELECT * FROM users INNER ");
+    assert_has("SELECT * FROM users INNER J", &["JOIN"]);
+    for sql in [
+        "SELECT * FROM users INNER ",
+        "SELECT * FROM users LEFT ",
+        "SELECT * FROM users LEFT OUTER ",
+        "SELECT * FROM users RIGHT ",
+        "SELECT * FROM users FULL ",
+        "SELECT * FROM users INNER LOOP ",
+    ] {
+        assert_has(sql, &["JOIN"]);
+    }
+    for sql in [
+        "SELECT * FROM users LEFT ",
+        "SELECT * FROM users RIGHT ",
+        "SELECT * FROM users FULL ",
+    ] {
+        assert_has(sql, &["OUTER", "JOIN"]);
+    }
+    assert_has("SELECT * FROM users CROSS ", &["JOIN", "APPLY"]);
+    assert_has("SELECT * FROM users OUTER ", &["APPLY"]);
+    assert_has("SELECT * FROM users INNER LOOP ", &["JOIN"]);
+
+    // After a joined table source, qualified joins request ON.
+    for sql in [
+        "SELECT * FROM users INNER JOIN orders ",
+        "SELECT * FROM users LEFT OUTER JOIN orders o ",
+        "SELECT * FROM users JOIN orders ",
+        "SELECT * FROM users INNER JOIN orders WITH (NOLOCK) ",
+        "SELECT * FROM users INNER JOIN orders o WITH (NOLOCK) ",
+    ] {
+        assert_eq!(clause(sql), "mssql-join-on", "{sql:?}");
+        assert_auto(sql);
+        assert_has(sql, &["ON"]);
+    }
+    assert_eq!(
+        clause("SELECT * FROM users CROSS JOIN orders "),
+        "mssql-after-join-source"
+    );
+    assert_has(
+        "SELECT * FROM users CROSS JOIN orders ",
+        &["INNER", "LEFT", "WHERE", "ORDER BY"],
+    );
+    assert_has("SELECT * FROM users INNER JOIN orders ON ", &["id", "user_id"]);
+}
+
+#[test]
 fn mssql_dml_and_merge_syntax_follows_prd() {
     assert_auto("INSERT TOP (10) ");
     assert_has("INSERT TOP (10) ", &["INTO"]);

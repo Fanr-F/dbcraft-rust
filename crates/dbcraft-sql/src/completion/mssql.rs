@@ -1369,6 +1369,29 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         )]),
         "mssql-cdc-onoff" => option_list(INDEX_OPTION_VALUES_ON_OFF),
         "mssql-set-datefirst" => keyword_entries(&["1", "2", "3", "4", "5", "6", "7"]),
+        "mssql-join-inner" => keyword_entries(&["JOIN", "LOOP", "HASH", "MERGE", "REMOTE"]),
+        "mssql-join-left" | "mssql-join-right" | "mssql-join-full" => {
+            keyword_entries(&["OUTER", "JOIN", "LOOP", "HASH", "MERGE", "REMOTE"])
+        }
+        "mssql-join-after-outer" => {
+            keyword_entries(&["JOIN", "LOOP", "HASH", "MERGE", "REMOTE"])
+        }
+        "mssql-join-hint-join" => keyword_entries(&["JOIN"]),
+        "mssql-join-cross" => keyword_entries(&["JOIN", "APPLY"]),
+        "mssql-join-outer-apply" => keyword_entries(&["APPLY"]),
+        "mssql-join-on" => keyword_entries(&["ON"]),
+        "mssql-after-join-source" => keyword_entries(&[
+            "INNER",
+            "LEFT",
+            "RIGHT",
+            "FULL",
+            "CROSS",
+            "OUTER",
+            "WHERE",
+            "GROUP BY",
+            "ORDER BY",
+            "OPTION",
+        ]),
         "mssql-partition-as" => keyword_entries(&["AS"]),
         "mssql-partition-range-start" => keyword_entries(&["RANGE"]),
         "mssql-partition-scheme-partition" => keyword_entries(&["PARTITION"]),

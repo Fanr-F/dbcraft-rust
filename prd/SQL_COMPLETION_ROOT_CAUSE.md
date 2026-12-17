@@ -409,3 +409,22 @@
 回归测试集中在 `crates/dbcraft-sql/tests/mssql_syntax_completion.rs` 的
 `mssql_query_clause_syntax_follows_prd`、`mssql_dml_and_merge_syntax_follows_prd`、
 `mssql_ddl_syntax_phases_follow_prd`、`mssql_security_cursor_and_admin_syntax_follow_prd`。
+
+---
+
+## 14. 补充：JOIN 关键字与 ON 补全（2026-12-17）
+
+此前 `SELECT * FROM users INNER ` 会落入 `from` 子句只提示表/架构，缺少 JOIN 关键字；`INNER JOIN orders ` 也继续提示表而不是 `ON`。
+
+已补齐：
+
+- `INNER ` → `JOIN / LOOP / HASH / MERGE / REMOTE`
+- `LEFT | RIGHT | FULL ` → `OUTER / JOIN / LOOP / HASH / MERGE / REMOTE`
+- `LEFT | RIGHT | FULL OUTER ` → `JOIN / LOOP / HASH / MERGE / REMOTE`
+- `CROSS ` → `JOIN / APPLY`
+- 独立 `OUTER ` → `APPLY`
+- `INNER LOOP | HASH | MERGE | REMOTE ` → `JOIN`
+- `JOIN ` / `INNER JOIN ` 后仍补表；表源（含别名、`WITH (NOLOCK)` 等表提示）完成后，限定 JOIN 自动提示 `ON`，`ON ` 后按连接表补列；
+- `CROSS JOIN <table> ` / `APPLY <table> ` 后提示后续 JOIN / WHERE / GROUP BY / ORDER BY / OPTION；
+- 仅在实际存在 `FROM/JOIN` 的上下文中触发，避免 `CREATE PARTITION ... AS RANGE LEFT` 等 DDL 被误判。
+- 回归测试：`mssql_join_keyword_and_on_completion`。

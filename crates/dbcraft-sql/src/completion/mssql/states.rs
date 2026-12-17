@@ -29,6 +29,9 @@ fn top_level_clause(tokens: &[Tok]) -> Option<&'static str> {
     if last_token_is_word(tokens, "OPTION") && tokens.len() > 1 {
         return Some("option");
     }
+    if let Some(join) = join_completion_clause(tokens) {
+        return Some(join);
+    }
     match first {
         "CREATE" => create_clause(tokens),
         "ALTER" => alter_clause(tokens),
@@ -60,6 +63,131 @@ fn top_level_clause(tokens: &[Tok]) -> Option<&'static str> {
         "SELECT" | "WITH" => select_extra_clause(tokens),
         _ => None,
     }
+}
+
+fn skip_join_source(tail: &[Tok]) -> Option<usize> {
+    let mut i = 0usize;
+    if matches!(tail.get(i), Some(Tok::Open)) {
+        i = skip_closed_group(tail, i)?;
+    } else {
+        i = skip_identifier(tail, i)?;
+        if matches!(tail.get(i), Some(Tok::Open)) {
+            i = skip_closed_group(tail, i)?;
+        }
+    }
+    if is_word(tail.get(i).unwrap_or(&Tok::Comma), "AS") {
+        i += 1;
+        if matches!(tail.get(i), Some(Tok::Word(_))) {
+            i += 1;
+        }
+    } else if matches!(tail.get(i), Some(Tok::Word(word)) if !is_join_source_stop(word)) {
+        i += 1;
+    }
+    if is_word(tail.get(i).unwrap_or(&Tok::Comma), "WITH")
+        && matches!(tail.get(i + 1), Some(Tok::Open))
+    {
+        i = skip_closed_group(tail, i + 1)?;
+    }
+    Some(i)
+}
+
+fn is_join_source_stop(word: &str) -> bool {
+    matches!(
+        word,
+        "ON" | "WHERE"
+            | "GROUP"
+            | "ORDER"
+            | "HAVING"
+            | "OPTION"
+            | "UNION"
+            | "EXCEPT"
+            | "INTERSECT"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "CROSS"
+            | "OUTER"
+            | "JOIN"
+            | "APPLY"
+            | "WITH"
+            | "SET"
+            | "OUTPUT"
+            | "USING"
+            | "WHEN"
+            | "THEN"
+    )
+}
+
+fn join_completion_clause(tokens: &[Tok]) -> Option<&'static str> {
+    let words = top_level_word_indices(tokens);
+    if !words
+        .iter()
+        .any(|(_, word)| matches!(*word, "FROM" | "JOIN"))
+    {
+        return None;
+    }
+    let &(last_pos, last) = words.last()?;
+    match last {
+        "INNER" => return Some("mssql-join-inner"),
+        "LEFT" => return Some("mssql-join-left"),
+        "RIGHT" => return Some("mssql-join-right"),
+        "FULL" => return Some("mssql-join-full"),
+        "CROSS" => return Some("mssql-join-cross"),
+        "OUTER" => {
+            let prev = words
+                .iter()
+                .rev()
+                .nth(1)
+                .map(|(_, word)| *word);
+            return Some(if matches!(prev, Some("LEFT" | "RIGHT" | "FULL")) {
+                "mssql-join-after-outer"
+            } else {
+                "mssql-join-outer-apply"
+            });
+        }
+        "LOOP" | "HASH" | "MERGE" | "REMOTE" => {
+            let prev = words
+                .iter()
+                .rev()
+                .nth(1)
+                .map(|(_, word)| *word);
+            if matches!(prev, Some("INNER" | "LEFT" | "RIGHT" | "FULL" | "OUTER")) {
+                return Some("mssql-join-hint-join");
+            }
+        }
+        _ => {}
+    }
+
+    // After a JOIN / APPLY table source (and optional alias / table hint),
+    // suggest ON for qualified joins or the next FROM clause otherwise.
+    let &(join_pos, join_kw) = words
+        .iter()
+        .rev()
+        .find(|(_, word)| matches!(*word, "JOIN" | "APPLY"))?;
+    let tail = &tokens[join_pos + 1..];
+    if tail.is_empty() {
+        return None;
+    }
+    let consumed = skip_join_source(tail)?;
+    if consumed < tail.len() {
+        // Still inside the ON/WHERE/search condition or another clause.
+        if words.last().is_some_and(|(pos, _)| *pos > join_pos) {
+            return None;
+        }
+        return None;
+    }
+    let prev = words
+        .iter()
+        .rev()
+        .find(|(pos, _)| *pos < join_pos)
+        .map(|(_, word)| *word);
+    let needs_on = join_kw == "JOIN" && prev != Some("CROSS");
+    Some(if needs_on {
+        "mssql-join-on"
+    } else {
+        "mssql-after-join-source"
+    })
 }
 
 // --- CREATE / ALTER / DROP ------------------------------------------------
