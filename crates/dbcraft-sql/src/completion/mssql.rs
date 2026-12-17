@@ -33,6 +33,32 @@ fn tokenize(text: &str) -> Vec<Tok> {
     let mut index = 0usize;
     while index < chars.len() {
         let (_, character) = chars[index];
+        if matches!(character, '[' | '"' | '`') {
+            // Quoted identifiers stay one token; keep the quotes in the token
+            // so a quoted `[ON]` is never mistaken for the ON keyword.
+            let close = if character == '[' { ']' } else { character };
+            let start_byte = chars[index].0;
+            let mut cursor = index + 1;
+            while cursor < chars.len() {
+                if chars[cursor].1 == close {
+                    if cursor + 1 < chars.len() && chars[cursor + 1].1 == close {
+                        cursor += 2;
+                        continue;
+                    }
+                    cursor += 1;
+                    break;
+                }
+                cursor += 1;
+            }
+            let end_byte = if cursor < chars.len() {
+                chars[cursor].0
+            } else {
+                text.len()
+            };
+            tokens.push(Tok::Word(text[start_byte..end_byte].to_ascii_uppercase()));
+            index = cursor;
+            continue;
+        }
         if character.is_alphanumeric() || matches!(character, '_' | '@' | '#' | '$') {
             let mut end = index + 1;
             while end < chars.len() {

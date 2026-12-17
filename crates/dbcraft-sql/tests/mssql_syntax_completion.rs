@@ -20,6 +20,16 @@ fn catalog() -> Catalog {
             TableInfo {
                 database: Some("app".into()),
                 schema: Some("dbo".into()),
+                name: "aaa_rename".into(),
+                columns: vec![
+                    ColumnInfo::new("id", "INT"),
+                    ColumnInfo::new("name", "NVARCHAR(50)"),
+                ],
+                ..TableInfo::default()
+            },
+            TableInfo {
+                database: Some("app".into()),
+                schema: Some("dbo".into()),
                 name: "orders".into(),
                 columns: vec![
                     ColumnInfo::new("id", "INT"),
@@ -1249,4 +1259,129 @@ fn mssql_table_fallback_survives_incomplete_sql_and_aliases() {
         "OPTION must not be treated as an alias: {:?}",
         context.tables
     );
+}
+
+#[test]
+fn mssql_bracketed_identifiers_complete_index_columns() {
+    for sql in [
+        "create index ix on [dbo].[aaa_rename] (",
+        "create index ix on dbo.[aaa_rename] (",
+        "create index ix on [aaa_rename] (",
+    ] {
+        let context = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+        assert_eq!(context.clause, "mssql-create-index-columns", "{sql:?}");
+        let items = labels(sql);
+        assert!(
+            items.iter().any(|label| label == "id"),
+            "{sql:?}: {items:?}"
+        );
+        assert!(
+            items.iter().any(|label| label == "name"),
+            "{sql:?}: {items:?}"
+        );
+        assert!(
+            items
+                .iter()
+                .all(|label| label != "ABS" && label != "INSERT"),
+            "index columns must not mix keyword/function noise: {sql:?}: {items:?}"
+        );
+    }
+    let partial = labels("create index ix on [dbo].[aaa_rename](id");
+    assert!(partial.iter().any(|label| label == "id"), "{partial:?}");
+    assert_has(
+        "create index ix on [dbo].[aaa_rename](id ",
+        &["ASC", "DESC"],
+    );
+    assert_has(
+        "create index ix on [dbo].[aaa_rename](id) ",
+        &["INCLUDE", "WHERE", "WITH", "ON"],
+    );
+    let include = labels("create index ix on [dbo].[aaa_rename](id) INCLUDE (");
+    assert!(include.iter().any(|label| label == "name"), "{include:?}");
+    assert!(include.iter().all(|label| label != "ABS"), "{include:?}");
+    assert_has("alter table [dbo].[aaa_rename] ", &["ADD", "ALTER", "DROP"]);
+    let context = extract_completion_context(
+        "select * from [dbo].[aaa_rename] u where ",
+        "select * from [dbo].[aaa_rename] u where ".len(),
+        Some(Dialect::MsSql),
+    );
+    assert_eq!(context.tables[0].parts, vec!["dbo", "aaa_rename"]);
+    assert_eq!(context.tables[0].schema.as_deref(), Some("dbo"));
+    assert_eq!(context.tables[0].alias.as_deref(), Some("u"));
+}
+
+#[test]
+fn tsql_parser_extracts_tables_ctes_and_derived_columns() {
+    let tokens = dbcraft_sql::lex_tsql("SELECT [a b], [c]]d] FROM [dbo].[aa]");
+    assert!(
+        tokens.iter().any(
+            |token| token.kind == dbcraft_sql::TsqlTokenKind::QuotedIdentifier
+                && token.text == "a b"
+        ),
+        "{tokens:?}"
+    );
+    assert!(
+        tokens.iter().any(
+            |token| token.kind == dbcraft_sql::TsqlTokenKind::QuotedIdentifier
+                && token.text == "c]d"
+        ),
+        "{tokens:?}"
+    );
+
+    let analysis = dbcraft_sql::analyze_tsql_statement(
+        "SELECT * FROM [dbo].[aaa_rename] u WITH (NOLOCK) JOIN [dbo].[orders] AS o ON u.id = o.user_id",
+    );
+    assert_eq!(analysis.tables.len(), 2, "{analysis:?}");
+    assert_eq!(analysis.tables[0].parts, vec!["dbo", "aaa_rename"]);
+    assert_eq!(analysis.tables[0].alias.as_deref(), Some("u"));
+    assert_eq!(analysis.tables[1].parts, vec!["dbo", "orders"]);
+    assert_eq!(analysis.tables[1].alias.as_deref(), Some("o"));
+
+    let analysis = dbcraft_sql::analyze_tsql_statement(
+        "MERGE INTO [dbo].[users] AS t USING [dbo].[orders] s ON t.id = s.user_id WHEN MATCHED THEN UPDATE SET t.name = 'x'",
+    );
+    assert!(
+        analysis
+            .tables
+            .iter()
+            .any(|table| table.table == "users" && table.alias.as_deref() == Some("t")),
+        "{analysis:?}"
+    );
+    assert!(
+        analysis
+            .tables
+            .iter()
+            .any(|table| table.table == "orders" && table.alias.as_deref() == Some("s")),
+        "{analysis:?}"
+    );
+
+    let analysis = dbcraft_sql::analyze_tsql_statement(
+        "CREATE INDEX ix ON [dbo].[aaa_rename] (id) WITH (ONLINE = ON)",
+    );
+    assert_eq!(analysis.tables.len(), 1, "{analysis:?}");
+    assert_eq!(analysis.tables[0].parts, vec!["dbo", "aaa_rename"]);
+
+    let analysis =
+        dbcraft_sql::analyze_tsql_statement("SELECT * FROM [dbo].[users] OPTION (RECOMPILE)");
+    assert!(
+        analysis
+            .tables
+            .iter()
+            .all(|table| table.alias.as_deref() != Some("OPTION")),
+        "{analysis:?}"
+    );
+
+    let virtual_tables = dbcraft_sql::extract_virtual_tables(
+        "WITH x(id, name) AS (SELECT id, name FROM [dbo].[aaa_rename]) SELECT * FROM x",
+        Some(Dialect::MsSql),
+    );
+    assert_eq!(virtual_tables[0].name, "x");
+    assert_eq!(virtual_tables[0].columns, vec!["id", "name"]);
+
+    let virtual_tables = dbcraft_sql::extract_virtual_tables(
+        "SELECT u.x FROM (SELECT id AS x, name FROM dbo.t) u",
+        Some(Dialect::MsSql),
+    );
+    assert_eq!(virtual_tables[0].name, "u");
+    assert_eq!(virtual_tables[0].columns, vec!["x", "name"]);
 }

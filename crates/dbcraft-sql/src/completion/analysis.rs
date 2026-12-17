@@ -111,6 +111,33 @@ pub fn analyze_statement(statement: &str, dialect: Option<Dialect>) -> Option<St
     if let Some(cached) = cache_get(&key) {
         return cached;
     }
+    if matches!(parser_dialect, ParserDialect::MsSql) {
+        let analysis = crate::tsql::analyze_statement(statement);
+        let converted = StatementAnalysis {
+            tables: analysis
+                .tables
+                .into_iter()
+                .map(|table| TableReference {
+                    raw: table.raw,
+                    parts: table.parts,
+                    table: table.table,
+                    schema: table.schema,
+                    database: table.database,
+                    alias: table.alias,
+                })
+                .collect(),
+            ctes: analysis
+                .ctes
+                .into_iter()
+                .map(|cte| VirtualTable {
+                    name: cte.name,
+                    columns: cte.columns,
+                    ..VirtualTable::default()
+                })
+                .collect(),
+        };
+        return cache_put(key, Some(converted));
+    }
     let statements = match parser_dialect.parse(statement) {
         Ok(statements) => statements,
         Err(_) => return cache_put(key, None),

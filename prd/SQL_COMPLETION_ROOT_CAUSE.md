@@ -292,3 +292,43 @@
 - `in_literal` 下的 `USE HINT ('...')`/`LABEL = '...'` 等字符串内提示例外；
 - 更完整的嵌套语句/控制流体专用状态（如 `IF ... BEGIN` 内非行首的 DDL 语句）；
 - 把状态机与旧 `clause_at`/`ddl_clause` 彻底合并，减少双路径。
+
+
+---
+
+## 11. 补充：`create index ix on [dbo].[aaa_rename](id)` 字段无提示的根因（2026-12-17）
+
+### 11.1 结论：不是 sqlparser 的问题
+
+该场景的表/列表候选链路上，sqlparser 不是直接原因：
+- `context.tables` 对 `CREATE INDEX` 字段补全原本来自 `index_target_table` 正则（而非 sqlparser AST）；`INCLUDE (` 场景实测正则能正确拿到 `[dbo].[aaa_rename]` 并补出列，说明表名/列数据本身没有丢。
+- 真正失败的是 **方括号标识符在掩码与 MSSQL 词法层被拆碎**：
+  1. `core.rs::scan_sql` 在 Normal 态遇到 `[` 时调用 `blank_char` 把 `[` 替换成空格，但保留内容与 `]`，掩码结果类似 ` dbo]. aaa_rename](...`。
+  2. `completion/mssql.rs::tokenize` 当时只把字母/数字/`_@#$` 当 Word，`]` 被拆成 `Tok::Other(']')`；`[dbo].[aaa_rename]` 变成 `Word("DBO") + Other(']') + Dot + Word("AAA_RENAME") + Other(']')`。
+  3. `skip_identifier` 期望 `Word (Dot Word)*`，走到 `]` 就停止，因此：
+     - `create_index_clause` 无法把目标识别为 `ON <table>`，`index_tail_clause` 无法认出后面的 `(` 列列表，`mssql_clause` 返回 `None`；
+     - `(` 内的 `base_owner` 无法匹配 `skip_identifier(on_pos + 1) == open`，paren owner 不是 `IndexColumns`；
+     - 最终回落到旧的 `ddl_clause`，返回 `create-index-column-list` / `create-index-columns`，而这两个 clause 不在 engine 的列子句列表中，列候选为空。
+  4. `INCLUDE (` 之所以碰巧能出列，是因为它的 owner 只依赖前面的 `INCLUDE` 关键字和语句类型，不依赖目标表 token 链，且 `index_target_table` 正则直接在原 SQL 上工作。
+
+### 11.2 已落地的修复：自研 T-SQL 词法 + 容错 AST 解析器
+
+新增 `crates/dbcraft-sql/src/tsql.rs`（crate 根重新导出 `lex_tsql`、`analyze_tsql_statement`、`TsqlAnalysis` 等）：
+
+- **词法（`lex_tsql`）**：按 T-SQL 词法处理 `[...]`（含 `]]` 转义与空格）、`"..."`、`` `...` `` 引号标识符、`N'...'` / `'...'`（`''` 转义）、嵌套 `/* */`、`--` 注释、`@变量`、`#临时表`、数字/十六进制/小数、运算符与分号；引号标识符保持为单个 `QuotedIdentifier` token，不会被当成关键字。
+- **容错 AST 分析（`analyze_statement`）**：不要求语句完整，逐 token 收集：
+  - 表引用、别名与角色：`FROM`、逗号列表、`JOIN`、`CROSS/OUTER APPLY`、`UPDATE`、`DELETE`、`INSERT/MERGE INTO`、`MERGE USING`、`CREATE/ALTER INDEX/DROP/TRUNCATE` 目标、`CREATE STATISTICS` 目标；
+  - `WITH (...)` 表提示、`TABLESAMPLE`、`FOR SYSTEM_TIME`；
+  - CTE 定义及声明列/投影推导列（`WITH x(id,name) AS (...)`）；
+  - 派生表 `(SELECT ...) AS alias [ (cols) ]` 的列；
+  - 正确跳过 `OPTION (...)`（不再被当成表别名）、字符串/注释内的伪关键字。
+- **接入方式**：
+  - `completion/analysis.rs::analyze_statement` 对 MSSQL 改走 `tsql::analyze_statement`（sqlparser 仅保留给 MySQL/SQLite）；
+  - `completion/core.rs::extract_virtual_tables` 对 MSSQL 使用自研解析器的 CTE/派生表结果；
+  - `scan_sql` 保留引号起始符，`completion/mssql.rs::tokenize` 把 `[...]` / `"..."` / `` `...` `` 作为单个 token（带引号，避免 `[ON]` 被当关键字）；
+  - 索引列/INCLUDE 列的基础候选中移除函数/关键字噪音，只保留引擎返回的列。
+- **新增测试**：
+  - `mssql_bracketed_identifiers_complete_index_columns`：`[dbo].[aaa_rename] (`、`dbo.[aaa_rename] (`、`[aaa_rename] (`、`(id`、`(id) INCLUDE (`、`ALTER TABLE [dbo].[aaa_rename]`、带别名的 `SELECT ... FROM [dbo].[aaa_rename] u WHERE`；
+  - `tsql_parser_extracts_tables_ctes_and_derived_columns`：方括号/转义标识符词法、JOIN + 表提示、`MERGE ... USING`、`CREATE INDEX ... ON ... WITH (ONLINE = ON)`、`OPTION (RECOMPILE)` 别名清洗、CTE / 派生表列推导。
+
+至此，`create index ix on` / `create index ix on [dbo].[xxx] (id)` 这类补全的 SQL 词法、语句边界、Catalog 刷新与列候选链路均已覆盖。

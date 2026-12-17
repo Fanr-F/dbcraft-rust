@@ -496,6 +496,8 @@ pub fn completion_candidates_for_context(
             | "drop-index-name"
             | "alter-trigger-name"
             | "create-table-columns"
+            | "mssql-create-index-columns"
+            | "mssql-create-index-include-columns"
             | "table-hint-paren"
             | "option"
             | "hint-argument"
@@ -1359,6 +1361,31 @@ pub fn extract_virtual_tables(statement: &str, dialect: Option<Dialect>) -> Vec<
     if statement.len() > 50_000 {
         return Vec::new();
     }
+    if dialect == Some(Dialect::MsSql) {
+        let analysis = crate::tsql::analyze_statement(statement);
+        let mut tables = Vec::new();
+        for cte in analysis.ctes {
+            if cte.columns.is_empty() {
+                continue;
+            }
+            tables.push(VirtualTable {
+                name: cte.name,
+                columns: cte.columns,
+                ..VirtualTable::default()
+            });
+        }
+        for derived in analysis.derived_tables {
+            if derived.columns.is_empty() {
+                continue;
+            }
+            tables.push(VirtualTable {
+                name: derived.name,
+                columns: derived.columns,
+                ..VirtualTable::default()
+            });
+        }
+        return tables;
+    }
     // AST analysis takes priority for CTE output columns; parsing failures
     // (common while typing incomplete SQL) fall back to the built-in scanner.
     if let Some(analysis) = dialect.and_then(|d| analyze_statement(statement, Some(d)))
@@ -1878,17 +1905,14 @@ pub(crate) fn scan_sql(text: &str, cursor: usize) -> SqlScanResult {
             }
             '"' => {
                 mode = ScanMode::Double;
-                blank_char(&mut masked, index, character);
                 index = next_index;
             }
             '`' => {
                 mode = ScanMode::Backtick;
-                blank_char(&mut masked, index, character);
                 index = next_index;
             }
             '[' => {
                 mode = ScanMode::Bracket;
-                blank_char(&mut masked, index, character);
                 index = next_index;
             }
             '-' if next == Some('-') => {
