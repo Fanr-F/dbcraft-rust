@@ -920,12 +920,21 @@ impl<'a> Analyzer<'a> {
                 }
                 if let Some(alias) = alias {
                     self.push_derived(TsqlDerivedTable {
-                        name: alias,
+                        name: alias.clone(),
                         columns: if declared.is_empty() {
                             columns
                         } else {
                             declared
                         },
+                    });
+                    self.push_table(TsqlTable {
+                        raw: alias.clone(),
+                        parts: vec![alias.clone()],
+                        table: alias,
+                        schema: None,
+                        database: None,
+                        alias: None,
+                        role: TsqlTableRole::Other,
                     });
                 }
                 return (None, next.max(start + 1));
@@ -938,8 +947,41 @@ impl<'a> Analyzer<'a> {
             } else {
                 inner_end
             };
-            let (_, after_alias) = self.parse_alias(close_end);
-            return (None, after_alias.max(start + 1));
+            let (alias, after_alias) = self.parse_alias(close_end);
+            let mut next = after_alias;
+            let mut declared = Vec::new();
+            if self.is_token_kind(next, TokenKind::OpenParen)
+                && let Some((col_start, col_end)) = self.group_bounds(next)
+            {
+                declared =
+                    identifier_list(&self.tokens[col_start..min(col_end, self.tokens.len())]);
+                next = if col_end < self.tokens.len() {
+                    col_end + 1
+                } else {
+                    col_end
+                };
+            }
+            if inner
+                .first()
+                .is_some_and(|token| token.is_keyword("VALUES"))
+                && let Some(alias) = alias
+                && !declared.is_empty()
+            {
+                self.push_derived(TsqlDerivedTable {
+                    name: alias.clone(),
+                    columns: declared,
+                });
+                self.push_table(TsqlTable {
+                    raw: alias.clone(),
+                    parts: vec![alias.clone()],
+                    table: alias,
+                    schema: None,
+                    database: None,
+                    alias: None,
+                    role: TsqlTableRole::Other,
+                });
+            }
+            return (None, next.max(start + 1));
         }
         if !token.is_identifier() {
             return (None, start);

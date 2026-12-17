@@ -13,7 +13,8 @@ mod states;
 
 pub(crate) use states::{
     index_target_table, mssql_clause, opens_on_comma, opens_on_equals, opens_on_open_paren,
-    opens_on_space, statistics_target_table,
+    bulk_target_table, opens_on_space, referenced_table, statistics_target_table,
+    table_definition_columns,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -321,6 +322,29 @@ pub(crate) const TABLE_HINTS: &[(&str, &str)] = &[
         "SPATIAL_WINDOW_MAX_CELLS",
         "空间索引查询窗口最大单元格数：= integer",
     ),
+];
+
+const FILESPEC_OPTIONS: &[(&str, &str)] = &[
+    ("NAME", "逻辑文件名：NAME = logical_name"),
+    ("FILENAME", "物理文件路径：FILENAME = 'path'"),
+    ("SIZE", "初始大小：SIZE = size [ KB | MB | GB | TB ]"),
+    ("MAXSIZE", "最大大小：MAXSIZE = max_size | UNLIMITED"),
+    ("FILEGROWTH", "自动增长：FILEGROWTH = growth [ KB | MB | GB | TB | % ]"),
+];
+
+const COLLATIONS: &[(&str, &str)] = &[
+    ("Chinese_PRC_CI_AS", "简体中文，不区分大小写，区分重音"),
+    ("Chinese_PRC_CS_AS", "简体中文，区分大小写和重音"),
+    ("Chinese_PRC_90_CI_AS", "简体中文（SQL Server 2005 排序规则）"),
+    ("SQL_Latin1_General_CP1_CI_AS", "Latin1 通用，不区分大小写，区分重音"),
+    ("Latin1_General_CI_AS", "Latin1 通用，不区分大小写，区分重音"),
+    ("Latin1_General_100_CI_AS_SC_UTF8", "UTF-8 排序规则（SQL Server 2019+）"),
+    ("DATABASE_DEFAULT", "使用数据库默认排序规则"),
+];
+
+const STORAGE_TARGETS: &[(&str, &str)] = &[
+    ("DEFAULT", "默认文件组"),
+    ("PRIMARY", "主文件组"),
 ];
 
 const TABLE_HINT_SPATIAL_VALUES: &[(&str, &str)] = &[
@@ -1268,6 +1292,105 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         | "mssql-table-hint-forceseek"
         | "mssql-table-hint-forceseek-columns" => Vec::new(),
         "mssql-table-hint-spatial" => option_list(TABLE_HINT_SPATIAL_VALUES),
+        "mssql-order-by-tail" => keyword_entries(&["ASC", "DESC", "OFFSET"]),
+        "mssql-order-by-after-direction" => keyword_entries(&["OFFSET"]),
+        "mssql-offset-row" => keyword_entries(&["ROW", "ROWS"]),
+        "mssql-offset-after-rows" => keyword_entries(&["FETCH"]),
+        "mssql-fetch-keywords" => keyword_entries(&["FIRST", "NEXT"]),
+        "mssql-fetch-row" => keyword_entries(&["ROW", "ROWS"]),
+        "mssql-fetch-only" => keyword_entries(&["ONLY"]),
+        "mssql-fetch-after-only" => keyword_entries(&["OPTION"]),
+        "mssql-set-union-tail" => keyword_entries(&["ALL", "SELECT"]),
+        "mssql-set-select-tail" => keyword_entries(&["SELECT"]),
+        "mssql-system-time-modes" => {
+            keyword_entries(&["AS OF", "FROM", "BETWEEN", "CONTAINED IN", "ALL"])
+        }
+        "mssql-system-time-of" => keyword_entries(&["OF"]),
+        "mssql-system-time-in" => keyword_entries(&["IN"]),
+        "mssql-group-by-tail" => keyword_entries(&["WITH"]),
+        "mssql-group-by-with" => keyword_entries(&["ROLLUP", "CUBE"]),
+        "mssql-grouping-type" => keyword_entries(&["SETS"]),
+        "mssql-pivot-for" => keyword_entries(&["FOR"]),
+        "mssql-filespec-option" => option_list(FILESPEC_OPTIONS),
+        "mssql-collation-name" => option_list(COLLATIONS),
+        "mssql-storage-target" => option_list(STORAGE_TARGETS),
+        "mssql-role-with" => keyword_entries(&["AUTHORIZATION"]),
+        "mssql-login-start" => keyword_entries(&["WITH", "FROM"]),
+        "mssql-login-from" => keyword_entries(&["WINDOWS"]),
+        "mssql-login-after-password" => keyword_entries(&[
+            "MUST_CHANGE",
+            "CHECK_EXPIRATION",
+            "CHECK_POLICY",
+            "DEFAULT_DATABASE",
+            "DEFAULT_LANGUAGE",
+        ]),
+        "mssql-partition-range" => keyword_entries(&["LEFT", "RIGHT"]),
+        "mssql-partition-for" => keyword_entries(&["FOR"]),
+        "mssql-partition-values" => keyword_entries(&["VALUES"]),
+        "mssql-partition-scheme-to" => keyword_entries(&["TO"]),
+        "mssql-partition-filegroup" => option_list(STORAGE_TARGETS),
+        "mssql-update-statistics-target" => keyword_entries(&["WITH", "ALL"]),
+        "mssql-drop-statistics-name" => Vec::new(),
+        "mssql-waitfor-modes" => keyword_entries(&["DELAY", "TIME"]),
+        "mssql-shutdown-with" => keyword_entries(&["WITH"]),
+        "mssql-shutdown-nowait" => keyword_entries(&["NOWAIT"]),
+        "mssql-reconfigure-with" => keyword_entries(&["WITH"]),
+        "mssql-reconfigure-override" => keyword_entries(&["OVERRIDE"]),
+        "mssql-kill-with" => keyword_entries(&["WITH"]),
+        "mssql-kill-statusonly" => keyword_entries(&["STATUSONLY"]),
+        "mssql-commit-option" => option_list(&[(
+            "DELAYED_DURABILITY",
+            "延迟持久性：DELAYED_DURABILITY = { ON | OFF }",
+        )]),
+        "mssql-begin-with" => keyword_entries(&["MARK"]),
+        "mssql-exec-options" => keyword_entries(&["WITH"]),
+        "mssql-exec-option-list" => keyword_entries(&["RECOMPILE", "RESULT SETS"]),
+        "mssql-cursor-for" => keyword_entries(&["SELECT"]),
+        "mssql-cursor-fetch-mode" => {
+            keyword_entries(&["NEXT", "PRIOR", "FIRST", "LAST", "ABSOLUTE", "RELATIVE"])
+        }
+        "mssql-cursor-name" => Vec::new(),
+        "mssql-view-check" => keyword_entries(&["CHECK"]),
+        "mssql-view-check-option" => keyword_entries(&["OPTION"]),
+        "mssql-grant-class-separator" => keyword_entries(&["::"]),
+        "mssql-grant-principal" => keyword_entries(&["PUBLIC", "dbo"]),
+        "mssql-trigger-enable-name" => keyword_entries(&["ALL"]),
+        "mssql-trigger-drop-name" => Vec::new(),
+        "mssql-drop-constraint-name" => Vec::new(),
+        "mssql-spatial-option" => option_list(&[
+            ("BOUNDING_BOX", "边界框：BOUNDING_BOX = (xmin, ymin, xmax, ymax)"),
+            ("GRIDS", "网格密度：GRIDS = { LEVEL_1 | LEVEL_2 | LEVEL_3 | LEVEL_4 | AUTO_GRID }"),
+            ("CELLS_PER_OBJECT", "每个对象的单元格数：CELLS_PER_OBJECT = 1..8192"),
+            ("PADDING", "填充百分比：PADDING = 0..99"),
+        ]),
+        "mssql-cdc-option" => option_list(&[(
+            "TRACK_COLUMNS_UPDATED",
+            "跟踪列更新：TRACK_COLUMNS_UPDATED = { ON | OFF }",
+        )]),
+        "mssql-cdc-onoff" => option_list(INDEX_OPTION_VALUES_ON_OFF),
+        "mssql-set-datefirst" => keyword_entries(&["1", "2", "3", "4", "5", "6", "7"]),
+        "mssql-partition-as" => keyword_entries(&["AS"]),
+        "mssql-partition-range-start" => keyword_entries(&["RANGE"]),
+        "mssql-partition-scheme-partition" => keyword_entries(&["PARTITION"]),
+        "mssql-rule-as" => keyword_entries(&["AS"]),
+        "mssql-assembly-start" => keyword_entries(&["FROM", "WITH"]),
+        "mssql-assembly-with" => keyword_entries(&["PERMISSION_SET"]),
+        "mssql-type-nullability" => keyword_entries(&["NULL", "NOT"]),
+        "mssql-fetch-into" => keyword_entries(&["INTO"]),
+        "mssql-update-statistics-after-index" => keyword_entries(&["WITH"]),
+        "mssql-grant-with-option" => {
+            option_list(&[("GRANT OPTION", "允许被授权者继续授予该权限：WITH GRANT OPTION")])
+        }
+        "mssql-grant-tail" => keyword_entries(&["WITH", "AS"]),
+        "mssql-deny-tail" => keyword_entries(&["CASCADE", "AS"]),
+        "mssql-begin-transaction-tail" => keyword_entries(&["WITH"]),
+        "mssql-commit-transaction-tail" => keyword_entries(&["WITH"]),
+        "mssql-commit-with-paren" => keyword_entries(&["("]),
+        "mssql-savepoint-name" => Vec::new(),
+        "mssql-backup-tail" | "mssql-restore-tail" => keyword_entries(&["WITH"]),
+        "mssql-fetch-from" => keyword_entries(&["FROM"]),
+        "mssql-exec-params" => Vec::new(),
+        "mssql-grant-object" => Vec::new(),
         "mssql-query-hint-read" => keyword_entries(&["COMMITTED", "UNCOMMITTED"]),
         "mssql-query-hint-repeatable" => keyword_entries(&["READ"]),
         "mssql-query-hint-optimize" => keyword_entries(&["FOR"]),
@@ -1370,6 +1493,16 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         "mssql-generated-row" => keyword_entries(&["ROW"]),
         "mssql-generated-position" => keyword_entries(&["START", "END"]),
         "mssql-masked-with" | "mssql-encrypted-with" => keyword_entries(&["WITH"]),
+        "mssql-routine-param-tail" => keyword_entries(&[
+            "OUTPUT",
+            "OUT",
+            "READONLY",
+            "VARYING",
+            "DEFAULT",
+            "WITH",
+            "AS",
+            "FOR",
+        ]),
         "mssql-routine-param-options" => {
             keyword_entries(&["OUTPUT", "OUT", "READONLY", "VARYING", "DEFAULT"])
         }
@@ -1540,6 +1673,10 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         | "mssql-index-order-start"
         | "mssql-declare-after-type"
         | "mssql-column-name"
+        | "mssql-drop-column-name"
+        | "mssql-constraint-columns"
+        | "mssql-referenced-columns"
+        | "mssql-merge-insert-columns"
         | "mssql-statistics-name"
         | "mssql-statistics-columns-start" => Vec::new(),
         "mssql-drop-index-name" => keyword_entries(&["IF"]),
@@ -1581,11 +1718,18 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         "mssql-type-after-name" => keyword_entries(&["FROM", "AS"]),
         "mssql-type-as" => keyword_entries(&["TABLE"]),
         "mssql-synonym-for" => keyword_entries(&["FOR"]),
-        "mssql-grant-after-privilege" => keyword_entries(&["ON"]),
+        "mssql-grant-after-privilege" => keyword_entries(&["ON", "TO"]),
+        "mssql-revoke-after-privilege" => keyword_entries(&["ON", "FROM", "TO"]),
         "mssql-grant-table" => keyword_entries(&["TO", "FROM"]),
         "mssql-insert-bulk-tail" => keyword_entries(&["WITH"]),
         "mssql-bulk-after-table" => keyword_entries(&["FROM", "WITH"]),
         "mssql-alter-table-check-constraint" => keyword_entries(&["CONSTRAINT"]),
+        "mssql-update-statistics-with" => option_list(&[
+            ("FULLSCAN", "全表扫描统计"),
+            ("SAMPLE", "抽样统计：SAMPLE n PERCENT | n ROWS"),
+            ("RESAMPLE", "重新采样"),
+            ("NORECOMPUTE", "不自动更新统计信息"),
+        ]),
         "mssql-check-constraint-target" => keyword_entries(&["ALL"]),
         "mssql-all" => keyword_entries(&["ALL"]),
         "mssql-column-keyword" => keyword_entries(&["COLUMN"]),
@@ -1692,6 +1836,23 @@ enum Owner {
     IndexOrderColumns,
     TableDef,
     RoutineParams,
+    DatabaseFileSpec,
+    ConstraintColumns,
+    ReferencedColumns,
+    CdcOption,
+    CommitOption,
+    BackupWith,
+    RestoreWith,
+    PartitionFunctionArgs,
+    PartitionFilegroups,
+    PivotParen,
+    PivotArg,
+    SpatialOption,
+    UpdateStatisticsList,
+    ComputedExpression,
+    RowsetColumns,
+    MergeInsertColumns,
+    BulkOrderColumns,
     NoSuggest,
 }
 
@@ -1845,20 +2006,48 @@ fn is_table_statement(tokens: &[Tok]) -> bool {
     }
 }
 
-fn is_table_def_statement(tokens: &[Tok], open: usize) -> bool {
-    if is_table_statement(tokens) {
-        return true;
+fn is_database_statement(tokens: &[Tok]) -> bool {
+    match first_word(tokens) {
+        Some("CREATE") => matches!(create_object_word(tokens), Some(("DATABASE", _))),
+        Some("ALTER") => matches!(
+            alter_object_position(tokens),
+            Some(position) if word(&tokens[position]) == Some("DATABASE")
+        ),
+        _ => false,
     }
-    // DECLARE @t TABLE ( ... )
-    if last_word(&tokens[..open]) == Some("TABLE") && first_word(tokens) == Some("DECLARE") {
-        return true;
+}
+
+fn is_update_statistics_statement(tokens: &[Tok]) -> bool {
+    first_word(tokens) == Some("UPDATE")
+        && tokens.get(1).is_some_and(|token| is_word(token, "STATISTICS"))
+}
+
+fn with_after_rowset_function(before: &[Tok]) -> bool {
+    let mut end = before.len();
+    if end > 0 && is_word(&before[end - 1], "WITH") {
+        end -= 1;
     }
-    // CREATE FUNCTION fn(...) RETURNS @t TABLE ( ... ) or RETURNS TABLE (...)
-    if find_word(&tokens[..open], "RETURNS").is_some()
-        && last_word(&tokens[..open]) == Some("TABLE")
-        && find_word(&tokens[..open], "FUNCTION").is_some()
-    {
-        return true;
+    if end == 0 || !matches!(before.get(end - 1), Some(Tok::Close)) {
+        return false;
+    }
+    let mut depth = 0i32;
+    let mut index = end;
+    while index > 0 {
+        index -= 1;
+        match before[index] {
+            Tok::Close => depth += 1,
+            Tok::Open => {
+                depth -= 1;
+                if depth == 0 {
+                    return index > 0
+                        && matches!(
+                            word(&before[index - 1]),
+                            Some("OPENJSON" | "OPENROWSET" | "OPENXML")
+                        );
+                }
+            }
+            _ => {}
+        }
     }
     false
 }
@@ -1866,11 +2055,23 @@ fn is_table_def_statement(tokens: &[Tok], open: usize) -> bool {
 fn with_owner(tokens: &[Tok], open: usize) -> Owner {
     let before = &tokens[..open];
     let first = first_word(before).unwrap_or("");
+    if is_update_statistics_statement(before) {
+        return Owner::StatisticsWith;
+    }
+    if with_after_rowset_function(before) {
+        return Owner::RowsetColumns;
+    }
     match first {
         "DBCC" => Owner::DbccWith,
         "BULK" => Owner::BulkOption,
         "TRUNCATE" => Owner::TruncateWith,
+        "BACKUP" => Owner::BackupWith,
+        "RESTORE" => Owner::RestoreWith,
+        "COMMIT" => Owner::CommitOption,
         "CREATE" => match create_object_word(before) {
+            Some(("INDEX", _)) if before.iter().any(|token| is_word(token, "SPATIAL")) => {
+                Owner::SpatialOption
+            }
             Some(("INDEX", _)) => Owner::IndexOption,
             Some(("TABLE", _)) => Owner::TableOption,
             Some(("STATISTICS", _)) => Owner::StatisticsWith,
@@ -1896,13 +2097,89 @@ fn with_owner(tokens: &[Tok], open: usize) -> Owner {
                     Owner::IndexOption
                 }
             } else if is_table_statement(before) {
-                Owner::TableOption
+                if before.iter().any(|token| is_word(token, "REBUILD")) {
+                    Owner::IndexOption
+                } else {
+                    Owner::TableOption
+                }
             } else {
                 Owner::TableHint
             }
         }
         "DROP" if is_index_statement(before) => Owner::DropIndexWith,
         _ => Owner::TableHint,
+    }
+}
+
+fn is_table_def_statement(tokens: &[Tok], open: usize) -> bool {
+    if is_table_statement(tokens) {
+        return true;
+    }
+    // CREATE TYPE name AS TABLE ( ... )
+    if first_word(tokens) == Some("CREATE") {
+        if let Some((object, _)) = create_object_word(tokens) {
+            if object == "TYPE" && last_word(&tokens[..open]) == Some("TABLE") {
+                return true;
+            }
+        }
+        // CREATE PARTITION FUNCTION pf ( data_type ) ...
+        if tokens.get(1).is_some_and(|token| is_word(token, "PARTITION"))
+            && tokens.get(2).is_some_and(|token| is_word(token, "FUNCTION"))
+        {
+            if let Some(name_end) = skip_identifier(tokens, 3) {
+                if name_end == open {
+                    return true;
+                }
+            }
+        }
+    }
+    // DECLARE @t TABLE ( ... )
+    if last_word(&tokens[..open]) == Some("TABLE") && first_word(tokens) == Some("DECLARE") {
+        return true;
+    }
+    // CREATE FUNCTION fn(...) RETURNS @t TABLE ( ... ) or RETURNS TABLE (...)
+    if find_word(&tokens[..open], "RETURNS").is_some()
+        && last_word(&tokens[..open]) == Some("TABLE")
+        && find_word(&tokens[..open], "FUNCTION").is_some()
+    {
+        return true;
+    }
+    false
+}
+
+/// Detect the `(` in `REFERENCES dbo.users (` after skipping the qualified
+/// table name backwards.
+fn references_columns_paren(tokens: &[Tok], open: usize) -> bool {
+    let mut i = open;
+    if i == 0 {
+        return false;
+    }
+    i -= 1;
+    let Some(Tok::Word(_)) = tokens.get(i) else {
+        return false;
+    };
+    while i >= 2
+        && matches!(tokens.get(i - 1), Some(Tok::Dot))
+        && matches!(tokens.get(i - 2), Some(Tok::Word(_)))
+    {
+        i -= 2;
+    }
+    i > 0 && is_word(&tokens[i - 1], "REFERENCES")
+}
+
+fn is_constraint_columns_paren(tokens: &[Tok], open: usize) -> bool {
+    let prev = word_before(tokens, open);
+    let prev2 = prev_word_before(tokens, open);
+    match (prev, prev2) {
+        (Some("KEY"), Some("PRIMARY" | "FOREIGN")) => true,
+        (Some("UNIQUE"), _) => {
+            matches!(first_word(tokens), Some("CREATE" | "ALTER"))
+                && (find_word(&tokens[..open], "TABLE").is_some())
+        }
+        (Some("SYSTEM_TIME"), Some("FOR")) => {
+            find_word(&tokens[..open], "PERIOD").is_some()
+        }
+        _ => false,
     }
 }
 
@@ -1920,6 +2197,9 @@ fn base_owner(
             "OPTION" if depth == 0 => return Some(Owner::QueryHint),
             "WITH" => {
                 if depth > 0 {
+                    if parent == Some(Owner::TableDef) {
+                        return Some(Owner::IndexOption);
+                    }
                     return Some(Owner::NoSuggest);
                 }
                 return Some(with_owner(tokens, open));
@@ -1953,6 +2233,74 @@ fn base_owner(
     if parent == Some(Owner::HintForceSeek) {
         return Some(Owner::HintForceSeekColumns);
     }
+    if prev == Some("INSERT")
+        && first_word(tokens) == Some("MERGE")
+        && find_word(&tokens[..open], "WHEN").is_some()
+    {
+        return Some(Owner::MergeInsertColumns);
+    }
+    if parent == Some(Owner::BulkOption) && prev == Some("ORDER") {
+        return Some(Owner::BulkOrderColumns);
+    }
+    if parent == Some(Owner::TableDef) {
+        if prev == Some("AS") {
+            return Some(Owner::ComputedExpression);
+        }
+        let mut j = open;
+        if j > 0 && matches!(tokens.get(j - 1), Some(Tok::Word(_))) {
+            j -= 1;
+        }
+        if j > 0
+            && matches!(
+                word(&tokens[j - 1]),
+                Some("CLUSTERED" | "NONCLUSTERED")
+            )
+        {
+            j -= 1;
+        }
+        if j > 0 && is_word(&tokens[j - 1], "INDEX") {
+            return Some(Owner::ConstraintColumns);
+        }
+    }
+    if is_update_statistics_statement(tokens) && parent.is_none() {
+        return Some(Owner::UpdateStatisticsList);
+    }
+    if parent == Some(Owner::PivotParen) {
+        return Some(Owner::PivotArg);
+    }
+    if matches!(first_word(tokens), Some("DBCC" | "RAISERROR")) && parent.is_none() {
+        return Some(Owner::NoSuggest);
+    }
+    if references_columns_paren(tokens, open) {
+        return Some(Owner::ReferencedColumns);
+    }
+    if is_constraint_columns_paren(tokens, open) {
+        return Some(Owner::ConstraintColumns);
+    }
+    if prev == Some("CHECK")
+        && matches!(first_word(tokens), Some("CREATE" | "ALTER"))
+        && (find_word(&tokens[..open], "TABLE").is_some())
+    {
+        return Some(Owner::ConstraintColumns);
+    }
+    if prev == Some("CHANGE_DATA_CAPTURE") {
+        return Some(Owner::CdcOption);
+    }
+    if prev == Some("PIVOT") || prev == Some("UNPIVOT") {
+        return Some(Owner::PivotParen);
+    }
+    if first_word(tokens) == Some("CREATE")
+        && tokens.get(1).is_some_and(|token| is_word(token, "PARTITION"))
+        && tokens.get(2).is_some_and(|token| is_word(token, "SCHEME"))
+        && prev == Some("TO")
+    {
+        return Some(Owner::PartitionFilegroups);
+    }
+    if is_database_statement(tokens)
+        && matches!(prev, Some("FILE" | "PRIMARY" | "ON"))
+    {
+        return Some(Owner::DatabaseFileSpec);
+    }
     if depth == 0 && prev == Some("SET") {
         if is_index_statement(tokens) {
             return Some(Owner::IndexOptionSet);
@@ -1982,6 +2330,18 @@ fn base_owner(
                     let table_name = position + 1;
                     if skip_identifier(tokens, table_name) == Some(open) {
                         return Some(Owner::TableDef);
+                    }
+                }
+                "TYPE" => {
+                    if last_word(&tokens[..open]) == Some("TABLE") {
+                        return Some(Owner::TableDef);
+                    }
+                }
+                "PARTITION" => {
+                    if tokens.get(position + 1).is_some_and(|token| is_word(token, "FUNCTION"))
+                        && skip_identifier(tokens, position + 2) == Some(open)
+                    {
+                        return Some(Owner::PartitionFunctionArgs);
                     }
                 }
                 "VIEW" => {
@@ -2072,6 +2432,7 @@ fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static
         .iter()
         .filter_map(|token| word(token))
         .collect();
+    let hint_ends_eq = matches!(hint_item_tokens.last(), Some(Tok::Eq));
     match owner {
         Owner::HintIndex => {
             return Some(if hint_words.is_empty() {
@@ -2092,6 +2453,139 @@ fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static
                 "mssql-table-hint-forceseek-columns"
             } else {
                 NO_SUGGEST
+            });
+        }
+        Owner::ConstraintColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-constraint-columns"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::ReferencedColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-referenced-columns"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::DatabaseFileSpec => {
+            return Some(if hint_words.is_empty() {
+                "mssql-filespec-option"
+            } else if hint_ends_eq {
+                NO_SUGGEST
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::BackupWith => {
+            return Some(if hint_words.is_empty() {
+                "mssql-backup-with"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::RestoreWith => {
+            return Some(if hint_words.is_empty() {
+                "mssql-restore-with"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::CommitOption => {
+            return Some(if hint_words.is_empty() {
+                "mssql-commit-option"
+            } else if hint_ends_eq {
+                "mssql-index-option-onoff"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::CdcOption => {
+            return Some(if hint_words.is_empty() {
+                "mssql-cdc-option"
+            } else if hint_ends_eq {
+                "mssql-cdc-onoff"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PartitionFunctionArgs => {
+            return Some(if hint_words.is_empty() {
+                "mssql-data-type"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PartitionFilegroups => {
+            return Some(if hint_words.is_empty() {
+                "mssql-partition-filegroup"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::UpdateStatisticsList => {
+            return Some(if hint_words.is_empty() {
+                "mssql-update-statistics-target"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::ComputedExpression => {
+            return Some(if hint_words.is_empty() {
+                "mssql-computed-expression"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::RowsetColumns => {
+            return Some(if hint_words.len() == 1 {
+                "mssql-data-type"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::SpatialOption => {
+            return Some(if hint_words.is_empty() {
+                "mssql-spatial-option"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PivotParen => {
+            let last = hint_words.last().copied().unwrap_or("");
+            return Some(if hint_words.is_empty() || last == "FOR" {
+                "select"
+            } else if matches!(last, "IN" | "ON") {
+                NO_SUGGEST
+            } else if hint_item_tokens
+                .iter()
+                .any(|token| matches!(token, Tok::Other('(')))
+            {
+                "mssql-pivot-for"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PivotArg => {
+            return Some(if hint_words.is_empty() {
+                "select"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::MergeInsertColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-merge-insert-columns"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::BulkOrderColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-constraint-columns"
+            } else {
+                "mssql-constraint-columns"
             });
         }
         _ => {}
@@ -2562,6 +3056,7 @@ fn table_def_paren(inner: &[Tok]) -> &'static str {
         "ALWAYS" if prev == "GENERATED" => "mssql-generated-as",
         "AS" if prev == "ALWAYS" => "mssql-generated-row",
         "ROW" if prev == "AS" => "mssql-generated-position",
+        "AS" => "mssql-computed-expression",
         "MASKED" => "mssql-masked-with",
         "ENCRYPTED" => "mssql-encrypted-with",
         "REFERENCES" => "mssql-table-name",

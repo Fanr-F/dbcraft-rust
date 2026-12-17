@@ -167,6 +167,8 @@ impl TempExtractor<'_> {
                 columns: temp_columns(&list, self.dialect),
                             foreign_keys: Vec::new(),
                 indexes: Vec::new(),
+                triggers: Vec::new(),
+                constraints: Vec::new(),
             },
             close + 1,
         ))
@@ -202,6 +204,8 @@ impl TempExtractor<'_> {
                 columns: temp_columns(&list, self.dialect),
                             foreign_keys: Vec::new(),
                 indexes: Vec::new(),
+                triggers: Vec::new(),
+                constraints: Vec::new(),
             },
             close + 1,
         ))
@@ -265,6 +269,8 @@ impl TempExtractor<'_> {
                         columns,
                                     foreign_keys: Vec::new(),
                 indexes: Vec::new(),
+                triggers: Vec::new(),
+                constraints: Vec::new(),
             },
                     statement_end,
                 ));
@@ -297,6 +303,8 @@ impl TempExtractor<'_> {
                 columns,
                 foreign_keys: Vec::new(),
                 indexes: Vec::new(),
+                triggers: Vec::new(),
+                constraints: Vec::new(),
             });
         }
         let chars: Vec<char> = body.chars().collect();

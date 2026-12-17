@@ -8,7 +8,8 @@ use super::{
     Catalog, Completion, CompletionCandidate, CompletionColumn, CompletionContext,
     CompletionForeignKey, CompletionGroups, CompletionKind, CompletionMetadataProvider,
     CompletionObject, CompletionObjectKind, GroupObject, MetadataTarget,
-    IndexInfo, RoutineKind, SnippetInfo, SystemScope, TableInfo, TableReference, VirtualTable,
+    IndexInfo, RoutineKind, SnippetInfo, SystemScope, TableInfo, TableReference, TriggerInfo,
+    VirtualTable,
 };
 
 /// Options passed per completion request.
@@ -323,6 +324,42 @@ impl CompletionMetadataProvider for CatalogProvider<'_> {
             .map(|table| table.indexes.clone())
             .unwrap_or_default()
     }
+
+    fn load_all_indexes(&self) -> Vec<IndexInfo> {
+        let mut indexes = Vec::new();
+        for table in self.engine.catalog.tables.iter().chain(self.engine.catalog.views.iter()) {
+            indexes.extend(table.indexes.iter().cloned());
+        }
+        indexes
+    }
+
+    fn load_triggers(
+        &self,
+        target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<TriggerInfo> {
+        self.find_catalog_table(target)
+            .map(|table| table.triggers.clone())
+            .unwrap_or_default()
+    }
+
+    fn load_all_triggers(&self) -> Vec<TriggerInfo> {
+        let mut triggers = Vec::new();
+        for table in self.engine.catalog.tables.iter().chain(self.engine.catalog.views.iter()) {
+            triggers.extend(table.triggers.iter().cloned());
+        }
+        triggers
+    }
+
+    fn load_constraints(
+        &self,
+        target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<String> {
+        self.find_catalog_table(target)
+            .map(|table| table.constraints.clone())
+            .unwrap_or_default()
+    }
 }
 
 fn object_relation_kind(kind: CompletionObjectKind) -> CompletionKind {
@@ -626,7 +663,10 @@ fn pick_for_clause(
             .filter(|candidate| candidate.kind == CompletionKind::Database)
             .collect();
     }
-    if matches!(clause, "mssql-trigger-target" | "mssql-merge-target") {
+    if matches!(
+        clause,
+        "mssql-trigger-target" | "mssql-merge-target" | "mssql-grant-object" | "mssql-grant-on"
+    ) {
         return candidates
             .into_iter()
             .filter(|candidate| {
@@ -635,6 +675,8 @@ fn pick_for_clause(
                     CompletionKind::Keyword
                         | CompletionKind::Table
                         | CompletionKind::View
+                        | CompletionKind::Procedure
+                        | CompletionKind::Function
                         | CompletionKind::Schema
                         | CompletionKind::Database
                 )
@@ -897,6 +939,178 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         return items;
     }
 
+    if matches!(
+        context.clause.as_str(),
+        "mssql-column-name"
+            | "mssql-drop-column-name"
+            | "mssql-constraint-columns"
+            | "mssql-computed-expression"
+            | "mssql-merge-insert-columns"
+    ) {
+        let mut items = Vec::new();
+        let reference = if context.clause == "mssql-merge-insert-columns" {
+            context.tables.first()
+        } else {
+            context.tables.last()
+        };
+        if let Some(reference) = reference
+            && let Some(name) = resolve_table(reference)
+        {
+            items = load_columns(&name);
+        }
+        if items.is_empty()
+            && let Some(raw) = super::mssql::bulk_target_table(&context.statement)
+        {
+            items = load_columns(&raw.replace(' ', ""));
+        }
+        if items.is_empty() {
+            for column in super::mssql::table_definition_columns(&context.statement) {
+                let mut item = CompletionCandidate::new(column, CompletionKind::Column);
+                item.priority = Some(completion_kind_priority(CompletionKind::Column));
+                items.push(item);
+            }
+        }
+        if context.clause == "mssql-drop-column-name"
+            && !context
+                .statement
+                .to_ascii_uppercase()
+                .contains("IF EXISTS")
+        {
+            let mut exists = CompletionCandidate::new("IF", CompletionKind::Keyword);
+            exists.detail = Some("DROP COLUMN IF EXISTS column_name".to_string());
+            exists.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            exists.boost = -50;
+            items.push(exists);
+        }
+        return items;
+    }
+    if context.clause == "mssql-referenced-columns" {
+        let Some(raw) = super::mssql::referenced_table(&context.statement) else {
+            return Vec::new();
+        };
+        let target = raw.replace(' ', "");
+        return load_columns(&target);
+    }
+
+    if matches!(
+        context.clause.as_str(),
+        "mssql-alter-index-name" | "mssql-drop-index-name" | "mssql-drop-statistics-name"
+    ) {
+        let mut items = Vec::new();
+        if context.clause == "mssql-drop-index-name" {
+            let mut if_item = CompletionCandidate::new("IF", CompletionKind::Keyword);
+            if_item.detail = Some("DROP INDEX IF EXISTS index_name ON table".to_string());
+            if_item.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(if_item);
+        }
+        if context.clause == "mssql-alter-index-name" {
+            let mut all = CompletionCandidate::new("ALL", CompletionKind::Keyword);
+            all.detail = Some("对表/视图的所有索引执行操作".to_string());
+            all.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(all);
+        }
+        if context.clause != "mssql-drop-statistics-name" {
+            for index in provider.load_all_indexes() {
+                if index.name.is_empty() {
+                    continue;
+                }
+                let mut detail = if index.primary {
+                    "主键索引".to_string()
+                } else if index.unique {
+                    "唯一索引".to_string()
+                } else {
+                    "索引".to_string()
+                };
+                if !index.columns.is_empty() {
+                    detail.push_str(&format!(" ({})", index.columns.join(", ")));
+                }
+                let mut item = CompletionCandidate::new(index.name, CompletionKind::Index);
+                item.detail = Some(detail);
+                item.priority = Some(completion_kind_priority(CompletionKind::Index));
+                items.push(item);
+            }
+        }
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mssql-drop-constraint-name" | "mssql-check-constraint-target"
+    ) {
+        let mut items = Vec::new();
+        if context.clause == "mssql-drop-constraint-name"
+            && !context
+                .statement
+                .to_ascii_uppercase()
+                .contains("IF EXISTS")
+        {
+            let mut if_item = CompletionCandidate::new("IF", CompletionKind::Keyword);
+            if_item.detail = Some("DROP CONSTRAINT IF EXISTS constraint_name".to_string());
+            if_item.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(if_item);
+        }
+        if context.clause == "mssql-check-constraint-target" {
+            let mut all = CompletionCandidate::new("ALL", CompletionKind::Keyword);
+            all.detail = Some("所有约束：CHECK CONSTRAINT ALL".to_string());
+            all.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(all);
+        }
+        if let Some(reference) = context.tables.last()
+            && let Some(name) = resolve_table(reference)
+        {
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            for constraint in provider.load_constraints(&identity, &name) {
+                if constraint.is_empty() {
+                    continue;
+                }
+                let mut item = CompletionCandidate::new(constraint, CompletionKind::Table);
+                item.detail = Some("约束".to_string());
+                item.priority = Some(completion_kind_priority(CompletionKind::Table));
+                items.push(item);
+            }
+        }
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mssql-trigger-enable-name" | "mssql-trigger-drop-name"
+    ) {
+        let mut items = Vec::new();
+        if context.clause == "mssql-trigger-enable-name" {
+            let mut all = CompletionCandidate::new("ALL", CompletionKind::Keyword);
+            all.detail = Some("对表上的所有触发器执行操作".to_string());
+            all.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(all);
+        } else {
+            let mut if_item = CompletionCandidate::new("IF", CompletionKind::Keyword);
+            if_item.detail = Some("DROP TRIGGER IF EXISTS trigger_name".to_string());
+            if_item.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            items.push(if_item);
+        }
+        let mut triggers = Vec::new();
+        if let Some(reference) = context.tables.last()
+            && let Some(name) = resolve_table(reference)
+        {
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            triggers = provider.load_triggers(&identity, &name);
+        }
+        if triggers.is_empty() {
+            triggers = provider.load_all_triggers();
+        }
+        for trigger in triggers {
+            if trigger.name.is_empty() {
+                continue;
+            }
+            let mut item = CompletionCandidate::new(trigger.name, CompletionKind::Table);
+            item.detail = Some(if trigger.disabled {
+                "触发器（已禁用）".to_string()
+            } else {
+                "触发器".to_string()
+            });
+            item.priority = Some(completion_kind_priority(CompletionKind::Table));
+            items.push(item);
+        }
+        return items;
+    }
     if !context.qualifier.is_empty() {
         let parts = split_qualifier(&context.qualifier);
         let last = parts
@@ -1223,6 +1437,8 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         "mssql-trigger-target",
         "mssql-merge-target",
         "mssql-merge-source",
+        "mssql-grant-object",
+        "mssql-grant-on",
     ]
     .contains(&context.clause.as_str())
     {

@@ -188,7 +188,7 @@ impl AssistProvider for SqlAssist {
         let mut chars: Vec<char> = (b'a'..=b'z').map(char::from).collect();
         chars.extend((b'A'..=b'Z').map(char::from));
         chars.extend(('0'..='9').collect::<Vec<_>>());
-        chars.extend(['_', '$', '.', ',', ' ', '(', '=']);
+        chars.extend(['_', '$', '.', ',', ' ', '(', '=', ':']);
         chars
     }
 
@@ -749,6 +749,11 @@ mod tests {
                 "SELECT * FROM [dbo].[aaa_rename] WITH (FORCESEEK (",
                 Trigger::Character('('),
                 "IX_aaa_rename_addtime",
+            ),
+            (
+                "GRANT SELECT ON OBJECT::",
+                Trigger::Character(':'),
+                "dbo.aaa_rename",
             ),
         ] {
             let state = EditorState::new("test", sql);

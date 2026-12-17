@@ -1910,7 +1910,6 @@ impl Metadata {
             }
         }
 
-        if include_extras {
         match session.execute(
             "SELECT s.name, t.name, tr.name, tr.is_instead_of_trigger, te.type_desc, tr.is_disabled \
              FROM sys.triggers tr \
@@ -1977,7 +1976,6 @@ impl Metadata {
             Err(error) => {
                 metadata.error = Some(format!("读取 MSSQL 触发器失败：{error}"));
             }
-        }
         }
 
         // `sys.objects` omits shipped system routines; use `sys.all_objects`
@@ -2122,6 +2120,33 @@ impl Metadata {
                     unique: index.unique,
                     primary: index.primary,
                 })
+                .collect(),
+            triggers: table
+                .triggers
+                .iter()
+                .map(|trigger| dbcraft_sql::TriggerInfo {
+                    name: trigger.name.clone(),
+                    disabled: trigger.disabled,
+                })
+                .collect(),
+            constraints: table
+                .indexes
+                .iter()
+                .filter(|index| !index.droppable && !index.name.is_empty())
+                .map(|index| index.name.clone())
+                .chain(
+                    table
+                        .foreign_keys
+                        .iter()
+                        .map(|foreign_key| foreign_key.name.clone()),
+                )
+                .chain(
+                    table
+                        .check_constraints
+                        .iter()
+                        .map(|check| check.name.clone()),
+                )
+                .filter(|name| !name.is_empty())
                 .collect(),
         };
         Catalog {

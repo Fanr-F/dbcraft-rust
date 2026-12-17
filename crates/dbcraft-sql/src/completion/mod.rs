@@ -173,6 +173,16 @@ pub struct TableInfo {
     /// Indexes defined on the table. Used by SQL Server table hints such as
     /// `WITH (INDEX = ix_name)` and `FORCESEEK (ix_name (...))`.
     pub indexes: Vec<IndexInfo>,
+    /// Triggers defined on the table (MSSQL `ENABLE/DISABLE TRIGGER` etc.).
+    pub triggers: Vec<TriggerInfo>,
+    /// Constraint names (primary/unique/FK/CHECK) for `DROP CONSTRAINT` etc.
+    pub constraints: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct TriggerInfo {
+    pub name: String,
+    pub disabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -386,6 +396,26 @@ pub trait CompletionMetadataProvider {
         _target: &MetadataTarget,
         _qualified_name: &str,
     ) -> Vec<IndexInfo> {
+        Vec::new()
+    }
+    fn load_all_indexes(&self) -> Vec<IndexInfo> {
+        Vec::new()
+    }
+    fn load_triggers(
+        &self,
+        _target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<TriggerInfo> {
+        Vec::new()
+    }
+    fn load_all_triggers(&self) -> Vec<TriggerInfo> {
+        Vec::new()
+    }
+    fn load_constraints(
+        &self,
+        _target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<String> {
         Vec::new()
     }
 }

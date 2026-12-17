@@ -3864,6 +3864,18 @@ pub fn should_auto_trigger_completion(before: &str) -> bool {
 static COMMA_END_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",\s*$").expect("comma regex"));
 static OPEN_PAREN_END_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(\s*$").expect("paren regex"));
+static TOP_END_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(?:SELECT|UPDATE|INSERT(?:\s+INTO)?|DELETE(?:\s+FROM)?)\s+(?:DISTINCT\s+|ALL\s+)?TOP\s*(?:\(\s*[^()]*\)|\d+)\s*(?:PERCENT\s*)?(?:WITH\s+TIES\s*)?$",
+    )
+    .expect("top regex")
+});
+static SELECT_TOP_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bSELECT\s+(?:DISTINCT\s+|ALL\s+)?TOP\s*\($").expect("top paren regex")
+});
+static PIVOT_OPEN_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(?:PIVOT|UNPIVOT)\s*\(\s*$").expect("pivot regex")
+});
 
 pub fn should_open_completion_on_input(
     text: &str,
@@ -3877,6 +3889,7 @@ pub fn should_open_completion_on_input(
         return false;
     }
     let typed = prev_char(text, safe_cursor).map(|(_, character)| character);
+    let before_cursor = &text[..safe_cursor];
     let owned_context;
     let context = match context {
         Some(context) => context,
@@ -3892,7 +3905,29 @@ pub fn should_open_completion_on_input(
     if hint_open && typed.is_some_and(|character| matches!(character, '(' | ',') || character.is_whitespace()) {
         return true;
     }
-    if typed == Some('(') && super::mssql::opens_on_open_paren(&context.clause) {
+    if typed == Some('(')
+        && (super::mssql::opens_on_open_paren(&context.clause)
+            || (dialect == Some(Dialect::MsSql)
+                && matches!(context.clause.as_str(), "values" | "group by"))
+            || (context.clause == "select"
+                && (SELECT_TOP_PAREN_RE.is_match(before_cursor)
+                    || PIVOT_OPEN_RE.is_match(before_cursor))))
+    {
+        return true;
+    }
+    if typed.is_some_and(char::is_whitespace)
+        && context.clause == "select"
+        && PIVOT_OPEN_RE.is_match(before_cursor)
+    {
+        return true;
+    }
+    if typed == Some(':')
+        && before_cursor.ends_with("::")
+        && context.clause.starts_with("mssql-")
+    {
+        return true;
+    }
+    if typed.is_some_and(char::is_whitespace) && TOP_END_RE.is_match(before_cursor) {
         return true;
     }
     if typed == Some('=') && super::mssql::opens_on_equals(&context.clause) {
@@ -3905,7 +3940,7 @@ pub fn should_open_completion_on_input(
         return true;
     }
     if typed.is_some_and(char::is_whitespace)
-        && matches!(context.clause.as_str(), "where" | "on" | "having")
+        && matches!(context.clause.as_str(), "where" | "on" | "having" | "set")
     {
         return true;
     }
@@ -3917,7 +3952,6 @@ pub fn should_open_completion_on_input(
     if typed == Some('.') {
         return true;
     }
-    let before_cursor = &text[..safe_cursor];
     if should_auto_trigger_completion_for(before_cursor, dialect) {
         return true;
     }

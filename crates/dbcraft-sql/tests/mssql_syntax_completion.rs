@@ -1,6 +1,7 @@
 use dbcraft_sql::{
     Catalog, ColumnInfo, CompletionEngine, Dialect, IndexInfo, RoutineInfo, RoutineKind,
-    TableInfo, extract_completion_context, keyword_completions, should_open_completion_on_input,
+    TableInfo, TriggerInfo, extract_completion_context, keyword_completions,
+    should_open_completion_on_input,
 };
 
 fn catalog() -> Catalog {
@@ -19,6 +20,11 @@ fn catalog() -> Catalog {
                     IndexInfo::new("PK_users", vec!["id".into()]),
                     IndexInfo::new("IX_users_email", vec!["email".into()]),
                 ],
+                triggers: vec![TriggerInfo {
+                    name: "trg_users_audit".into(),
+                    disabled: false,
+                }],
+                constraints: vec!["PK_users".into(), "FK_users_orders".into()],
                 ..TableInfo::default()
             },
             TableInfo {
@@ -1425,6 +1431,523 @@ fn mssql_where_columns_and_table_hint_index_complete() {
         "SELECT * FROM [dbo].[aaa_rename] WITH (NOLOCK, ",
         &["INDEX", "FORCESEEK", "HOLDLOCK"],
     );
+}
+
+fn assert_auto(sql: &str) {
+    let ctx = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+    assert!(
+        should_open_completion_on_input(sql, sql.len(), true, Some(&ctx), Some(Dialect::MsSql)),
+        "auto open failed for {sql:?} (clause={})",
+        ctx.clause
+    );
+}
+
+#[test]
+fn mssql_query_clause_syntax_follows_prd() {
+    // TOP list completion.
+    for sql in [
+        "SELECT TOP (",
+        "SELECT TOP 10 ",
+        "SELECT TOP (10) PERCENT ",
+    ] {
+        assert_auto(sql);
+        assert_has(sql, &["ABS", "COUNT"]);
+    }
+    // ORDER BY / OFFSET / FETCH.
+    assert_has(
+        "SELECT * FROM users ORDER BY id ",
+        &["ASC", "DESC", "OFFSET"],
+    );
+    assert_has(
+        "SELECT * FROM users ORDER BY id ASC ",
+        &["OFFSET"],
+    );
+    assert_has(
+        "SELECT * FROM users ORDER BY id OFFSET 10 ",
+        &["ROW", "ROWS"],
+    );
+    assert_has(
+        "SELECT * FROM users ORDER BY id OFFSET 10 ROWS ",
+        &["FETCH"],
+    );
+    assert_has(
+        "SELECT * FROM users ORDER BY id OFFSET 10 ROWS FETCH ",
+        &["FIRST", "NEXT"],
+    );
+    assert_has(
+        "SELECT * FROM users ORDER BY id OFFSET 10 ROWS FETCH NEXT 5 ",
+        &["ROW", "ROWS"],
+    );
+    assert_has(
+        "SELECT * FROM users ORDER BY id OFFSET 10 ROWS FETCH NEXT 5 ROWS ",
+        &["ONLY"],
+    );
+    assert_has(
+        "SELECT * FROM users ORDER BY id OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY ",
+        &["OPTION"],
+    );
+    // GROUP BY variants.
+    for sql in [
+        "SELECT * FROM users GROUP BY GROUPING SETS (",
+        "SELECT * FROM users GROUP BY CUBE (",
+        "SELECT * FROM users GROUP BY ROLLUP (",
+    ] {
+        assert_auto(sql);
+        assert_has(sql, &["email", "id", "name"]);
+    }
+    assert_has(
+        "SELECT * FROM users GROUP BY GROUPING ",
+        &["SETS"],
+    );
+    assert_has(
+        "SELECT * FROM users GROUP BY id WITH ",
+        &["ROLLUP", "CUBE"],
+    );
+    // Set operators.
+    assert_has(
+        "SELECT * FROM users UNION ",
+        &["ALL", "SELECT"],
+    );
+    assert_has(
+        "SELECT * FROM users UNION ALL ",
+        &["SELECT"],
+    );
+    for op in ["INTERSECT", "EXCEPT"] {
+        assert_has(&format!("SELECT * FROM users {op} "), &["SELECT"]);
+    }
+    // FOR XML / FOR JSON / FOR SYSTEM_TIME.
+    assert_has("SELECT * FROM users FOR XML RAW, ", &["ROOT", "ELEMENTS"]);
+    assert_has(
+        "SELECT * FROM users FOR JSON PATH, ",
+        &["ROOT", "INCLUDE_NULL_VALUES", "WITHOUT_ARRAY_WRAPPER"],
+    );
+    assert_has(
+        "SELECT * FROM users FOR SYSTEM_TIME ",
+        &["AS OF", "FROM", "BETWEEN", "CONTAINED IN", "ALL"],
+    );
+    assert_has(
+        "SELECT * FROM users FOR SYSTEM_TIME AS ",
+        &["OF"],
+    );
+    assert_has(
+        "SELECT * FROM users FOR SYSTEM_TIME CONTAINED ",
+        &["IN"],
+    );
+    // PIVOT / UNPIVOT and derived VALUES columns.
+    assert_auto("SELECT * FROM users PIVOT (");
+    assert_has("SELECT * FROM users PIVOT (SUM(id) ", &["FOR"]);
+    assert_has(
+        "SELECT * FROM users PIVOT (SUM(id) FOR ",
+        &["email", "id", "name"],
+    );
+    assert_has(
+        "SELECT * FROM (VALUES (1,'a')) AS t(id,name) WHERE ",
+        &["id", "name"],
+    );
+    assert_has(
+        "SELECT * FROM (SELECT id, name FROM users) AS d WHERE ",
+        &["id", "name"],
+    );
+}
+
+#[test]
+fn mssql_dml_and_merge_syntax_follows_prd() {
+    assert_auto("INSERT TOP (10) ");
+    assert_has("INSERT TOP (10) ", &["INTO"]);
+    assert_auto("INSERT INTO users (id) VALUES (");
+    assert_has("INSERT INTO users (id) VALUES (", &["DEFAULT", "NULL"]);
+    assert_auto("UPDATE TOP (10) ");
+    assert_has("UPDATE TOP (10) ", &["dbo.users"]);
+    for sql in [
+        "UPDATE users SET ",
+        "UPDATE users SET id = ",
+        "UPDATE users SET id ",
+        "UPDATE users SET id += ",
+    ] {
+        assert_auto(sql);
+        assert_has(sql, &["email", "id", "name"]);
+    }
+    assert_auto("DELETE TOP (10) FROM ");
+    assert_has("DELETE TOP (10) FROM ", &["dbo.users"]);
+
+    let merge = "MERGE INTO users t USING orders s ON t.id = s.id ";
+    assert_has(
+        &format!("{merge}WHEN MATCHED THEN UPDATE SET "),
+        &["email", "id", "name"],
+    );
+    let insert_columns = format!("{merge}WHEN NOT MATCHED THEN INSERT (");
+    assert_eq!(clause(&insert_columns), "mssql-merge-insert-columns");
+    assert_has(&insert_columns, &["email", "id", "name"]);
+    assert_auto(&insert_columns);
+    assert_auto(&format!("{merge}WHEN NOT MATCHED THEN INSERT (id) VALUES ("));
+    assert_has(
+        &format!("{merge}OUTPUT "),
+        &["INSERTED.*", "DELETED.*", "$action"],
+    );
+    assert_has(
+        "MERGE INTO users t USING orders s ON t.id = s.id WHEN NOT MATCHED THEN INSERT DEFAULT ",
+        &["VALUES"],
+    );
+    assert_has(
+        "BULK INSERT dbo.users WITH (ORDER (",
+        &["email", "id", "name"],
+    );
+}
+
+#[test]
+fn mssql_ddl_syntax_phases_follow_prd() {
+    // Database filespec / collation / catalog collation.
+    for sql in [
+        "CREATE DATABASE db ON PRIMARY (",
+        "CREATE DATABASE db LOG ON (",
+        "ALTER DATABASE app MODIFY FILE (",
+        "ALTER DATABASE app ADD LOG FILE (",
+    ] {
+        assert_has(sql, &["NAME", "FILENAME", "SIZE", "MAXSIZE", "FILEGROWTH"]);
+    }
+    assert_has(
+        "CREATE DATABASE db COLLATE ",
+        &["Chinese_PRC_CI_AS", "SQL_Latin1_General_CP1_CI_AS"],
+    );
+    assert_has(
+        "ALTER DATABASE app COLLATE ",
+        &["Chinese_PRC_CI_AS"],
+    );
+    assert_has(
+        "CREATE DATABASE db WITH CATALOG_COLLATION = ",
+        &["DATABASE_DEFAULT", "SQL_Latin1_General_CP1_CI_AS"],
+    );
+
+    // CREATE TABLE constraints and definitions.
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, PRIMARY KEY (",
+        &["id"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, UNIQUE (",
+        &["id"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, CHECK (",
+        &["id"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, PERIOD FOR SYSTEM_TIME (",
+        &["id"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, INDEX ix (",
+        &["id"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, FOREIGN KEY (id) REFERENCES dbo.users (",
+        &["email", "id", "name"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT REFERENCES dbo.users (",
+        &["email", "id", "name"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, c AS ",
+        &["id"],
+    );
+    assert_has(
+        "CREATE TYPE dbo.t AS TABLE (id INT, PRIMARY KEY (",
+        &["id"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, UNIQUE (id) WITH (",
+        &["ONLINE", "DATA_COMPRESSION", "MAXDOP"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT) ON ",
+        &["DEFAULT", "PRIMARY"],
+    );
+
+    // ALTER TABLE.
+    assert_has(
+        "ALTER TABLE dbo.users ALTER COLUMN ",
+        &["email", "id", "name"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users DROP COLUMN ",
+        &["email", "id", "name"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users DROP CONSTRAINT ",
+        &["PK_users", "FK_users_orders"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users DROP CONSTRAINT IF EXISTS ",
+        &["PK_users", "FK_users_orders"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES dbo.users (",
+        &["email", "id", "name"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users SWITCH PARTITION 1 TO ",
+        &["dbo.users"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users ENABLE TRIGGER ",
+        &["ALL", "trg_users_audit"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users DISABLE TRIGGER ALL ON ",
+        &["dbo.users"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users ENABLE CHANGE_DATA_CAPTURE (",
+        &["TRACK_COLUMNS_UPDATED"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users REBUILD WITH (",
+        &["ONLINE", "DATA_COMPRESSION", "MAXDOP"],
+    );
+
+    // CREATE INDEX / filtered index / storage / spatial / index names.
+    assert_has(
+        "CREATE INDEX ix ON dbo.users (id) WHERE ",
+        &["email", "id", "name"],
+    );
+    assert_has(
+        "CREATE INDEX ix ON dbo.users (email) ON ",
+        &["DEFAULT", "PRIMARY"],
+    );
+    assert_has(
+        "CREATE SPATIAL INDEX ix ON dbo.users (name) USING GEOMETRY_GRID WITH (",
+        &["BOUNDING_BOX", "GRIDS", "CELLS_PER_OBJECT", "PADDING"],
+    );
+    assert_has(
+        "ALTER INDEX ix ON dbo.users REBUILD WITH (ONLINE = ON, ",
+        &["MAXDOP", "DATA_COMPRESSION", "DROP_EXISTING"],
+    );
+    assert_has(
+        "ALTER INDEX ",
+        &["ALL", "PK_users", "IX_users_email"],
+    );
+    assert_has(
+        "DROP INDEX ",
+        &["IF", "PK_users", "IX_users_email"],
+    );
+
+    // Views / routines / triggers.
+    assert_has(
+        "CREATE VIEW v AS SELECT * FROM users WITH CHECK ",
+        &["OPTION"],
+    );
+    assert_has(
+        "CREATE PROCEDURE dbo.p @id ",
+        &["INT", "BIGINT", "NVARCHAR"],
+    );
+    assert_has(
+        "CREATE PROCEDURE dbo.p @id INT ",
+        &["OUTPUT", "READONLY", "VARYING", "DEFAULT", "WITH"],
+    );
+    assert_has(
+        "CREATE FUNCTION dbo.f (@id ",
+        &["INT", "BIGINT", "NVARCHAR"],
+    );
+    assert_has(
+        "CREATE TRIGGER dbo.tr ON DATABASE FOR ",
+        &["LOGON", "CREATE_TABLE", "ALTER_TABLE"],
+    );
+    assert_has(
+        "ENABLE TRIGGER ",
+        &["ALL", "trg_users_audit"],
+    );
+    assert_has(
+        "DISABLE TRIGGER dbo.trg_users_audit ON ",
+        &["dbo.users"],
+    );
+    assert_has(
+        "DROP TRIGGER ",
+        &["IF", "trg_users_audit"],
+    );
+    assert_has(
+        "DROP TRIGGER IF EXISTS ",
+        &["trg_users_audit"],
+    );
+
+    // Other DDL objects.
+    assert_has(
+        "CREATE ROLE r1 ",
+        &["AUTHORIZATION"],
+    );
+    assert_has(
+        "CREATE LOGIN l1 ",
+        &["WITH", "FROM"],
+    );
+    assert_has(
+        "CREATE LOGIN l1 FROM ",
+        &["WINDOWS"],
+    );
+    assert_has(
+        "CREATE LOGIN l1 WITH PASSWORD = 'x', ",
+        &["CHECK_POLICY", "DEFAULT_DATABASE", "DEFAULT_LANGUAGE"],
+    );
+    assert_has(
+        "CREATE SEQUENCE dbo.s AS INT ",
+        &["START", "INCREMENT", "MINVALUE", "MAXVALUE", "CYCLE", "CACHE"],
+    );
+    assert_has(
+        "CREATE SYNONYM dbo.s FOR ",
+        &["dbo.users"],
+    );
+    assert_has(
+        "CREATE TYPE dbo.t FROM INT ",
+        &["NULL", "NOT"],
+    );
+    assert_has(
+        "CREATE PARTITION FUNCTION pf (",
+        &["INT", "BIGINT", "DECIMAL"],
+    );
+    for (sql, expected) in [
+        ("CREATE PARTITION FUNCTION pf (INT) AS ", &["RANGE"][..]),
+        ("CREATE PARTITION FUNCTION pf (INT) AS RANGE ", &["LEFT", "RIGHT"]),
+        ("CREATE PARTITION FUNCTION pf (INT) AS RANGE LEFT ", &["FOR"]),
+        ("CREATE PARTITION FUNCTION pf (INT) AS RANGE LEFT FOR ", &["VALUES"]),
+        ("CREATE PARTITION SCHEME ps AS PARTITION pf ", &["TO"]),
+        ("CREATE PARTITION SCHEME ps AS PARTITION pf TO (", &["DEFAULT", "PRIMARY"]),
+    ] {
+        assert_has(sql, expected);
+    }
+    assert_has(
+        "UPDATE STATISTICS dbo.users ",
+        &["WITH", "ALL"],
+    );
+    assert_has(
+        "UPDATE STATISTICS dbo.users (email) WITH ",
+        &["FULLSCAN", "SAMPLE", "RESAMPLE"],
+    );
+    assert_has(
+        "UPDATE STATISTICS dbo.users WITH (",
+        &["FULLSCAN", "SAMPLE", "RESAMPLE"],
+    );
+    assert_has(
+        "CREATE ASSEMBLY a ",
+        &["FROM", "WITH"],
+    );
+    assert_has(
+        "CREATE ASSEMBLY a WITH ",
+        &["PERMISSION_SET"],
+    );
+}
+
+#[test]
+fn mssql_security_cursor_and_admin_syntax_follow_prd() {
+    // GRANT / DENY / REVOKE securable classes and tails.
+    assert_has(
+        "GRANT SELECT ",
+        &["ON", "TO"],
+    );
+    assert_has(
+        "GRANT SELECT ON ",
+        &["OBJECT", "SCHEMA", "DATABASE"],
+    );
+    assert_has(
+        "GRANT SELECT ON OBJECT::",
+        &["dbo.users", "dbo.orders", "dbo.sp_test"],
+    );
+    assert_has(
+        "GRANT SELECT ON SCHEMA::",
+        &["dbo"],
+    );
+    assert_has(
+        "GRANT SELECT ON SCHEMA::dbo TO ",
+        &["PUBLIC", "dbo"],
+    );
+    assert_has(
+        "GRANT SELECT ON SCHEMA::dbo TO role1 ",
+        &["WITH", "AS"],
+    );
+    assert_has(
+        "GRANT SELECT ON SCHEMA::dbo TO role1 WITH ",
+        &["GRANT OPTION"],
+    );
+    assert_has(
+        "DENY SELECT ON OBJECT::dbo.users TO u1 ",
+        &["CASCADE", "AS"],
+    );
+    assert_has(
+        "GRANT SELECT TO ",
+        &["PUBLIC", "dbo"],
+    );
+
+    // Transactions.
+    assert_has("BEGIN ", &["TRANSACTION", "TRAN", "DISTRIBUTED", "TRY"]);
+    assert_has("BEGIN TRANSACTION ", &["WITH"]);
+    assert_has("BEGIN TRAN t WITH ", &["MARK"]);
+    assert_has("COMMIT TRANSACTION WITH (", &["DELAYED_DURABILITY"]);
+    assert_has(
+        "COMMIT TRANSACTION WITH (DELAYED_DURABILITY = ",
+        &["ON", "OFF"],
+    );
+
+    // SET options.
+    assert_has("SET DATEFIRST ", &["1", "7"]);
+    assert_has(
+        "SET STATISTICS IO ",
+        &["ON", "OFF"],
+    );
+    assert_has("SET IDENTITY_INSERT ", &["dbo.users"]);
+    assert_has(
+        "SET TRANSACTION ISOLATION LEVEL ",
+        &["READ COMMITTED", "SNAPSHOT", "SERIALIZABLE"],
+    );
+    assert_has("SET @cur = CURSOR ", &["LOCAL", "FAST_FORWARD", "FOR"]);
+    assert_has("SET @cur = CURSOR FOR ", &["SELECT"]);
+
+    // DECLARE / cursors / control flow.
+    assert_has("DECLARE @cur CURSOR ", &["LOCAL", "FAST_FORWARD", "FOR"]);
+    assert_has("DECLARE @cur CURSOR FOR ", &["SELECT"]);
+    assert_has("DECLARE @cur CURSOR LOCAL ", &["FAST_FORWARD", "FOR"]);
+    assert_has("FETCH ", &["NEXT", "PRIOR", "FIRST", "LAST"]);
+    assert_has("FETCH LAST ", &["FROM"]);
+    assert_has("FETCH NEXT FROM @cur ", &["INTO"]);
+    assert_has("ELSE ", &["SELECT", "INSERT", "SET"]);
+    assert_has("BEGIN TRY ", &["SELECT", "INSERT", "SET"]);
+    assert_has("BEGIN CATCH ", &["SELECT", "INSERT", "SET"]);
+    assert_has("WAITFOR ", &["DELAY", "TIME"]);
+
+    // EXEC.
+    assert_has("EXEC ", &["dbo.sp_test"]);
+    assert_empty("EXEC dbo.sp_test ");
+    assert_has("EXEC dbo.sp_test WITH ", &["RECOMPILE", "RESULT SETS"]);
+    assert_empty("EXEC sp_executesql ");
+
+    // Backup / restore / admin.
+    assert_has(
+        "BACKUP DATABASE app TO DISK = 'x' ",
+        &["WITH"],
+    );
+    assert_has(
+        "BACKUP DATABASE app TO DISK = 'x', ",
+        &["DISK", "TAPE"],
+    );
+    assert_has(
+        "BACKUP DATABASE app TO DISK = 'x' WITH (",
+        &["INIT", "NOINIT", "COPY_ONLY", "COMPRESSION"],
+    );
+    assert_has(
+        "RESTORE DATABASE app FROM DISK = 'x' WITH (",
+        &["NORECOVERY", "RECOVERY", "MOVE", "STOPAT"],
+    );
+    assert_has("SHUTDOWN ", &["WITH"]);
+    assert_has("SHUTDOWN WITH ", &["NOWAIT"]);
+    assert_has("RECONFIGURE ", &["WITH"]);
+    assert_has("RECONFIGURE WITH ", &["OVERRIDE"]);
+    assert_has("KILL 52 ", &["WITH"]);
+    assert_has("KILL 52 WITH ", &["STATUSONLY"]);
+    assert_has("DBCC ", &["CHECKDB", "CHECKTABLE", "CHECKALLOC"]);
+    assert_has(
+        "DBCC CHECKDB (app) WITH (",
+        &["ALL_ERRORMSGS", "NO_INFOMSGS", "MAXDOP"],
+    );
+    assert_empty("DBCC CHECKDB (");
+    assert_empty("CHECKPOINT ");
+    assert_empty("RAISERROR (");
 }
 
 #[test]

@@ -366,3 +366,46 @@
 - 回归测试：
   - `mssql_where_columns_and_table_hint_index_complete`（`WHERE addtime` 前缀/空格/带表提示/多语句，`with(NOLOCK,index=`/`index=IX_`/`INDEX(`/`FORCESEEK(`/`FORCESEEK (ix (`、逗号后继续提示）；
   - `sql_assist::tests::mssql_where_and_table_hint_index_complete`（App 层 `SqlAssist` + 自动触发字符验证）。
+
+---
+
+## 13. 按 `prd/MSSQL_SYNTAX.md` 全面补齐补全覆盖（2026-12-17）
+
+对照 PRD 第 3～9 节逐项检查状态机与候选表，补齐以下此前缺失或返回错误子句的位置：
+
+### 13.1 查询（PRD 第 3 节）
+- `SELECT TOP (n)` / `TOP n PERCENT`：括号/数字/PERCENT 后的列表补全自动打开；
+- `ORDER BY` / `OFFSET` / `FETCH`：`ASC/DESC/OFFSET` → `ROW/ROWS` → `FETCH` → `FIRST/NEXT` → `ROW/ROWS` → `ONLY` → `OPTION` 全链路；
+- `GROUP BY`：`GROUPING SETS (` / `CUBE (` / `ROLLUP (` 内列补全自动打开，`GROUPING` → `SETS`，`WITH` → `ROLLUP/CUBE`；
+- 集合运算：`UNION` → `ALL/SELECT`，`UNION ALL` / `INTERSECT` / `EXCEPT` → `SELECT`；
+- `FOR SYSTEM_TIME`：`AS OF` / `FROM` / `BETWEEN` / `CONTAINED IN` / `ALL`，以及 `AS` → `OF`、`CONTAINED` → `IN`；
+- `PIVOT (` / `UNPIVOT (`：聚合函数/列，`FOR` 后列，`SUM(` 内列；
+- 派生表：`(VALUES (...)) AS t(cols...)` 与 `(SELECT ...) AS d` 的别名进入 `context.tables`，可在 `WHERE` 等子句按别名补列（自研 T-SQL 分析器同步补 `VALUES` 派生列）。
+
+### 13.2 DML（PRD 第 4 节）
+- `INSERT/UPDATE/DELETE TOP (...)` 后的目标表补全自动打开；
+- `UPDATE ... SET col ` / `SET col = ` / `SET col += ` 空格与 `=` 后保持列/表达式补全；
+- `VALUES (` 自动打开 `DEFAULT/NULL`；
+- `MERGE`: `WHEN NOT MATCHED THEN INSERT (` 走目标表列补全（`mssql-merge-insert-columns`），列列表闭合后提示 `VALUES/DEFAULT`，`OUTPUT` 子句补 `INSERTED.*/DELETED.*/$action`；
+- `BULK INSERT ... WITH (ORDER (` 走目标表列补全。
+
+### 13.3 DDL（PRD 第 5 节）
+- 数据库：`ON PRIMARY (` / `LOG ON (` / `MODIFY FILE (` / `ADD LOG FILE (` 的文件参数 `NAME/FILENAME/SIZE/MAXSIZE/FILEGROWTH`；`COLLATE` 常用排序规则；`CATALOG_COLLATION =` / `CONTAINMENT =` 值；
+- 表定义：`PRIMARY KEY (`, `UNIQUE (`, `FOREIGN KEY (`, `CHECK (`, `PERIOD FOR SYSTEM_TIME (`, 表级 `INDEX ix (`，`REFERENCES table (`，以及 `CREATE TYPE ... AS TABLE (` 内约束列；新表尚未入 Catalog 时从当前 `CREATE TABLE` 文本解析列名；标量 `REFERENCES table (` 走被引用表列；计算列 `c AS ` / `AS (` 走表达式列 + 函数补全；约束/表级 `WITH (` 走索引选项；
+- `ALTER TABLE`：`ALTER COLUMN` / `DROP COLUMN [IF EXISTS]` 补目标表列；`DROP CONSTRAINT [IF EXISTS]` 与 `CHECK/NOCHECK CONSTRAINT` 补约束名 + `ALL`；`SWITCH ... TO` 补目标表；`ENABLE/DISABLE TRIGGER` 补 `ALL` + 触发器名，`TRIGGER ... ON` 补表；`ENABLE CHANGE_DATA_CAPTURE (` 补 `TRACK_COLUMNS_UPDATED`；`REBUILD WITH (` 改走索引选项；
+- 索引：`CREATE INDEX ... WHERE` 过滤谓词按列/表达式补全；`ON` / `TEXTIMAGE_ON` / `FILESTREAM_ON` 存储目标；空间索引 `WITH (` 补 `BOUNDING_BOX/GRIDS/CELLS_PER_OBJECT/PADDING`；`ALTER INDEX` / `DROP INDEX` 补索引名（`ALL` / `IF`）；
+- 视图/过程/函数/触发器：`CREATE VIEW ... WITH CHECK` → `OPTION`；过程顶层参数（无括号）`@id ` 补数据类型、类型后补 `OUTPUT/OUT/READONLY/VARYING/DEFAULT/WITH/AS/FOR`，函数括号参数同样支持；`ENABLE/DISABLE TRIGGER`、`DROP TRIGGER [IF EXISTS]` 补触发器名；
+- 其它对象：`CREATE ROLE` → `AUTHORIZATION`；`CREATE LOGIN` → `WITH/FROM`、`FROM` → `WINDOWS`、`WITH` 选项与逗号续项；`CREATE SYNONYM ... FOR` 补对象；`CREATE TYPE ... FROM type` → `NULL/NOT`；`CREATE DATABASE ... WITH CATALOG_COLLATION =`；分区函数 `AS` → `RANGE` → `LEFT/RIGHT` → `FOR` → `VALUES`，分区方案 `AS PARTITION ...` → `TO` → `(` 文件组；`UPDATE STATISTICS`（表、`(index|ALL)`、`WITH` 选项）；`CREATE ASSEMBLY` → `FROM/WITH`；`UPDATE STATISTICS` 不再被误判为 DML `UPDATE`。
+
+### 13.4 权限 / 事务 / 会话 / 控制流 / 管理（PRD 第 6～9 节）
+- `GRANT/DENY/REVOKE`：权限后可跟 `ON/TO/FROM`，`ON` 后可补安全对象类与 `OBJECT::` 对象 / `SCHEMA::` 架构 / `DATABASE::` 数据库；`TO/FROM` 后补常见主体，主体后 `WITH GRANT OPTION` / `CASCADE` / `AS`；
+- 事务：`BEGIN TRAN [name]` → `WITH`，`WITH` → `MARK`；`COMMIT TRAN WITH (` → `DELAYED_DURABILITY` → `ON/OFF`；`SAVE TRANSACTION` 保存点名不再产生函数噪音；
+- 会话：`SET ` 选项列表、`SET DATEFIRST ` 1–7、`SET @cur = CURSOR` 游标选项与 `FOR SELECT`；
+- 游标/控制流：`DECLARE @cur CURSOR [options]` 续项、`FOR` → `SELECT`；`FETCH` → 方向 → `FROM` → `INTO`；`ELSE` / `BEGIN TRY` / `BEGIN CATCH` → 语句起始关键字；`WAITFOR` → `DELAY/TIME`；
+- `EXEC`：存储过程名后不再重复刷过程列表（`mssql-exec-params`），`WITH` → `RECOMPILE/RESULT SETS`；
+- 管理：`BACKUP/RESTORE ... WITH (` 正确走备份选项（不再误判为表提示），多设备逗号后补 `DISK/TAPE`，设备后补 `WITH`；`SHUTDOWN` → `WITH` → `NOWAIT`；`RECONFIGURE` → `WITH` → `OVERRIDE`；`KILL id` → `WITH` → `STATUSONLY`；`DBCC CHECKDB (` / `RAISERROR (` / `CHECKPOINT` 不再落入通用函数候选；
+- 元数据：`Catalog` 新增 `IndexInfo`/`TriggerInfo`/`constraints`；MSSQL 懒加载数据库对象时索引与触发器一并加载并在 `Metadata::catalog()` 映射，供表提示、索引名、约束名、触发器名补全使用。
+
+回归测试集中在 `crates/dbcraft-sql/tests/mssql_syntax_completion.rs` 的
+`mssql_query_clause_syntax_follows_prd`、`mssql_dml_and_merge_syntax_follows_prd`、
+`mssql_ddl_syntax_phases_follow_prd`、`mssql_security_cursor_and_admin_syntax_follow_prd`。
