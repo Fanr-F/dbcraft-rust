@@ -1545,7 +1545,10 @@ fn engine_table_alias_insert_columns_and_wildcard_expansion() {
     let items = engine.complete_with_config(
         "SELECT * FROM ",
         14,
-        CompletionConfig { table_alias: true },
+        CompletionConfig {
+        table_alias: true,
+        ..Default::default()
+    },
     );
     let users = items.iter().find(|item| item.label == "users").unwrap();
     assert_eq!(users.insert, "users AS u1");

@@ -274,6 +274,7 @@
 2. **数据库对齐（解决 P0-3）**
    - `QueryTab.completion_database` 记录数据库覆盖值，`make_editor`/`completion_catalog_for` 用其覆盖 `Catalog.active_database`；`active_database` 缺失时回退到连接配置的 database 或 `Catalog.databases` 的第一个库，避免对象候选因空字符串请求而全部丢失。
    - `switch_tab_database` 同步更新当前标签的 `completion_database`。
+   - `CompletionConfig` 新增 `database_override`，`sql_assist.rs::script_database_at` 解析光标前脚本里最后一个 `USE <db>`（支持 `;`、`GO`、换行分隔，以及 `[db]`/`` `db` ``/`"db"` 引用），使脚本内 `USE app GO create index ix on ` 使用 `app` 库的表做补全，而不是连接默认库。
 3. **语句边界（解决 P0-2）**
    - `core.rs::scan_sql` 增加 `refine_statement_bounds`：在掩码文本上识别单独成行的 `GO`（支持 `GO 2` 形式的计数）以及行首强语句关键字（`CREATE/ALTER/DROP/TRUNCATE/MERGE/...`），并用上一行结尾字符/连接词（`, ( = UNION INTO AS WITH` 等）作为续行保护，避免拆断多行语句。
    - 覆盖场景：无分号换行、`GO` 分批、过程/触发器/`BEGIN` 体内新起行的 `CREATE INDEX ... ON`，均能恢复 `create-index-on` 上下文并弹出表候选。
@@ -284,7 +285,8 @@
    - `crates/dbcraft-sql/tests/mssql_syntax_completion.rs` 增加：
      - `mssql_scripts_without_semicolons_and_go_batches_keep_context`（换行/`GO`/过程体/多行 UPDATE/GO 后 SELECT）；
      - `mssql_table_fallback_survives_incomplete_sql_and_aliases`（`WITH (NOLOCK) WHERE`、`MERGE USING` 输入中、`OPTION` 别名清洗、列补全）。
-   - `crates/dbcraft-app/src/sql_assist.rs` 增加 `live_catalog_updates_reach_existing_editor`，验证 `SharedCatalog.replace` 后已存在编辑器无需重建即可拿到新表候选。
+   - `crates/dbcraft-app/src/sql_assist.rs` 增加 `live_catalog_updates_reach_existing_editor`，验证 `SharedCatalog.replace` 后已存在编辑器无需重建即可拿到新表候选；
+   - 增加 `script_use_database_drives_completion_after_go`，验证脚本 `USE app` + `GO` 后的 `create index ix on ` 能拿到 `app` 库的表。
 
 仍未做（后续可继续）：
 - `in_literal` 下的 `USE HINT ('...')`/`LABEL = '...'` 等字符串内提示例外；

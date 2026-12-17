@@ -264,6 +264,7 @@ impl AssistProvider for SqlAssist {
         }
 
         let selected_text = request.state.selected_text();
+        let database_override = script_database_at(&text, offset, dialect);
         let items: Vec<CompletionItem> = self
             .engine
             .complete_with_config(
@@ -271,6 +272,7 @@ impl AssistProvider for SqlAssist {
                 offset,
                 CompletionConfig {
                     table_alias: self.runtime.table_alias(),
+                    database_override,
                 },
             )
             .into_iter()
@@ -368,6 +370,103 @@ impl AssistProvider for SqlAssist {
             parameter: active,
         }));
     }
+}
+
+/// Returns the database selected by the last completed `USE <db>` statement
+/// before the cursor in the same script, so completion follows `USE ... GO`
+/// batches instead of only the connection's current database.
+fn script_database_at(text: &str, cursor_byte: usize, dialect: Dialect) -> Option<String> {
+    let safe_cursor = cursor_byte.min(text.len());
+    let cursor_chars = text
+        .get(..safe_cursor)
+        .unwrap_or(text)
+        .chars()
+        .count();
+    let chars: Vec<char> = text.chars().collect();
+    let mut database = None;
+    for (start, end) in dbcraft_sql::split_statement_spans(text, dialect) {
+        if end > cursor_chars || start >= chars.len() || end > chars.len() {
+            continue;
+        }
+        let statement: String = chars[start..end].iter().collect();
+        if let Some(selected) = parse_use_database(&statement) {
+            database = Some(selected);
+            continue;
+        }
+        // The statement splitter only breaks on `;` and `GO`; scripts also
+        // separate statements with newlines, so inspect line starts too.
+        for line in statement.lines() {
+            if let Some(selected) = parse_use_database(line) {
+                database = Some(selected);
+            }
+        }
+    }
+    database
+}
+
+fn parse_use_database(statement: &str) -> Option<String> {
+    let chars: Vec<char> = statement.chars().collect();
+    let mut index = 0usize;
+    loop {
+        while index < chars.len() && chars[index].is_whitespace() {
+            index += 1;
+        }
+        if index + 1 < chars.len() && chars[index] == '-' && chars[index + 1] == '-' {
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if index + 1 < chars.len() && chars[index] == '/' && chars[index + 1] == '*' {
+            index += 2;
+            while index + 1 < chars.len()
+                && !(chars[index] == '*' && chars[index + 1] == '/')
+            {
+                index += 1;
+            }
+            index = (index + 2).min(chars.len());
+            continue;
+        }
+        break;
+    }
+    let word_start = index;
+    while index < chars.len() && (chars[index].is_alphanumeric() || chars[index] == '_') {
+        index += 1;
+    }
+    let word: String = chars[word_start..index].iter().collect();
+    if !word.eq_ignore_ascii_case("USE") {
+        return None;
+    }
+    while index < chars.len() && chars[index].is_whitespace() {
+        index += 1;
+    }
+    if index >= chars.len() {
+        return None;
+    }
+    let quote = chars[index];
+    let value = if quote == '[' {
+        index += 1;
+        let start = index;
+        while index < chars.len() && chars[index] != ']' {
+            index += 1;
+        }
+        chars[start..index].iter().collect::<String>()
+    } else if quote == '`' || quote == '"' {
+        index += 1;
+        let start = index;
+        while index < chars.len() && chars[index] != quote {
+            index += 1;
+        }
+        chars[start..index].iter().collect::<String>()
+    } else {
+        let start = index;
+        while index < chars.len() && !chars[index].is_whitespace() && chars[index] != ';' {
+            index += 1;
+        }
+        chars[start..index].iter().collect::<String>()
+    };
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 fn completion_item(text: &str, completion: Completion, selected_text: &str) -> CompletionItem {
@@ -650,6 +749,63 @@ mod tests {
                 .any(|item| item.label.ends_with("users") && item.kind == ItemKind::Module),
             "{:?}",
             after.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn script_use_database_drives_completion_after_go() {
+        for sql in [
+            "USE [app]\nGO\ncreate index ix on ",
+            "SELECT 1\nuse app2\nGO\nSELECT ",
+        ] {
+            let expected = if sql.contains("app2") { "app2" } else { "app" };
+            assert_eq!(
+                script_database_at(sql, sql.len(), Dialect::MsSql).as_deref(),
+                Some(expected),
+                "{sql:?}"
+            );
+        }
+        let sql = "SELECT 1; USE [other]\ncreate index ix on ";
+        assert_eq!(
+            script_database_at(sql, sql.len(), Dialect::MsSql).as_deref(),
+            Some("other")
+        );
+        let catalog = Catalog {
+            tables: vec![TableInfo {
+                database: Some("app".into()),
+                schema: Some("dbo".into()),
+                name: "users".into(),
+                columns: vec![ColumnInfo::new("id", "INT")],
+                ..TableInfo::default()
+            }],
+            databases: vec!["master".into(), "app".into()],
+            active_database: Some("master".into()),
+            active_schema: Some("dbo".into()),
+            ..Catalog::default()
+        };
+        let mut assist = SqlAssist::new_with_usage(
+            catalog,
+            BTreeMap::new(),
+            Vec::new(),
+            Dialect::MsSql,
+        );
+        let sql = "USE app\nGO\ncreate index ix on ";
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(1),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(2, 19),
+            trigger: Trigger::Character(' '),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        let items = answer.take().expect("provider must answer");
+        assert!(
+            items.iter().any(|item| item.label.ends_with("users")),
+            "{:?}",
+            items.iter().map(|item| &item.label).collect::<Vec<_>>()
         );
     }
 

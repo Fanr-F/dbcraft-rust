@@ -12,10 +12,13 @@ use super::{
 };
 
 /// Options passed per completion request.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CompletionConfig {
     /// FROM/JOIN selected tables automatically get `AS alias`.
     pub table_alias: bool,
+    /// Database selected by a preceding script `USE` statement, overriding the
+    /// catalog's active database for this request.
+    pub database_override: Option<String>,
 }
 
 /// Environment for one completion request (mirrors the reference
@@ -1408,15 +1411,21 @@ impl CompletionEngine {
         DialectProfile::new(self.dialect)
     }
 
-    fn environment_for(&self, sql: &str, config: CompletionConfig) -> CompletionEnvironment {
+    fn environment_for(&self, sql: &str, config: &CompletionConfig) -> CompletionEnvironment {
         let profile = self.profile();
-        let database = self.catalog.active_database.clone().unwrap_or_else(|| {
-            if self.dialect == Dialect::Sqlite {
-                "main".to_string()
-            } else {
-                String::new()
-            }
-        });
+        let database = config
+            .database_override
+            .clone()
+            .map(|database| database.trim().to_string())
+            .filter(|database| !database.is_empty())
+            .or_else(|| self.catalog.active_database.clone())
+            .unwrap_or_else(|| {
+                if self.dialect == Dialect::Sqlite {
+                    "main".to_string()
+                } else {
+                    String::new()
+                }
+            });
         let mut databases = self.catalog.databases.clone();
         if self.dialect == Dialect::Sqlite {
             for name in ["main", "temp"] {
@@ -1567,7 +1576,7 @@ impl CompletionEngine {
         if context.in_literal {
             return Vec::new();
         }
-        let env = self.environment_for(sql, config);
+        let env = self.environment_for(sql, &config);
         let provider = CatalogProvider {
             engine: self,
             dialect: self.dialect,
