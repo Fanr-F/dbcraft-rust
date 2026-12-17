@@ -2193,11 +2193,16 @@ fn mssql_table_and_query_hints_have_details() {
         vec!["SIMPLE", "FORCED"]
     );
 
-    // `WITH` after a relation but before `(` must not suggest tables; `OPTION ` waits for `(`.
+    // `WITH` after a relation but before `(` must not suggest tables; it only
+    // offers the opening parenthesis; `OPTION ` waits for `(`.
     let sql = "SELECT * FROM users WITH ";
     let context = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
     assert_eq!(context.clause, "table-hint-paren");
-    assert!(engine.complete(sql, sql.len()).is_empty());
+    let items = engine.complete(sql, sql.len());
+    assert_eq!(
+        items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+        vec!["("]
+    );
     let sql = "SELECT * FROM users OPTION ";
     let context = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
     assert_eq!(context.clause, "option");

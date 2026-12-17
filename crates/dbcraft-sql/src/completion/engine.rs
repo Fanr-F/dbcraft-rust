@@ -939,6 +939,22 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         return items;
     }
 
+    if context.clause == "mssql-output"
+        && matches!(
+            context.qualifier.trim_matches(|c| matches!(c, '[' | ']' | '"')).to_ascii_uppercase().as_str(),
+            "INSERTED" | "DELETED"
+        )
+    {
+        let mut items = Vec::new();
+        if let Some(reference) = context.tables.first()
+            && let Some(name) = resolve_table(reference)
+        {
+            items = load_columns(&name);
+        }
+        if !items.is_empty() {
+            return items;
+        }
+    }
     if matches!(
         context.clause.as_str(),
         "mssql-column-name"

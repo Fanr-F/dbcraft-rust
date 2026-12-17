@@ -1311,6 +1311,69 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         "mssql-group-by-with" => keyword_entries(&["ROLLUP", "CUBE"]),
         "mssql-grouping-type" => keyword_entries(&["SETS"]),
         "mssql-pivot-for" => keyword_entries(&["FOR"]),
+        "mssql-from-after-source" => keyword_entries(&[
+            "JOIN",
+            "INNER",
+            "LEFT",
+            "RIGHT",
+            "FULL",
+            "CROSS",
+            "OUTER",
+            "WHERE",
+            "GROUP BY",
+            "ORDER BY",
+            "HAVING",
+            "OPTION",
+            "FOR",
+            "UNION",
+        ]),
+        "mssql-top-ties" => keyword_entries(&["TIES"]),
+        "mssql-fk-on" => keyword_entries(&["DELETE", "UPDATE"]),
+        "mssql-fk-on-action" => keyword_entries(&["NO ACTION", "CASCADE", "SET NULL", "SET DEFAULT"]),
+        "mssql-fk-next" => keyword_entries(&["ON"]),
+        "mssql-database-filespec-start" => keyword_entries(&["("]),
+        "mssql-partition-to" => keyword_entries(&["TO"]),
+        "mssql-partition-switch-tail" => keyword_entries(&["PARTITION", "WITH"]),
+        "mssql-rebuild-with" => keyword_entries(&["WITH"]),
+        "mssql-function-table-return" => keyword_entries(&["RETURN"]),
+        "mssql-dbcc-with" => keyword_entries(&["WITH"]),
+        "mssql-masked-function" => keyword_entries(&["FUNCTION"]),
+        "mssql-encrypted-option" => option_list(&[
+            (
+                "COLUMN_ENCRYPTION_KEY",
+                "列加密密钥：COLUMN_ENCRYPTION_KEY = key_name",
+            ),
+            (
+                "ENCRYPTION_TYPE",
+                "加密类型：ENCRYPTION_TYPE = DETERMINISTIC | RANDOMIZED",
+            ),
+            (
+                "ALGORITHM",
+                "加密算法：ALGORITHM = 'AEAD_AES_256_CBC_HMAC_SHA_256'",
+            ),
+        ]),
+        "mssql-encryption-type" => keyword_entries(&["DETERMINISTIC", "RANDOMIZED"]),
+        "mssql-identity-options" => keyword_entries(&[
+            "(",
+            "NOT FOR REPLICATION",
+            "PRIMARY",
+            "UNIQUE",
+            "DEFAULT",
+            "CHECK",
+            "REFERENCES",
+            "CONSTRAINT",
+            "NOT",
+            "NULL",
+        ]),
+        "mssql-spatial-grids" => keyword_entries(&[
+            "LEVEL_1",
+            "LEVEL_2",
+            "LEVEL_3",
+            "LEVEL_4",
+            "AUTO_GRID",
+        ]),
+        "table-hint-paren" => keyword_entries(&["("]),
+        "mssql-option-paren-start" => keyword_entries(&["("]),
         "mssql-filespec-option" => option_list(FILESPEC_OPTIONS),
         "mssql-collation-name" => option_list(COLLATIONS),
         "mssql-storage-target" => option_list(STORAGE_TARGETS),
@@ -1401,6 +1464,7 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         "mssql-type-nullability" => keyword_entries(&["NULL", "NOT"]),
         "mssql-fetch-into" => keyword_entries(&["INTO"]),
         "mssql-update-statistics-after-index" => keyword_entries(&["WITH"]),
+        "mssql-grant-as" => keyword_entries(&["AS"]),
         "mssql-grant-with-option" => {
             option_list(&[("GRANT OPTION", "允许被授权者继续授予该权限：WITH GRANT OPTION")])
         }
@@ -1689,8 +1753,7 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
             keyword_entries(&["WITH", "ON", "TEXTIMAGE_ON", "FILESTREAM_ON"])
         }
         "mssql-table-after-with" => keyword_entries(&["ON", "TEXTIMAGE_ON", "FILESTREAM_ON"]),
-        "mssql-option-paren-start"
-        | "mssql-wait-paren"
+        "mssql-wait-paren"
         | "mssql-index-columns-start"
         | "mssql-index-include-start"
         | "mssql-index-order-start"
@@ -1870,7 +1933,11 @@ enum Owner {
     PartitionFilegroups,
     PivotParen,
     PivotArg,
+    PivotValues,
     SpatialOption,
+    MaskedWith,
+    EncryptedWith,
+    IndexEnableColumns,
     UpdateStatisticsList,
     ComputedExpression,
     RowsetColumns,
@@ -2191,19 +2258,32 @@ fn references_columns_paren(tokens: &[Tok], open: usize) -> bool {
 }
 
 fn is_constraint_columns_paren(tokens: &[Tok], open: usize) -> bool {
+    let mut j = open;
+    if j > 0
+        && matches!(
+            word(&tokens[j - 1]),
+            Some("CLUSTERED" | "NONCLUSTERED")
+        )
+    {
+        j -= 1;
+    }
+    if j >= 2
+        && is_word(&tokens[j - 1], "KEY")
+        && matches!(word(&tokens[j - 2]), Some("PRIMARY" | "FOREIGN"))
+    {
+        return true;
+    }
+    if j >= 1
+        && is_word(&tokens[j - 1], "UNIQUE")
+        && matches!(first_word(tokens), Some("CREATE" | "ALTER"))
+        && find_word(&tokens[..open], "TABLE").is_some()
+    {
+        return true;
+    }
     let prev = word_before(tokens, open);
     let prev2 = prev_word_before(tokens, open);
-    match (prev, prev2) {
-        (Some("KEY"), Some("PRIMARY" | "FOREIGN")) => true,
-        (Some("UNIQUE"), _) => {
-            matches!(first_word(tokens), Some("CREATE" | "ALTER"))
-                && (find_word(&tokens[..open], "TABLE").is_some())
-        }
-        (Some("SYSTEM_TIME"), Some("FOR")) => {
-            find_word(&tokens[..open], "PERIOD").is_some()
-        }
-        _ => false,
-    }
+    matches!((prev, prev2), (Some("SYSTEM_TIME"), Some("FOR")))
+        && find_word(&tokens[..open], "PERIOD").is_some()
 }
 
 fn base_owner(
@@ -2221,11 +2301,28 @@ fn base_owner(
             "WITH" => {
                 if depth > 0 {
                     if parent == Some(Owner::TableDef) {
+                        if open >= 2 {
+                            match word(&tokens[open - 2]) {
+                                Some("MASKED") => return Some(Owner::MaskedWith),
+                                Some("ENCRYPTED") => return Some(Owner::EncryptedWith),
+                                _ => {}
+                            }
+                        }
                         return Some(Owner::IndexOption);
                     }
                     return Some(Owner::NoSuggest);
                 }
                 return Some(with_owner(tokens, open));
+            }
+            "TABLESAMPLE" => return Some(Owner::NoSuggest),
+            "IN"
+                if find_word(&tokens[..open], "SYSTEM_TIME").is_some()
+                    && find_word(&tokens[..open], "CONTAINED").is_some() =>
+            {
+                return Some(Owner::NoSuggest);
+            }
+            "ENABLE" if is_index_statement(tokens) => {
+                return Some(Owner::IndexEnableColumns);
             }
             "INDEX" if parent == Some(Owner::TableHint) => return Some(Owner::HintIndex),
             "FORCESEEK" if parent == Some(Owner::TableHint) => return Some(Owner::HintForceSeek),
@@ -2289,6 +2386,9 @@ fn base_owner(
         return Some(Owner::UpdateStatisticsList);
     }
     if parent == Some(Owner::PivotParen) {
+        if prev == Some("IN") {
+            return Some(Owner::PivotValues);
+        }
         return Some(Owner::PivotArg);
     }
     if matches!(first_word(tokens), Some("DBCC" | "RAISERROR")) && parent.is_none() {
@@ -2569,11 +2669,13 @@ fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static
             });
         }
         Owner::SpatialOption => {
-            return Some(if hint_words.is_empty() {
-                "mssql-spatial-option"
-            } else {
-                NO_SUGGEST
-            });
+            if hint_words.is_empty() {
+                return Some("mssql-spatial-option");
+            }
+            if hint_ends_eq && hint_words.last() == Some(&"GRIDS") {
+                return Some("mssql-spatial-grids");
+            }
+            return Some(NO_SUGGEST);
         }
         Owner::PivotParen => {
             let last = hint_words.last().copied().unwrap_or("");
@@ -2597,6 +2699,30 @@ fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static
                 NO_SUGGEST
             });
         }
+        Owner::PivotValues => return Some(NO_SUGGEST),
+        Owner::MaskedWith => {
+            return Some(if hint_words.is_empty() {
+                "mssql-masked-function"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::EncryptedWith => {
+            if hint_words.is_empty() {
+                return Some("mssql-encrypted-option");
+            }
+            if hint_ends_eq && hint_words.last() == Some(&"ENCRYPTION_TYPE") {
+                return Some("mssql-encryption-type");
+            }
+            return Some(NO_SUGGEST);
+        }
+        Owner::IndexEnableColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-column-name"
+            } else {
+                NO_SUGGEST
+            });
+        }
         Owner::MergeInsertColumns => {
             return Some(if hint_words.is_empty() {
                 "mssql-merge-insert-columns"
@@ -2608,7 +2734,7 @@ fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static
             return Some(if hint_words.is_empty() {
                 "mssql-constraint-columns"
             } else {
-                "mssql-constraint-columns"
+                "mssql-index-column-sort"
             });
         }
         _ => {}
@@ -3072,9 +3198,19 @@ fn table_def_paren(inner: &[Tok]) -> &'static str {
     } else {
         ""
     };
+    if words.iter().any(|word| *word == "FOREIGN" || *word == "REFERENCES")
+        && let Some(fk) = foreign_key_tail_clause(&words)
+    {
+        return fk;
+    }
+    if words.contains(&"DEFAULT") && last == "FOR" {
+        return "mssql-constraint-columns";
+    }
     match last {
         "NOT" => "mssql-not-null",
         "PRIMARY" | "FOREIGN" => "mssql-primary-key",
+        "KEY" if matches!(prev, "PRIMARY" | "FOREIGN") => "mssql-key-index-kind",
+        "UNIQUE" => "mssql-key-index-kind",
         "GENERATED" => "mssql-generated-always",
         "ALWAYS" if prev == "GENERATED" => "mssql-generated-as",
         "AS" if prev == "ALWAYS" => "mssql-generated-row",
@@ -3083,7 +3219,10 @@ fn table_def_paren(inner: &[Tok]) -> &'static str {
         "MASKED" => "mssql-masked-with",
         "ENCRYPTED" => "mssql-encrypted-with",
         "REFERENCES" => "mssql-table-name",
-        "DEFAULT" | "CHECK" | "COLLATE" | "IDENTITY" | "CONSTRAINT" | "UNIQUE" | "NULL" => {
+        "COLLATE" => "mssql-collation-name",
+        "IDENTITY" => "mssql-identity-options",
+        "NULL" => "mssql-column-options",
+        "DEFAULT" | "CHECK" | "CONSTRAINT" => {
             if current_eq {
                 NO_SUGGEST
             } else {
@@ -3092,6 +3231,26 @@ fn table_def_paren(inner: &[Tok]) -> &'static str {
         }
         _ => "mssql-column-options",
     }
+}
+
+fn foreign_key_tail_clause(words: &[&str]) -> Option<&'static str> {
+    let last = *words.last()?;
+    if last == "ON" {
+        return Some("mssql-fk-on");
+    }
+    if words.len() >= 2
+        && words[words.len() - 2] == "ON"
+        && matches!(last, "DELETE" | "UPDATE")
+    {
+        return Some("mssql-fk-on-action");
+    }
+    if last == "REFERENCES" {
+        return Some("mssql-table-name");
+    }
+    if matches!(last, "ACTION" | "CASCADE" | "NULL" | "DEFAULT") && words.contains(&"ON") {
+        return Some("mssql-fk-next");
+    }
+    None
 }
 
 fn constraint_tail_clause(words: &[&str], current_eq: bool) -> &'static str {
@@ -3111,8 +3270,15 @@ fn constraint_tail_clause(words: &[&str], current_eq: bool) -> &'static str {
                 "mssql-primary-key"
             } else if words.len() == 2 && words[1] == "KEY" {
                 NO_SUGGEST
-            } else if words.last() == Some(&"REFERENCES") {
-                "mssql-table-name"
+            } else if let Some(fk) = foreign_key_tail_clause(words) {
+                fk
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "DEFAULT" => {
+            if words.last() == Some(&"FOR") {
+                "mssql-constraint-columns"
             } else {
                 NO_SUGGEST
             }

@@ -428,3 +428,24 @@
 - `CROSS JOIN <table> ` / `APPLY <table> ` 后提示后续 JOIN / WHERE / GROUP BY / ORDER BY / OPTION；
 - 仅在实际存在 `FROM/JOIN` 的上下文中触发，避免 `CREATE PARTITION ... AS RANGE LEFT` 等 DDL 被误判。
 - 回归测试：`mssql_join_keyword_and_on_completion`。
+
+---
+
+## 15. 第二轮全量扫描：JOIN 同类位置修复汇总（2026-12-17）
+
+对 PRD 第 3～9 节再做一轮边界位置扫描（约 100 个输入位置），继续修复了以下同类问题：
+
+- FROM 表源后：`SELECT * FROM users ` / `... users u ` 不再重复提示表，改为提示 `JOIN/INNER/LEFT/RIGHT/FULL/CROSS/OUTER/WHERE/GROUP BY/ORDER BY/...`；`FROM users WITH ` 提示 `(`；`TABLESAMPLE (`、`FOR SYSTEM_TIME CONTAINED IN (`、`PIVOT ... IN (` 不再误弹表/列。
+- 查询尾部：`GROUP BY ... HAVING ` 正确进入 `having` 列补全；`SELECT TOP n WITH ` → `TIES`。
+- OUTPUT：`OUTPUT INSERTED.` / `OUTPUT DELETED.` 按目标表补列；`OUTPUT col, ` 继续补输出项。
+- DML：`INSERT INTO t EXEC ` 进入存储过程补全；`DELETE TOP (n) ` 补表；`MERGE ... WHEN MATCHED AND ` 按条件列/函数补全。
+- 数据库/表定义：`CREATE DATABASE ... ON PRIMARY ` / `LOG ON ` → `(`；列约束 `PRIMARY KEY / UNIQUE ` → `CLUSTERED/NONCLUSTERED`；`COLLATE` 排序规则；`MASKED WITH (` → `FUNCTION`；`ENCRYPTED WITH (` 加密选项；`PRIMARY KEY CLUSTERED (` / `UNIQUE CLUSTERED (` / `ALTER TABLE ADD ... CLUSTERED (` 列列表；外键 `ON ` → `DELETE/UPDATE` → `NO ACTION/CASCADE/SET NULL/SET DEFAULT`；`DEFAULT expr FOR ` → 表列。
+- ALTER TABLE / INDEX：`SWITCH PARTITION n ` → `TO` → 目标表 → `PARTITION/WITH`；`REBUILD PARTITION = ALL ` → `WITH`；`ENABLE CHANGE_TRACKING` 不再弹无关项；`ALTER INDEX ... ENABLE (` 补列；空间索引 `GRIDS =` 补网格级别；`BULK ... ORDER (col ` 补 `ASC/DESC`。
+- 函数/安全/管理：内联表值函数 `RETURNS TABLE AS ` 仅提示 `RETURN`；`DENY ... CASCADE ` → `AS`；`BEGIN DISTRIBUTED TRAN name ` 无噪音；`DBCC CHECKDB (...)` 后补 `WITH`；`WITH ` 类片段在需要括号时提示 `(`。
+
+仍未做（都属于字面量/数字/非法组合而非“该弹不弹”）：
+- 纯数字/字符串取值位置（如 `IDENTITY (`、`FILLFACTOR =`、`MAX_DURATION =`、`ON PARTITIONS (`、`TABLESAMPLE (` 的参数）按语法不提供标识符候选；
+- `BULK INSERT ... FROM 'file' ` 因字符串在扫描阶段被掩码，无法区分刚输入 `FROM ` 还是已输入文件路径，未额外提示 `WITH`；
+- `IF ` / `WHILE ` / `PRINT ` 等控制流表达式目前保留函数/关键字候选，未做列作用域推导。
+
+回归测试：`mssql_edge_positions_avoid_wrong_or_noisy_candidates`（24 个 MSSQL 语法用例全部通过）。

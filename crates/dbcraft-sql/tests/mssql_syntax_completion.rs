@@ -783,9 +783,9 @@ fn mssql_views_procedures_functions_triggers() {
     );
     assert_has("CREATE FUNCTION dbo.fn () RETURNS INT ", &["WITH", "AS"]);
     assert_has("CREATE FUNCTION dbo.fn () RETURNS TABLE ", &["WITH", "AS"]);
-    assert_has(
+    assert_exact(
         "CREATE FUNCTION dbo.fn () RETURNS TABLE AS ",
-        &["RETURN", "BEGIN"],
+        &["RETURN"],
     );
     assert_has(
         "CREATE FUNCTION dbo.fn () RETURNS INT WITH ",
@@ -2000,6 +2000,126 @@ fn mssql_security_cursor_and_admin_syntax_follow_prd() {
     assert_empty("DBCC CHECKDB (");
     assert_empty("CHECKPOINT ");
     assert_empty("RAISERROR (");
+}
+
+#[test]
+fn mssql_edge_positions_avoid_wrong_or_noisy_candidates() {
+    // FROM table source completed: next is JOIN/WHERE/etc, not another table.
+    assert_has(
+        "SELECT * FROM users ",
+        &["JOIN", "INNER", "LEFT", "WHERE", "GROUP BY", "ORDER BY"],
+    );
+    assert_has(
+        "SELECT * FROM users u ",
+        &["JOIN", "WHERE", "ORDER BY"],
+    );
+    assert_exact("SELECT * FROM users WITH ", &["("]);
+    assert_empty("SELECT * FROM users TABLESAMPLE (");
+    assert_empty("SELECT * FROM users FOR SYSTEM_TIME CONTAINED IN (");
+    assert_empty("SELECT * FROM users PIVOT (SUM(id) FOR month IN (");
+
+    // HAVING after GROUP BY is not swallowed by the GROUP BY tail.
+    assert_eq!(clause("SELECT * FROM users GROUP BY id HAVING "), "having");
+    assert_has(
+        "SELECT * FROM users GROUP BY id HAVING ",
+        &["email", "id", "name"],
+    );
+    // TOP WITH TIES.
+    assert_has("SELECT TOP 10 WITH ", &["TIES"]);
+
+    // OUTPUT pseudo-table columns.
+    for sql in [
+        "INSERT INTO users (id) OUTPUT INSERTED.",
+        "INSERT INTO users (id) OUTPUT DELETED.",
+        "UPDATE users OUTPUT INSERTED.",
+        "DELETE FROM users OUTPUT DELETED.",
+        "MERGE INTO users t USING orders s ON t.id = s.id OUTPUT INSERTED.",
+    ] {
+        assert_has(sql, &["email", "id", "name"]);
+    }
+    assert_has(
+        "INSERT INTO users (id) OUTPUT INSERTED.id, ",
+        &["INSERTED.*", "DELETED.*", "$action"],
+    );
+    assert_has("INSERT INTO users EXEC ", &["dbo.sp_test"]);
+    assert_has("DELETE TOP (10) ", &["dbo.users"]);
+    assert_has(
+        "MERGE INTO users t USING orders s ON t.id = s.id WHEN MATCHED AND ",
+        &["email", "id", "name"],
+    );
+
+    // Database filespec / table column / FK / ALTER TABLE phases.
+    assert_has("CREATE DATABASE db ON PRIMARY ", &["("]);
+    assert_has("CREATE DATABASE db LOG ON ", &["("]);
+    assert_has("CREATE TABLE dbo.t (id INT PRIMARY KEY ", &["CLUSTERED", "NONCLUSTERED"]);
+    assert_has("CREATE TABLE dbo.t (id INT UNIQUE ", &["CLUSTERED", "NONCLUSTERED"]);
+    assert_has(
+        "CREATE TABLE dbo.t (id INT COLLATE ",
+        &["Chinese_PRC_CI_AS"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT MASKED WITH (",
+        &["FUNCTION"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT ENCRYPTED WITH (",
+        &["COLUMN_ENCRYPTION_KEY", "ENCRYPTION_TYPE", "ALGORITHM"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, PRIMARY KEY CLUSTERED (",
+        &["id"],
+    );
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, UNIQUE CLUSTERED (",
+        &["id"],
+    );
+    for sql in [
+        "CREATE TABLE dbo.t (id INT, FOREIGN KEY (id) REFERENCES dbo.users (id) ON DELETE ",
+        "CREATE TABLE dbo.t (id INT, FOREIGN KEY (id) REFERENCES dbo.users (id) ON UPDATE ",
+    ] {
+        assert_has(sql, &["NO ACTION", "CASCADE", "SET NULL", "SET DEFAULT"]);
+    }
+    assert_has(
+        "CREATE TABLE dbo.t (id INT, DEFAULT 1 FOR ",
+        &["id"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users ADD PRIMARY KEY CLUSTERED (",
+        &["email", "id", "name"],
+    );
+    assert_has(
+        "ALTER TABLE dbo.users ADD CONSTRAINT pk PRIMARY KEY CLUSTERED (",
+        &["email", "id", "name"],
+    );
+    assert_has("ALTER TABLE dbo.users SWITCH PARTITION 1 ", &["TO"]);
+    assert_has(
+        "ALTER TABLE dbo.users SWITCH PARTITION 1 TO orders ",
+        &["PARTITION", "WITH"],
+    );
+    assert_has("ALTER TABLE dbo.users REBUILD PARTITION = ALL ", &["WITH"]);
+    assert_empty("ALTER TABLE dbo.users ENABLE CHANGE_TRACKING ");
+    assert_has(
+        "ALTER INDEX ix ON dbo.users ENABLE (",
+        &["email", "id", "name"],
+    );
+    assert_has(
+        "CREATE SPATIAL INDEX ix ON dbo.users (name) USING GEOMETRY_GRID WITH (GRIDS = ",
+        &["LEVEL_1", "AUTO_GRID"],
+    );
+    assert_has(
+        "CREATE FUNCTION dbo.f (@id INT) RETURNS TABLE AS ",
+        &["RETURN"],
+    );
+    assert_has(
+        "DENY SELECT ON SCHEMA::dbo TO u1 CASCADE ",
+        &["AS"],
+    );
+    assert_empty("BEGIN DISTRIBUTED TRAN t ");
+    assert_has("DBCC CHECKDB (app) ", &["WITH"]);
+    assert_has(
+        "BULK INSERT dbo.users WITH (ORDER (id ",
+        &["ASC", "DESC"],
+    );
 }
 
 #[test]
