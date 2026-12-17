@@ -1,0 +1,292 @@
+# SQL 补全「总是不到位」根因分析
+
+> 现象：在 MSSQL 查询标签中编写 `create index ix on ` 时，`on ` 后没有弹出表补全；同时其他位置的补全也经常出现「该有的没有」「有时有有时没有」「刷新/切换后一直不对」的情况。
+>
+> 本文只做根因定位与证据记录，不把问题归因于单一语法规则缺失。结论基于对当前工作树代码的走读和本地探针测试（2026-12-17）。
+
+---
+
+## 1. 结论摘要（按影响从大到小）
+
+| 优先级 | 根因 | 直接影响 |
+| --- | --- | --- |
+| P0 | 编辑器里的补全 Catalog 是创建编辑器时的一次性快照，对象树元数据加载/刷新/切换数据库/加载表附加信息后不会回灌到已打开的查询标签 | `on ` 后、`from ` 后、列补全、表名补全拿不到真实表/列，表格数据明明在对象树里但补全为空或一直是旧表 |
+| P0 | 语句边界只识别 `;`，不识别换行和 `GO`；且 MSSQL 状态机只按「语句第一个关键字」分发 | 在已有语句下方新起一行、`GO` 分隔的多批次脚本、`BEGIN`/`IF`/存储过程/触发器体里写 `CREATE INDEX ... ON`，会回落到旧的通用扫描器，`on ` 后没有表补全 |
+| P0 | `create-index-on` 等表名候选只来自 `Catalog` 且按 `active_database` 精确匹配、按查询会话的数据库未对齐 | 右键其他数据库/表新建查询、切换查询数据库、元数据未加载完成或 `active_database` 为空（或不等）时，`ON ` 候选为空 |
+| P1 | `sqlparser` 只在完整合法 SQL 上解析成功；输入过程中几乎必然失败并缓存 `None`，回落到能力有限的正则扫描 | 表别名、列补全、`ON` 条件补全、`MERGE`/多表场景经常丢表或认错别名；但这不是 `ON ` 后表补全为空的唯一原因 |
+| P1 | 补全候选由三层（新 MSSQL 状态机、旧 `mssql_hint_clause`/`ddl_clause`/`clause_at`、`engine` 对象/列分支）靠一个 `clause` 字符串拼接，兜底逻辑与自动触发白名单容易漏 | 某些上下文落入旧扫描器后给错候选或不弹窗；自动触发依赖关键字表/`opens_on_space` 白名单 |
+| P1 | 编辑器弹窗已打开时，字母输入不会重新请求补全，只过滤旧候选；请求是异步的，快速输入会取消前一次请求 | 补全列表滞后、需要再敲一个触发字符才刷新 |
+| P2 | 现有测试全部使用人工构造的完整 `Catalog` 和单条大写 SQL，未覆盖 App 的 `Metadata -> SqlAssist -> Editor` 真实链路、多语句/`GO`、数据库切换 | 单元测试全绿，但真实界面仍复现问题 |
+
+---
+
+## 2. P0-1：补全 Catalog 是一次性快照，元数据更新不会回灌编辑器
+
+### 2.1 代码事实
+
+1. `crates/dbcraft-app/src/app.rs:2394` `make_editor` 在创建编辑器时调用 `self.metadata.get(&connection_id).map(Metadata::catalog)`（`app.rs:2403`），把结果按值传给 `SqlAssist::new_with_usage`（`app.rs:2441`）。
+2. `crates/dbcraft-app/src/sql_assist.rs:84` `SqlAssist::new_with_usage` 内部 `CompletionEngine::new(dialect)` 后 `engine.set_catalog(catalog)`，此后 `SqlAssist` 里的 `engine` 只存在于该编辑器实例里，没有对外更新接口。
+3. `rebuild_all_editors`（`app.rs:2451`）会重新调用 `make_editor`，但整个项目只在两处调用它：
+   - `app.rs:7600`：使用 snippet 后；
+   - `app.rs:10388`：设置里改了编辑器相关选项。
+4. 以下元数据变化路径**都只改 `self.metadata`，不重建编辑器**：
+   - `crates/dbcraft-app/src/app/sidebar.rs:528` `TreeJobOutcome::Metadata`：异步对象树加载结果、懒加载数据库对象、刷新对象树后的 `merge_database_objects`；
+   - `sidebar.rs` 的 `TreeJobOutcome::TableExtras`：展开表后补上的索引/外键/约束；
+   - `app.rs:5101` `refresh_metadata_with_system`：顶部刷新/切库后的 `Metadata::load_mssql`；
+   - `app.rs:5667` `switch_tab_database` → `apply_current_database`（`app.rs:5695`）修改 `metadata.current_database` 并 `refresh_metadata`；
+   - `app.rs:2578` / `create_tab_with_options` 之外的其他 `Metadata::load_*` 插入路径（`app.rs:6199` 等）。
+
+### 2.2 结果
+
+- 查询标签一旦先于元数据加载完成创建（例如刚连上连接就打开查询、恢复草稿/自动恢复标签、切库请求还在异步执行、右键另一个数据库/表创建查询），编辑器拿到的 `Catalog` 可能是：
+  - 空的（`Catalog::default()`，`active_database = None`，`tables = []`）；或
+  - 旧的（只有旧数据库/旧对象，没有新加载或刚刷新的表/列）。
+- 之后对象树显示的表、展开表得到的列、刷新出来的新表都不会进入该编辑器的补全引擎，直到触发一次「使用 snippet」或「修改编辑器设置」导致 `rebuild_all_editors`。
+- 这能直接解释「`create index ix on ` 后面应该出表，却没有任何提示」以及「补全总是不到位」：`create-index-on` 的表/架构候选来自 `environment_for` 里的 `active_schema`（`crates/dbcraft-sql/src/completion/engine.rs:1411`）和 `base_groups`（`engine.rs:1478`），Catalog 为空或旧，候选自然为空或错误。
+
+### 2.3 查询会话数据库未对齐（同一根因的另一面）
+
+- `create_tab_with_options`（`app.rs:2509`）收到 `database_override` 时只把连接配置的 database 改成目标库并建立 session，**没有**把编辑器 Catalog 的 `active_database` 对齐到该库，也没有保证该库对象已加载。
+- `make_editor` 生成的 `Catalog.active_database` 始终来自 `Metadata.current_database`（`metadata.rs:2090` 起 `Metadata::catalog`），而不是当前查询标签实际连接/切换到的数据库。
+- `switch_tab_database` 切换后虽然调用了 `apply_current_database` 和 `refresh_metadata`，但旧编辑器实例的 Catalog 不会被替换。
+- `environment_for`（`engine.rs:1411`）在没有 `active_database` 时用空字符串请求对象；而 `table_matches_database`（`engine.rs:57`）对 `database = Some("db")` 的表要求请求名精确相等，结果匹配不到任何表，补全为空。
+
+---
+
+## 3. P0-2：语句边界只认 `;`，且状态机只认语句首关键字
+
+### 3.1 代码事实
+
+1. `crates/dbcraft-sql/src/completion/core.rs:1906`：扫描器只在 `';'` 处切分语句（`statement_start = index + 1`）。**换行和 `GO` 都不是语句边界**，T-SQL 的 `GO` 批处理分隔符也不被识别（文档 §1.2 明确 `GO` 是批处理分隔符）。
+2. `crates/dbcraft-sql/src/completion/mssql/states.rs:26` `top_level_clause` 取 `first_word(tokens)` 后 `match` 关键字分发：
+   - 只有语句第一个词是 `CREATE`/`ALTER`/`SET` 等时，才会进入 MSSQL 专属状态机；
+   - `CREATE INDEX ...` 若位于第二个语句、下一行、`GO` 之后、`IF ... BEGIN`、存储过程/触发器 `AS` 后的语句体，`first_word` 是 `SELECT`/`USE`/`GO`/`IF`/`CREATE PROCEDURE` 等，直接走 `_ => None`，回落到旧的 `clause_at`。
+3. 旧 `clause_at` 没有 `CREATE INDEX ... ON table` 的专用状态，遇到 `ON` 会返回通用 `"on"` 列子句，`relation_kinds_for_clause("on")` 为空 → 不会给表候选。
+
+### 3.2 本地探针结果（`extract_completion_context(..., MsSql)`）
+
+| 输入 SQL | 得到的 `clause` | 结果 |
+| --- | --- | --- |
+| `create index ix on ` | `create-index-on` | 有表候选（前提 Catalog 有表） |
+| `select 1;\ncreate index ix on ` | `create-index-on` | 正常（因为有 `;`） |
+| `select 1\ncreate index ix on ` | `on` | 回落旧逻辑，无表候选 |
+| `use app\nGO\ncreate index ix on ` | `on` | 回落旧逻辑，无表候选 |
+| `-- comment\ncreate index ix on ` | `create-index-on` | 正常（注释被掩码成空格） |
+
+结论：只要用户不是在全新空标签中单独输入这一句，而是写在已有 SQL 下方（省略分号）或用 `GO` 分批，`ON ` 后的表补全就会失效。这正是「时好时坏/总是不到位」的常见触发方式。
+
+### 3.3 同类的上下文边界问题
+
+- `MERGE ... USING <source>`、`DELETE alias FROM ...`、`UPDATE alias SET ...` 等语句中的对象位置，如果状态机没有覆盖或被旧逻辑抢先，也会落到通用 `on`/`from` 分支。
+- `IF ... BEGIN ... END`、`CREATE PROCEDURE ... AS BEGIN ...`、触发器 `AS` 后面的语句体，只有「首条语句恰好是 SELECT/WITH」时才能沿用旧的查询扫描逻辑；`CREATE INDEX`、`MERGE`、`ALTER INDEX` 等工具型语句在过程体里补全不完整。
+
+---
+
+## 4. P1-1：`sqlparser`（sqlparse）只是完整 SQL 分析器，不适合作为输入中的主路径
+
+### 4.1 当前用法
+
+- `crates/dbcraft-sql/src/completion/analysis.rs:105` `analyze_statement` 用 `sqlparser` 对整条语句做严格解析；解析失败直接 `return cache_put(key, None)`（`analysis.rs:114-117`），并把 `None` 缓存进 80 条 LRU。
+- `core.rs:2890` 用它的结果填充 `context.tables`；失败时回落到正则 `parse_tables`（`core.rs:1942`）。
+- `extract_virtual_tables`（`core.rs:1356`）只用它拿 CTE 输出列，失败时同样回落到正则。
+
+### 4.2 实测行为
+
+本地探针（`analyze_statement(sql, Some(Dialect::MsSql))`）：
+
+| SQL | sqlparser 结果 | 说明 |
+| --- | --- | --- |
+| `SELECT * FROM dbo.users WHERE ` | `None` | 输入未完成就失败，补全列/条件时必然走正则回退 |
+| `CREATE INDEX ix ON dbo.users (name)` | 解析成功，表 `dbo.users` | 完整语法时可用 |
+| `CREATE INDEX ix ON dbo.users (name) WITH (ONLINE = ON)` | `None` | 本仓库 PRD 重点语法（`WITH (...)` 索引选项）无法解析，直接回落 |
+| `MERGE INTO dbo.users USING ... WHEN MATCHED THEN UPDATE ...`（完整） | 成功，表 `dbo.users` + `dbo.orders` | 完整时可用 |
+| `MERGE ... ON `（输入中） | `None`，正则只得到 `dbo.users`，**丢失 `USING` 后的 `dbo.orders`** | 正在写 `ON` 条件时，源表列/别名丢失 |
+| `SELECT * FROM dbo.users OPTION (RECOMPILE)` | 成功，但别名被识别成 **`OPTION`** | T-SQL `OPTION (...)` 被当成表别名，污染别名/列解析 |
+| `DELETE u FROM dbo.users u JOIN dbo.orders o ON ...`（完整） | 成功，表与别名正确 | 输入中 `ON ` 时回落正则 |
+
+### 4.3 正则回退的覆盖缺口
+
+`core.rs:1931` `RELATION_RE` 只匹配 `FROM|JOIN|UPDATE|INTO`，`RELATION_STOP_RE` 也不含 `USING`、`WHEN`、`MERGE`、`APPLY`、`PIVOT` 等：
+
+- `MERGE ... USING <源表>` 的源表在输入中丢失；
+- `DELETE alias FROM ...`、`UPDATE alias FROM ...` 别名定位弱；
+- `FROM t WITH (NOLOCK)`、`OPTION (...)` 等 T-SQL 特有片段会干扰表/别名切分（`OPTION` 已实测被 sqlparser 误当别名）；
+- 子查询/CTE/派生表在 sqlparser 失败时只靠正则 CTE 提取，输出列依赖 `select_list_columns` 的正则能力，复杂投影容易漏列。
+
+### 4.4 对「`on ` 后没有表」的关系
+
+需要区分：`create-index-on` 的表候选来自 Catalog 的 `groups.objects`，不是 `context.tables`，所以 **sqlparser 失败本身不是 `ON ` 后无表的直接原因**；但：
+- 它让 `context.tables` 在大量输入中的语句里为空或错误，进而影响 `ON`/`WHERE`/`SET` 的列、别名补全；
+- 对 `CREATE INDEX ... WITH (...)`、`OPTION (...)`、`MERGE USING` 等本 PRD 覆盖的语法解析失败，使补全要么退化到正则、要么在 `pick_for_clause` 阶段被过滤；
+- 每次输入都是新的 SQL 字符串，缓存命中率低，对长脚本还要承担一次失败的完整解析开销，增加补全延迟。
+
+---
+
+## 5. P1-2：补全架构与触发链路的脆弱点
+
+### 5.1 三层解析器并存、靠 `clause` 字符串耦合
+
+`extract_completion_context`（`core.rs:2808` 起）当前的判定顺序：
+
+1. `DBCC` 正则上下文；
+2. MSSQL 专属状态机（本轮新增，`mssql/states.rs`）；
+3. 旧的 `mssql_hint_clause`；
+4. 旧的通用 `ddl_clause`；
+5. 旧的 `clause_at` + 末尾 `WITH` 补丁。
+
+问题：
+- 新状态机返回 `None` 时立刻落到旧逻辑，而旧逻辑语义与新 PRD 不一致（例如 `ON` 总是被当列子句、`WITH`/`OPTION` 上下文只处理部分位置）；
+- 候选生成分散在 `completion_candidates_for_context`（关键字/静态列表）、`complete_with_provider`（对象/列）、`pick_for_clause`（过滤）三处，并且 `pick_for_clause` 对关系子句按 `context_kinds` 过滤；新增混合上下文（例如关键字 + 表）需要逐处特判，漏一个位置就表现为「该有的没有」；
+- `mssql_candidates` 在 `core.rs:433` 对所有方言无条件先查询，虽然当前 clause 名唯一，但耦合方式让后续方言扩展容易互相影响。
+
+### 5.2 自动触发条件仍依赖白名单/关键字表
+
+- `should_open_completion_on_input`（`core.rs:3640` 起）在空格触发时依次检查：
+  - `clause_expects_keyword_after_identifier` 的硬编码子句表；
+  - `opens_on_open_paren` / `opens_on_equals` / `opens_on_comma`（MSSQL 新增）；
+  - `opens_on_space`（`mssql/states.rs` 里 `clause.starts_with("mssql-")` 或显式子句列表）；
+  - `should_auto_trigger_completion_for`（`core.rs:3601`）：要求空格前的最后一个词在方言关键字表中。
+- 这意味着：
+  - 新状态如果命名不以 `mssql-` 开头、又漏写进列表，空格后不会自动弹窗；
+  - 旧子句（`create-index-on`、`create-table-name`、`order by` 等）是否触发取决于 `ON`/`ORDER` 等是否在关键字表里、以及是否被列入 `clause_expects...`，很容易出现「同样是空格，有的位置弹有的不弹」；
+  - 引号/字符串内部（例如 `USE HINT ('...')`、`LABEL = '...'`、`N'...'`）被 `in_literal` 直接拦截，用户输入到字符串里就没有补全（目前只能在输入左括号后、引号前给出带引号候选）。
+
+### 5.3 弹窗生命周期（`vendor/egui-pop-editors`）
+
+- `assist_ui.rs:246-253`：只有当前字符在 `trigger_characters` 里才重新发 `Complete` 请求；`sql_assist.rs:111` 把 A-Z/a-z/0-9、`_`、`$`、`.`、`,`、空格、`(` 全部加入触发字符，因此在本项目的 `SqlAssist` 下每个字符输入都会发起请求（`else if word && while_typing && !popup` 分支基本不会命中 `SqlAssist`）。
+- 但 `poll` 会用 `version`/`head` 丢弃过期异步回复；空结果会直接关闭弹窗（`items.is_empty()`）。如果某次请求因为 Catalog 为空或语句边界失败返回空，用户继续输入但上下文仍未修复时就会持续没有候选；快速输入时请求被取消也会表现为「偶尔弹、经常不弹」。
+
+### 5.4 字符串字面量限制
+
+- `extract_completion_context` 中 `in_literal` 为真时，`engine.complete_with_config` 直接返回空列表（`engine.rs` `complete_with_config` 开头检查），`should_open_completion_on_input` 也会在 `in_literal` 时返回 false。因此 `USE HINT ('FORCE...')`、`LABEL = '...'`、`STOPAT = '...'` 等进入引号后的提示需要专门的白名单或上下文例外，否则永远没有候选。
+
+---
+
+## 6. P2：为什么自动化测试没有暴露这些问题
+
+1. 本轮新增测试 `crates/dbcraft-sql/tests/mssql_syntax_completion.rs`（13 个）以及原有 `completion_reference.rs`（33 个）都是：
+   - 直接构造 `Catalog { tables, views, routines, databases, active_database, active_schema }`，**不经过** `Metadata::catalog()`、`make_editor`、`SqlAssist`、异步对象树刷新；
+   - SQL 全部是单条语句、以 `CREATE ...`/`SELECT ...` 开头，**没有**多语句换行、`GO`、`BEGIN` 包裹、过程/触发器体内的补全；
+   - 在 MSSQL 单测中，`create index ix on `（带 Catalog）确实返回 `dbo.users` 等表，且 `should_open_completion_on_input` 返回 `true`（本地探针已验证），所以单测全绿。
+2. 没有 App 级集成测试验证：
+   - 创建查询标签后对象树元数据才返回时，补全能否拿到表/列；
+   - 刷新元数据、切换数据库、展开表加载列后，已打开标签的补全是否更新；
+   - 右键表/数据库（`database_override`）创建查询时，补全的 `active_database` 是否与查询会话一致。
+3. 没有针对 SQL 输入过程的上下文回归测试矩阵（换行/`GO`/无分号/小写/注释/字符串字面量/嵌套 `()`）。
+4. 对 `sqlparser` 失败路径没有断言（只测了少数完整 SQL 的 AST 结果），也没有对 `OPTION` 被误识别为别名的回归测试。
+
+---
+
+## 7. 复现与验证记录
+
+本地运行方式：在 `crates/dbcraft-sql` 添加临时探针测试（已删除），调用公开 API：
+
+```text
+探针 1：带完整 Catalog 的 CompletionEngine(MsSql)
+  sql = "create index ix on "
+  context.clause = "create-index-on"
+  should_open_completion_on_input = true
+  items = ["dbo.users", "dbo", "INFORMATION_SCHEMA", "sys", "app"]
+
+探针 2：数据库为空/旧 Catalog 时
+  sql = "create index ix on "
+  items = []  -> 弹窗不显示（真实 App 中 Catalog 快照不更新时即此状态）
+
+探针 3：语句边界
+  "create index ix on "                      -> clause "create-index-on"
+  "select 1;\ncreate index ix on "           -> clause "create-index-on"
+  "select 1\ncreate index ix on "            -> clause "on"          （回落旧逻辑，无表）
+  "use app\nGO\ncreate index ix on "         -> clause "on"          （回落旧逻辑，无表）
+
+探针 4：sqlparser 分析
+  "SELECT * FROM dbo.users WHERE "           -> None
+  "CREATE INDEX ix ON dbo.users (name) WITH (ONLINE = ON)" -> None
+  "SELECT * FROM dbo.users OPTION (RECOMPILE)" -> 表 dbo.users，别名 "OPTION"（误识别）
+  "MERGE INTO dbo.users USING dbo.orders ON " -> 仅 dbo.users（源表 dbo.orders 丢失）
+```
+
+结论：`create index ix on ` 的候选逻辑在「Catalog 正确 + 单条语句」条件下是工作的，但真实 App 中 **Catalog 快照不刷新/未对齐** 与 **语句边界识别失败** 是导致用户侧「没有任何提示」的两个主要现实原因；`sqlparser` 解析失败与正则回退缺口则是列/别名/条件补全长期「不到位」的系统性原因。
+
+---
+
+## 8. 建议修复方向（供后续迭代）
+
+1. **补全 Catalog 改成实时数据源，而不是编辑器创建时的拷贝**：
+   - `SqlAssist` 内的 Catalog 用 `Arc<RwLock<Catalog>>`（或 `Arc<dyn CatalogSource>`）持有，由 App 在 `metadata` 任何变更点（`TreeJobOutcome::Metadata`、`TableExtras`、`refresh_metadata*`、`apply_current_database`、`merge_database_objects`）推送更新，而不是只重建编辑器；
+   - `rebuild_all_editors` 只作为兜底。
+2. **让编辑器 Catalog 与查询标签实际数据库对齐**：
+   - `make_editor` 接收查询标签的 `database`/`database_override`，`Catalog.active_database` 取该值；
+   - 打开其他库查询、切库时同步加载/切换该库对象；`active_database` 缺失时不要把候选清空，可按「当前所有已加载对象 + 数据库候选」降级并提示。
+3. **重做语句边界切分**：
+   - 在 `scan_sql` 中把 `GO`（单独成行、大小写不敏感）识别为批处理边界；支持换行后新语句的识别（结合「语句未以操作符/括号结束」的启发式，或至少 `GO` + `;` + `CREATE/ALTER/DROP/...` 等强起始词）；
+   - 状态机不再只看 `first_word`，而是支持在 `BEGIN/IF/ELSE/WHILE/TRY/CATCH`、过程/触发器/函数体以及批处理内查找「最近一个未被括号包裹的语句起始关键字」。
+4. **把 sqlparser 降级为辅助分析**：
+   - 不再依赖「整条 SQL 解析成功」才能拿到表/别名；对输入中的 SQL 优先用 T-SQL 词法级扫描（支持 `USING`、`APPLY`、`PIVOT`、`OUTPUT INTO`、表提示、`OPTION`、`MERGE`、`DELETE alias FROM` 等）；
+   - 修正 `sqlparser` 结果：过滤把 `OPTION`/`WITH`/`ON`/`USING` 等保留字误当别名的情况；
+   - 缓存解析失败时不要阻塞或拖慢每次补全（可只对较长/已稳定语句尝试 AST）。
+5. **状态机与候选/触发集中化**：
+   - 每个 MSSQL 状态显式声明 `clause`、候选来源（关键字/静态/表/列）、空格/`(`/`)`/`,`/`=` 是否触发，避免白名单散落三处；
+   - 合并旧 `mssql_hint_clause`/`ddl_clause`/`clause_at` 中与 T-SQL 状态机重复且语义冲突的分支，或明确标注仅作为非 MSSQL/最后兜底；
+   - 字符串字面量上下文（`USE HINT ('...')` 等）提供 `in_literal` 例外白名单。
+6. **补充测试矩阵**：
+   - App 级测试：Metadata 异步返回/刷新后编辑器补全 Catalog 是否更新；`database_override` 与切库后 `ON`/`FROM` 候选是否对应正确数据库；
+   - 上下文测试：无分号换行、`GO`、多语句、过程/触发器/IF 体内、大小写混合、注释、字符串字面量、嵌套括号；
+   - 回归测试：`OPTION (...)`、`WITH (NOLOCK)`、`CREATE INDEX ... WITH (...)`、`MERGE ... ON ` 输入中的表/别名/列。
+
+---
+
+## 9. 相关文件索引
+
+| 路径 | 作用 |
+| --- | --- |
+| `crates/dbcraft-app/src/app.rs:2394` | `make_editor` 生成一次性 Catalog 快照 |
+| `crates/dbcraft-app/src/app.rs:2451` | `rebuild_all_editors`（只在 snippet/设置变更时调用） |
+| `crates/dbcraft-app/src/app.rs:5101` | `refresh_metadata_with_system`（更新 metadata，不更新编辑器） |
+| `crates/dbcraft-app/src/app.rs:5667` / `5695` | `switch_tab_database` / `apply_current_database` |
+| `crates/dbcraft-app/src/app.rs:2509` | `create_tab_with_options`（`database_override` 未同步到 Catalog） |
+| `crates/dbcraft-app/src/app/sidebar.rs:528` | `TreeJobOutcome::Metadata` 合并对象树元数据 |
+| `crates/dbcraft-app/src/sql_assist.rs:84` | `SqlAssist` 构造，持有 `CompletionEngine` |
+| `crates/dbcraft-sql/src/completion/core.rs:1906` | 语句边界仅识别 `;` |
+| `crates/dbcraft-sql/src/completion/core.rs:1942` | 正则 `parse_tables`（回退表提取） |
+| `crates/dbcraft-sql/src/completion/core.rs:2808` | `extract_completion_context` 的上下文/子句判定顺序 |
+| `crates/dbcraft-sql/src/completion/mssql/states.rs:26` | MSSQL 顶层状态机（按首关键字分发） |
+| `crates/dbcraft-sql/src/completion/analysis.rs:105` | `sqlparser` 分析入口与失败缓存 |
+| `crates/dbcraft-sql/src/completion/engine.rs:1411` / `1478` | `environment_for` / `base_groups`（对象与 schema 候选来源） |
+| `vendor/egui-pop-editors/src/assist_ui.rs:218` | 输入触发补全逻辑（弹窗打开时字母不重新请求） |
+
+
+---
+
+## 10. 本次已落地的修复（2026-12-17）
+
+对应上面的 P0/P1 根因，本次提交做了以下改动：
+
+1. **补全 Catalog 实时化（解决 P0-1）**
+   - `crates/dbcraft-app/src/sql_assist.rs` 新增 `SharedCatalog`（`Arc<RwLock<Catalog>>` + revision）；`SqlAssist` 持有共享句柄，在 `complete`/`hover` 前按 revision 自动 `engine.set_catalog(...)`，不需要重建编辑器。
+   - `crates/dbcraft-app/src/app.rs`：`QueryTab` 新增 `completion_database` 与 `completion_catalog`；`make_editor` 创建并返回 `SharedCatalog`；新增 `completion_catalog_for` 与 `sync_completion_catalogs`。
+   - 以下路径都会调用 `sync_completion_catalogs()` 或通过新的共享句柄读取最新元数据：
+     - `sidebar.rs` 的 `TreeJobOutcome::Metadata`（对象树/懒加载数据库对象/刷新结果合并后）；
+     - `sidebar.rs` 的 `TreeJobOutcome::TableExtras`（展开表加载索引/外键等之后）；
+     - `sidebar.rs::set_tree_current_database`（对象树切换当前库）；
+     - `app.rs::refresh_metadata_with_system`（顶部刷新/连接配置重载）；
+     - `app.rs::apply_current_database` / `switch_tab_database`（查询标签切换数据库）；
+     - `app.rs::create_tab_with_options` 在 `database_override` 指向的数据库尚无对象时同步加载该库对象。
+2. **数据库对齐（解决 P0-3）**
+   - `QueryTab.completion_database` 记录数据库覆盖值，`make_editor`/`completion_catalog_for` 用其覆盖 `Catalog.active_database`；`active_database` 缺失时回退到连接配置的 database 或 `Catalog.databases` 的第一个库，避免对象候选因空字符串请求而全部丢失。
+   - `switch_tab_database` 同步更新当前标签的 `completion_database`。
+3. **语句边界（解决 P0-2）**
+   - `core.rs::scan_sql` 增加 `refine_statement_bounds`：在掩码文本上识别单独成行的 `GO`（支持 `GO 2` 形式的计数）以及行首强语句关键字（`CREATE/ALTER/DROP/TRUNCATE/MERGE/...`），并用上一行结尾字符/连接词（`, ( = UNION INTO AS WITH` 等）作为续行保护，避免拆断多行语句。
+   - 覆盖场景：无分号换行、`GO` 分批、过程/触发器/`BEGIN` 体内新起行的 `CREATE INDEX ... ON`，均能恢复 `create-index-on` 上下文并弹出表候选。
+4. **sqlparser 回退与别名清洗（缓解 P1-1）**
+   - `analysis.rs` 对 sqlparser 给出的表别名过滤 SQL 保留/子句词（修复 `OPTION (RECOMPILE)` 被识别为表别名的问题）。
+   - `core.rs::parse_tables` 的 `RELATION_RE` 增加 `USING`，`RELATION_STOP_RE` 增加 `USING/WITH/WHEN/INCLUDE/PIVOT/UNPIVOT/TABLESAMPLE` 等，输入中的 `MERGE ... USING ... ON` 不再丢失源表，`FROM t WITH (NOLOCK) WHERE` 也能正确提取表且不污染别名；`RESERVED_KEYWORDS` 增补 `OPTION/OUTPUT/APPLY/PIVOT/UNPIVOT/FOR/INCLUDE` 等。
+5. **新增回归测试**
+   - `crates/dbcraft-sql/tests/mssql_syntax_completion.rs` 增加：
+     - `mssql_scripts_without_semicolons_and_go_batches_keep_context`（换行/`GO`/过程体/多行 UPDATE/GO 后 SELECT）；
+     - `mssql_table_fallback_survives_incomplete_sql_and_aliases`（`WITH (NOLOCK) WHERE`、`MERGE USING` 输入中、`OPTION` 别名清洗、列补全）。
+   - `crates/dbcraft-app/src/sql_assist.rs` 增加 `live_catalog_updates_reach_existing_editor`，验证 `SharedCatalog.replace` 后已存在编辑器无需重建即可拿到新表候选。
+
+仍未做（后续可继续）：
+- `in_literal` 下的 `USE HINT ('...')`/`LABEL = '...'` 等字符串内提示例外；
+- 更完整的嵌套语句/控制流体专用状态（如 `IF ... BEGIN` 内非行首的 DDL 语句）；
+- 把状态机与旧 `clause_at`/`ddl_clause` 彻底合并，减少双路径。

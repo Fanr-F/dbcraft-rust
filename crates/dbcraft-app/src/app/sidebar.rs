@@ -612,6 +612,7 @@ impl DbCraftApp {
                         state.session = Some(session);
                         state.status = TreeStatus::Ready;
                         state.message = metadata_error;
+                        self.sync_completion_catalogs();
                     }
                     Err(error) => {
                         let has_metadata = self.metadata.contains_key(&job.connection_id);
@@ -655,6 +656,7 @@ impl DbCraftApp {
                         if applied {
                             state.failed_table_extras.remove(&key);
                             state.loaded_table_extras.insert(key);
+                            self.sync_completion_catalogs();
                         } else {
                             state.failed_table_extras.insert(key);
                             state.message =
@@ -1241,6 +1243,7 @@ impl DbCraftApp {
         if let Some(metadata) = self.metadata.get_mut(&connection_id) {
             metadata.current_database = Some(database.clone());
         }
+        self.sync_completion_catalogs();
         self.save_connections();
         self.status = format!("{} 当前库已切换为 {database}", profile.name);
     }
@@ -2982,72 +2985,117 @@ fn paint_tree_icon(
     icon: TreeIcon,
     color: egui::Color32,
 ) {
-    let stroke = egui::Stroke::new(1.2, color);
-    let r = rect.shrink(1.5);
+    let k = rect.width().min(rect.height()) / 24.0;
+    let at = |x: f32, y: f32| {
+        egui::pos2(rect.left() + x * k, rect.top() + y * k)
+    };
+    let stroke = egui::Stroke::new((1.7 * k).max(1.0), color);
+    let arc = |cx: f32, cy: f32, rx: f32, ry: f32, from: f32, to: f32, steps: usize| {
+        (0..=steps)
+            .map(|index| {
+                let t = from + (to - from) * index as f32 / steps as f32;
+                at(cx + rx * t.cos(), cy + ry * t.sin())
+            })
+            .collect::<Vec<_>>()
+    };
+    let quad = |p0: (f32, f32), control: (f32, f32), p1: (f32, f32), steps: usize| {
+        (0..=steps)
+            .map(|index| {
+                let t = index as f32 / steps as f32;
+                let u = 1.0 - t;
+                at(
+                    u * u * p0.0 + 2.0 * u * t * control.0 + t * t * p1.0,
+                    u * u * p0.1 + 2.0 * u * t * control.1 + t * t * p1.1,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     match icon {
+        // Lucide `database`: top ellipse + cylinder body + middle band.
         TreeIcon::Database => {
-            let top = egui::Rect::from_min_max(r.min, egui::pos2(r.right(), r.top() + r.height() * 0.32));
-            painter.rect_stroke(top, 2.0, stroke, egui::StrokeKind::Inside);
-            painter.line_segment(
-                [egui::pos2(top.left(), top.bottom()), egui::pos2(top.left(), r.bottom() - 1.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(top.right(), top.bottom()), egui::pos2(top.right(), r.bottom() - 1.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(r.left(), r.bottom() - 1.0), egui::pos2(r.right(), r.bottom() - 1.0)],
-                stroke,
-            );
-            painter.line_segment(
-                [egui::pos2(r.left(), r.top() + r.height() * 0.58), egui::pos2(r.right(), r.top() + r.height() * 0.58)],
-                stroke,
-            );
+            let mut top = arc(12.0, 5.0, 9.0, 3.0, 0.0, std::f32::consts::TAU, 28);
+            top.pop();
+            painter.add(egui::Shape::closed_line(top, stroke));
+            let mut body = vec![at(3.0, 5.0), at(3.0, 19.0)];
+            body.extend(arc(12.0, 19.0, 9.0, 3.0, std::f32::consts::PI, 0.0, 18));
+            body.push(at(21.0, 5.0));
+            painter.add(egui::Shape::line(body, stroke));
+            let mut middle = arc(12.0, 12.0, 9.0, 3.0, std::f32::consts::PI, 0.0, 18);
+            middle.pop();
+            painter.add(egui::Shape::line(middle, stroke));
         }
+        // Lucide `folder`: tab on the left, rounded corners, body below y=6.
         TreeIcon::Folder => {
-            let points = vec![
-                egui::pos2(r.left(), r.top() + r.height() * 0.22),
-                egui::pos2(r.left() + r.width() * 0.42, r.top() + r.height() * 0.22),
-                egui::pos2(r.left() + r.width() * 0.52, r.top() + r.height() * 0.38),
-                egui::pos2(r.right(), r.top() + r.height() * 0.38),
-                egui::pos2(r.right(), r.bottom() - 1.0),
-                egui::pos2(r.left(), r.bottom() - 1.0),
-            ];
+            let mut points = vec![at(20.0, 20.0)];
+            points.extend(arc(20.0, 18.0, 2.0, 2.0, std::f32::consts::FRAC_PI_2, 0.0, 6));
+            points.push(at(22.0, 8.0));
+            points.extend(arc(20.0, 8.0, 2.0, 2.0, 0.0, -std::f32::consts::FRAC_PI_2, 6));
+            points.push(at(12.1, 6.0));
+            points.extend(quad((12.1, 6.0), (11.0, 6.0), (10.41, 5.1), 4));
+            points.push(at(9.6, 3.9));
+            points.extend(quad((9.6, 3.9), (9.1, 3.2), (7.93, 3.0), 4));
+            points.push(at(4.0, 3.0));
+            points.extend(arc(4.0, 5.0, 2.0, 2.0, -std::f32::consts::FRAC_PI_2, -std::f32::consts::PI, 6));
+            points.push(at(2.0, 18.0));
+            points.extend(arc(4.0, 18.0, 2.0, 2.0, std::f32::consts::PI, std::f32::consts::FRAC_PI_2, 6));
             painter.add(egui::Shape::closed_line(points, stroke));
         }
+        // Lucide `table-2`: rounded square with a top header row and left column.
         TreeIcon::Table => {
-            painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Inside);
-            let y = r.top() + r.height() * 0.34;
-            painter.line_segment([egui::pos2(r.left(), y), egui::pos2(r.right(), y)], stroke);
-            let x = r.left() + r.width() * 0.4;
-            painter.line_segment([egui::pos2(x, y), egui::pos2(x, r.bottom())], stroke);
+            let bounds = egui::Rect::from_min_max(at(3.0, 3.0), at(21.0, 21.0));
+            painter.rect_stroke(bounds, 2.0 * k, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([at(3.0, 9.0), at(21.0, 9.0)], stroke);
+            painter.line_segment([at(9.0, 3.0), at(9.0, 21.0)], stroke);
         }
+        // Lucide `eye`: lens outline + pupil.
         TreeIcon::View => {
-            painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Inside);
-            painter.circle_stroke(r.center(), r.width() * 0.22, stroke);
+            let mut lens = arc(12.0, 12.0, 9.9, 6.6, 0.0, std::f32::consts::TAU, 30);
+            lens.pop();
+            painter.add(egui::Shape::closed_line(lens, stroke));
+            painter.circle_stroke(at(12.0, 12.0), 3.0 * k, stroke);
         }
+        // Lucide `file-code-2` (script): folded page with code brackets.
         TreeIcon::Procedure | TreeIcon::Function => {
-            painter.rect_stroke(r, 2.0, stroke, egui::StrokeKind::Inside);
-            let lines = if matches!(icon, TreeIcon::Function) { 2 } else { 3 };
-            for index in 0..lines {
-                let y = r.top() + r.height() * (0.28 + index as f32 * 0.22);
-                painter.line_segment(
-                    [egui::pos2(r.left() + 3.0, y), egui::pos2(r.right() - 3.0, y)],
-                    stroke,
-                );
-            }
+            let mut page = vec![at(4.0, 12.15), at(4.0, 4.0)];
+            page.extend(arc(6.0, 4.0, 2.0, 2.0, std::f32::consts::PI, 1.5 * std::f32::consts::PI, 6));
+            page.push(at(14.0, 2.0));
+            page.extend(quad((14.0, 2.0), (18.6, 2.8), (20.0, 8.0), 8));
+            page.push(at(20.0, 20.0));
+            page.extend(arc(18.0, 20.0, 2.0, 2.0, 0.0, std::f32::consts::FRAC_PI_2, 6));
+            page.push(at(14.65, 22.0));
+            painter.add(egui::Shape::line(page, stroke));
+            let mut fold = vec![at(14.0, 2.0), at(14.0, 7.0)];
+            fold.extend(quad((14.0, 7.0), (14.0, 8.0), (15.0, 8.0), 3));
+            fold.push(at(20.0, 8.0));
+            painter.add(egui::Shape::line(fold, stroke));
+            painter.add(egui::Shape::line(
+                vec![at(5.0, 16.0), at(2.0, 19.0), at(5.0, 22.0)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![at(9.0, 22.0), at(12.0, 19.0), at(9.0, 16.0)],
+                stroke,
+            ));
         }
+        // Lucide `play`: rounded outlined triangle for SQL Server Agent.
         TreeIcon::Agent => {
             let points = vec![
-                egui::pos2(r.left() + 2.0, r.top() + 1.0),
-                egui::pos2(r.right() - 1.0, r.center().y),
-                egui::pos2(r.left() + 2.0, r.bottom() - 1.0),
+                at(5.0, 6.1),
+                at(5.5, 4.8),
+                at(7.0, 4.4),
+                at(18.3, 10.5),
+                at(19.5, 11.3),
+                at(20.0, 12.0),
+                at(19.5, 12.7),
+                at(18.3, 13.5),
+                at(7.0, 19.6),
+                at(5.5, 19.2),
+                at(5.0, 17.9),
             ];
             painter.add(egui::Shape::closed_line(points, stroke));
         }
         TreeIcon::Dot => {
-            painter.circle_filled(r.center(), r.width() * 0.28, color);
+            painter.circle_filled(rect.center(), 3.5, color);
         }
     }
 }
@@ -3082,6 +3130,48 @@ fn tree_row(
     selected: bool,
     muted: bool,
 ) -> TreeRow {
+    tree_row_inner(
+        ui, depth, label, right, chevron, icon, selected, muted, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_row_with_status(
+    ui: &mut egui::Ui,
+    depth: usize,
+    label: &str,
+    right: Option<&str>,
+    chevron: Option<bool>,
+    icon: Option<TreeIcon>,
+    selected: bool,
+    muted: bool,
+    inline_status: Option<(&str, egui::Color32)>,
+) -> TreeRow {
+    tree_row_inner(
+        ui,
+        depth,
+        label,
+        right,
+        chevron,
+        icon,
+        selected,
+        muted,
+        inline_status,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tree_row_inner(
+    ui: &mut egui::Ui,
+    depth: usize,
+    label: &str,
+    right: Option<&str>,
+    chevron: Option<bool>,
+    icon: Option<TreeIcon>,
+    selected: bool,
+    muted: bool,
+    inline_status: Option<(&str, egui::Color32)>,
+) -> TreeRow {
     let tokens = Tokens::of(ui.ctx());
     let faint = faint_color(ui.visuals().dark_mode);
     let width = ui.available_width().max(80.0);
@@ -3091,7 +3181,11 @@ fn tree_row(
     let painter = ui.painter();
     let row_rect = rect.shrink2(egui::vec2(2.0, 1.0));
     if selected {
-        painter.rect_filled(row_rect, 5.0, mix_color(tokens.surface.panel, tokens.accent.default, 0.14));
+        painter.rect_filled(
+            row_rect,
+            5.0,
+            mix_color(tokens.surface.panel, tokens.accent.default, 0.14),
+        );
     } else if hovered {
         painter.rect_filled(row_rect, 5.0, tokens.surface.raised);
     }
@@ -3104,18 +3198,51 @@ fn tree_row(
         );
         chevron_rect = Some(cr);
         if open {
-            Icon::ChevronDown.paint(painter, cr, if hovered || selected { tokens.text.default } else { tokens.text.muted });
+            Icon::ChevronDown.paint(
+                painter,
+                cr,
+                if hovered || selected {
+                    tokens.text.default
+                } else {
+                    tokens.text.muted
+                },
+            );
         } else {
-            Icon::ChevronRight.paint(painter, cr, if hovered || selected { tokens.text.default } else { tokens.text.muted });
+            Icon::ChevronRight.paint(
+                painter,
+                cr,
+                if hovered || selected {
+                    tokens.text.default
+                } else {
+                    tokens.text.muted
+                },
+            );
         }
         x += 15.0;
     }
+    let soft_text = mix_color(tokens.text.default, tokens.text.muted, 0.32);
+    let text_color = if muted {
+        faint
+    } else if selected || hovered {
+        tokens.text.default
+    } else {
+        soft_text
+    };
     if let Some(icon) = icon {
+        let icon_size = match icon {
+            TreeIcon::Folder => 13.0,
+            TreeIcon::Dot => 7.0,
+            _ => 14.0,
+        };
         let ir = egui::Rect::from_center_size(
             egui::pos2(x + 7.0, rect.center().y),
-            egui::vec2(14.0, 14.0),
+            egui::vec2(icon_size, icon_size),
         );
-        let icon_color = if muted { faint } else if selected { tokens.text.default } else { tokens.text.muted };
+        let icon_color = if matches!(icon, TreeIcon::Dot) && !muted {
+            tokens.status.success
+        } else {
+            text_color
+        };
         paint_tree_icon(painter, ir, icon, icon_color);
         x += 18.0;
     }
@@ -3126,29 +3253,56 @@ fn tree_row(
         let galley = painter.layout_no_wrap(right.to_string(), right_font.clone(), faint);
         right_width = galley.size().x;
         painter.galley(
-            egui::pos2(rect.right() - 8.0 - right_width, rect.center().y - galley.size().y / 2.0),
+            egui::pos2(
+                rect.right() - 8.0 - right_width,
+                rect.center().y - galley.size().y / 2.0,
+            ),
             galley,
             faint,
         );
     }
-    let max_width = (rect.right() - 8.0 - right_width - if right.is_some() { 6.0 } else { 0.0 } - x).max(12.0);
-    let text_color = if muted {
-        faint
-    } else if selected {
-        tokens.text.strong
-    } else if hovered {
-        tokens.text.default
+    let available_end = rect.right()
+        - 8.0
+        - right_width
+        - if right.is_some() { 6.0 } else { 0.0 };
+    let max_width = (available_end - x).max(12.0);
+    if let Some((status, status_color)) = inline_status {
+        let status_font = egui::FontId::new(10.5, egui::FontFamily::Proportional);
+        let status_galley = painter.layout_no_wrap(
+            format!("({status})"),
+            status_font,
+            status_color,
+        );
+        let status_width = status_galley.size().x;
+        let gap = 5.0;
+        let label_max = (available_end - x - status_width - gap).max(12.0);
+        let label_width = paint_elided(
+            painter,
+            egui::pos2(x, rect.center().y - 7.0),
+            label,
+            label_font,
+            text_color,
+            label_max,
+        );
+        let status_x = (x + label_width + gap).min((available_end - status_width).max(x));
+        painter.galley(
+            egui::pos2(
+                status_x,
+                rect.center().y - status_galley.size().y / 2.0,
+            ),
+            status_galley,
+            status_color,
+        );
     } else {
-        tokens.text.default
-    };
-    paint_elided(
-        painter,
-        egui::pos2(x, rect.center().y - 7.0),
-        label,
-        label_font,
-        text_color,
-        max_width,
-    );
+        paint_elided(
+            painter,
+            egui::pos2(x, rect.center().y - 7.0),
+            label,
+            label_font,
+            text_color,
+            max_width,
+        );
+    }
     TreeRow {
         response,
         chevron_rect,
@@ -3876,6 +4030,13 @@ impl<'a> TreeUi<'a> {
             egui::vec2(3.0, card.height() - 12.0),
         );
         painter.rect_filled(bar, 1.5, dialect_color(profile.kind, dark));
+        // Reference connection row shows both the inset dialect bar and an
+        // 8px colored dot before the connection name.
+        painter.circle_filled(
+            egui::pos2(card.left() + 17.0, card.center().y),
+            4.0,
+            dialect_color(profile.kind, dark),
+        );
 
         // Environment badge and status dot at the right side of the card.
         let (env_label, env_tag) = environment_tag(profile);
@@ -3908,7 +4069,7 @@ impl<'a> TreeUi<'a> {
         }
         painter.circle_filled(dot_center, 3.5, dot_color);
 
-        let text_x = card.left() + 13.0;
+        let text_x = card.left() + 29.0;
         let right_reserved = badge_w + 24.0;
         let name_max = (card.right() - right_reserved - text_x).max(30.0);
         paint_elided(
@@ -4263,6 +4424,8 @@ impl<'a> TreeUi<'a> {
     ) {
         let database = info.name.as_str();
         let connection_id = profile.id;
+        let tokens = Tokens::of(ui.ctx());
+        let faint = faint_color(self.dark);
         let accessible = info.accessible;
         let current = metadata.current_database.as_deref() == Some(database);
         let system = is_system_database(profile.kind, database);
@@ -4282,50 +4445,26 @@ impl<'a> TreeUi<'a> {
                 .states
                 .get(&connection_id)
                 .is_some_and(|state| state.loaded_databases.contains(database));
-        let status_text = if !info.status.trim().is_empty() {
-            Some(info.status.clone())
-        } else {
-            metadata
-                .database_status
-                .get(database)
-                .filter(|status| !status.trim().is_empty())
-                .cloned()
+        let status_text = info.status_text();
+        let status_color = match info.status_severity() {
+            crate::metadata::DatabaseStatusSeverity::Error => tokens.status.danger,
+            crate::metadata::DatabaseStatusSeverity::Warning => tokens.status.warning,
+            _ if info.has_mirroring() => tokens.accent.default,
+            _ => faint,
         };
-        let state_label = info.state_label();
         let mut right = String::new();
-        if !accessible {
-            right.push_str("不可访问");
-            if !state_label.is_empty() {
-                right.push_str(" · ");
-                right.push_str(state_label);
-            }
-        } else if let Some(status) = &status_text {
-            right.push_str(status);
-            if !state_label.is_empty() {
-                right.push_str(" · ");
-                right.push_str(state_label);
-            }
-        } else if !state_label.is_empty() {
-            right.push_str(state_label);
-        } else if info.read_only {
-            right.push_str("只读");
-        }
         if current {
-            if !right.is_empty() {
-                right.push_str(" · ");
-            }
             right.push_str("当前");
         } else if system {
-            if !right.is_empty() {
-                right.push_str(" · ");
-            }
             right.push_str("系统");
         }
         let right_opt = if right.is_empty() { None } else { Some(right.as_str()) };
         let selected = self.states.get(&connection_id).is_some_and(|state| {
             state.selected.as_deref() == Some(key.as_str())
         });
-        let row = tree_row(
+        let inline_status = (!status_text.is_empty())
+            .then_some((status_text.as_str(), status_color));
+        let row = tree_row_with_status(
             ui,
             depth,
             database,
@@ -4334,39 +4473,62 @@ impl<'a> TreeUi<'a> {
             Some(TreeIcon::Database),
             selected,
             !accessible || (system && !current),
+            inline_status,
         );
-        let mut detail = format!("数据库：{database}");
-        detail.push_str(if accessible {
-            "\n状态：可访问"
+        let mut detail = if system {
+            format!("{database}（系统数据库，默认收起）")
         } else {
-            "\n状态：不可访问"
-        });
-        if !info.state.trim().is_empty() {
-            detail.push_str(&format!("\n目录状态：{}", info.state.trim()));
+            database.to_string()
+        };
+        if !info.state.is_empty() {
+            let state_label = info.state_label();
+            let label = if state_label.is_empty() {
+                info.state.as_str()
+            } else {
+                state_label
+            };
+            detail.push_str(&format!("\n状态：{label}（{}）", info.state));
+        }
+        if info.has_mirroring() {
+            detail.push_str(&format!(
+                "\n镜像：{}",
+                info.mirror_role_label()
+            ));
+            detail.push_str(&format!(
+                "\n同步：{}",
+                info.mirror_state_label()
+            ));
+            detail.push_str(&format!(
+                "\n安全级别：{}",
+                info.mirror_safety_label()
+            ));
+            if !info.mirror_partner.is_empty() {
+                detail.push_str(&format!("\n伙伴：{}", info.mirror_partner));
+            }
+            if !info.mirror_witness.is_empty() {
+                let witness_state = info.witness_state_label();
+                detail.push_str(&format!(
+                    "\n见证：{}{}",
+                    info.mirror_witness,
+                    if witness_state.is_empty() {
+                        String::new()
+                    } else {
+                        format!("（{witness_state}）")
+                    }
+                ));
+            }
+        }
+        if !info.availability_group.is_empty() {
+            detail.push_str(&format!("\n可用性组：{}", info.availability_group));
+        }
+        if !info.sync_state.is_empty() {
+            detail.push_str(&format!("\n同步状态：{}", info.sync_state));
         }
         if info.read_only {
             detail.push_str("\n只读数据库");
         }
-        if !info.mirror_role.trim().is_empty() {
-            detail.push_str(&format!("\n镜像角色：{}", info.mirror_role.trim()));
-        }
-        if !info.mirror_state.trim().is_empty() {
-            detail.push_str(&format!("\n镜像状态：{}", info.mirror_state.trim()));
-        }
-        if !info.availability_group.trim().is_empty() {
-            detail.push_str(&format!(
-                "\n可用性组：{}",
-                info.availability_group.trim()
-            ));
-        }
-        if !info.sync_state.trim().is_empty() {
-            detail.push_str(&format!("\n同步状态：{}", info.sync_state.trim()));
-        }
-        if let Some(status) = status_text.as_deref().filter(|status| !status.trim().is_empty()) {
-            detail.push_str(&format!("\n状态摘要：{status}"));
-        }
         if !accessible {
-            detail.push_str("\n当前用户无法访问，摘要在恢复可用后可展开。");
+            detail.push_str("\n该数据库当前不可访问；恢复或故障转移完成前不能展开。");
         }
         let response = row
             .response
@@ -4405,30 +4567,32 @@ impl<'a> TreeUi<'a> {
         if clicked_arrow && self.search.is_empty() {
             self.toggle_open(&key, default_open);
             open = !open;
-        }
-        if clicked_label {
-            let was_open = open;
-            if !open && self.search.is_empty() {
-                self.toggle_open(&key, default_open);
-                open = true;
-            }
-            if !current {
-                *self.action = Some(TreeAction::SetCurrentDatabase(
-                    connection_id,
-                    database.to_string(),
-                ));
-            } else if !was_open || !loaded {
+            if open && accessible && !loading {
                 *self.action = Some(TreeAction::RefreshDatabase(
                     connection_id,
                     database.to_string(),
                 ));
             }
         }
-        if clicked_arrow && open && accessible && !loading && self.search.is_empty() {
-            *self.action = Some(TreeAction::RefreshDatabase(
-                connection_id,
-                database.to_string(),
-            ));
+        if clicked_label {
+            let was_open = open;
+            if self.search.is_empty() {
+                self.toggle_open(&key, default_open);
+                open = !open;
+            }
+            if open {
+                if !current {
+                    *self.action = Some(TreeAction::SetCurrentDatabase(
+                        connection_id,
+                        database.to_string(),
+                    ));
+                } else if !was_open || !loaded {
+                    *self.action = Some(TreeAction::RefreshDatabase(
+                        connection_id,
+                        database.to_string(),
+                    ));
+                }
+            }
         }
         if open
             && !loaded
@@ -5068,35 +5232,28 @@ impl<'a> TreeUi<'a> {
         );
         let double = response.double_clicked();
         let clicked = response.clicked();
+        let _ = response
+            .clone()
+            .on_hover_text("单击展开 / 收起，双击打开表数据，右键查看更多操作");
         if double {
             if let Some(state) = self.states.get_mut(&connection_id) {
                 state.selected = Some(row_key.clone());
             }
             *self.action = Some(TreeAction::TableData(connection_id, table_ref.clone()));
         } else if clicked {
-            let on_chevron = response
-                .interact_pointer_pos()
-                .zip(row.chevron_rect)
-                .is_some_and(|(pos, rect)| rect.contains(pos));
-            if on_chevron {
-                let mut opened = false;
-                if let Some(state) = self.states.get_mut(&connection_id) {
-                    if !state.expanded_tables.remove(&base) {
-                        state.expanded_tables.insert(base.clone());
-                        opened = true;
-                    }
+            let mut opened = false;
+            if let Some(state) = self.states.get_mut(&connection_id) {
+                state.selected = Some(row_key.clone());
+                if !state.expanded_tables.remove(&base) {
+                    state.expanded_tables.insert(base.clone());
+                    opened = true;
                 }
-                if opened {
-                    *self.action = Some(TreeAction::RefreshTableExtras(
-                        connection_id,
-                        table_ref.clone(),
-                    ));
-                }
-            } else {
-                if let Some(state) = self.states.get_mut(&connection_id) {
-                    state.selected = Some(row_key.clone());
-                }
-                *self.action = Some(TreeAction::QueryTable(connection_id, table_ref.clone()));
+            }
+            if opened {
+                *self.action = Some(TreeAction::RefreshTableExtras(
+                    connection_id,
+                    table_ref.clone(),
+                ));
             }
         }
 
@@ -5123,6 +5280,13 @@ impl<'a> TreeUi<'a> {
             let open_data_label = if is_view { "打开视图数据" } else { "打开表数据" };
             if ui.button(open_data_label).clicked() {
                 menu_action = Some(TreeAction::TableData(
+                    profile_owned.id,
+                    table_ref_menu.clone(),
+                ));
+                ui.close();
+            }
+            if !is_view && ui.button("查询前 100 行").clicked() {
+                menu_action = Some(TreeAction::QueryTable(
                     profile_owned.id,
                     table_ref_menu.clone(),
                 ));

@@ -111,6 +111,9 @@ impl CatalogProvider<'_> {
                     name: routine.name.clone(),
                     kind: match routine.kind {
                         RoutineKind::Procedure => CompletionObjectKind::Procedure,
+                        RoutineKind::Function if routine.table_valued => {
+                            CompletionObjectKind::TableFunction
+                        }
                         RoutineKind::Function => CompletionObjectKind::Function,
                     },
                     schema,
@@ -312,8 +315,20 @@ impl CompletionMetadataProvider for CatalogProvider<'_> {
 fn object_relation_kind(kind: CompletionObjectKind) -> CompletionKind {
     match kind {
         CompletionObjectKind::Table => CompletionKind::Table,
-        CompletionObjectKind::View | CompletionObjectKind::Function => CompletionKind::View,
+        CompletionObjectKind::View | CompletionObjectKind::TableFunction => CompletionKind::View,
+        CompletionObjectKind::Function => CompletionKind::Function,
         CompletionObjectKind::Procedure => CompletionKind::Procedure,
+    }
+}
+
+fn object_detail(object: &CompletionObject) -> String {
+    match object.kind {
+        CompletionObjectKind::Table => "表".to_string(),
+        CompletionObjectKind::View => "视图".to_string(),
+        CompletionObjectKind::TableFunction => "表值函数".to_string(),
+        CompletionObjectKind::Function => "函数".to_string(),
+        CompletionObjectKind::Procedure if object.extended => "扩展存储过程".to_string(),
+        CompletionObjectKind::Procedure => "存储过程".to_string(),
     }
 }
 
@@ -323,7 +338,12 @@ fn merge_objects(lists: Vec<Vec<CompletionObject>>) -> Vec<CompletionObject> {
     for list in lists {
         for object in list {
             let key = format!(
-                "{}:{:?}",
+                "{}:{}:{:?}",
+                object
+                    .schema
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_lowercase(),
                 object.name.to_lowercase(),
                 object.kind
             );
@@ -389,6 +409,7 @@ fn object_candidates(
             let normalized = profile.normalize_table_name(&label, lower_case_table_names);
             let mut item = CompletionCandidate::new(label, kind);
             item.insert_text = Some(quote_completion_identifier(Some(dialect), &normalized));
+            item.detail = Some(object_detail(object));
             item.priority = Some(
                 completion_kind_priority(kind) + if system { 10 } else { 0 },
             );
@@ -563,24 +584,85 @@ fn contains_as_keyword(text: &str) -> bool {
         .any(|word| word.eq_ignore_ascii_case("AS"))
 }
 
+fn is_column_clause(clause: &str) -> bool {
+    matches!(
+        clause,
+        "select"
+            | "where"
+            | "on"
+            | "set"
+            | "order by"
+            | "group by"
+            | "having"
+            | "returning"
+            | "values"
+            | "mssql-create-index-columns"
+            | "mssql-create-index-include-columns"
+    )
+}
+
 fn pick_for_clause(
     candidates: Vec<CompletionCandidate>,
+    clause: &str,
     context_kinds: &[CompletionKind],
     allow_schemas: bool,
 ) -> Vec<CompletionCandidate> {
-    if context_kinds.is_empty() {
-        return candidates;
+    if clause == "use" {
+        return candidates
+            .into_iter()
+            .filter(|candidate| candidate.kind == CompletionKind::Database)
+            .collect();
     }
+    if matches!(clause, "mssql-trigger-target" | "mssql-merge-target") {
+        return candidates
+            .into_iter()
+            .filter(|candidate| {
+                matches!(
+                    candidate.kind,
+                    CompletionKind::Keyword
+                        | CompletionKind::Table
+                        | CompletionKind::View
+                        | CompletionKind::Schema
+                        | CompletionKind::Database
+                )
+            })
+            .collect();
+    }
+    if !context_kinds.is_empty() {
+        return candidates
+            .into_iter()
+            .filter(|candidate| {
+                context_kinds.contains(&candidate.kind)
+                    || (allow_schemas
+                        && matches!(
+                            candidate.kind,
+                            CompletionKind::Schema | CompletionKind::Database
+                        ))
+            })
+            .collect();
+    }
+    if is_column_clause(clause) {
+        // Qualified expression positions may reference columns/aliases or a
+        // schema-qualified function/table, but never stored procedures.
+        return candidates
+            .into_iter()
+            .filter(|candidate| {
+                matches!(
+                    candidate.kind,
+                    CompletionKind::Column
+                        | CompletionKind::Alias
+                        | CompletionKind::Function
+                        | CompletionKind::Table
+                        | CompletionKind::View
+                )
+            })
+            .collect();
+    }
+    // Unknown clauses: keep the legacy behavior except that procedures are
+    // produced only for EXEC.
     candidates
         .into_iter()
-        .filter(|candidate| {
-            context_kinds.contains(&candidate.kind)
-                || (allow_schemas
-                    && matches!(
-                        candidate.kind,
-                        CompletionKind::Schema | CompletionKind::Database
-                    ))
-        })
+        .filter(|candidate| candidate.kind != CompletionKind::Procedure)
         .collect()
 }
 
@@ -599,7 +681,7 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
     let context_kinds = relation_kinds_for_clause(&context.clause);
     let allow_schemas = context_kinds.contains(&CompletionKind::Table);
     let pick = |candidates: Vec<CompletionCandidate>| {
-        pick_for_clause(candidates, &context_kinds, allow_schemas)
+        pick_for_clause(candidates, &context.clause, &context_kinds, allow_schemas)
     };
     let mut virtual_tables = extract_virtual_tables(&context.statement, Some(dialect));
     if !env.extra_virtual_tables.is_empty() {
@@ -828,7 +910,7 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
                                 names.push(schema.to_string());
                             }
                         }
-                        return schema_candidates(&names, dialect);
+                        return pick(schema_candidates(&names, dialect));
                     }
                     return columns_for_reference().unwrap_or_else(|| load_columns(&last));
                 }
@@ -893,6 +975,8 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         "order by",
         "group by",
         "having",
+        "mssql-create-index-columns",
+        "mssql-create-index-include-columns",
     ]
     .contains(&context.clause.as_str())
     {
@@ -1035,11 +1119,25 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
             }
         }
     } else if [
-        "from", "join", "into", "update", "table", "view", "exec", "execute",
+        "from",
+        "join",
+        "into",
+        "update",
+        "table",
+        "view",
+        "exec",
+        "execute",
+        "call",
+        "create-index-on",
+        "create-trigger-on",
+        "mssql-table-name",
+        "mssql-trigger-target",
+        "mssql-merge-target",
+        "mssql-merge-source",
     ]
     .contains(&context.clause.as_str())
     {
-        let is_exec = context.clause == "exec" || context.clause == "execute";
+        let is_exec = matches!(context.clause.as_str(), "exec" | "execute" | "call");
         let loaded = if is_exec {
             load_all_objects(&database)
         } else {
@@ -1418,9 +1516,10 @@ impl CompletionEngine {
             .map(|object| {
                 let kind = match object.kind {
                     CompletionObjectKind::Table => CompletionKind::Table,
-                    CompletionObjectKind::View | CompletionObjectKind::Function => {
+                    CompletionObjectKind::View | CompletionObjectKind::TableFunction => {
                         CompletionKind::View
                     }
+                    CompletionObjectKind::Function => CompletionKind::Function,
                     CompletionObjectKind::Procedure => CompletionKind::Procedure,
                 };
                 let name = if self.dialect == Dialect::MsSql {

@@ -9,7 +9,7 @@ use dbcraft_core::{
     Session, SqliteSession,
 };
 use dbcraft_export::{InsertDialect, to_csv, to_insert_sql_dialect, to_json, to_xlsx};
-use dbcraft_sql::{Dialect, check_statement, split_statements, statement_at};
+use dbcraft_sql::{Catalog, Dialect, check_statement, split_statements, statement_at};
 use dbcraft_storage::{
     AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, CustomSnippet, DraftStore,
     HistoryEntry, HistoryMeta, HistoryStore, ParsedSnippetFile, QueryDraft, SnippetDialect,
@@ -37,7 +37,7 @@ use crate::paths;
 use crate::plan_view::{PlanSnapshot, PlanView};
 use crate::query::{QueryEvent, QueryJob};
 use crate::result_grid::{ResultGrid, SortSpec};
-use crate::sql_assist::{CompletionRuntime, SqlAssist};
+use crate::sql_assist::{CompletionRuntime, SharedCatalog, SqlAssist};
 use crate::update;
 
 mod sidebar;
@@ -483,6 +483,12 @@ struct QueryTab {
     /// as absolute character ranges (start..end; empty for a plain cursor).
     snippet_jumps: Vec<(usize, usize)>,
     snippet_text_len: usize,
+    /// Database explicitly bound to this tab when it was opened from another
+    /// database/table. `None` follows the connection's current database.
+    completion_database: Option<String>,
+    /// Live catalog shared with the editor's completion provider so metadata
+    /// reloads reach open tabs without rebuilding the editor.
+    completion_catalog: SharedCatalog,
 }
 
 struct PendingRun {
@@ -2391,6 +2397,50 @@ impl DbCraftApp {
         );
     }
 
+    /// Builds the catalog snapshot used to seed an editor's completion
+    /// provider for the given connection and optional explicit database.
+    fn completion_catalog_for(&self, connection_id: u64, database: Option<&str>) -> Catalog {
+        let mut catalog = self
+            .metadata
+            .get(&connection_id)
+            .map(Metadata::catalog)
+            .unwrap_or_default();
+        if let Some(database) = database.map(str::trim).filter(|value| !value.is_empty()) {
+            catalog.active_database = Some(database.to_string());
+        }
+        if catalog.active_database.is_none() {
+            catalog.active_database = self
+                .connections
+                .get(connection_id)
+                .and_then(|profile| profile.database.clone())
+                .or_else(|| catalog.databases.first().cloned());
+        }
+        catalog
+    }
+
+    /// Pushes fresh metadata into every open editor's live completion catalog.
+    fn sync_completion_catalogs(&mut self) {
+        let updates: Vec<(usize, Catalog)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(index, tab)| {
+                (
+                    index,
+                    self.completion_catalog_for(
+                        tab.connection_id,
+                        tab.completion_database.as_deref(),
+                    ),
+                )
+            })
+            .collect();
+        for (index, catalog) in updates {
+            if let Some(tab) = self.tabs.get_mut(index) {
+                tab.completion_catalog.replace(catalog);
+            }
+        }
+    }
+
     fn make_editor(
         &self,
         editor_id: String,
@@ -2398,13 +2448,10 @@ impl DbCraftApp {
         kind: ConnectionKind,
         dialect: Dialect,
         sql: &str,
-    ) -> EditorState {
+        database: Option<&str>,
+    ) -> (EditorState, SharedCatalog) {
         let usage = completion_usage(&self.history);
-        let mut catalog = self
-            .metadata
-            .get(&connection_id)
-            .map(Metadata::catalog)
-            .unwrap_or_default();
+        let mut catalog = self.completion_catalog_for(connection_id, database);
         catalog.snippets = self
             .settings
             .custom_snippets
@@ -2434,22 +2481,24 @@ impl DbCraftApp {
             })
             .collect();
         let indent = " ".repeat(self.settings.editor_tab_size.clamp(1, 16) as usize);
-        EditorState::new(editor_id, sql)
+        let shared = SharedCatalog::new(catalog);
+        let editor = EditorState::new(editor_id, sql)
             .language("sql")
             .indent_with(&indent)
             .assist(Box::new(
-                SqlAssist::new_with_usage(
-                    catalog,
+                SqlAssist::new_with_shared_usage(
+                    shared.clone(),
                     usage,
                     self.settings.pinned_completions.clone(),
                     dialect,
                 )
                 .with_runtime(self.completion_runtime.clone()),
-            ))
+            ));
+        (editor, shared)
     }
 
     fn rebuild_all_editors(&mut self) {
-        let snapshots: Vec<(u64, String, Selection, ConnectionKind, Dialect)> = self
+        let snapshots: Vec<(u64, String, Selection, ConnectionKind, Dialect, Option<String>)> = self
             .tabs
             .iter()
             .map(|tab| {
@@ -2459,33 +2508,36 @@ impl DbCraftApp {
                     tab.editor.selection(),
                     tab.kind,
                     tab.dialect,
+                    tab.completion_database.clone(),
                 )
             })
             .collect();
-        let rebuilt: Vec<(u64, EditorState, Selection)> = snapshots
+        let rebuilt: Vec<(u64, EditorState, Selection, SharedCatalog)> = snapshots
             .into_iter()
-            .map(|(id, text, selection, kind, dialect)| {
+            .map(|(id, text, selection, kind, dialect, database)| {
                 let connection_id = self
                     .tabs
                     .iter()
                     .find(|tab| tab.id == id)
                     .map(|tab| tab.connection_id)
                     .unwrap_or_default();
-                let editor = self.make_editor(
+                let (editor, catalog) = self.make_editor(
                     format!("query-{id}"),
                     connection_id,
                     kind,
                     dialect,
                     &text,
+                    database.as_deref(),
                 );
                 let _ = editor.set_selection(selection);
-                (id, editor, selection)
+                (id, editor, selection, catalog)
             })
             .collect();
-        for (id, editor, selection) in rebuilt {
+        for (id, editor, selection, catalog) in rebuilt {
             if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
                 tab.editor = editor;
                 tab.editor.set_selection(selection);
+                tab.completion_catalog = catalog;
                 tab.snippet_jumps.clear();
             }
         }
@@ -2577,6 +2629,32 @@ impl DbCraftApp {
             };
             self.metadata.insert(connection_id, metadata);
         }
+        if let Some(database) = database_override
+            && let Some(metadata) = self.metadata.get_mut(&connection_id)
+        {
+            let has_objects = metadata
+                .tables
+                .iter()
+                .chain(metadata.views.iter())
+                .any(|table| {
+                    table
+                        .database
+                        .as_deref()
+                        .is_some_and(|target| target.eq_ignore_ascii_case(database))
+                });
+            if !has_objects {
+                let loaded = match profile.kind {
+                    ConnectionKind::Mysql => {
+                        Metadata::load_mysql_database(session.as_ref(), database, show_system)
+                    }
+                    ConnectionKind::Mssql => {
+                        Metadata::load_mssql_database(session.as_ref(), database, show_system)
+                    }
+                    ConnectionKind::Sqlite => Metadata::default(),
+                };
+                metadata.merge_database_objects(database, loaded);
+            }
+        }
         if let Some(state) = self.tree_states.get_mut(&connection_id)
             && state.status == sidebar::TreeStatus::Idle
         {
@@ -2615,12 +2693,13 @@ impl DbCraftApp {
 
         self.next_tab_id += 1;
         let id = self.next_tab_id;
-        let editor = self.make_editor(
+        let (editor, completion_catalog) = self.make_editor(
             format!("query-{id}"),
             connection_id,
             profile.kind,
             dialect,
             &sql,
+            database_override,
         );
         let session: Arc<dyn Session> = if profile.read_only {
             Arc::new(ReadOnlySession::new(session))
@@ -2657,6 +2736,8 @@ impl DbCraftApp {
             in_transaction: false,
             snippet_jumps: Vec::new(),
             snippet_text_len: 0,
+            completion_database: database_override.map(str::to_string),
+            completion_catalog,
         });
         self.active_tab = Some(self.tabs.len() - 1);
         Some(self.tabs.len() - 1)
@@ -5145,6 +5226,7 @@ impl DbCraftApp {
                 }
             }
         }
+        self.sync_completion_catalogs();
     }
 
     fn toggle_production(&mut self, id: u64) {
@@ -5684,6 +5766,9 @@ impl DbCraftApp {
         };
         match session.execute(&use_sql, 1) {
             Ok(_) => {
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.completion_database = Some(database.clone());
+                }
                 self.apply_current_database(connection_id, database);
             }
             Err(error) => {
@@ -5716,6 +5801,7 @@ impl DbCraftApp {
         }
         self.save_connections();
         self.refresh_metadata(connection_id);
+        self.sync_completion_catalogs();
         self.status = format!("{name} 当前库已切换为 {database}");
     }
 
@@ -20957,6 +21043,16 @@ fn history_connection_id(app: &DbCraftApp, entry: &HistoryEntry) -> Option<u64> 
         .or_else(|| app.connections.list().first().map(|profile| profile.id))
 }
 
+/// Tabs of SQL editors are prefixed with the connection name so several
+/// query tabs can be told apart at a glance.
+fn tab_connection_prefix(tab: &QueryTab) -> Option<&str> {
+    if tab.table.is_some() || tab.table_design.is_some() || tab.agent_job.is_some() {
+        return None;
+    }
+    let name = tab.connection_name.trim();
+    (!name.is_empty()).then_some(name)
+}
+
 fn tab_title(tab: &QueryTab) -> String {
     let mut title = tab
         .file_path
@@ -20966,7 +21062,11 @@ fn tab_title(tab: &QueryTab) -> String {
     if tab.file_path.is_some() && tab.editor.is_dirty() {
         title.push('*');
     }
-    title
+    match tab_connection_prefix(tab) {
+        Some(connection) if title.is_empty() => connection.to_string(),
+        Some(connection) => format!("{connection} {title}"),
+        None => title,
+    }
 }
 
 fn filters_from_env(columns: &[ColumnMeta]) -> Vec<ColumnFilter> {

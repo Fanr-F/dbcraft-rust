@@ -15,17 +15,6 @@ fn schema_filter(column: &str, include_system: bool) -> String {
     }
 }
 
-fn schema_scope_filter(column: &str, include_system: bool, database: Option<&str>) -> String {
-    let base = schema_filter(column, include_system);
-    match database {
-        Some(database) => format!(
-            "{base} AND {column} = {}",
-            mysql_literal(database)
-        ),
-        None => base,
-    }
-}
-
 fn mysql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
@@ -199,23 +188,37 @@ fn append_error(target: &mut Option<String>, error: String) {
     }
 }
 
-/// Per-database state shown in the object tree. The reference app keeps
-/// structured `accessible / state / mirroring` data so offline, restoring or
-/// inaccessible databases stay visible but disabled.
+/// Per-database state shown in the object tree. Mirrors the reference
+/// app's `DatabaseInfo` accessibility/state/mirroring model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DatabaseInfo {
     pub name: String,
     pub accessible: bool,
-    /// Catalog state text (`ONLINE`, `RESTORING`, `OFFLINE`, ...).
+    /// Normalized catalog state (`ONLINE`, `RESTORING`, ...); empty for
+    /// dialects without catalog state (SQLite / MySQL).
     pub state: String,
     pub read_only: bool,
-    /// Mirroring / availability-group summary label.
-    pub status: String,
-    /// Structured mirroring / availability-group details for the tooltip.
+    /// Mirroring role: `principal`, `mirror` or empty when not mirrored.
     pub mirror_role: String,
+    /// Mirroring state: `suspended`, `disconnected`, `synchronizing`,
+    /// `pending_failover`, `synchronized`, `unknown` or empty.
     pub mirror_state: String,
+    pub mirror_safety_level: String,
+    pub mirror_partner: String,
+    pub mirror_witness: String,
+    /// `unknown`, `connected`, `disconnected` or empty.
+    pub mirror_witness_state: String,
+    /// Availability-group details (best-effort extra beyond classic mirroring).
     pub availability_group: String,
     pub sync_state: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatabaseStatusSeverity {
+    Normal,
+    Warning,
+    Error,
+    Muted,
 }
 
 impl DatabaseInfo {
@@ -225,21 +228,151 @@ impl DatabaseInfo {
             accessible: true,
             state: String::new(),
             read_only: false,
-            status: String::new(),
             mirror_role: String::new(),
             mirror_state: String::new(),
+            mirror_safety_level: String::new(),
+            mirror_partner: String::new(),
+            mirror_witness: String::new(),
+            mirror_witness_state: String::new(),
             availability_group: String::new(),
             sync_state: String::new(),
         }
     }
 
-    pub fn state_label(&self) -> &str {
-        let state = self.state.trim();
-        if state.is_empty() || state.eq_ignore_ascii_case("ONLINE") {
-            ""
-        } else {
-            state
+    pub fn is_online(&self) -> bool {
+        self.state.is_empty() || self.state.eq_ignore_ascii_case("ONLINE")
+    }
+
+    pub fn state_label(&self) -> &'static str {
+        database_state_label(&self.state)
+    }
+
+    pub fn has_mirroring(&self) -> bool {
+        !self.mirror_role.is_empty() && !self.mirror_state.is_empty()
+    }
+
+    pub fn mirror_role_label(&self) -> &'static str {
+        match self.mirror_role.as_str() {
+            "principal" => "主体",
+            "mirror" => "镜像",
+            _ => "",
         }
+    }
+
+    pub fn mirror_state_label(&self) -> &'static str {
+        match self.mirror_state.as_str() {
+            "suspended" => "已挂起",
+            "disconnected" => "已断开",
+            "synchronizing" => "正在同步",
+            "pending_failover" => "等待故障转移",
+            "synchronized" => "已同步",
+            "unknown" => "未知",
+            _ => "",
+        }
+    }
+
+    pub fn mirror_safety_label(&self) -> &'static str {
+        match self.mirror_safety_level.as_str() {
+            "off" => "高性能（异步）",
+            "full" => "高安全（同步）",
+            "unknown" => "未知",
+            _ => "",
+        }
+    }
+
+    pub fn witness_state_label(&self) -> &'static str {
+        match self.mirror_witness_state.as_str() {
+            "unknown" => "未知",
+            "connected" => "已连接",
+            "disconnected" => "已断开",
+            _ => "",
+        }
+    }
+
+    /// Reference `databaseStatusText`: parenthesised status after the name.
+    /// Normal online databases show nothing; mirrored databases show
+    /// role + (non-online state) + mirror state.
+    pub fn status_text(&self) -> String {
+        if self.state.is_empty() && !self.has_mirroring() {
+            return String::new();
+        }
+        if self.has_mirroring() {
+            let mut parts = Vec::new();
+            let role = self.mirror_role_label();
+            if !role.is_empty() {
+                parts.push(role.to_string());
+            }
+            if !self.state.is_empty() && !self.is_online() {
+                let state = self.state_label();
+                if !state.is_empty() {
+                    parts.push(state.to_string());
+                }
+            }
+            let mirror = self.mirror_state_label();
+            parts.push(if mirror.is_empty() {
+                "未知".to_string()
+            } else {
+                mirror.to_string()
+            });
+            return parts.join("，");
+        }
+        if self.is_online() {
+            return String::new();
+        }
+        let label = self.state_label();
+        if label.is_empty() {
+            self.state.trim().to_string()
+        } else {
+            label.to_string()
+        }
+    }
+
+    pub fn status_severity(&self) -> DatabaseStatusSeverity {
+        if self.has_mirroring() {
+            return match self.mirror_state.as_str() {
+                "synchronized" => DatabaseStatusSeverity::Normal,
+                "synchronizing" | "pending_failover" => DatabaseStatusSeverity::Warning,
+                "suspended" | "disconnected" => DatabaseStatusSeverity::Error,
+                _ => DatabaseStatusSeverity::Muted,
+            };
+        }
+        match self.state.as_str() {
+            "ONLINE" => DatabaseStatusSeverity::Normal,
+            "RESTORING" | "RECOVERING" | "RECOVERY_PENDING" | "COPYING"
+            | "OFFLINE_SECONDARY" => DatabaseStatusSeverity::Warning,
+            "SUSPECT" | "EMERGENCY" | "OFFLINE" => DatabaseStatusSeverity::Error,
+            _ => DatabaseStatusSeverity::Muted,
+        }
+    }
+}
+
+fn database_state_label(state: &str) -> &'static str {
+    match state {
+        "ONLINE" => "在线",
+        "RESTORING" => "恢复中",
+        "RECOVERING" => "正在恢复",
+        "RECOVERY_PENDING" => "恢复挂起",
+        "SUSPECT" => "可疑",
+        "EMERGENCY" => "紧急",
+        "OFFLINE" => "离线",
+        "COPYING" => "正在复制",
+        "OFFLINE_SECONDARY" => "辅助副本离线",
+        _ => "",
+    }
+}
+
+fn normalize_mssql_state(description: &str) -> String {
+    let normalized = description
+        .trim()
+        .replace(' ', "_")
+        .to_ascii_uppercase();
+    match normalized.as_str() {
+        "ONLINE" | "RESTORING" | "RECOVERING" | "RECOVERY_PENDING" | "SUSPECT"
+        | "EMERGENCY" | "OFFLINE" | "COPYING" | "OFFLINE_SECONDARY" => normalized,
+        "" => String::new(),
+        // Reference maps unknown state descriptions to offline so they can
+        // never be selected/USEd accidentally.
+        _ => "OFFLINE".to_string(),
     }
 }
 
@@ -561,14 +694,12 @@ impl Metadata {
 
     /// Loads MySQL database names only (object tree opens database objects on
     /// demand so expanding a connection does not read every schema).
-    pub fn load_mysql_databases(session: &dyn Session, include_system: bool) -> Self {
+    pub fn load_mysql_databases(session: &dyn Session, _include_system: bool) -> Self {
         let databases = match session.execute(
             &format!(
                 "SELECT SCHEMA_NAME \
                  FROM information_schema.SCHEMATA \
-                 WHERE {} \
-                 ORDER BY SCHEMA_NAME",
-                schema_filter("SCHEMA_NAME", include_system)
+                 ORDER BY SCHEMA_NAME"
             ),
             100_000,
         ) {
@@ -631,8 +762,11 @@ impl Metadata {
         database_filter: Option<&str>,
         include_extras: bool,
     ) -> Self {
-        let schema_filter = |column: &str, include_system: bool| {
-            schema_scope_filter(column, include_system, database_filter)
+        let schema_filter = |column: &str, include_system: bool| match database_filter {
+            // Explicit database requests mirror reference `schema()` which
+            // reads every table in that schema, including system schemas.
+            Some(database) => format!("{column} = {}", mysql_literal(database)),
+            None => schema_filter(column, include_system),
         };
         let databases = match session.execute(
             &format!(
@@ -1104,42 +1238,21 @@ impl Metadata {
     /// Loads the current MSSQL database's tables, views, columns and primary keys.
     /// Loads MSSQL database names and state only (object tree loads objects
     /// for the current database immediately and others on expansion).
-    pub fn load_mssql_databases(session: &dyn Session, include_system: bool) -> Self {
-        let filter = if include_system {
-            "1 = 1"
-        } else {
-            "database_id > 4"
-        };
+    pub fn load_mssql_databases(session: &dyn Session, _include_system: bool) -> Self {
         let mut metadata = Self {
             current_database: scalar_text(session, "SELECT DB_NAME()"),
             current_schema: scalar_text(session, "SELECT SCHEMA_NAME()"),
             server_version: scalar_text(session, "SELECT @@VERSION"),
-            database_infos: load_mssql_database_infos(session, filter),
-            database_status: load_mssql_database_status(session, filter),
+            database_infos: load_mssql_database_infos(session, "1 = 1"),
+            database_status: load_mssql_database_status(session, "1 = 1"),
             ..Self::default()
         };
-        let databases = match session.execute(
-            &format!(
-                "SELECT name FROM sys.databases \
-                 WHERE state = 0 AND HAS_DBACCESS(name) = 1 AND {filter} \
-                 ORDER BY database_id"
-            ),
-            10_000,
-        ) {
-            Ok(result) => result
-                .rows
-                .into_iter()
-                .filter_map(|row| match row.first() {
-                    Some(DbValue::Text(name)) => Some(name.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            Err(error) => {
-                metadata.error = Some(format!("读取 MSSQL 数据库列表失败：{error}"));
-                return metadata;
-            }
-        };
-        metadata.databases = databases;
+        metadata.databases = metadata
+            .database_infos
+            .iter()
+            .filter(|info| info.accessible)
+            .map(|info| info.name.clone())
+            .collect();
         metadata
     }
 
@@ -1352,7 +1465,7 @@ impl Metadata {
         let schema_filter = if include_system {
             ""
         } else {
-            "AND TABLE_SCHEMA <> 'sys' "
+            "AND TABLE_SCHEMA <> 'sys' AND OBJECTPROPERTY(OBJECT_ID(QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME)), 'IsMSShipped') = 0 "
         };
         let objects = match session.execute(
             &format!(
@@ -2405,38 +2518,69 @@ pub(crate) fn load_mssql_table_extras(
     Ok(extras)
 }
 
+fn db_integer(value: Option<&DbValue>) -> Option<i64> {
+    match value {
+        Some(DbValue::Integer(value)) => Some(*value),
+        Some(DbValue::Text(value)) => value.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn db_bool(value: Option<&DbValue>) -> bool {
+    match value {
+        Some(DbValue::Integer(value)) => *value != 0,
+        Some(DbValue::Text(value)) => {
+            value == "1" || value.eq_ignore_ascii_case("true")
+        }
+        _ => false,
+    }
+}
+
+fn db_text(value: Option<&DbValue>) -> String {
+    match value {
+        Some(DbValue::Text(value)) => value.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Loads database list plus accessibility/state/mirroring information for the
+/// object tree, matching reference `MssqlSession.databases()`:
+/// - accessible online databases + all non-ONLINE databases + current database;
+/// - mirroring details are best-effort so permission/version failures only
+///   degrade mirroring info without losing the database list.
 fn load_mssql_database_infos(
     session: &dyn Session,
-    filter: &str,
+    _filter: &str,
 ) -> Vec<DatabaseInfo> {
-    let query = format!(
-        "SELECT d.name, d.state_desc, HAS_DBACCESS(d.name), d.is_read_only, \
-                COALESCE(m.mirroring_role_desc, ''), COALESCE(m.mirroring_state_desc, ''), \
-                COALESCE(ag.name, ''), COALESCE(ars.synchronization_state_desc, '') \
-         FROM sys.databases d \
-         LEFT JOIN sys.database_mirroring m ON m.database_id = d.database_id \
-         LEFT JOIN sys.dm_hadr_database_replica_states ars \
-           ON ars.database_id = d.database_id AND ars.is_local = 1 \
-         LEFT JOIN sys.availability_replicas ar ON ar.replica_id = ars.replica_id \
-         LEFT JOIN sys.availability_groups ag ON ag.group_id = ar.group_id \
-         WHERE {filter} \
-         ORDER BY d.database_id"
-    );
-    let result = session.execute(&query, 10_000).or_else(|_| {
-        session.execute(
-            &format!(
-                "SELECT name, state_desc, HAS_DBACCESS(name), is_read_only, '', '', '', '' \
-                 FROM sys.databases \
-                 WHERE {filter} \
-                 ORDER BY database_id"
-            ),
+    let base = session
+        .execute(
+            "SELECT d.name, d.state_desc, \
+                    CASE WHEN HAS_DBACCESS(d.name) = 1 THEN 1 ELSE 0 END, \
+                    d.is_read_only, d.is_in_standby \
+             FROM sys.databases d \
+             WHERE d.name = DB_NAME() \
+                OR HAS_DBACCESS(d.name) = 1 \
+                OR d.state <> 0 \
+             ORDER BY d.name",
             10_000,
         )
-    });
-    let Ok(result) = result else {
+        .or_else(|_| {
+            session.execute(
+                "SELECT name, state_desc, \
+                        CASE WHEN HAS_DBACCESS(name) = 1 THEN 1 ELSE 0 END, \
+                        is_read_only, is_in_standby \
+                 FROM sys.databases \
+                 WHERE name = DB_NAME() \
+                    OR HAS_DBACCESS(name) = 1 \
+                    OR state <> 0 \
+                 ORDER BY name",
+                10_000,
+            )
+        });
+    let Ok(result) = base else {
         return Vec::new();
     };
-    let mut infos = Vec::new();
+    let mut infos: Vec<DatabaseInfo> = Vec::new();
     for row in result.rows {
         let Some(name) = row.first().map(DbValue::display) else {
             continue;
@@ -2445,42 +2589,103 @@ fn load_mssql_database_infos(
         if name.is_empty() {
             continue;
         }
-        let state = row.get(1).map(DbValue::display).unwrap_or_default();
-        let accessible = match row.get(2) {
-            Some(DbValue::Integer(value)) => *value != 0,
-            Some(DbValue::Text(value)) => {
-                value == "1" || value.eq_ignore_ascii_case("true")
-            }
-            _ => true,
-        };
-        let read_only = matches!(row.get(3), Some(DbValue::Integer(value)) if *value != 0)
-            || row
-                .get(3)
-                .map(DbValue::display)
-                .is_some_and(|value| value.eq_ignore_ascii_case("true"));
-        let mirror_role = mssql_text_or_empty(row.get(4));
-        let mirror_state = mssql_text_or_empty(row.get(5));
-        let availability_group = mssql_text_or_empty(row.get(6));
-        let sync_state = mssql_text_or_empty(row.get(7));
-        let label = mssql_database_status_label(
-            &state,
-            read_only,
-            &mirror_role,
-            &mirror_state,
-            &availability_group,
-            &sync_state,
-        );
+        let state = normalize_mssql_state(&row.get(1).map(DbValue::display).unwrap_or_default());
+        let has_access = db_bool(row.get(2));
+        let read_only = db_bool(row.get(3)) || db_bool(row.get(4));
+        let accessible = state == "ONLINE" && has_access;
         infos.push(DatabaseInfo {
             name,
             accessible,
-            state: state.trim().to_string(),
+            state,
             read_only,
-            status: label,
-            mirror_role,
-            mirror_state,
-            availability_group,
-            sync_state,
+            mirror_role: String::new(),
+            mirror_state: String::new(),
+            mirror_safety_level: String::new(),
+            mirror_partner: String::new(),
+            mirror_witness: String::new(),
+            mirror_witness_state: String::new(),
+            availability_group: String::new(),
+            sync_state: String::new(),
         });
+    }
+
+    // Enhanced mirroring details; silently degrade when unavailable.
+    if let Ok(result) = session.execute(
+        "SELECT d.name, m.mirroring_role, m.mirroring_state, \
+                m.mirroring_safety_level, m.mirroring_partner_name, \
+                m.mirroring_witness_name, m.mirroring_witness_state \
+         FROM sys.database_mirroring m \
+         JOIN sys.databases d ON d.database_id = m.database_id",
+        10_000,
+    ) {
+        for row in result.rows {
+            let name = db_text(row.first());
+            let Some(info) = infos
+                .iter_mut()
+                .find(|info| info.name.eq_ignore_ascii_case(&name))
+            else {
+                continue;
+            };
+            let role = match db_integer(row.get(1)) {
+                Some(1) => "principal",
+                Some(2) => "mirror",
+                _ => "",
+            };
+            let mirror_state = match db_integer(row.get(2)) {
+                Some(0) => "suspended",
+                Some(1) => "disconnected",
+                Some(2) => "synchronizing",
+                Some(3) => "pending_failover",
+                Some(4) => "synchronized",
+                Some(5) => "unknown",
+                _ => "",
+            };
+            // Reference only treats mirroring as present when both role and
+            // state are known.
+            if role.is_empty() || mirror_state.is_empty() {
+                continue;
+            }
+            info.mirror_role = role.to_string();
+            info.mirror_state = mirror_state.to_string();
+            info.mirror_safety_level = match db_integer(row.get(3)) {
+                Some(1) => "off",
+                Some(2) => "full",
+                _ => "unknown",
+            }
+            .to_string();
+            info.mirror_partner = db_text(row.get(4));
+            info.mirror_witness = db_text(row.get(5));
+            info.mirror_witness_state = match db_integer(row.get(6)) {
+                Some(0) => "unknown",
+                Some(1) => "connected",
+                Some(2) => "disconnected",
+                _ => "",
+            }
+            .to_string();
+        }
+    }
+
+    // Availability-group details are an extra tooltip hint; ignore failures.
+    if let Ok(result) = session.execute(
+        "SELECT d.name, ag.name, ars.synchronization_state_desc \
+         FROM sys.databases d \
+         JOIN sys.dm_hadr_database_replica_states ars \
+           ON ars.database_id = d.database_id AND ars.is_local = 1 \
+         JOIN sys.availability_replicas ar ON ar.replica_id = ars.replica_id \
+         JOIN sys.availability_groups ag ON ag.group_id = ar.group_id",
+        10_000,
+    ) {
+        for row in result.rows {
+            let name = db_text(row.first());
+            let Some(info) = infos
+                .iter_mut()
+                .find(|info| info.name.eq_ignore_ascii_case(&name))
+            else {
+                continue;
+            };
+            info.availability_group = db_text(row.get(1));
+            info.sync_state = db_text(row.get(2));
+        }
     }
     infos
 }
@@ -3192,14 +3397,34 @@ mod tests {
             .find(|info| info.name == "restoring_db")
             .expect("inaccessible database stays visible");
         assert!(!restoring.accessible);
-        assert_eq!(restoring.state_label(), "RESTORING");
+        assert_eq!(restoring.state_label(), "恢复中");
+        assert_eq!(restoring.status_text(), "恢复中");
+        assert_eq!(restoring.status_severity(), DatabaseStatusSeverity::Warning);
         let fanr = metadata
             .database_infos
             .iter()
             .find(|info| info.name == "fanr")
             .unwrap();
         assert!(fanr.accessible);
-        assert!(fanr.status.contains("主体"));
+        assert!(fanr.state_label() == "在线");
+        assert_eq!(fanr.status_text(), "");
+        assert!(!fanr.has_mirroring());
+        let sales = metadata
+            .database_infos
+            .iter()
+            .find(|info| info.name == "sales")
+            .unwrap();
+        assert!(sales.accessible);
+        assert!(sales.has_mirroring());
+        assert_eq!(sales.mirror_role_label(), "主体");
+        assert_eq!(sales.mirror_state_label(), "已同步");
+        assert_eq!(sales.status_text(), "主体，已同步");
+        assert_eq!(sales.status_severity(), DatabaseStatusSeverity::Normal);
+        assert_eq!(sales.mirror_safety_label(), "高安全（同步）");
+        assert_eq!(sales.mirror_partner, "partner");
+        assert_eq!(sales.mirror_witness, "witness");
+        assert_eq!(sales.witness_state_label(), "已连接");
+        assert_eq!(sales.status_text(), "主体，已同步");
         let objects = Metadata::load_mssql_database(&FakeMssql, "fanr", false);
         assert_eq!(objects.tables.len(), 1);
         metadata.merge_database_objects("fanr", objects);
@@ -3220,39 +3445,42 @@ mod tests {
                     vec![DbValue::Text("fanr".into())],
                     vec![DbValue::Text("sales".into())],
                 ]
-            } else if sql.starts_with("SELECT d.name, d.state_desc, HAS_DBACCESS") {
+            } else if sql.starts_with("SELECT d.name, d.state_desc, CASE WHEN HAS_DBACCESS") {
                 vec![
                     vec![
                         DbValue::Text("fanr".into()),
                         DbValue::Text("ONLINE".into()),
                         DbValue::Integer(1),
                         DbValue::Integer(0),
-                        DbValue::Text("PRINCIPAL".into()),
-                        DbValue::Text("SYNCHRONIZED".into()),
-                        DbValue::Null,
-                        DbValue::Null,
-                    ],
-                    vec![
-                        DbValue::Text("sales".into()),
-                        DbValue::Text("ONLINE".into()),
-                        DbValue::Integer(1),
                         DbValue::Integer(0),
-                        DbValue::Null,
-                        DbValue::Null,
-                        DbValue::Text("AG1".into()),
-                        DbValue::Text("SYNCHRONIZING".into()),
                     ],
                     vec![
                         DbValue::Text("restoring_db".into()),
                         DbValue::Text("RESTORING".into()),
                         DbValue::Integer(0),
                         DbValue::Integer(0),
-                        DbValue::Null,
-                        DbValue::Null,
-                        DbValue::Null,
-                        DbValue::Null,
+                        DbValue::Integer(0),
+                    ],
+                    vec![
+                        DbValue::Text("sales".into()),
+                        DbValue::Text("ONLINE".into()),
+                        DbValue::Integer(1),
+                        DbValue::Integer(0),
+                        DbValue::Integer(0),
                     ],
                 ]
+            } else if sql.starts_with("SELECT d.name, m.mirroring_role") {
+                vec![vec![
+                    DbValue::Text("sales".into()),
+                    DbValue::Integer(1),
+                    DbValue::Integer(4),
+                    DbValue::Integer(2),
+                    DbValue::Text("partner".into()),
+                    DbValue::Text("witness".into()),
+                    DbValue::Integer(1),
+                ]]
+            } else if sql.starts_with("SELECT d.name, ag.name") {
+                Vec::new()
             } else if sql.starts_with("SELECT d.name, d.state_desc") {
                 vec![
                     vec![

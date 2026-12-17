@@ -5,6 +5,7 @@ use regex::Regex;
 
 use crate::dialect::Dialect;
 
+use super::analysis::analyze_statement;
 use super::keywords::{dialect_keyword_words, SQL_KEYWORD_LIST};
 use super::{
     CompletionCandidate, CompletionContext, CompletionGroups, CompletionKind, SnippetInfo,
@@ -12,11 +13,26 @@ use super::{
 };
 
 pub fn relation_kinds_for_clause(clause: &str) -> Vec<CompletionKind> {
-    if clause == "exec" || clause == "execute" {
+    if clause == "exec" || clause == "execute" || clause == "call" {
         vec![CompletionKind::Procedure]
     } else if clause == "use" {
         vec![CompletionKind::Database]
-    } else if ["from", "join", "into", "update", "table", "view"].contains(&clause) {
+    } else if [
+        "from",
+        "join",
+        "into",
+        "update",
+        "table",
+        "view",
+        "create-index-on",
+        "create-trigger-on",
+        "mssql-table-name",
+        "mssql-trigger-target",
+        "mssql-merge-target",
+        "mssql-merge-source",
+    ]
+    .contains(&clause)
+    {
         vec![CompletionKind::Table, CompletionKind::View]
     } else {
         Vec::new()
@@ -33,6 +49,8 @@ const COLUMN_CLAUSES: &[&str] = &[
     "having",
     "returning",
     "values",
+    "mssql-create-index-columns",
+    "mssql-create-index-include-columns",
 ];
 const TABLE_CLAUSES: &[&str] = &["from", "join", "into", "update", "table", "view"];
 
@@ -107,6 +125,300 @@ pub fn completion_kind_label(kind: CompletionKind) -> &'static str {
     }
 }
 
+const KEYWORD_ONLY_CLAUSES: &[&str] = &[
+    "create",
+    "alter",
+    "drop",
+    "truncate",
+    "replace",
+    "merge",
+    "grant",
+    "revoke",
+    "show",
+    "describe",
+    "explain",
+    "analyze",
+    "begin",
+    "start",
+    "commit",
+    "rollback",
+    "savepoint",
+    "release",
+    "with",
+    "union",
+    "intersect",
+    "except",
+    "declare",
+    "delete",
+    "insert",
+    "values",
+    "create-index-after-name",
+    "create-index-using",
+    "create-trigger-after-name",
+    "create-trigger-timing",
+    "create-trigger-event",
+    "create-trigger-tail",
+    "create-view-as",
+    "create-view-after-name",
+    "statement-start",
+    "alter-table-action",
+    "alter-table-add",
+    "alter-table-drop",
+    "routine-after-name",
+    "create-object-options",
+    "query-hint-parameterization",
+];
+
+pub const MSSQL_TABLE_HINTS: &[(&str, &str)] = &[
+    ("NOLOCK", "不发出共享锁，允许脏读（READ UNCOMMITTED）"),
+    ("READUNCOMMITTED", "允许脏读"),
+    ("HOLDLOCK", "可串行化隔离级别，等价于 SERIALIZABLE"),
+    ("UPDLOCK", "读取时持有更新锁直到事务结束"),
+    ("ROWLOCK", "使用行级锁"),
+    ("PAGLOCK", "使用页级锁"),
+    ("TABLOCK", "使用表级共享锁"),
+    ("TABLOCKX", "对表使用排他锁"),
+    ("READPAST", "跳过已锁定的行"),
+    ("READCOMMITTED", "使用提交读隔离级别"),
+    ("READCOMMITTEDLOCK", "使用提交读锁，不读取行版本"),
+    ("SERIALIZABLE", "使用可串行化隔离级别"),
+    ("REPEATABLEREAD", "使用可重复读隔离级别"),
+    ("SNAPSHOT", "使用快照隔离（行版本控制）"),
+    ("XLOCK", "持有排他锁直到事务结束"),
+    ("NOEXPAND", "对索引视图不使用索引视图扩展"),
+    ("INDEX", "指定使用的索引：INDEX (index_name)"),
+    ("FORCESEEK", "强制优化器使用索引查找"),
+    ("FORCESCAN", "强制优化器使用索引扫描"),
+    ("KEEPIDENTITY", "批量导入时保留 identity 值"),
+    ("KEEPDEFAULTS", "批量导入时保留列默认值"),
+    ("IGNORE_CONSTRAINTS", "批量导入时忽略约束检查"),
+    ("IGNORE_TRIGGERS", "批量导入时忽略触发器"),
+    (
+        "SPATIAL_WINDOW_MAX_CELLS",
+        "空间索引查询使用的窗口最大单元格数",
+    ),
+];
+
+pub const MSSQL_QUERY_HINTS: &[(&str, &str)] = &[
+    ("RECOMPILE", "每次都重新编译查询计划"),
+    ("MAXDOP", "限制最大并行度：MAXDOP n"),
+    ("MAXRECURSION", "限制 CTE 递归次数：MAXRECURSION n"),
+    ("OPTIMIZE FOR UNKNOWN", "按平均分布优化参数"),
+    ("OPTIMIZE FOR", "为指定参数值优化：OPTIMIZE FOR (@var = value)"),
+    ("USE PLAN", "使用指定的执行计划：USE PLAN N'...'"),
+    ("FORCE ORDER", "强制按 FROM 子句顺序连接"),
+    ("KEEP PLAN", "减少统计信息变化导致的重新编译"),
+    ("KEEPFIXED PLAN", "禁止因统计信息变化而重新编译"),
+    ("EXPAND VIEWS", "展开索引视图"),
+    ("FAST", "优先返回前 n 行：FAST n"),
+    ("HASH JOIN", "使用哈希连接"),
+    ("LOOP JOIN", "使用嵌套循环连接"),
+    ("MERGE JOIN", "使用合并连接"),
+    ("HASH UNION", "使用哈希联合"),
+    ("CONCAT UNION", "使用拼接联合"),
+    ("MERGE UNION", "使用合并联合"),
+    ("HASH GROUP", "使用哈希聚合"),
+    ("ORDER GROUP", "按顺序聚合"),
+    ("MERGE GROUP", "使用合并聚合"),
+    ("QUERYTRACEON", "启用跟踪标志：QUERYTRACEON n"),
+    ("LABEL", "为查询添加标签：LABEL = '...'"),
+    ("USE HINT", "启用查询提示：USE HINT('...')"),
+    ("DISABLE_OPTIMIZER_ROWGOAL", "禁用行目标优化"),
+    (
+        "IGNORE_NONCLUSTERED_COLUMNSTORE_INDEX",
+        "忽略非聚集列存储索引",
+    ),
+    ("ROBUST PLAN", "强制使用健壮的执行计划"),
+    ("NO_PERFORMANCE_SPOOL", "禁用性能 spool 运算符"),
+    ("ENABLE_QUERY_OPTIMIZER_HOTFIXES", "启用查询优化器热修复"),
+    ("PARAMETERIZATION", "参数化选项：SIMPLE 或 FORCED"),
+];
+
+fn hint_candidates(hints: &[(&str, &str)]) -> Vec<CompletionCandidate> {
+    hints
+        .iter()
+        .enumerate()
+        .map(|(index, (label, detail))| {
+            let mut item = CompletionCandidate::new(*label, CompletionKind::Keyword);
+            item.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            item.detail = Some((*detail).to_string());
+            item.boost = 500 - (index as i32) * 5;
+            item
+        })
+        .collect()
+}
+
+/// Clauses where only a small, syntax-specific set of keywords makes sense.
+/// Returns `None` for open-ended keyword contexts that should show the whole
+/// dialect keyword list.
+fn keyword_clause_allowed(clause: &str) -> Option<&'static [&'static str]> {
+    match clause {
+        "create-index-after-name" | "create-trigger-after-name" => Some(&["ON"]),
+        "create-index-using" => Some(&["BTREE", "HASH"]),
+        "create-trigger-timing" => Some(&["BEFORE", "AFTER"]),
+        "create-trigger-event" => Some(&["INSERT", "UPDATE", "DELETE"]),
+        "create-trigger-tail" => Some(&[
+            "FOR", "AFTER", "INSTEAD", "OF", "WITH", "AS", "ON", "EACH", "ROW", "BEGIN",
+        ]),
+        "create-view-after-name" => Some(&["AS"]),
+        "create-view-as" => Some(&["SELECT", "WITH"]),
+        "statement-start" => Some(&[
+            "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "BEGIN", "DECLARE", "SET", "IF",
+            "RETURN", "EXEC", "EXECUTE", "PRINT",
+        ]),
+        "alter-table-action" => Some(ALTER_TABLE_ACTIONS),
+        "alter-table-add" => Some(&[
+            "COLUMN", "CONSTRAINT", "INDEX", "KEY", "FULLTEXT", "SPATIAL", "PRIMARY", "FOREIGN",
+            "UNIQUE", "CHECK", "DEFAULT", "PARTITION",
+        ]),
+        "alter-table-drop" => Some(&[
+            "COLUMN", "CONSTRAINT", "INDEX", "KEY", "PRIMARY", "FOREIGN", "PARTITION",
+        ]),
+        "routine-after-name" => Some(&["AS", "EXTERNAL", "LANGUAGE", "RETURNS", "WITH"]),
+        "query-hint-parameterization" => Some(&["SIMPLE", "FORCED"]),
+        "create-object-options" => Some(&[
+            "WITH", "FROM", "AS", "START", "INCREMENT", "MINVALUE", "MAXVALUE", "CYCLE",
+            "CACHE", "COLLATE", "CHARACTER", "CHARSET", "AUTHORIZATION", "DEFAULT", "SCHEMA",
+            "OWNER", "TO", "PASSWORD", "CHECK_POLICY", "ENCRYPTION",
+        ]),
+        _ => None,
+    }
+}
+
+fn is_keyword_only_clause(clause: &str) -> bool {
+    KEYWORD_ONLY_CLAUSES.contains(&clause)
+}
+
+/// Clauses where the previous identifier is complete and the next token
+/// should be a keyword, so whitespace alone opens completion.
+fn clause_expects_keyword_after_identifier(clause: &str) -> bool {
+    matches!(
+        clause,
+        "create-index-after-name"
+            | "create-index-using"
+            | "create-trigger-after-name"
+            | "create-trigger-timing"
+            | "create-trigger-event"
+            | "create-trigger-tail"
+            | "create-view-after-name"
+            | "create-view-as"
+            | "statement-start"
+            | "alter-table-action"
+            | "alter-table-add"
+            | "alter-table-drop"
+            | "routine-after-name"
+            | "create-object-options"
+    )
+}
+
+/// Keywords that most naturally follow a statement keyword get a boost so
+/// they stay at the top of the list instead of being lost in the full SQL
+/// keyword table.
+fn keyword_clause_boost(clause: &str, label: &str) -> i32 {
+    let upper = label.to_ascii_uppercase();
+    let next: &[&str] = match clause {
+        "create" => &[
+            "TABLE", "VIEW", "INDEX", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "DATABASE",
+            "SCHEMA", "TEMPORARY", "UNIQUE", "OR", "ALTER", "USER", "ROLE", "LOGIN", "SEQUENCE",
+            "TYPE", "AGGREGATE", "RULE", "SYNONYM",
+        ],
+        "alter" => &[
+            "TABLE", "VIEW", "INDEX", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "DATABASE",
+            "SCHEMA", "USER", "ROLE", "LOGIN", "SEQUENCE", "TYPE", "COLUMN", "ADD", "DROP",
+            "ALTER", "AUTHORIZATION",
+        ],
+        "drop" => &[
+            "TABLE", "VIEW", "INDEX", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER", "DATABASE",
+            "SCHEMA", "USER", "ROLE", "LOGIN", "SEQUENCE", "TYPE", "COLUMN", "CONSTRAINT",
+            "DEFAULT", "SYNONYM",
+        ],
+        "insert" => &[
+            "INTO",
+            "IGNORE",
+            "OVERWRITE",
+            "LOW_PRIORITY",
+            "DELAYED",
+            "HIGH_PRIORITY",
+        ],
+        "replace" => &["INTO", "LOW_PRIORITY", "DELAYED"],
+        "delete" => &["FROM", "IGNORE", "LOW_PRIORITY", "QUICK"],
+        "truncate" => &["TABLE"],
+        "merge" => &["INTO", "USING", "WITH", "TOP"],
+        "grant" => &[
+            "SELECT", "INSERT", "UPDATE", "DELETE", "ALL", "EXECUTE", "USAGE", "CREATE", "DROP",
+            "ALTER", "REFERENCES", "INDEX", "TRIGGER", "ON", "TO", "WITH", "GRANT", "OPTION",
+            "PROCEDURE", "FUNCTION",
+        ],
+        "revoke" => &[
+            "SELECT", "INSERT", "UPDATE", "DELETE", "ALL", "EXECUTE", "USAGE", "CREATE", "DROP",
+            "ALTER", "REFERENCES", "INDEX", "TRIGGER", "ON", "FROM", "GRANT", "OPTION",
+            "PROCEDURE", "FUNCTION",
+        ],
+        "show" => &[
+            "TABLES", "DATABASES", "SCHEMAS", "COLUMNS", "FIELDS", "INDEX", "INDEXES", "KEYS",
+            "CREATE", "VARIABLES", "STATUS", "PROCESSLIST", "GRANTS", "TRIGGERS", "PROCEDURE",
+            "FUNCTION", "PROCEDURES", "FUNCTIONS", "EVENTS", "ENGINES", "COLLATION", "CHARSET",
+            "WARNINGS", "ERRORS", "FULL", "GLOBAL", "SESSION", "LIKE", "WHERE", "TABLE",
+        ],
+        "describe" | "explain" => &[
+            "SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "TABLE", "QUERY", "PLAN",
+            "ANALYZE", "FORMAT", "EXTENDED", "PARTITIONS",
+        ],
+        "begin" | "start" => &[
+            "TRANSACTION",
+            "WORK",
+            "DEFERRED",
+            "IMMEDIATE",
+            "EXCLUSIVE",
+            "DISTRIBUTED",
+            "TRAN",
+        ],
+        "commit" | "rollback" => &["TRANSACTION", "WORK", "TRAN"],
+        "savepoint" => &["TRANSACTION"],
+        "with" => &["RECURSIVE"],
+        "union" | "intersect" | "except" => &["ALL", "SELECT", "DISTINCT"],
+        "values" => &["NULL", "DEFAULT"],
+        "declare" => &["CURSOR", "TABLE", "LOCAL", "GLOBAL"],
+        "create-index-after-name" | "create-trigger-after-name" => &["ON"],
+        "create-view-after-name" => &["AS"],
+        "create-index-using" => &["BTREE", "HASH"],
+        "create-trigger-timing" => &["BEFORE", "AFTER"],
+        "create-trigger-event" => &["INSERT", "UPDATE", "DELETE"],
+        "create-trigger-tail" => &[
+            "FOR", "AFTER", "INSTEAD", "OF", "WITH", "AS", "ON", "EACH", "ROW", "BEGIN",
+        ],
+        "create-view-as" | "statement-start" => &[
+            "SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "BEGIN", "DECLARE", "SET", "IF",
+            "RETURN", "EXEC", "EXECUTE", "PRINT",
+        ],
+        "alter-table-action" => &[
+            "ADD", "ALTER", "COLUMN", "CONSTRAINT", "CHECK", "NOCHECK", "ENABLE", "DISABLE",
+            "DROP", "RENAME", "SWITCH", "SET", "WITH", "CHANGE", "MODIFY", "CONVERT", "ENGINE",
+            "AUTO_INCREMENT", "COMMENT", "ALGORITHM", "LOCK", "FORCE", "ORDER", "DISCARD",
+            "IMPORT",
+        ],
+        "alter-table-add" => &[
+            "COLUMN", "CONSTRAINT", "INDEX", "KEY", "FULLTEXT", "SPATIAL", "PRIMARY", "FOREIGN",
+            "UNIQUE", "CHECK", "DEFAULT", "PARTITION",
+        ],
+        "alter-table-drop" => &[
+            "COLUMN", "CONSTRAINT", "INDEX", "KEY", "PRIMARY", "FOREIGN", "PARTITION",
+        ],
+        "routine-after-name" => &["AS", "EXTERNAL", "LANGUAGE", "RETURNS", "WITH"],
+        "create-object-options" => &[
+            "WITH", "FROM", "AS", "START", "INCREMENT", "MINVALUE", "MAXVALUE", "CYCLE",
+            "CACHE", "COLLATE", "CHARACTER", "CHARSET", "AUTHORIZATION", "DEFAULT", "SCHEMA",
+            "OWNER", "TO", "PASSWORD", "CHECK_POLICY", "ENCRYPTION",
+        ],
+        _ => &[],
+    };
+    if next.contains(&upper.as_str()) {
+        500
+    } else {
+        0
+    }
+}
+
 /// Base candidates from the cursor context (keywords/functions/objects/schemas).
 pub fn completion_candidates_for_context(
     context: &CompletionContext,
@@ -117,6 +429,31 @@ pub fn completion_candidates_for_context(
     }
     if !context.qualifier.is_empty() || context.wildcard {
         return Vec::new();
+    }
+    if let Some(items) = super::mssql::mssql_candidates(&context.clause) {
+        return items;
+    }
+    if context.clause == "mssql-database-name" {
+        return groups
+            .databases
+            .iter()
+            .map(|label| {
+                let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Database);
+                item.priority = Some(completion_kind_priority(CompletionKind::Database));
+                item
+            })
+            .collect();
+    }
+    if context.clause == "mssql-schema-name" {
+        return groups
+            .schemas
+            .iter()
+            .map(|label| {
+                let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Schema);
+                item.priority = Some(completion_kind_priority(CompletionKind::Schema));
+                item
+            })
+            .collect();
     }
     if context.clause == "dbcc" || context.clause == "dbcc-with" {
         let labels: &[&str] = if context.clause == "dbcc" {
@@ -133,6 +470,128 @@ pub fn completion_candidates_for_context(
                 item
             })
             .collect();
+    }
+    if context.clause == "table-hint" {
+        return hint_candidates(MSSQL_TABLE_HINTS);
+    }
+    if context.clause == "query-hint" {
+        return hint_candidates(MSSQL_QUERY_HINTS);
+    }
+    if matches!(
+        context.clause.as_str(),
+        "create-table-name"
+            | "create-table-def"
+            | "create-view-name"
+            | "create-index-name"
+            | "create-index-columns"
+            | "create-index-column-list"
+            | "create-trigger-name"
+            | "create-routine-name"
+            | "create-object-name"
+            | "alter-table-column-name"
+            | "alter-table-constraint-name"
+            | "alter-index-name"
+            | "alter-object-name"
+            | "drop-object-name"
+            | "drop-index-name"
+            | "alter-trigger-name"
+            | "create-table-columns"
+            | "table-hint-paren"
+            | "option"
+            | "hint-argument"
+    ) {
+        return Vec::new();
+    }
+    match context.clause.as_str() {
+        "alter-table-name" | "drop-table-name" | "truncate-table-name" => {
+            return groups
+                .objects
+                .iter()
+                .filter(|object| object.kind == CompletionKind::Table)
+                .map(|object| {
+                    let mut item = CompletionCandidate::new(object.name.clone(), object.kind);
+                    item.priority = Some(completion_kind_priority(object.kind));
+                    item.schema = object.schema.clone();
+                    item
+                })
+                .collect();
+        }
+        "alter-view-name" | "drop-view-name" => {
+            return groups
+                .objects
+                .iter()
+                .filter(|object| object.kind == CompletionKind::View)
+                .map(|object| {
+                    let mut item = CompletionCandidate::new(object.name.clone(), object.kind);
+                    item.priority = Some(completion_kind_priority(object.kind));
+                    item.schema = object.schema.clone();
+                    item
+                })
+                .collect();
+        }
+        "alter-procedure-name" | "drop-procedure-name" => {
+            return groups
+                .objects
+                .iter()
+                .filter(|object| object.kind == CompletionKind::Procedure)
+                .map(|object| {
+                    let mut item = CompletionCandidate::new(object.name.clone(), object.kind);
+                    item.priority = Some(completion_kind_priority(object.kind));
+                    item.schema = object.schema.clone();
+                    item
+                })
+                .collect();
+        }
+        "alter-function-name" | "drop-function-name" => {
+            return groups
+                .objects
+                .iter()
+                .filter(|object| object.kind == CompletionKind::Function)
+                .map(|object| {
+                    let mut item = CompletionCandidate::new(object.name.clone(), object.kind);
+                    item.priority = Some(completion_kind_priority(object.kind));
+                    item.schema = object.schema.clone();
+                    item
+                })
+                .collect();
+        }
+        "drop-database-name" => {
+            return groups
+                .databases
+                .iter()
+                .map(|label| {
+                    let mut item =
+                        CompletionCandidate::new(label.clone(), CompletionKind::Database);
+                    item.priority = Some(completion_kind_priority(CompletionKind::Database));
+                    item
+                })
+                .collect();
+        }
+        "drop-schema-name" | "alter-schema-name" => {
+            return groups
+                .schemas
+                .iter()
+                .map(|label| {
+                    let mut item =
+                        CompletionCandidate::new(label.clone(), CompletionKind::Schema);
+                    item.priority = Some(completion_kind_priority(CompletionKind::Schema));
+                    item
+                })
+                .collect();
+        }
+        "alter-database-name" => {
+            return groups
+                .databases
+                .iter()
+                .map(|label| {
+                    let mut item =
+                        CompletionCandidate::new(label.clone(), CompletionKind::Database);
+                    item.priority = Some(completion_kind_priority(CompletionKind::Database));
+                    item
+                })
+                .collect();
+        }
+        _ => {}
     }
     let kinds = relation_kinds_for_clause(&context.clause);
     if context.clause == "use" {
@@ -171,6 +630,37 @@ pub fn completion_candidates_for_context(
             }
         }
         return candidates;
+    }
+    if is_keyword_only_clause(&context.clause) {
+        if let Some(allowed) = keyword_clause_allowed(&context.clause) {
+            return allowed
+                .iter()
+                .filter(|label| {
+                    groups
+                        .keywords
+                        .iter()
+                        .any(|keyword| keyword.eq_ignore_ascii_case(label))
+                })
+                .enumerate()
+                .map(|(index, label)| {
+                    let mut item =
+                        CompletionCandidate::new((*label).to_string(), CompletionKind::Keyword);
+                    item.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+                    item.boost = 500 - (index as i32) * 5;
+                    item
+                })
+                .collect();
+        }
+        return groups
+            .keywords
+            .iter()
+            .map(|label| {
+                let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Keyword);
+                item.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+                item.boost = keyword_clause_boost(&context.clause, label);
+                item
+            })
+            .collect();
     }
     let mut items = Vec::new();
     for label in &groups.keywords {
@@ -412,6 +902,14 @@ const RESERVED_KEYWORDS: &[&str] = &[
     "end",
     "with",
     "returning",
+    "option",
+    "output",
+    "apply",
+    "pivot",
+    "unpivot",
+    "for",
+    "include",
+    "when",
 ];
 
 pub fn is_keyword(value: &str) -> bool {
@@ -606,16 +1104,7 @@ pub fn supports_sql_feature(
     }
 }
 
-const DIALECT_KEYWORDS_SQLITE: &[&str] = &[
-    "ATTACH", "DETACH", "PRAGMA", "VACUUM", "REINDEX", "STRICT", "EXPLAIN",
-];
-const DIALECT_KEYWORDS_MYSQL: &[&str] = &["SHOW", "DESCRIBE", "EXPLAIN", "REPLACE", "IGNORE"];
-const DIALECT_KEYWORDS_MSSQL: &[&str] = &[
-    "TOP", "EXEC", "EXECUTE", "DECLARE", "PRINT", "MERGE", "PIVOT", "UNPIVOT", "TRY", "CATCH",
-    "FETCH", "NEXT", "OUTPUT",
-];
-
-/// Keywords: base list + dialect words, filtered by server version.
+/// Keywords: shared list + dialect list, filtered by server version.
 pub fn keyword_completions(dialect: Option<Dialect>, version: Option<&str>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
@@ -631,21 +1120,11 @@ pub fn keyword_completions(dialect: Option<Dialect>, version: Option<&str>) -> V
                 candidates.push(upper);
             }
         }
-        let extra: &[&str] = match dialect {
-            Dialect::Sqlite => DIALECT_KEYWORDS_SQLITE,
-            Dialect::MySql | Dialect::MariaDb => DIALECT_KEYWORDS_MYSQL,
-            Dialect::MsSql => DIALECT_KEYWORDS_MSSQL,
-        };
-        for keyword in extra {
-            if seen.insert((*keyword).to_string()) {
-                candidates.push((*keyword).to_string());
-            }
-        }
     }
     candidates.retain(|keyword| {
-        if keyword == "WITH" {
+        if keyword == "WITH" || keyword == "RECURSIVE" {
             supports_sql_feature(dialect, version, SqlFeature::Cte)
-        } else if keyword == "OVER" || keyword == "PARTITION" {
+        } else if keyword == "OVER" || keyword == "PARTITION" || keyword == "WINDOW" {
             supports_sql_feature(dialect, version, SqlFeature::Window)
         } else if keyword == "RETURNING" {
             supports_sql_feature(dialect, version, SqlFeature::Returning)
@@ -658,6 +1137,11 @@ pub fn keyword_completions(dialect: Option<Dialect>, version: Option<&str>) -> V
         }
     });
     candidates
+}
+
+fn keyword_exists_in_dialect(dialect: Dialect, upper: &str) -> bool {
+    SQL_KEYWORD_LIST.contains(&upper)
+        || dialect_keyword_words(dialect).contains(&upper)
 }
 
 static SIMPLE_IDENTIFIER_RE: LazyLock<Regex> =
@@ -871,9 +1355,16 @@ static FROM_JOIN_COMMA_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:from|join|,)\s*$").expect("derived before regex"));
 
 /// Extract CTE and derived-table output columns for column completion.
-pub fn extract_virtual_tables(statement: &str, _dialect: Option<Dialect>) -> Vec<VirtualTable> {
+pub fn extract_virtual_tables(statement: &str, dialect: Option<Dialect>) -> Vec<VirtualTable> {
     if statement.len() > 50_000 {
         return Vec::new();
+    }
+    // AST analysis takes priority for CTE output columns; parsing failures
+    // (common while typing incomplete SQL) fall back to the built-in scanner.
+    if let Some(analysis) = dialect.and_then(|d| analyze_statement(statement, Some(d)))
+        && !analysis.ctes.is_empty()
+    {
+        return analysis.ctes;
     }
     let lower = statement.to_lowercase();
     if !lower.contains("with") && !DERIVED_RE.is_match(statement) {
@@ -1436,8 +1927,11 @@ pub(crate) fn scan_sql(text: &str, cursor: usize) -> SqlScanResult {
         cursor_mode = mode;
         cursor_depth = depth;
     }
+    let masked = String::from_utf8(masked).unwrap_or_default();
+    let (statement_start, statement_end) =
+        refine_statement_bounds(&masked, cursor.min(length), statement_start, statement_end);
     SqlScanResult {
-        masked: String::from_utf8(masked).unwrap_or_default(),
+        masked,
         mode: cursor_mode,
         depth: cursor_depth,
         statement_start,
@@ -1445,10 +1939,200 @@ pub(crate) fn scan_sql(text: &str, cursor: usize) -> SqlScanResult {
     }
 }
 
-static RELATION_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(FROM|JOIN|UPDATE|INTO)\b").expect("relation regex"));
+fn is_go_line(trimmed: &str) -> bool {
+    let mut parts = trimmed.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("GO")
+        && parts.all(|part| !part.is_empty() && part.chars().all(|character| character.is_ascii_digit()))
+}
+
+fn leading_word_upper(trimmed: &str) -> Option<String> {
+    let end = trimmed
+        .char_indices()
+        .find(|(_, character)| {
+            !(character.is_alphanumeric() || *character == '_')
+        })
+        .map(|(index, _)| index)
+        .unwrap_or(trimmed.len());
+    let word = &trimmed[..end];
+    if word.is_empty() {
+        None
+    } else {
+        Some(word.to_ascii_uppercase())
+    }
+}
+
+fn is_statement_leading_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "CREATE"
+            | "ALTER"
+            | "DROP"
+            | "TRUNCATE"
+            | "MERGE"
+            | "GRANT"
+            | "DENY"
+            | "REVOKE"
+            | "USE"
+            | "EXEC"
+            | "EXECUTE"
+            | "DECLARE"
+            | "BACKUP"
+            | "RESTORE"
+            | "DBCC"
+            | "SELECT"
+            | "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "SAVE"
+            | "PRINT"
+            | "RAISERROR"
+            | "THROW"
+            | "WAITFOR"
+    )
+}
+
+fn trailing_word_upper(trimmed: &str) -> Option<String> {
+    let word: String = trimmed
+        .chars()
+        .rev()
+        .take_while(|character| character.is_alphanumeric() || *character == '_')
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if word.is_empty() {
+        None
+    } else {
+        Some(word.to_ascii_uppercase())
+    }
+}
+
+fn previous_line_blocks_split(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Some(last) = trimmed.chars().last()
+        && matches!(
+            last,
+            '(' | ','
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '='
+                | '<'
+                | '>'
+                | '&'
+                | '|'
+                | '^'
+                | '~'
+                | '.'
+                | ':'
+        )
+    {
+        return true;
+    }
+    trailing_word_upper(trimmed).is_some_and(|word| {
+        matches!(
+            word.as_str(),
+            "UNION"
+                | "ALL"
+                | "INTERSECT"
+                | "EXCEPT"
+                | "INSERT"
+                | "UPDATE"
+                | "DELETE"
+                | "MERGE"
+                | "INTO"
+                | "FROM"
+                | "JOIN"
+                | "WHERE"
+                | "ON"
+                | "AND"
+                | "OR"
+                | "NOT"
+                | "SET"
+                | "AS"
+                | "BY"
+                | "THEN"
+                | "ELSE"
+                | "WHEN"
+                | "HAVING"
+                | "VALUES"
+                | "OUTPUT"
+                | "USING"
+                | "WITH"
+        )
+    })
+}
+
+/// Expands `statement_start` to the start of the current statement on the
+/// current line when the editor contains scripts that separate statements
+/// with `GO` batches or newlines instead of semicolons (common in T-SQL).
+fn refine_statement_bounds(
+    masked: &str,
+    cursor: usize,
+    statement_start: usize,
+    statement_end: usize,
+) -> (usize, usize) {
+    let slice_end = cursor.min(masked.len());
+    if slice_end <= statement_start || masked.is_empty() {
+        return (statement_start, statement_end);
+    }
+    let mut best_start = statement_start;
+    let mut previous_line_trimmed = String::new();
+    let mut line_start = 0usize;
+    while line_start <= masked.len() {
+        let line_end = masked[line_start..]
+            .find('\n')
+            .map(|offset| line_start + offset)
+            .unwrap_or(masked.len());
+        let line = &masked[line_start..line_end];
+        let trimmed = line.trim();
+        if line_start < slice_end && line_start >= statement_start {
+            if is_go_line(trimmed) {
+                let after_line = if line_end < masked.len() {
+                    line_end + 1
+                } else {
+                    line_end
+                };
+                if after_line <= slice_end {
+                    best_start = best_start.max(after_line);
+                }
+            } else if line_start > 0 {
+                if let Some(word) = leading_word_upper(trimmed)
+                    && is_statement_leading_keyword(&word)
+                    && !previous_line_blocks_split(&previous_line_trimmed)
+                {
+                    let leading = line.len() - line.trim_start().len();
+                    let candidate = line_start + leading;
+                    if candidate <= slice_end {
+                        best_start = best_start.max(candidate);
+                    }
+                }
+            }
+        }
+        previous_line_trimmed.clear();
+        previous_line_trimmed.push_str(trimmed.trim_end());
+        if line_start >= slice_end || line_end >= masked.len() {
+            break;
+        }
+        line_start = line_end + 1;
+    }
+    (best_start.min(slice_end), statement_end)
+}
+
+static RELATION_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(FROM|JOIN|UPDATE|INTO|USING)\b").expect("relation regex")
+});
 static RELATION_STOP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:WHERE|ON|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|GROUP|ORDER|HAVING|LIMIT|OFFSET|UNION|EXCEPT|INTERSECT|SET|VALUES|RETURNING|WINDOW|FOR|OPTION|OUTPUT)\b")
+    Regex::new(r"(?i)\b(?:WHERE|ON|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|OUTER|GROUP|ORDER|HAVING|LIMIT|OFFSET|UNION|EXCEPT|INTERSECT|SET|VALUES|RETURNING|WINDOW|FOR|OPTION|OUTPUT|USING|WITH|WHEN|THEN|INCLUDE|PIVOT|UNPIVOT|TABLESAMPLE)\b")
         .expect("relation stop regex")
 });
 static TABLE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1521,21 +2205,694 @@ pub(crate) fn parse_tables(statement: &str) -> Vec<TableReference> {
     tables
 }
 
-static CLAUSE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(SELECT|FROM|JOIN|WHERE|ON|SET|GROUP\s+BY|ORDER\s+BY|HAVING|LIMIT|OFFSET|FETCH|VALUES|UPDATE|INSERT|INTO|RETURNING|EXEC|EXECUTE|USE)\b")
-        .expect("clause regex")
-});
+fn is_relation_clause(clause: &str) -> bool {
+    matches!(
+        clause,
+        "from" | "join" | "into" | "update" | "table" | "view"
+    )
+}
 
+fn clause_words(statement: &str) -> Vec<(usize, usize, &str)> {
+    let mut words = Vec::new();
+    let mut index = 0usize;
+    while index < statement.len() {
+        let Some(character) = char_at(statement, index) else {
+            break;
+        };
+        if character.is_alphanumeric() || matches!(character, '_' | '@' | '#' | '$') {
+            let start = index;
+            index += character.len_utf8();
+            while let Some(next) = char_at(statement, index) {
+                if next.is_alphanumeric() || matches!(next, '_' | '@' | '#' | '$') {
+                    index += next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            words.push((start, index, &statement[start..index]));
+        } else {
+            index += character.len_utf8();
+        }
+    }
+    words
+}
+
+/// Last SQL clause keyword before the cursor, ignoring keywords that are
+/// being used as an object name (for example `SELECT * FROM exec` must stay in
+/// the FROM clause rather than switching to EXEC).
 pub(crate) fn clause_at(statement: &str) -> String {
-    let Some(matched) = CLAUSE_RE.find_iter(statement).last() else {
-        return String::new();
+    let words = clause_words(statement);
+    let mut clause = String::new();
+    let mut seen_relation_object = false;
+    let mut index = 0usize;
+    while index < words.len() {
+        let (start, _, word) = words[index];
+        let upper = word.to_ascii_uppercase();
+        if matches!(upper.as_str(), "GROUP" | "ORDER")
+            && words
+                .get(index + 1)
+                .is_some_and(|(_, _, next)| next.eq_ignore_ascii_case("BY"))
+        {
+            if !is_relation_clause(&clause) || seen_relation_object {
+                clause = format!("{} by", upper.to_ascii_lowercase());
+                seen_relation_object = false;
+            } else {
+                seen_relation_object = true;
+            }
+            index += 2;
+            continue;
+        }
+        let relation = is_relation_clause(&clause);
+        let previous_character = statement[..start].trim_end().chars().last();
+        let keyword = match upper.as_str() {
+            "SELECT" => {
+                if !relation || seen_relation_object || previous_character == Some('(') {
+                    clause = "select".into();
+                    seen_relation_object = false;
+                } else {
+                    seen_relation_object = true;
+                }
+                true
+            }
+            "FROM" => {
+                clause = "from".into();
+                seen_relation_object = false;
+                true
+            }
+            "JOIN" => {
+                clause = "join".into();
+                seen_relation_object = false;
+                true
+            }
+            "UPDATE" => {
+                if !relation || seen_relation_object {
+                    clause = "update".into();
+                    seen_relation_object = false;
+                } else {
+                    seen_relation_object = true;
+                }
+                true
+            }
+            "INSERT" => {
+                if !relation {
+                    clause = "insert".into();
+                    seen_relation_object = false;
+                } else {
+                    seen_relation_object = true;
+                }
+                true
+            }
+            "INTO" | "WHERE" | "ON" | "SET" | "HAVING" | "LIMIT" | "OFFSET" | "FETCH"
+            | "VALUES" | "RETURNING" => {
+                if !relation || seen_relation_object {
+                    clause = upper.to_ascii_lowercase();
+                    seen_relation_object = false;
+                } else {
+                    seen_relation_object = true;
+                }
+                true
+            }
+            "EXEC" | "EXECUTE" | "USE" | "CALL" => {
+                if !relation {
+                    clause = upper.to_ascii_lowercase();
+                    seen_relation_object = false;
+                } else {
+                    seen_relation_object = true;
+                }
+                true
+            }
+            "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "MERGE" | "GRANT" | "REVOKE" | "SHOW"
+            | "DESCRIBE" | "EXPLAIN" | "ANALYZE" | "BEGIN" | "START" | "COMMIT" | "ROLLBACK"
+            | "SAVEPOINT" | "RELEASE" | "DECLARE" => {
+                if !relation {
+                    clause = upper.to_ascii_lowercase();
+                    seen_relation_object = false;
+                } else {
+                    seen_relation_object = true;
+                }
+                true
+            }
+            "DELETE" => {
+                if !relation && clause != "on" {
+                    clause = "delete".into();
+                    seen_relation_object = false;
+                }
+                true
+            }
+            "REPLACE" => {
+                if !relation && !matches!(clause.as_str(), "create" | "alter") {
+                    clause = "replace".into();
+                    seen_relation_object = false;
+                }
+                true
+            }
+            "UNION" | "INTERSECT" | "EXCEPT" | "WITH" => {
+                if !relation {
+                    clause = upper.to_ascii_lowercase();
+                    seen_relation_object = false;
+                } else {
+                    seen_relation_object = true;
+                }
+                true
+            }
+            "OPTION" => {
+                clause = "option".into();
+                seen_relation_object = false;
+                true
+            }
+            "TABLE" => {
+                clause = "table".into();
+                seen_relation_object = false;
+                true
+            }
+            "VIEW" => {
+                clause = "view".into();
+                seen_relation_object = false;
+                true
+            }
+            _ => false,
+        };
+        if !keyword && is_relation_clause(&clause) {
+            seen_relation_object = true;
+        }
+        index += 1;
+    }
+    clause
+}
+
+fn skip_ddl_prefix_words<'a>(words: &[&'a str]) -> Vec<&'a str> {
+    let mut index = 0;
+    while index < words.len() {
+        let upper = words[index].to_ascii_uppercase();
+        if matches!(upper.as_str(), "IF" | "NOT" | "EXISTS") {
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    words[index..].to_vec()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DdlObjectKind {
+    Table,
+    View,
+    Index,
+    Procedure,
+    Function,
+    Trigger,
+    Database,
+    Schema,
+    Other,
+}
+
+fn ddl_object_kind(word: &str) -> Option<DdlObjectKind> {
+    match word.to_ascii_uppercase().as_str() {
+        "TABLE" => Some(DdlObjectKind::Table),
+        "VIEW" => Some(DdlObjectKind::View),
+        "INDEX" => Some(DdlObjectKind::Index),
+        "PROCEDURE" | "PROC" => Some(DdlObjectKind::Procedure),
+        "FUNCTION" => Some(DdlObjectKind::Function),
+        "TRIGGER" => Some(DdlObjectKind::Trigger),
+        "DATABASE" => Some(DdlObjectKind::Database),
+        "SCHEMA" => Some(DdlObjectKind::Schema),
+        "USER" | "ROLE" | "LOGIN" | "SEQUENCE" | "TYPE" | "AGGREGATE" | "RULE" | "SYNONYM"
+        | "ASSEMBLY" | "CREDENTIAL" => Some(DdlObjectKind::Other),
+        _ => None,
+    }
+}
+
+const ALTER_TABLE_ACTIONS: &[&str] = &[
+    "ADD",
+    "ALTER",
+    "DROP",
+    "RENAME",
+    "CHANGE",
+    "MODIFY",
+    "COLUMN",
+    "CONSTRAINT",
+    "INDEX",
+    "KEY",
+    "PRIMARY",
+    "FOREIGN",
+    "UNIQUE",
+    "CHECK",
+    "DEFAULT",
+    "ENABLE",
+    "DISABLE",
+    "SWITCH",
+    "SET",
+    "WITH",
+    "CONVERT",
+    "CHARACTER",
+    "COLLATE",
+    "ENGINE",
+    "AUTO_INCREMENT",
+    "COMMENT",
+    "ALGORITHM",
+    "LOCK",
+    "FORCE",
+    "ORDER",
+    "DISCARD",
+    "IMPORT",
+    "PARTITION",
+    "FULLTEXT",
+    "SPATIAL",
+];
+
+/// Statement-aware clause detection for DDL. Returns `None` for statements
+/// that should use the regular clause scanner (for example once a
+/// `CREATE VIEW ... AS SELECT` body has started).
+fn ddl_clause(text: &str, dialect: Option<Dialect>) -> Option<String> {
+    let words: Vec<&str> = clause_words(text)
+        .into_iter()
+        .map(|(_, _, word)| word)
+        .collect();
+    let first = words.first()?.to_ascii_uppercase();
+    let is_mysql = matches!(dialect, Some(Dialect::MySql) | Some(Dialect::MariaDb));
+    let has_statement_start = |tokens: &[&str]| {
+        tokens.iter().any(|word| {
+            matches!(
+                word.to_ascii_uppercase().as_str(),
+                "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE"
+            )
+        })
     };
-    matched
-        .as_str()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    match first.as_str() {
+        "CREATE" => {
+            let Some(pos) = words.iter().position(|word| ddl_object_kind(word).is_some()) else {
+                return Some("create".into());
+            };
+            let object = ddl_object_kind(words[pos])?;
+            let rest = skip_ddl_prefix_words(&words[pos + 1..]);
+            match object {
+                DdlObjectKind::Table => {
+                    if rest.is_empty() {
+                        Some("create-table-name".into())
+                    } else if has_statement_start(&rest) {
+                        None
+                    } else {
+                        Some("create-table-def".into())
+                    }
+                }
+                DdlObjectKind::View => {
+                    if rest.is_empty() {
+                        return Some("create-view-name".into());
+                    }
+                    if let Some(as_pos) =
+                        rest.iter().position(|word| word.eq_ignore_ascii_case("AS"))
+                    {
+                        let after = &rest[as_pos + 1..];
+                        if after.is_empty() || !has_statement_start(after) {
+                            Some("create-view-as".into())
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some("create-view-after-name".into())
+                    }
+                }
+                DdlObjectKind::Index => {
+                    if rest.is_empty() {
+                        return Some("create-index-name".into());
+                    }
+                    let after_name = &rest[1..];
+                    if after_name.is_empty() {
+                        return Some("create-index-after-name".into());
+                    }
+                    if let Some(on_pos) =
+                        after_name.iter().position(|word| word.eq_ignore_ascii_case("ON"))
+                    {
+                        let after_on = &after_name[on_pos + 1..];
+                        if after_on.is_empty() {
+                            Some("create-index-on".into())
+                        } else if text
+                            .rfind('(')
+                            .is_some_and(|open| !text[open..].contains(')'))
+                        {
+                            Some("create-index-column-list".into())
+                        } else {
+                            Some("create-index-columns".into())
+                        }
+                    } else if after_name
+                        .last()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("USING"))
+                    {
+                        Some("create-index-using".into())
+                    } else {
+                        Some("create-index-after-name".into())
+                    }
+                }
+                DdlObjectKind::Trigger => {
+                    if rest.is_empty() {
+                        return Some("create-trigger-name".into());
+                    }
+                    let after_name = &rest[1..];
+                    if after_name.is_empty() {
+                        return Some(if is_mysql {
+                            "create-trigger-timing".into()
+                        } else {
+                            "create-trigger-after-name".into()
+                        });
+                    }
+                    if is_mysql {
+                        let last = after_name
+                            .last()
+                            .map(|word| word.to_ascii_uppercase())
+                            .unwrap_or_default();
+                        if matches!(last.as_str(), "BEFORE" | "AFTER") {
+                            return Some("create-trigger-event".into());
+                        }
+                        if matches!(last.as_str(), "INSERT" | "UPDATE" | "DELETE") {
+                            return Some("create-trigger-after-name".into());
+                        }
+                        if last == "ON" {
+                            return Some("create-trigger-on".into());
+                        }
+                        if let Some(on_pos) =
+                            after_name.iter().position(|word| word.eq_ignore_ascii_case("ON"))
+                        {
+                            if has_statement_start(&after_name[on_pos + 1..]) {
+                                return None;
+                            }
+                            return Some("create-trigger-tail".into());
+                        }
+                        Some("create-trigger-timing".into())
+                    } else {
+                        if after_name
+                            .last()
+                            .is_some_and(|word| word.eq_ignore_ascii_case("ON"))
+                        {
+                            return Some("create-trigger-on".into());
+                        }
+                        if let Some(on_pos) =
+                            after_name.iter().position(|word| word.eq_ignore_ascii_case("ON"))
+                        {
+                            if has_statement_start(&after_name[on_pos + 1..]) {
+                                return None;
+                            }
+                            return Some("create-trigger-tail".into());
+                        }
+                        Some("create-trigger-after-name".into())
+                    }
+                }
+                DdlObjectKind::Procedure | DdlObjectKind::Function => {
+                    if rest.is_empty() {
+                        return Some("create-routine-name".into());
+                    }
+                    if let Some(as_pos) =
+                        rest.iter().position(|word| word.eq_ignore_ascii_case("AS"))
+                    {
+                        let after = &rest[as_pos + 1..];
+                        if after.is_empty()
+                            || !after.iter().any(|word| {
+                                matches!(
+                                    word.to_ascii_uppercase().as_str(),
+                                    "SELECT"
+                                        | "WITH"
+                                        | "INSERT"
+                                        | "UPDATE"
+                                        | "DELETE"
+                                        | "BEGIN"
+                                        | "SET"
+                                        | "DECLARE"
+                                        | "IF"
+                                        | "RETURN"
+                                        | "EXEC"
+                                        | "EXECUTE"
+                                        | "PRINT"
+                                )
+                            })
+                        {
+                            Some("statement-start".into())
+                        } else {
+                            None
+                        }
+                    } else {
+                        Some("routine-after-name".into())
+                    }
+                }
+                DdlObjectKind::Database | DdlObjectKind::Schema | DdlObjectKind::Other => {
+                    if rest.is_empty() {
+                        Some("create-object-name".into())
+                    } else {
+                        Some("create-object-options".into())
+                    }
+                }
+            }
+        }
+        "ALTER" => {
+            let pos = words.iter().position(|word| ddl_object_kind(word).is_some())?;
+            let object = ddl_object_kind(words[pos])?;
+            let rest = skip_ddl_prefix_words(&words[pos + 1..]);
+            match object {
+                DdlObjectKind::Table => {
+                    if rest.is_empty() || text.trim_end().ends_with('.') {
+                        return Some("alter-table-name".into());
+                    }
+                    let Some(action_pos) = rest.iter().position(|word| {
+                        ALTER_TABLE_ACTIONS.contains(&word.to_ascii_uppercase().as_str())
+                    }) else {
+                        return Some("alter-table-action".into());
+                    };
+                    let action: Vec<String> = rest[action_pos..]
+                        .iter()
+                        .map(|word| word.to_ascii_uppercase())
+                        .collect();
+                    let last = action.last().map(String::as_str).unwrap_or("");
+                    if action.len() == 1 {
+                        return Some(match last {
+                            "ADD" => "alter-table-add".into(),
+                            "DROP" => "alter-table-drop".into(),
+                            "COLUMN" => "alter-table-column-name".into(),
+                            "CONSTRAINT" | "INDEX" | "KEY" => {
+                                "alter-table-constraint-name".into()
+                            }
+                            _ => "alter-table-action".into(),
+                        });
+                    }
+                    let prev = action[action.len() - 2].as_str();
+                    if matches!(last, "COLUMN")
+                        && matches!(prev, "ADD" | "DROP" | "ALTER" | "RENAME" | "MODIFY" | "CHANGE")
+                    {
+                        Some("alter-table-column-name".into())
+                    } else if matches!(prev, "ADD" | "DROP")
+                        && matches!(last, "PRIMARY" | "FOREIGN" | "UNIQUE" | "FULLTEXT" | "SPATIAL")
+                    {
+                        Some(if prev == "ADD" {
+                            "alter-table-add".into()
+                        } else {
+                            "alter-table-drop".into()
+                        })
+                    } else if matches!(prev, "ADD" | "DROP")
+                        && matches!(last, "CONSTRAINT" | "INDEX" | "KEY" | "DEFAULT" | "CHECK")
+                    {
+                        if matches!(last, "DEFAULT" | "CHECK") {
+                            Some("alter-table-action".into())
+                        } else {
+                            Some("alter-table-constraint-name".into())
+                        }
+                    } else if matches!(last, "TO" | "AS")
+                        && action.iter().any(|word| word == "RENAME")
+                    {
+                        Some("alter-table-column-name".into())
+                    } else if prev == "CONSTRAINT" || prev == "INDEX" || prev == "KEY" {
+                        Some("alter-table-constraint-name".into())
+                    } else if last == "COLUMN" {
+                        Some("alter-table-column-name".into())
+                    } else {
+                        Some("alter-table-action".into())
+                    }
+                }
+                DdlObjectKind::View => {
+                    if rest.is_empty() {
+                        Some("alter-view-name".into())
+                    } else if rest
+                        .last()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("AS"))
+                    {
+                        Some("statement-start".into())
+                    } else if has_statement_start(&rest) {
+                        None
+                    } else {
+                        Some("routine-after-name".into())
+                    }
+                }
+                DdlObjectKind::Procedure => {
+                    if rest.is_empty() {
+                        Some("alter-procedure-name".into())
+                    } else if rest
+                        .last()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("AS"))
+                    {
+                        Some("statement-start".into())
+                    } else if has_statement_start(&rest) {
+                        None
+                    } else {
+                        Some("routine-after-name".into())
+                    }
+                }
+                DdlObjectKind::Function => {
+                    if rest.is_empty() {
+                        Some("alter-function-name".into())
+                    } else if rest
+                        .last()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("AS"))
+                    {
+                        Some("statement-start".into())
+                    } else if has_statement_start(&rest) {
+                        None
+                    } else {
+                        Some("routine-after-name".into())
+                    }
+                }
+                DdlObjectKind::Trigger => {
+                    if rest.is_empty() {
+                        Some("alter-trigger-name".into())
+                    } else {
+                        Some("create-trigger-tail".into())
+                    }
+                }
+                DdlObjectKind::Index => {
+                    if rest.is_empty() {
+                        Some("alter-index-name".into())
+                    } else if rest
+                        .last()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("ON"))
+                    {
+                        Some("create-index-on".into())
+                    } else if rest.len() == 1 {
+                        Some("create-index-after-name".into())
+                    } else {
+                        Some("alter-index-name".into())
+                    }
+                }
+                DdlObjectKind::Database => {
+                    if rest.is_empty() {
+                        Some("alter-database-name".into())
+                    } else {
+                        Some("create-object-options".into())
+                    }
+                }
+                DdlObjectKind::Schema => {
+                    if rest.is_empty() {
+                        Some("alter-schema-name".into())
+                    } else {
+                        Some("create-object-options".into())
+                    }
+                }
+                DdlObjectKind::Other => {
+                    if rest.is_empty() {
+                        Some("alter-object-name".into())
+                    } else {
+                        Some("create-object-options".into())
+                    }
+                }
+            }
+        }
+        "DROP" => {
+            let pos = words.iter().position(|word| ddl_object_kind(word).is_some())?;
+            let object = ddl_object_kind(words[pos])?;
+            Some(
+                match object {
+                    DdlObjectKind::Table => "drop-table-name",
+                    DdlObjectKind::View => "drop-view-name",
+                    DdlObjectKind::Procedure => "drop-procedure-name",
+                    DdlObjectKind::Function => "drop-function-name",
+                    DdlObjectKind::Database => "drop-database-name",
+                    DdlObjectKind::Schema => "drop-schema-name",
+                    DdlObjectKind::Index => "drop-index-name",
+                    DdlObjectKind::Trigger | DdlObjectKind::Other => "drop-object-name",
+                }
+                .into(),
+            )
+        }
+        "TRUNCATE" => {
+            if words.len() <= 1 {
+                Some("truncate".into())
+            } else {
+                Some("drop-table-name".into())
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Detect completion inside SQL Server table hints `WITH (...)` and query
+/// hints `OPTION (...)`.
+fn mssql_hint_clause(text: &str, dialect: Option<Dialect>) -> Option<&'static str> {
+    if dialect != Some(Dialect::MsSql) {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut depth = 0i32;
+    let mut index = bytes.len();
+    while index > 0 {
+        index -= 1;
+        match bytes[index] {
+            b')' => depth += 1,
+            b'(' => {
+                if depth > 0 {
+                    depth -= 1;
+                } else {
+                    let before = text[..index].trim_end();
+                    let word = before
+                        .rsplit(|character: char| {
+                            !(character.is_alphanumeric() || character == '_')
+                        })
+                        .next()
+                        .unwrap_or("");
+                    if word.eq_ignore_ascii_case("OPTION") {
+                        let inner = &text[index + 1..];
+                        if inner.ends_with(char::is_whitespace) {
+                            let trimmed = inner.trim_end().to_ascii_uppercase();
+                            let last = trimmed
+                                .rsplit(|character: char| {
+                                    !(character.is_alphanumeric() || character == '_')
+                                })
+                                .next()
+                                .unwrap_or("");
+                            if last == "PARAMETERIZATION" {
+                                return Some("query-hint-parameterization");
+                            }
+                            if matches!(
+                                last,
+                                "MAXDOP" | "MAXRECURSION" | "FAST" | "QUERYTRACEON" | "LABEL"
+                            ) || trimmed.ends_with("USE PLAN")
+                                || trimmed.ends_with("OPTIMIZE FOR")
+                                || trimmed.ends_with("OPTIMIZE FOR UNKNOWN")
+                                || trimmed.ends_with("USE HINT")
+                            {
+                                return Some("hint-argument");
+                            }
+                        }
+                        return Some("query-hint");
+                    }
+                    if word.eq_ignore_ascii_case("WITH") {
+                        let inner = &text[index + 1..];
+                        if inner.ends_with(char::is_whitespace) {
+                            let trimmed = inner.trim_end().to_ascii_uppercase();
+                            let last = trimmed
+                                .rsplit(|character: char| {
+                                    !(character.is_alphanumeric() || character == '_')
+                                })
+                                .next()
+                                .unwrap_or("");
+                            if matches!(
+                                last,
+                                "INDEX" | "FORCESEEK" | "SPATIAL_WINDOW_MAX_CELLS"
+                            ) {
+                                return Some("hint-argument");
+                            }
+                        }
+                        return Some("table-hint");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn wildcard_star_index(text: &str, cursor: usize, depth: usize) -> Option<usize> {
@@ -1731,7 +3088,11 @@ pub fn extract_completion_context(
             text.get(scan.statement_start..safe_cursor).unwrap_or(""),
         )
     };
-    let tables = parse_tables(&masked_statement);
+    let tables = dialect
+        .and_then(|target| analyze_statement(&statement, Some(target)))
+        .filter(|analysis| !analysis.tables.is_empty())
+        .map(|analysis| analysis.tables)
+        .unwrap_or_else(|| parse_tables(&masked_statement));
     let dbcc_context = DBCC_COMMAND_CONTEXT_RE.is_match(&masked_before)
         || DBCC_PARTIAL_CONTEXT_RE.is_match(&masked_before);
     let dbcc_with_context = DBCC_WITH_CONTEXT_RE.is_match(&masked_before)
@@ -1741,8 +3102,66 @@ pub fn extract_completion_context(
     } else if dbcc_with_context {
         "dbcc-with".to_string()
     } else {
-        clause_at(&masked_before)
+        // Do not let the identifier currently being typed look like a clause
+        // keyword: in `SELECT * FROM ex|` the fragment `ex` is the needle, and
+        // even a complete word like `exec` after FROM is an object prefix.
+        let fragment_end = start
+            .saturating_sub(scan.statement_start)
+            .min(masked_before.len());
+        let clause_source = masked_before
+            .get(..fragment_end)
+            .unwrap_or(masked_before.as_str());
+        if dialect == Some(Dialect::MsSql)
+            && let Some(mssql) = super::mssql::mssql_clause(clause_source)
+        {
+            mssql.to_string()
+        } else if let Some(hint) = mssql_hint_clause(&masked_before, dialect) {
+            hint.to_string()
+        } else if let Some(ddl) = ddl_clause(clause_source, dialect) {
+            ddl
+        } else {
+            let scanned = clause_at(clause_source);
+            let last_word = clause_source
+                .trim_end()
+                .rsplit(|character: char| !(character.is_alphanumeric() || character == '_'))
+                .next()
+                .unwrap_or("");
+            if dialect == Some(Dialect::MsSql)
+                && is_relation_clause(&scanned)
+                && last_word.eq_ignore_ascii_case("WITH")
+            {
+                "table-hint-paren".into()
+            } else {
+                scanned
+            }
+        }
     };
+    let mut tables = tables;
+    if dialect == Some(Dialect::MsSql)
+        && tables.is_empty()
+        && matches!(
+            clause.as_str(),
+            "mssql-create-index-columns" | "mssql-create-index-include-columns"
+        )
+    {
+        let raw = super::mssql::index_target_table(&statement)
+            .or_else(|| super::mssql::statistics_target_table(&statement));
+        if let Some(raw) = raw {
+            let parts = split_identifier(&raw);
+            if let Some(table) = parts.last().cloned() {
+                let schema = (parts.len() >= 2).then(|| parts[parts.len() - 2].clone());
+                let database = (parts.len() >= 3).then(|| parts[0].clone());
+                tables.push(TableReference {
+                    raw,
+                    parts,
+                    table,
+                    schema,
+                    database,
+                    alias: None,
+                });
+            }
+        }
+    }
     CompletionContext {
         prefix,
         start,
@@ -2378,21 +3797,41 @@ static AUTO_JOIN_RE: LazyLock<Regex> =
 static AUTO_DBCC_WITH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?is)\bDBCC\b[\s\S]*\bWITH\s+$").expect("auto dbcc with regex")
 });
-static AUTO_KEYWORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:^|[^A-Za-z0-9_])(SELECT|DISTINCT|FROM|JOIN|INTO|UPDATE|TABLE|VIEW|EXEC|EXECUTE|USE|SET|WHERE|HAVING|ORDER\s+BY|GROUP\s+BY|DBCC)\s+$")
-        .expect("auto keyword regex")
-});
-
-/// Auto-open completion after `JOIN ... ON`, `DBCC ... WITH`, or a clause
-/// keyword followed by whitespace. `before` is the text before the cursor.
-pub fn should_auto_trigger_completion(before: &str) -> bool {
+/// Auto-open completion after `JOIN ... ON`, `DBCC ... WITH`, or a keyword
+/// supported by `dialect` followed by whitespace.
+pub fn should_auto_trigger_completion_for(before: &str, dialect: Option<Dialect>) -> bool {
     if AUTO_ON_RE.is_match(before) && AUTO_JOIN_RE.is_match(before) {
         return true;
     }
     if AUTO_DBCC_WITH_RE.is_match(before) {
         return true;
     }
-    AUTO_KEYWORD_RE.is_match(before)
+    if !before.ends_with(char::is_whitespace) {
+        return false;
+    }
+    let trimmed = before.trim_end();
+    let word = trimmed
+        .rsplit(|character: char| !(character.is_alphanumeric() || character == '_'))
+        .next()
+        .unwrap_or("");
+    if word.is_empty() {
+        return false;
+    }
+    let upper = word.to_ascii_uppercase();
+    match dialect {
+        Some(dialect) => keyword_exists_in_dialect(dialect, &upper),
+        None => {
+            keyword_exists_in_dialect(Dialect::MsSql, &upper)
+                || keyword_exists_in_dialect(Dialect::MySql, &upper)
+                || keyword_exists_in_dialect(Dialect::MariaDb, &upper)
+                || keyword_exists_in_dialect(Dialect::Sqlite, &upper)
+        }
+    }
+}
+
+/// Dialect-agnostic convenience wrapper.
+pub fn should_auto_trigger_completion(before: &str) -> bool {
+    should_auto_trigger_completion_for(before, None)
 }
 
 static COMMA_END_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r",\s*$").expect("comma regex"));
@@ -2422,11 +3861,32 @@ pub fn should_open_completion_on_input(
     if context.in_literal {
         return false;
     }
+    let hint_open = matches!(context.clause.as_str(), "table-hint" | "query-hint");
+    if hint_open && typed.is_some_and(|character| matches!(character, '(' | ',') || character.is_whitespace()) {
+        return true;
+    }
+    if typed == Some('(') && super::mssql::opens_on_open_paren(&context.clause) {
+        return true;
+    }
+    if typed == Some('=') && super::mssql::opens_on_equals(&context.clause) {
+        return true;
+    }
+    if typed == Some(',') && super::mssql::opens_on_comma(&context.clause) {
+        return true;
+    }
+    if typed.is_some_and(char::is_whitespace) && super::mssql::opens_on_space(&context.clause) {
+        return true;
+    }
+    if typed.is_some_and(char::is_whitespace)
+        && clause_expects_keyword_after_identifier(&context.clause)
+    {
+        return true;
+    }
     if typed == Some('.') {
         return true;
     }
     let before_cursor = &text[..safe_cursor];
-    if should_auto_trigger_completion(before_cursor) {
+    if should_auto_trigger_completion_for(before_cursor, dialect) {
         return true;
     }
     if !inserted {

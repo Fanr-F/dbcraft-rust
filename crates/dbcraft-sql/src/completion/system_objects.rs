@@ -776,7 +776,7 @@ pub(crate) fn mssql_static_system_objects() -> &'static [StaticSystemObject] {
             items.push(StaticSystemObject {
                 schema: "sys",
                 name,
-                kind: CompletionObjectKind::Function,
+                kind: CompletionObjectKind::TableFunction,
                 columns,
                 extended: false,
             });

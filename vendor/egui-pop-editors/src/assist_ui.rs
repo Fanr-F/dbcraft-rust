@@ -139,6 +139,11 @@ fn ask(state: &EditorState, app: Option<&AppHandle>, what: Ask) {
     }
     match what {
         Ask::Complete(trigger) => {
+            // Close the previous list immediately: while the provider is
+            // working (or debouncing), showing candidates from the previous
+            // cursor context (e.g. EXEC procedures after typing FROM) is
+            // worse than showing nothing for a moment.
+            state.lock().assist.completion = None;
             go!(
                 completion_req,
                 |p: &mut dyn AssistProvider, r: &Request, reply: Reply<_>| p.complete(r, reply)
@@ -273,8 +278,9 @@ pub(crate) fn poll(state: &EditorState, signals: &mut Vec<Signal>) {
         && let Some(items) = p.take()
     {
         let at = p.at;
+        let req_version = p.version;
         a.completion_req = None;
-        if items.is_empty() || head.line != at.line || head < at {
+        if items.is_empty() || version != req_version || head != at {
             a.completion = None;
         } else {
             let start = items

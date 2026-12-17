@@ -10,3 +10,4 @@ description = "Dialect-aware SQL splitting, masking, safety checks and completio
 [dependencies]
 regex = "1"
 serde.workspace = true
+sqlparser = { version = "0.64", features = ["visitor"] }

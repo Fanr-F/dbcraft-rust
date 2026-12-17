@@ -47,7 +47,25 @@ fn parse_field_token(text: &str, at: usize) -> Option<(usize, usize)> {
 
 pub fn expand_snippet_template(sql: &str, selected_text: &str) -> SnippetTemplate {
     let mut fields: Vec<String> = Vec::new();
-    let mut text = sql.replace("$SELECTEDTEXT$", selected_text);
+    let mut text = sql
+        .replace("$SELECTEDTEXT$", selected_text)
+        .replace("{{selection}}", selected_text);
+    // Legacy Rust snippets used `{{cursor}}` as ordered Tab stops; keep each
+    // occurrence as an empty field so popup acceptance selects the first and
+    // subsequent Tab presses jump through the rest.
+    if text.contains("{{cursor}}") {
+        let mut expanded = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(index) = rest.find("{{cursor}}") {
+            expanded.push_str(&rest[..index]);
+            let id = fields.len();
+            fields.push(String::new());
+            expanded.push_str(&field_token(id));
+            rest = &rest[index + "{{cursor}}".len()..];
+        }
+        expanded.push_str(rest);
+        text = expanded;
+    }
     // Pair $SELECTIONSTART$ / $SELECTIONEND$ blocks into fields.
     let mut guard = 0;
     const START: &str = "$SELECTIONSTART$";

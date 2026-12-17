@@ -5,15 +5,19 @@
 //! - `core`: context scanning, candidate helpers, ranking, snippets, signatures;
 //! - `dialects`: per-dialect object identity and system-object policies;
 //! - `engine`: candidate assembly over the catalog metadata;
-//! - `keywords`: generated keyword word lists.
+//! - `keywords`: generated keyword word lists;
+//! - `analysis`: AST-based table/alias/CTE extraction via `sqlparser`.
 
+mod analysis;
 mod core;
 mod dialects;
 mod engine;
 mod extras;
 mod keywords;
+mod mssql;
 mod system_objects;
 
+pub use analysis::{analyze_statement, clear_analysis_cache, StatementAnalysis};
 pub use core::*;
 pub use dialects::*;
 pub use engine::*;
@@ -67,6 +71,9 @@ pub struct RoutineInfo {
     pub schema: Option<String>,
     pub name: String,
     pub kind: RoutineKind,
+    /// True for table-valued functions (`IF`/`TF`/`FT` in MSSQL), which may
+    /// appear in FROM/JOIN; scalar functions and procedures may not.
+    pub table_valued: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -301,8 +308,12 @@ pub struct CompletionObject {
 pub enum CompletionObjectKind {
     Table,
     View,
-    Procedure,
+    /// Table-valued function (MSSQL DMF / inline or multi-statement TVF);
+    /// valid as a relation in FROM/JOIN.
+    TableFunction,
+    /// Scalar function; valid in expressions, not as a relation.
     Function,
+    Procedure,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

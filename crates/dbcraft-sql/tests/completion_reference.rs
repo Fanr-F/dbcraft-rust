@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use dbcraft_sql::{
-    Catalog, ColumnInfo, CompletionCandidate, CompletionColumn, CompletionContext,
+    Catalog, ColumnInfo, CompletionCandidate, CompletionColumn,
     CompletionEnvironment, CompletionForeignKey, CompletionGroups, CompletionKind,
     CompletionMetadataProvider, CompletionObject, CompletionObjectKind, Dialect, ForeignKeyInfo,
-    MetadataTarget, RoutineInfo, RoutineKind, SnippetInfo, SnippetScope, TableInfo,
+    MetadataTarget, RoutineInfo, RoutineKind, SnippetInfo, SnippetScope, SystemObjectInfo,
+    TableInfo,
     apply_completion, build_join_condition, complete_with_provider,
     completion_candidates_for_context, completion_expectation, completion_result_limit,
     completion_snippet_candidates, extract_attached_databases, extract_completion_context,
@@ -920,6 +921,65 @@ fn virtual_tables_match_reference() {
     );
 }
 
+#[test]
+fn ast_analysis_matches_reference() {
+    use dbcraft_sql::{analyze_statement, clear_analysis_cache};
+
+    clear_analysis_cache();
+    let join_sql = "SELECT u.id FROM users u JOIN orders o ON o.user_id = u.id";
+    let ctx = extract_completion_context(join_sql, join_sql.len(), Some(Dialect::MySql));
+    let joined: Vec<String> = ctx
+        .tables
+        .iter()
+        .map(|table| format!("{}:{}", table.table, table.alias.clone().unwrap_or_default()))
+        .collect();
+    assert_eq!(joined, vec!["users:u", "orders:o"]);
+
+    let mssql_sql = "SELECT * FROM [dbo].[users] u";
+    let mssql_ctx = extract_completion_context(mssql_sql, mssql_sql.len(), Some(Dialect::MsSql));
+    assert_eq!(mssql_ctx.tables[0].parts, vec!["dbo", "users"]);
+    assert_eq!(mssql_ctx.tables[0].schema.as_deref(), Some("dbo"));
+    assert_eq!(mssql_ctx.tables[0].alias.as_deref(), Some("u"));
+
+    let mysql_sql = "SELECT * FROM db1.users u";
+    let mysql_ctx = extract_completion_context(mysql_sql, mysql_sql.len(), Some(Dialect::MySql));
+    assert_eq!(mysql_ctx.tables[0].database.as_deref(), Some("db1"));
+    assert_eq!(mysql_ctx.tables[0].parts, vec!["db1", "users"]);
+
+    let incomplete_sql = "SELECT * FROM users WHERE ";
+    let incomplete_ctx =
+        extract_completion_context(incomplete_sql, incomplete_sql.len(), Some(Dialect::MySql));
+    assert_eq!(
+        incomplete_ctx
+            .tables
+            .iter()
+            .map(|table| table.table.clone())
+            .collect::<Vec<_>>(),
+        vec!["users"]
+    );
+
+    let declared_cte = "WITH x(id, name) AS (SELECT id, name FROM users) SELECT * FROM x";
+    let declared = extract_virtual_tables(declared_cte, Some(Dialect::MySql));
+    assert_eq!(declared[0].name, "x");
+    assert_eq!(declared[0].columns, vec!["id", "name"]);
+
+    let inferred_cte = "WITH x AS (SELECT id AS uid, name FROM users) SELECT * FROM x";
+    let inferred = extract_virtual_tables(inferred_cte, Some(Dialect::MySql));
+    assert_eq!(inferred[0].name, "x");
+    assert_eq!(inferred[0].columns, vec!["uid", "name"]);
+
+    let derived = extract_virtual_tables(
+        "SELECT u.user_id FROM (SELECT id AS user_id, name FROM users) u",
+        Some(Dialect::MySql),
+    );
+    assert_eq!(derived.len(), 1);
+    assert_eq!(derived[0].name, "u");
+    assert_eq!(derived[0].columns, vec!["user_id", "name"]);
+
+    let analysis = analyze_statement(join_sql, Some(Dialect::MySql)).expect("AST analysis");
+    assert_eq!(analysis.tables.len(), 2);
+}
+
 struct MockProvider {
     user_objects: Vec<(String, Vec<CompletionObject>)>,
     system_objects: Vec<(String, Vec<CompletionObject>)>,
@@ -1000,7 +1060,11 @@ fn provider_engine_matches_reference() {
             vec![
                 object("sys.trace_xe_event_map", CompletionObjectKind::Table, Some("sys")),
                 object("sys.databases", CompletionObjectKind::View, Some("sys")),
-                object("sys.dm_exec_sql_text", CompletionObjectKind::Function, Some("sys")),
+                object(
+                    "sys.dm_exec_sql_text",
+                    CompletionObjectKind::TableFunction,
+                    Some("sys"),
+                ),
             ],
         )],
         columns: vec![CompletionColumn {
@@ -1236,7 +1300,7 @@ fn engine_cte_derived_temp_and_schema() {
 
 #[test]
 fn engine_exec_quoted_and_system_completion() {
-    let mut engine = engine_with_catalog(Dialect::MsSql, Catalog::default());
+    let engine = engine_with_catalog(Dialect::MsSql, Catalog::default());
     let items = engine.complete("SELECT * FROM sys.", 18);
     assert!(items.iter().any(|item| item.label == "objects"));
     assert!(items.iter().any(|item| item.label == "tables"));
@@ -1274,12 +1338,14 @@ fn engine_exec_quoted_and_system_completion() {
                     schema: Some("dbo".into()),
                     name: "sp_aaa".into(),
                     kind: RoutineKind::Procedure,
+                    table_valued: false,
                 },
                 RoutineInfo {
                     database: Some("fanr".into()),
                     schema: Some("dbo".into()),
                     name: "fn_double".into(),
                     kind: RoutineKind::Function,
+                    table_valued: false,
                 },
             ],
             databases: vec!["fanr".into(), "sales".into()],
@@ -1560,6 +1626,10 @@ fn snippet_template_expands_selection_fields_and_cursor() {
     assert_eq!(expanded.text, "SELECT * FROM users WHERE id = ");
     assert_eq!(expanded.fields.len(), 2);
     assert_eq!(expanded.cursor, Some(expanded.text.len()));
+
+    let legacy = expand_snippet_template("SELECT {{cursor}} FROM {{cursor}}", "");
+    assert_eq!(legacy.text, "SELECT  FROM ");
+    assert_eq!(legacy.fields, vec![(7, 7), (13, 13)]);
 }
 
 #[test]
@@ -1577,4 +1647,598 @@ fn engine_lists_mysql_information_schema_system_objects() {
     let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
     assert!(labels.contains(&"TABLE_NAME"), "{labels:?}");
     assert!(labels.contains(&"TABLE_ROWS"));
+}
+
+#[test]
+fn from_only_offers_relations_and_never_procedures_or_scalar_functions() {
+    use dbcraft_sql::CompletionEngine;
+
+    let mut engine = CompletionEngine::new(Dialect::MsSql);
+    engine.set_catalog(Catalog {
+        tables: vec![TableInfo {
+            database: Some("app".into()),
+            schema: Some("dbo".into()),
+            name: "users".into(),
+            ..TableInfo::default()
+        }],
+        views: vec![TableInfo {
+            database: Some("app".into()),
+            schema: Some("dbo".into()),
+            name: "v_users".into(),
+            ..TableInfo::default()
+        }],
+        routines: vec![
+            RoutineInfo {
+                database: Some("app".into()),
+                schema: Some("dbo".into()),
+                name: "sp_refresh".into(),
+                kind: RoutineKind::Procedure,
+                table_valued: false,
+            },
+            RoutineInfo {
+                database: Some("app".into()),
+                schema: Some("dbo".into()),
+                name: "fn_double".into(),
+                kind: RoutineKind::Function,
+                table_valued: false,
+            },
+            RoutineInfo {
+                database: Some("app".into()),
+                schema: Some("dbo".into()),
+                name: "tvf_users".into(),
+                kind: RoutineKind::Function,
+                table_valued: true,
+            },
+        ],
+        system_objects: vec![
+            SystemObjectInfo {
+                database: Some("app".into()),
+                schema: Some("sys".into()),
+                name: "dm_exec_requests".into(),
+                kind: CompletionObjectKind::View,
+                extended: false,
+                columns: vec![],
+            },
+            SystemObjectInfo {
+                database: Some("app".into()),
+                schema: Some("sys".into()),
+                name: "dm_exec_sql_text".into(),
+                kind: CompletionObjectKind::TableFunction,
+                extended: false,
+                columns: vec![],
+            },
+            SystemObjectInfo {
+                database: Some("app".into()),
+                schema: Some("sys".into()),
+                name: "sp_who".into(),
+                kind: CompletionObjectKind::Procedure,
+                extended: false,
+                columns: vec![],
+            },
+        ],
+        databases: vec!["app".into()],
+        active_database: Some("app".into()),
+        active_schema: Some("dbo".into()),
+        ..Catalog::default()
+    });
+
+    for sql in [
+        "SELECT * FROM ",
+        "SELECT * FROM d",
+        "SELECT * FROM dbo.",
+        "SELECT * FROM dbo.sp",
+        "SELECT * FROM sys.",
+        "SELECT * FROM sys.dm_exec_",
+        "SELECT * FROM users JOIN ",
+        "SELECT sys.",
+    ] {
+        let items = engine.complete(sql, sql.len());
+        assert!(
+            items.iter().all(|item| item.kind != CompletionKind::Procedure
+                && item.kind != CompletionKind::Function),
+            "{sql}: {:?}",
+            items
+                .iter()
+                .map(|item| (&item.label, item.kind, &item.detail))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let from_items = engine.complete("SELECT * FROM ", 14);
+    assert!(from_items.iter().any(|item| item.label == "dbo.users"));
+    assert!(from_items.iter().any(|item| item.label == "dbo.v_users"));
+    assert!(from_items
+        .iter()
+        .any(|item| item.label == "dbo.tvf_users" && item.detail == "表值函数"));
+    assert!(!from_items.iter().any(|item| item.label == "dbo.sp_refresh"));
+    assert!(!from_items.iter().any(|item| item.label == "dbo.fn_double"));
+
+    let sys_items = engine.complete("SELECT * FROM sys.", 18);
+    assert!(sys_items.iter().any(|item| item.label == "dm_exec_requests"));
+    assert!(sys_items
+        .iter()
+        .any(|item| item.label == "dm_exec_sql_text" && item.detail == "表值函数"));
+    assert!(!sys_items.iter().any(|item| item.label == "sp_who"));
+
+    let exec_items = engine.complete("EXEC ", 5);
+    assert!(exec_items.iter().all(|item| item.kind == CompletionKind::Procedure));
+    assert!(exec_items.iter().any(|item| item.label == "dbo.sp_refresh"));
+
+    let mut mysql = CompletionEngine::new(Dialect::MySql);
+    mysql.set_catalog(Catalog {
+        tables: vec![TableInfo {
+            database: Some("app".into()),
+            schema: Some("app".into()),
+            name: "users".into(),
+            ..TableInfo::default()
+        }],
+        routines: vec![
+            RoutineInfo {
+                database: Some("app".into()),
+                schema: Some("app".into()),
+                name: "sp_refresh".into(),
+                kind: RoutineKind::Procedure,
+                table_valued: false,
+            },
+            RoutineInfo {
+                database: Some("app".into()),
+                schema: Some("app".into()),
+                name: "fn_double".into(),
+                kind: RoutineKind::Function,
+                table_valued: false,
+            },
+        ],
+        databases: vec!["app".into()],
+        active_database: Some("app".into()),
+        ..Catalog::default()
+    });
+    for sql in ["SELECT * FROM ", "SELECT * FROM app."] {
+        let items = mysql.complete(sql, sql.len());
+        assert!(
+            items.iter().all(|item| item.kind != CompletionKind::Procedure
+                && item.kind != CompletionKind::Function),
+            "{sql}: {:?}",
+            items
+                .iter()
+                .map(|item| (&item.label, item.kind))
+                .collect::<Vec<_>>()
+        );
+    }
+    // In an expression context a schema-qualified scalar function is valid,
+    // but a stored procedure is never offered.
+    let expression_items = mysql.complete("SELECT app.", 11);
+    assert!(expression_items
+        .iter()
+        .all(|item| item.kind != CompletionKind::Procedure));
+}
+
+#[test]
+fn relation_keyword_prefixes_never_switch_to_exec_clause() {
+    use dbcraft_sql::CompletionEngine;
+
+    let mut engine = CompletionEngine::new(Dialect::MsSql);
+    engine.set_catalog(Catalog {
+        tables: vec![TableInfo {
+            database: Some("app".into()),
+            schema: Some("dbo".into()),
+            name: "exec_log".into(),
+            ..TableInfo::default()
+        }],
+        routines: vec![RoutineInfo {
+            database: Some("app".into()),
+            schema: Some("dbo".into()),
+            name: "sp_exec_audit".into(),
+            kind: RoutineKind::Procedure,
+            table_valued: false,
+        }],
+        databases: vec!["app".into()],
+        active_database: Some("app".into()),
+        active_schema: Some("dbo".into()),
+        ..Catalog::default()
+    });
+
+    for sql in ["SELECT * FROM exec", "SELECT * FROM exec ", "SELECT * FROM ex"] {
+        let context = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+        assert_eq!(context.clause, "from", "{sql}");
+        let items = engine.complete(sql, sql.len());
+        assert!(
+            items.iter().all(|item| item.kind != CompletionKind::Procedure),
+            "{sql}: {:?}",
+            items.iter().map(|item| (&item.label, item.kind)).collect::<Vec<_>>()
+        );
+    }
+    let items = engine.complete("SELECT * FROM exec", 19);
+    assert!(items.iter().any(|item| item.label == "dbo.exec_log"));
+    let items = engine.complete("SELECT * FROM ex", 17);
+    assert!(items.iter().any(|item| item.label == "dbo.exec_log"));
+    let items = engine.complete("EXEC exec", 9);
+    assert!(items.iter().all(|item| item.kind == CompletionKind::Procedure));
+}
+
+
+#[test]
+fn statement_keywords_trigger_and_suggest_following_keywords() {
+    for keyword in [
+        "CREATE", "ALTER", "DROP", "INSERT", "DELETE", "BEGIN", "COMMIT", "ROLLBACK", "UNION",
+    ] {
+        let sql = format!("{keyword} ");
+        for dialect in [
+            Dialect::Sqlite,
+            Dialect::MySql,
+            Dialect::MariaDb,
+            Dialect::MsSql,
+        ] {
+            assert!(
+                dbcraft_sql::should_auto_trigger_completion_for(&sql, Some(dialect)),
+                "{dialect:?} {keyword}"
+            );
+            assert!(
+                should_open_completion_on_input(
+                    &sql,
+                    sql.len(),
+                    true,
+                    None,
+                    Some(dialect),
+                ),
+                "{dialect:?} {keyword}"
+            );
+        }
+    }
+
+    let mut sqlite = dbcraft_sql::CompletionEngine::new(Dialect::Sqlite);
+    assert_eq!(
+        sqlite
+            .complete("create", 6)
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["CREATE"]
+    );
+    let items = sqlite.complete("CREATE ", 7);
+    assert!(items.iter().all(|item| item.kind == CompletionKind::Keyword));
+    for expected in ["TABLE", "VIEW", "INDEX", "TRIGGER", "TEMPORARY", "VIRTUAL"] {
+        assert!(
+            items.iter().any(|item| item.label == expected),
+            "sqlite missing {expected}: {:?}",
+            items.iter().take(20).map(|item| &item.label).collect::<Vec<_>>()
+        );
+    }
+    for absent in ["PROCEDURE", "FUNCTION", "CALL", "SCHEMA", "TRUNCATE", "SHOW"] {
+        assert!(
+            items.iter().all(|item| item.label != absent),
+            "sqlite should not offer {absent}"
+        );
+    }
+    for (sql, expected) in [
+        ("ALTER ", "TABLE"),
+        ("DROP ", "TABLE"),
+        ("INSERT ", "INTO"),
+        ("DELETE ", "FROM"),
+        ("REPLACE ", "INTO"),
+        ("EXPLAIN ", "QUERY"),
+    ] {
+        let items = sqlite.complete(sql, sql.len());
+        assert!(
+            items.iter().all(|item| item.kind == CompletionKind::Keyword),
+            "{sql}: {:?}",
+            items.iter().map(|item| (&item.label, item.kind)).collect::<Vec<_>>()
+        );
+        assert!(
+            items.iter().any(|item| item.label == expected),
+            "{sql}: {:?}",
+            items.iter().take(20).map(|item| &item.label).collect::<Vec<_>>()
+        );
+    }
+
+    let mut mssql = dbcraft_sql::CompletionEngine::new(Dialect::MsSql);
+    let items = mssql.complete("CREATE ", 7);
+    assert!(items.iter().all(|item| item.kind == CompletionKind::Keyword));
+    for expected in [
+        "TABLE", "VIEW", "INDEX", "PROCEDURE", "FUNCTION", "TRIGGER", "DATABASE", "SCHEMA",
+    ] {
+        assert!(
+            items.iter().any(|item| item.label == expected),
+            "mssql missing {expected}: {:?}",
+            items.iter().take(20).map(|item| &item.label).collect::<Vec<_>>()
+        );
+    }
+    assert!(items.iter().all(|item| item.label != "CALL"));
+    for (sql, expected) in [
+        ("ALTER ", "TABLE"),
+        ("DROP ", "TABLE"),
+        ("INSERT ", "INTO"),
+        ("DELETE ", "FROM"),
+        ("TRUNCATE ", "TABLE"),
+        ("GRANT ", "SELECT"),
+        ("REVOKE ", "SELECT"),
+    ] {
+        let items = mssql.complete(sql, sql.len());
+        assert!(
+            items.iter().all(|item| item.kind == CompletionKind::Keyword),
+            "mssql {sql}: {:?}",
+            items.iter().map(|item| (&item.label, item.kind)).collect::<Vec<_>>()
+        );
+        assert!(
+            items.iter().any(|item| item.label == expected),
+            "mssql {sql}: {:?}",
+            items.iter().take(20).map(|item| &item.label).collect::<Vec<_>>()
+        );
+    }
+
+    let mut mysql = dbcraft_sql::CompletionEngine::new(Dialect::MySql);
+    mysql.set_catalog(Catalog {
+        routines: vec![RoutineInfo {
+            database: Some("app".into()),
+            schema: None,
+            name: "sp_refresh".into(),
+            kind: RoutineKind::Procedure,
+            table_valued: false,
+        }],
+        databases: vec!["app".into()],
+        active_database: Some("app".into()),
+        ..Catalog::default()
+    });
+    let items = mysql.complete("CALL ", 5);
+    assert!(
+        items.iter().any(|item| item.label == "sp_refresh"),
+        "mysql CALL procedures: {:?}",
+        items.into_iter().map(|item| (item.label, item.kind)).collect::<Vec<_>>()
+    );
+    for (sql, expected) in [
+        ("CREATE ", "PROCEDURE"),
+        ("CREATE ", "DATABASE"),
+        ("REPLACE ", "INTO"),
+        ("TRUNCATE ", "TABLE"),
+        ("GRANT ", "SELECT"),
+        ("SHOW ", "TABLES"),
+    ] {
+        let items = mysql.complete(sql, sql.len());
+        assert!(
+            items.iter().any(|item| item.label == expected),
+            "mysql {sql}: {:?}",
+            items.iter().take(20).map(|item| &item.label).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn keyword_completions_are_dialect_specific() {
+    let mssql = keyword_completions(Some(Dialect::MsSql), Some("16.0"));
+    for expected in ["TOP", "DBCC", "WAITFOR", "APPLY", "EXEC", "EXECUTE", "MERGE", "PIVOT"] {
+        assert!(mssql.contains(&expected.to_string()), "mssql missing {expected}");
+    }
+    for expected in ["TRUNCATE", "GRANT", "REVOKE", "USE", "MERGE"] {
+        assert!(mssql.contains(&expected.to_string()), "mssql missing {expected}");
+    }
+    for absent in [
+        "CALL", "LIMIT", "AUTO_INCREMENT", "PRAGMA", "SHOW", "REPLACE", "EXPLAIN",
+    ] {
+        assert!(!mssql.contains(&absent.to_string()), "mssql must not offer {absent}");
+    }
+
+    let mysql = keyword_completions(Some(Dialect::MySql), Some("8.0.44"));
+    for expected in ["CALL", "SHOW", "LIMIT", "AUTO_INCREMENT", "REPLACE", "IGNORE"] {
+        assert!(mysql.contains(&expected.to_string()), "mysql missing {expected}");
+    }
+    for absent in ["TOP", "DBCC", "EXEC", "PRAGMA", "PIVOT", "APPLY"] {
+        assert!(!mysql.contains(&absent.to_string()), "mysql must not offer {absent}");
+    }
+
+    let sqlite = keyword_completions(Some(Dialect::Sqlite), Some("3.45"));
+    for expected in [
+        "PRAGMA", "ATTACH", "DETACH", "VACUUM", "WINDOW", "NULLS", "GENERATED", "ALWAYS",
+        "STORED", "FILTER",
+    ] {
+        assert!(sqlite.contains(&expected.to_string()), "sqlite missing {expected}");
+    }
+    for absent in ["CALL", "PROCEDURE", "FUNCTION", "SHOW", "TRUNCATE", "TOP", "SCHEMA"] {
+        assert!(!sqlite.contains(&absent.to_string()), "sqlite must not offer {absent}");
+    }
+
+    assert!(!dbcraft_sql::should_auto_trigger_completion_for("CALL ", Some(Dialect::MsSql)));
+    assert!(dbcraft_sql::should_auto_trigger_completion_for("CALL ", Some(Dialect::MySql)));
+    assert!(!dbcraft_sql::should_auto_trigger_completion_for("CALL ", Some(Dialect::Sqlite)));
+    assert!(dbcraft_sql::should_auto_trigger_completion_for("SHOW ", Some(Dialect::MySql)));
+    assert!(!dbcraft_sql::should_auto_trigger_completion_for("SHOW ", Some(Dialect::MsSql)));
+}
+
+#[test]
+fn ddl_phases_do_not_spam_keywords() {
+    let catalog = Catalog {
+        tables: vec![TableInfo {
+            database: Some("app".into()),
+            schema: Some("dbo".into()),
+            name: "users".into(),
+            columns: vec![ColumnInfo::new("id", "INT")],
+            ..TableInfo::default()
+        }],
+        views: vec![TableInfo {
+            database: Some("app".into()),
+            schema: Some("dbo".into()),
+            name: "v_users".into(),
+            ..TableInfo::default()
+        }],
+        routines: vec![RoutineInfo {
+            database: Some("app".into()),
+            schema: Some("dbo".into()),
+            name: "sp_test".into(),
+            kind: RoutineKind::Procedure,
+            table_valued: false,
+        }],
+        databases: vec!["app".into()],
+        active_database: Some("app".into()),
+        active_schema: Some("dbo".into()),
+        ..Catalog::default()
+    };
+    for dialect in [Dialect::MsSql, Dialect::MySql, Dialect::Sqlite] {
+        let mut engine = dbcraft_sql::CompletionEngine::new(dialect);
+        engine.set_catalog(catalog.clone());
+        for sql in ["CREATE INDEX ", "CREATE TABLE ", "CREATE TRIGGER ", "CREATE PROCEDURE "] {
+            let context = extract_completion_context(sql, sql.len(), Some(dialect));
+            let items = engine.complete(sql, sql.len());
+            assert!(items.is_empty(), "{dialect:?} {sql:?} -> {:?}", items.iter().map(|item| &item.label).collect::<Vec<_>>());
+            if dialect == Dialect::Sqlite {
+                // SQLite has no CREATE PROCEDURE keyword, but when explicitly triggered it still must not dump keywords.
+                assert!(!context.clause.is_empty(), "{sql}");
+            }
+        }
+        let sql = "CREATE INDEX idx ";
+        let items = engine.complete(sql, sql.len());
+        assert_eq!(
+            items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+            vec!["ON"],
+            "{dialect:?}"
+        );
+        let sql = "CREATE INDEX idx ON ";
+        let items = engine.complete(sql, sql.len());
+        assert!(
+            items.iter().any(|item| item.label.ends_with("users")),
+            "{dialect:?}: {:?}",
+            items.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
+        let sql = "CREATE VIEW v AS ";
+        let items = engine.complete(sql, sql.len());
+        assert_eq!(
+            items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+            vec!["SELECT", "WITH"],
+            "{dialect:?}"
+        );
+        let sql = "ALTER TABLE ";
+        let items = engine.complete(sql, sql.len());
+        assert!(
+            items.iter().all(|item| item.label.ends_with("users") || item.kind == CompletionKind::Schema || item.kind == CompletionKind::Database),
+            "{dialect:?}: {:?}",
+            items.iter().map(|item| (&item.label, item.kind)).collect::<Vec<_>>()
+        );
+        let sql = "ALTER TABLE users ";
+        let items = engine.complete(sql, sql.len());
+        assert!(
+            items.iter().all(|item| item.kind == CompletionKind::Keyword) && items.iter().all(|item| !item.label.is_empty()),
+            "{dialect:?}"
+        );
+        assert!(items.len() <= 40, "{dialect:?} action list too long: {}", items.len());
+        assert!(items.iter().any(|item| item.label == "ADD"));
+        assert!(items.iter().all(|item| item.label != "SELECT"));
+        let sql = "DROP TABLE ";
+        let items = engine.complete(sql, sql.len());
+        assert!(items.iter().all(|item| item.label.ends_with("users")), "{dialect:?}");
+        let sql = "DROP VIEW ";
+        let items = engine.complete(sql, sql.len());
+        assert!(items.iter().all(|item| item.label.ends_with("v_users")), "{dialect:?}");
+        let sql = "DROP PROCEDURE ";
+        let items = engine.complete(sql, sql.len());
+        assert!(items.iter().all(|item| item.label.ends_with("sp_test")), "{dialect:?}");
+    }
+}
+
+#[test]
+fn mssql_table_and_query_hints_have_details() {
+    let mut engine = dbcraft_sql::CompletionEngine::new(Dialect::MsSql);
+    engine.set_catalog(Catalog {
+        tables: vec![TableInfo {
+            database: Some("app".into()),
+            schema: Some("dbo".into()),
+            name: "users".into(),
+            columns: vec![ColumnInfo::new("id", "INT")],
+            ..TableInfo::default()
+        }],
+        databases: vec!["app".into()],
+        active_database: Some("app".into()),
+        active_schema: Some("dbo".into()),
+        ..Catalog::default()
+    });
+
+    for sql in vec![
+        "SELECT * FROM users WITH (",
+        "SELECT * FROM users WITH (NOL",
+        "SELECT * FROM users WITH (NOLOCK, ",
+    ] {
+        let context = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+        assert_eq!(context.clause, "table-hint", "{sql}");
+        assert!(should_open_completion_on_input(sql, sql.len(), true, Some(&context), Some(Dialect::MsSql)), "{sql}");
+        let items = engine.complete(sql, sql.len());
+        assert!(items.iter().any(|item| item.label == "NOLOCK"), "{sql}");
+        assert!(items.iter().all(|item| item.detail != "关键字"), "{sql}");
+    }
+    let sql = "SELECT * FROM users WITH (";
+    let items = engine.complete(sql, sql.len());
+    assert_eq!(items.first().map(|item| item.label.as_str()), Some("NOLOCK"));
+    assert!(items.iter().any(|item| item.label == "INDEX"));
+
+    for sql in vec![
+        "SELECT * FROM users OPTION (",
+        "SELECT * FROM users OPTION (RECOMPILE, ",
+    ] {
+        let context = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+        assert_eq!(context.clause, "query-hint", "{sql}");
+        assert!(should_open_completion_on_input(sql, sql.len(), true, Some(&context), Some(Dialect::MsSql)), "{sql}");
+        let items = engine.complete(sql, sql.len());
+        assert!(items.iter().any(|item| item.label == "RECOMPILE"), "{sql}");
+        assert!(items.iter().any(|item| item.label == "MAXDOP"), "{sql}");
+        assert!(items.iter().any(|item| item.label == "USE HINT"), "{sql}");
+        assert!(items.iter().all(|item| item.detail != "关键字"), "{sql}");
+    }
+    let sql = "SELECT * FROM users OPTION (";
+    let items = engine.complete(sql, sql.len());
+    assert_eq!(items.first().map(|item| item.label.as_str()), Some("RECOMPILE"));
+    let sql = "SELECT * FROM users OPTION (MAXDOP ";
+    assert!(engine.complete(sql, sql.len()).is_empty());
+    let sql = "SELECT * FROM users OPTION (PARAMETERIZATION ";
+    let items = engine.complete(sql, sql.len());
+    assert_eq!(
+        items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+        vec!["SIMPLE", "FORCED"]
+    );
+
+    // `WITH` after a relation but before `(` must not suggest tables; `OPTION ` waits for `(`.
+    let sql = "SELECT * FROM users WITH ";
+    let context = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+    assert_eq!(context.clause, "table-hint-paren");
+    assert!(engine.complete(sql, sql.len()).is_empty());
+    let sql = "SELECT * FROM users OPTION ";
+    let context = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+    assert_eq!(context.clause, "option");
+    assert!(engine.complete(sql, sql.len()).is_empty());
+    let mssql_keywords = keyword_completions(Some(Dialect::MsSql), Some("16.0"));
+    assert!(!mssql_keywords.contains(&"NOWAIT".to_string()));
+    assert!(mssql_keywords.contains(&"AFTER".to_string()));
+    assert!(mssql_keywords.contains(&"INCLUDE".to_string()));
+    assert!(mssql_keywords.contains(&"MAXDOP".to_string()));
+}
+
+#[test]
+fn mysql_trigger_ddl_phases_follow_mysql_syntax() {
+    let mut engine = dbcraft_sql::CompletionEngine::new(Dialect::MySql);
+    engine.set_catalog(Catalog {
+        tables: vec![TableInfo {
+            database: Some("app".into()),
+            schema: None,
+            name: "users".into(),
+            ..TableInfo::default()
+        }],
+        databases: vec!["app".into()],
+        active_database: Some("app".into()),
+        ..Catalog::default()
+    });
+    let sql = "CREATE TRIGGER tr ";
+    let items = engine.complete(sql, sql.len());
+    assert_eq!(
+        items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+        vec!["BEFORE", "AFTER"]
+    );
+    let sql = "CREATE TRIGGER tr BEFORE ";
+    let items = engine.complete(sql, sql.len());
+    assert_eq!(
+        items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+        vec!["INSERT", "UPDATE", "DELETE"]
+    );
+    let sql = "CREATE TRIGGER tr BEFORE INSERT ";
+    let items = engine.complete(sql, sql.len());
+    assert_eq!(
+        items.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(),
+        vec!["ON"]
+    );
+    let sql = "CREATE TRIGGER tr BEFORE INSERT ON ";
+    let items = engine.complete(sql, sql.len());
+    assert!(items.iter().any(|item| item.label == "users"));
 }

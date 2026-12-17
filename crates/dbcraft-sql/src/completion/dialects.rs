@@ -39,6 +39,7 @@ fn object_name(object: &CompletionObject) -> String {
     match object.kind {
         CompletionObjectKind::Table => object.name.clone(),
         CompletionObjectKind::View => object.name.clone(),
+        CompletionObjectKind::TableFunction => object.name.clone(),
         CompletionObjectKind::Procedure => object.name.clone(),
         CompletionObjectKind::Function => object.name.clone(),
     }

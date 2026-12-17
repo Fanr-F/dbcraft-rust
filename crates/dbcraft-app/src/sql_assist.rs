@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use dbcraft_sql::{
@@ -69,9 +69,61 @@ impl CompletionRuntime {
     }
 }
 
+/// Live completion catalog shared between the app and one editor.
+///
+/// The editor's provider keeps its own `CompletionEngine`, but reads the
+/// catalog through this handle so metadata reloads, object-tree lazy loads and
+/// database switches reach already-open query tabs without rebuilding the
+/// editor (which would drop focus and undo history).
+#[derive(Clone)]
+pub struct SharedCatalog {
+    state: Arc<RwLock<SharedCatalogState>>,
+}
+
+struct SharedCatalogState {
+    revision: u64,
+    catalog: Catalog,
+}
+
+impl SharedCatalog {
+    pub fn new(catalog: Catalog) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(SharedCatalogState {
+                revision: 1,
+                catalog,
+            })),
+        }
+    }
+
+    /// Monotonic revision bumped on every [`SharedCatalog::replace`].
+    pub fn revision(&self) -> u64 {
+        self.state
+            .read()
+            .map(|state| state.revision)
+            .unwrap_or(0)
+    }
+
+    pub fn snapshot(&self) -> Catalog {
+        self.state
+            .read()
+            .map(|state| state.catalog.clone())
+            .unwrap_or_default()
+    }
+
+    /// Replaces the catalog and notifies editors on their next request.
+    pub fn replace(&self, catalog: Catalog) {
+        if let Ok(mut state) = self.state.write() {
+            state.catalog = catalog;
+            state.revision = state.revision.wrapping_add(1);
+        }
+    }
+}
+
 /// Bridges the dialect completion core to egui-pop-editors' LSP-like provider.
 pub struct SqlAssist {
     engine: CompletionEngine,
+    catalog: SharedCatalog,
+    catalog_revision: u64,
     runtime: Arc<CompletionRuntime>,
 }
 
@@ -87,12 +139,24 @@ impl SqlAssist {
         pinned: Vec<String>,
         dialect: Dialect,
     ) -> Self {
+        Self::new_with_shared_usage(SharedCatalog::new(catalog), usage, pinned, dialect)
+    }
+
+    pub fn new_with_shared_usage(
+        catalog: SharedCatalog,
+        usage: BTreeMap<String, u64>,
+        pinned: Vec<String>,
+        dialect: Dialect,
+    ) -> Self {
         let mut engine = CompletionEngine::new(dialect);
-        engine.set_catalog(catalog);
+        let revision = catalog.revision();
+        engine.set_catalog(catalog.snapshot());
         engine.set_usage(usage);
         engine.set_pinned(pinned);
         Self {
             engine,
+            catalog,
+            catalog_revision: revision,
             runtime: CompletionRuntime::new(true, true, false, 0),
         }
     }
@@ -100,6 +164,14 @@ impl SqlAssist {
     pub fn with_runtime(mut self, runtime: Arc<CompletionRuntime>) -> Self {
         self.runtime = runtime;
         self
+    }
+
+    fn sync_catalog(&mut self) {
+        let revision = self.catalog.revision();
+        if revision != self.catalog_revision {
+            self.engine.set_catalog(self.catalog.snapshot());
+            self.catalog_revision = revision;
+        }
     }
 }
 
@@ -124,13 +196,42 @@ impl AssistProvider for SqlAssist {
         self.runtime.enabled() && self.runtime.auto_trigger()
     }
 
-    fn filter_completions(&self, items: &[CompletionItem], _prefix: &str) -> Vec<usize> {
-        // The engine already applied the reference matching/ranking rules
-        // (strict prefix, word-start, underscore segments and fuzzy fallback).
-        (0..items.len()).collect()
+    fn filter_completions(&self, items: &[CompletionItem], prefix: &str) -> Vec<usize> {
+        // The engine already applied the reference matching/ranking rules.
+        // Keep that order, but prune stale items when the editor's word
+        // changes (e.g. after Backspace or a context switch) before the next
+        // request answers. The engine accepts prefix, segment and subsequence
+        // matches, so handle all three here.
+        let query: Vec<char> = prefix.trim().to_lowercase().chars().collect();
+        if query.is_empty() {
+            return (0..items.len()).collect();
+        }
+        items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                let label: Vec<char> = item.label.to_lowercase().chars().collect();
+                if label.starts_with(&query) {
+                    return true;
+                }
+                let mut position = 0usize;
+                for character in &query {
+                    let Some(offset) = label[position..]
+                        .iter()
+                        .position(|candidate| candidate == character)
+                    else {
+                        return false;
+                    };
+                    position += offset + 1;
+                }
+                true
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     fn complete(&mut self, request: &Request, reply: Reply<Vec<CompletionItem>>) {
+        self.sync_catalog();
         if !self.runtime.enabled() {
             reply.deliver(Vec::new());
             return;
@@ -187,6 +288,7 @@ impl AssistProvider for SqlAssist {
     }
 
     fn hover(&mut self, request: &Request, reply: Reply<Option<Hover>>) {
+        self.sync_catalog();
         let text = request.state.text();
         let Some(word) = word_at(&text, request.at) else {
             reply.deliver(None);
@@ -448,6 +550,7 @@ mod tests {
                     schema: Some("dbo".into()),
                     name: "sp_aaa".into(),
                     kind: dbcraft_sql::RoutineKind::Procedure,
+                    table_valued: false,
                 }],
                 databases: vec!["fanr".into()],
                 active_database: Some("fanr".into()),
@@ -480,6 +583,74 @@ mod tests {
             );
             assert!(items.iter().all(|item| item.kind != ItemKind::Keyword));
         }
+    }
+
+    #[test]
+    fn live_catalog_updates_reach_existing_editor() {
+        let shared = SharedCatalog::new(Catalog {
+            databases: vec!["app".into()],
+            active_database: Some("app".into()),
+            ..Catalog::default()
+        });
+        let mut assist = SqlAssist::new_with_shared_usage(
+            shared.clone(),
+            BTreeMap::new(),
+            Vec::new(),
+            Dialect::MsSql,
+        );
+        let sql = "create index ix on ";
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(1),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count()),
+            trigger: Trigger::Character(' '),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        let before = answer.take().expect("provider must answer");
+        assert!(
+            before.iter().all(|item| !item.label.ends_with("users")),
+            "{:?}",
+            before.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
+
+        // Simulate the object tree / metadata refresh arriving while the tab
+        // stays open.
+        shared.replace(Catalog {
+            tables: vec![TableInfo {
+                database: Some("app".into()),
+                schema: Some("dbo".into()),
+                name: "users".into(),
+                columns: vec![ColumnInfo::new("id", "INT")],
+                ..TableInfo::default()
+            }],
+            databases: vec!["app".into()],
+            active_database: Some("app".into()),
+            active_schema: Some("dbo".into()),
+            ..Catalog::default()
+        });
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(2),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count()),
+            trigger: Trigger::Character(' '),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        let after = answer.take().expect("provider must answer");
+        assert!(
+            after
+                .iter()
+                .any(|item| item.label.ends_with("users") && item.kind == ItemKind::Module),
+            "{:?}",
+            after.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
     }
 
     #[test]

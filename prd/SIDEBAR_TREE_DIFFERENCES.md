@@ -515,7 +515,8 @@ Rust 版（`show_connection_entry` / `show_table_group` / `show_routine_groups`�
 |---|---|
 | 按数据库懒加载 | `Metadata` 新增 `load_mysql_databases` / `load_mysql_database` / `load_mssql_databases` / `load_mssql_database` 与 `merge_database_objects`：展开服务器连接只加载数据库列表与当前库对象，其他库在展开行、搜索自动展开或右键刷新时按数据库后台加载并合并；`loaded_databases` 记录已加载库，展开已加载库触发单库重载；多个库可并发加载，全量刷新代次淘汰过期结果 |
 | 搜索自动加载 | 搜索时默认展开可访问数据库，`render_database` 的按需加载会自动为尚未加载的库启动后台任务（与参考 `ObjectTree` 搜索 effect 对齐） |
-| 数据库状态模型 | 新增 `DatabaseInfo`（`accessible` / `state` / `read_only` / 镜像角色、镜像状态、可用性组、同步状态结构化字段及摘要）；MSSQL `sys.databases` 全量状态查询包含不可访问库，树中渲染为“不可访问 · 状态”禁用行（不可展开、无菜单、无键盘目标），悬停多行 tooltip 展示可访问性、目录状态、只读、镜像/可用性组逐项信息 |
+| 数据库状态模型与展示 | `DatabaseInfo` 对齐参考结构：`accessible = state ⋈ ONLINE && HAS_DBACCESS`、`state`（online/restoring/recovering/recovery_pending/suspect/emergency/offline/copying/offline_secondary，含参考中文标签）、`read_only = is_read_only ⋈ is_in_standby`、镜像角色/状态/安全级别/伙伴/见证/见证状态（独立 best-effort 查询，失败不影响库列表），另保留可用性组/同步状态提示；MSSQL 数据库列表条件改为“当前库 ⋈ 可访问 ⋈ 非 ONLINE”，按名称排序并始终包含系统库；树中状态紧跟数据库名显示为彩色 `(状态)`（镜像 accent、warning/error 分级，普通 online 不显示），右侧仅保留“当前/系统”，tooltip 按参考输出状态（含原始 state_desc）、镜像角色/同步/安全级别/伙伴/见证与不可访问提示；系统库弱化并默认收起，不可访问库禁用 |
+| 图标与连接行视觉 | 树图标按参考 Lucide 24 网格重绘：Database 圆柱、Folder 圆角文件夹、Table2 圆角表格、Eye 眼睛、FileCode2 脚本文件、Play 圆角三角；描边/尺寸/颜色对齐参考（图标跟随行文字色，文件夹粉细弱化，Agent 启用点绿色）；连接行补齐参考的方言色圆点 + 内嵌色条，文字起始位置与参考接近 |
 | 键盘导航范围 | 导航列表补齐连接行、分组头（含未分组）、表/视图/存储过程文件夹、MSSQL schema 行与数据库行；连接/分组/文件夹/schema/database 同时支持选中高亮；Enter 对连接/分组/文件夹/schema 切换折叠（连接展开时触发后台加载），连接行选中后回车不再只能靠鼠标展开 |
 | Agent 作业字段/详情 | `AgentJob` 增加 `multi_server`（MSX/多目标服务器）、`last_run_at`、`running`，SQL 通过 `sysjobservers`、`sysjobactivity` + `agent_datetime` 读取；树行显示“运行中”/“禁用”与 tooltip 字段；`OpenAgentJob` 改为打开独立 `作业 · name` 页签，展示状态/运行中/目标服务器/上次运行/描述、启动/停止/启用/禁用/复制脚本/刷新作业/刷新历史及最近历史，停止/禁用仍走确认弹窗；旧模态窗口保留并同步展示新字段 |
 | 表设计页签 | 新增 `表设计 · name` 页签（`TableDesignTabState` + `show_table_design_tab`），展示列/索引/外键/CHECK/触发器结构总览，提供添加列、编辑列属性、删除列、重命名表、新建索引/外键/检查约束/触发器、表注释、编辑视图定义、刷新结构入口；双击列直接打开编辑列弹窗、MSSQL 双击触发器切换启禁用；只读连接禁用编辑入口 |
@@ -531,7 +532,8 @@ Rust 版（`show_connection_entry` / `show_table_group` / `show_routine_groups`�
 |---|---|
 | 列元数据加载时机 | 表子对象（约束/触发器/索引）已按表懒加载；列元数据仍随数据库对象一起加载（供树中“列”文件夹、表数据页与 SQL 补全使用），未拆成表数据页/补全的独立按表查询 |
 | 表设计内联编辑 | 已有独立表设计页签承载结构总览与全部编辑入口，但具体字段/约束编辑仍打开既有列、索引、外键、CHECK、触发器弹窗，而非参考页签内的内联表单；保存后元数据刷新依赖既有弹窗逻辑与“刷新结构” |
-| 镜像详情字段细分 | `DatabaseInfo` 已提供独立的镜像角色/镜像状态/可用性组/同步状态字段及多行 tooltip，但未像参考 `DatabaseMirroringInfo` 那样拆出安全级别、伙伴名、见证服务器、见证状态字段（当前 SQL 查询未读取这些列） |
-| 数据库状态视觉样式 | 不可访问库已禁用、显示“不可访问 · 状态”并阻断交互；未按参考进一步区分“恢复中”“镜像 secondary”“只读”等不同状态点的颜色/图标类 |
-| 表数据页只读展示 | 只读连接下禁用内联编辑并显示提示；DDL/数据修改入口在树操作与查询执行层拦截，尚未在所有弹窗控件上逐项置灰 |
+| 键盘导航按键 | 已支持 ↑/↓/Home/End/Enter 与选中高亮；参考还支持 ←/→（折叠/展开/跳父级或子级）与空格触发，本实现尚未补这两个方向键及层级深度导航 |
+| 非树入口仍走全量加载 | 树内展开/刷新已按库/按表懒加载，但工具栏“刷新全部连接与对象树”、`refresh_metadata`/`refresh_metadata_with_system` 以及建标签时元数据缺失的兜底仍调用 `Metadata::load_mysql/load_mssql` 全量加载；MySQL 全量路径仍按 `include_system` 过滤数据库列表，可能让系统库在树外刷新后短暂消失，直到下一次树刷新按懒加载重载 |
+| 表数据页只读展示 | 只读连接下禁用内联编辑并显示提示；树内写操作与查询执行层已拦截，弹窗型编辑入口已按树 action 拦截，但尚未把所有弹窗内的按钮/输入逐项置灰 |
 | DDL 复制与未展开表 | 未展开表的“复制 DDL”在索引/触发器子对象尚未按需加载时只包含列/列注释等已加载信息；表设计页签与展开表行会先加载完整子对象 |
+| 搜索与元数据范围 | 树搜索和对象搜索依赖已加载到本地 `Metadata` 的对象；虽然搜索会自动触发未加载数据库加载，但“对象搜索”窗口的跨库定义搜索对未加载库仍要等对应库加载完成后才能查到对象 |
