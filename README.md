@@ -117,14 +117,15 @@ vendor/
 └─ egui-selectable-table/  # 结果表格控件分叉（支持冻结列）
 ```
 
-## 开发环境（Rust 在 D:\Program Files，依赖在项目内）
+## 开发环境（Rust 在 D:\Program Files，全局共享）
 
-本机没有管理员权限，工具链都放在 D 盘：
+本机没有管理员权限，工具链都放在 D 盘，且为所有 Rust 项目共用：
 
 - `D:\Program Files\Rust`：Rust 1.100.1 / Cargo（`bin` 已加入当前用户 `PATH`，`RUSTUP_HOME` 指向 `D:\Program Files\Rust\rustup`，目标为 `x86_64-pc-windows-gnu`）
-- `.toolchain\cargo`：`CARGO_HOME`，只保存 crate registry 缓存（依赖仍在项目内）
-- `.toolchain\msys64\ucrt64`：GCC 16.2（MinGW-w64 UCRT，已加入当前用户 `PATH` 作为链接器）
-- `target`：构建产物（`.toolchain`、`target`、`artifacts` 均已 gitignore）
+- `D:\Program Files\Rust\cargo`：全局 `CARGO_HOME`，保存所有项目共用的 crate registry 缓存
+- `D:\Program Files\Rust\msys64\ucrt64`：GCC 16.2（MinGW-w64 UCRT，已加入当前用户 `PATH` 作为链接器）
+- `D:\Program Files\Rust\env.ps1`：机器级共享环境脚本，其他 Rust 项目可直接 dot-source
+- `target`：构建产物（`target`、`artifacts` 均已 gitignore）
 
 在新终端中可以直接运行（`scripts\env.ps1` 会为当前会话补齐同样的环境）：
 
@@ -150,7 +151,7 @@ cargo test --workspace
 
 Agent 动作测试会临时创建 / 删除 msdb 作业，需额外设置 `DBCRAFT_LIVE_AGENT=1` 才会执行。
 
-`scripts/env.ps1` 会设置 `RUSTUP_HOME`、`CARGO_HOME`、`CARGO_TARGET_DIR`、`CC`、`PATH`，并选择 GNU 目标。直接运行 `cargo` 前需要先 dot-source 它。
+`scripts/env.ps1` 会 dot-source 全局 `D:\Program Files\Rust\env.ps1`（设置 `RUSTUP_HOME`、`CARGO_HOME`、`CC`、`PATH`），再设置项目专用的 `CARGO_TARGET_DIR` 与 GNU 目标；其他 Rust 项目可直接 dot-source 全局脚本。直接运行 `cargo` 前需要先 dot-source 项目脚本。
 
 ## 便携打包
 

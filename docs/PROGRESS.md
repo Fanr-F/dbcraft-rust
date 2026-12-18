@@ -133,6 +133,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 119. 签名脚本回退：`scripts/sign.ps1` 未找到 `signtool.exe` 时改用 PowerShell `Set-AuthenticodeSignature`（支持 PFX 与证书存储指纹，仍做 SHA256 签名、时间戳与状态校验）；使用临时自签名证书验证 PFX / 指纹两条路径均完成签名并附带时间戳，未受信任根证书按预期被校验拒绝（测试后清理临时证书与签名产物）
 120. 开发环境迁移：Rust / Cargo 移至 `D:\Program Files\Rust` 并写入当前用户 `PATH`、`RUSTUP_HOME`，`CARGO_HOME` 仍指向项目 `.toolchain\cargo` 保留依赖缓存；MinGW 链接器加入当前用户 `PATH`；`.cargo/config.toml` 固定 GNU 目标，新终端可直接 `cargo run / test`，`scripts/env.ps1` 与 README 同步更新
 121. 项目重命名与迁移：项目、workspace crate、二进制与显示名统一为 DBCraft（`dbcraft-app` / `dbcraft-core` / `dbcraft-export` / `dbcraft-spike` / `dbcraft-sql` / `dbcraft-storage`、`dbcraft.exe`、窗口标题与版本资源、导出头与默认文件名、`DBCRAFT_*` 环境变量及 `.env.example` / `.env.local` 键名、数据回退目录 `%LOCALAPPDATA%\DBCraft`）；项目目录迁移到 `D:\Code\dbcraft-rust`，用户环境变量 `CARGO_HOME` 与 PATH 同步更新；workspace 测试、release 构建与 smoke 启动通过
+122.1 开发环境全局化：原项目 `.toolchain` 下的 `cargo`（`CARGO_HOME`）、`msys64`（MinGW GCC）、`7zip` 迁至 `D:\Program Files\Rust`，安装包残留删除；用户环境变量 `CARGO_HOME` 与 `PATH` 改为全局路径；新增机器级 `D:\Program Files\Rust\env.ps1`，项目 `scripts/env.ps1` 改为 dot-source 它并仅保留 `CARGO_TARGET_DIR` / GNU 目标等项目配置，README 与 `.gitignore` 同步更新。
 122. UI 主题对齐旧版项目：引入 `egui-pop-core` 安装成对深色 / 浅色主题（`pop-dark` / `pop-light`），用旧项目 `D:\Code\dbcraft` 的 `styles.css` 变量覆盖表面 / 边框 / 文本 / 强调色 / 语义状态色及 SQL 编辑器与语法高亮 token，修复浅色主题下编辑器仍为黑色的问题；中文字体通过 egui-pop 字体注册作为 `sans-serif` / `monospace` 回退；顶栏新增品牌、主按钮「＋ 新建连接」与搜索 / 历史 / 设置快捷按钮，标签页按方言显示彩色圆点，「执行」按钮改为青色主操作，对象树增加系统对象开关，状态栏增加连接状态点
 
 ## 当前能力（第二批）
@@ -345,5 +346,5 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 ## 约束
 
 - 项目没有 git remote；所有提交只在本地 `D:\Code\dbcraft-rust`。
-- 工具链全部在项目 `.toolchain`，不写 C 盘。
+- 工具链全部在 `D:\Program Files\Rust`（全局共享），不写 C 盘；项目内只保留 `target`。
 - egui 系依赖统一 0.37；升级时一起升。

@@ -1,5 +1,4 @@
 /target
-/.toolchain
 /artifacts
 /spike-data
 *.db
