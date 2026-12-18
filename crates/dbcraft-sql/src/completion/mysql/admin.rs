@@ -186,6 +186,22 @@ pub(super) fn set_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'s
                 if tail.is_empty() {
                     return Some("mysql-resource-group-name");
                 }
+                if let Some((for_pos, _)) = top_level_word_positions(tail)
+                    .iter()
+                    .rev()
+                    .find(|(_, word)| *word == "FOR")
+                    .copied()
+                {
+                    let after_for = &tail[for_pos + 1..];
+                    // `FOR thread_id [, thread_id] ...` expects numeric IDs.
+                    if after_for.is_empty()
+                        || matches!(after_for.last(), Some(Tok::Comma))
+                        || after_for.iter().any(|t| matches!(t, Tok::Word(_)))
+                    {
+                        return Some(NO_SUGGEST);
+                    }
+                    return Some(NO_SUGGEST);
+                }
                 return Some("mysql-set-resource-group");
             }
             Some("mysql-set-resource-group")
@@ -198,6 +214,9 @@ pub(super) fn set_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'s
                 return Some("mysql-set-operator");
             }
             if matches!(after.last(), Some(Tok::Eq)) {
+                if let Some(clause) = set_variable_tail(after) {
+                    return Some(clause);
+                }
                 return Some("mysql-expression");
             }
             if matches!(after.last(), Some(Tok::Comma)) {
@@ -269,6 +288,54 @@ fn is_incomplete_expression(token: &Tok) -> bool {
     matches!(token, Tok::Word(w) if matches!(w.as_str(), "AND" | "OR" | "NOT" | "IS" | "LIKE" | "IN" | "BETWEEN" | "CASE" | "WHEN" | "THEN" | "ELSE" | "DIV" | "MOD" | "BINARY" | "INTERVAL" | "COLLATE"))
 }
 
+fn set_variable_name_before_eq(rest: &[Tok], eq_index: usize) -> Option<String> {
+    let raw = rest[..eq_index].iter().rev().find_map(|token| match token {
+        Tok::Word(word)
+            if !matches!(
+                word.as_str(),
+                "SESSION" | "GLOBAL" | "PERSIST" | "PERSIST_ONLY"
+            ) =>
+        {
+            Some(word.as_str())
+        }
+        _ => None,
+    })?;
+    let name = raw
+        .trim_start_matches("@@")
+        .rsplit('.')
+        .next()
+        .unwrap_or(raw);
+    Some(name.to_ascii_lowercase())
+}
+
+fn set_variable_value_clause(variable: &str) -> Option<&'static str> {
+    match variable {
+        "autocommit"
+        | "foreign_key_checks"
+        | "unique_checks"
+        | "sql_auto_is_null"
+        | "sql_notes"
+        | "sql_warnings"
+        | "sql_quote_show_create"
+        | "sql_safe_updates"
+        | "sql_log_bin"
+        | "transaction_read_only"
+        | "read_only"
+        | "super_read_only"
+        | "enforce_gtid_consistency"
+        | "profiling"
+        | "slow_query_log"
+        | "general_log"
+        | "explicit_defaults_for_timestamp" => Some("mysql-set-boolean-value"),
+        "sql_mode" => Some("mysql-set-sql-mode-value"),
+        "transaction_isolation" => Some("mysql-set-isolation-value"),
+        "binlog_format" => Some("mysql-set-binlog-format-value"),
+        "gtid_mode" => Some("mysql-set-gtid-mode-value"),
+        "default_storage_engine" | "storage_engine" => Some("mysql-table-engine"),
+        _ => None,
+    }
+}
+
 fn set_variable_tail(rest: &[Tok]) -> Option<&'static str> {
     if rest.is_empty() {
         return Some("mysql-set-variable");
@@ -281,6 +348,11 @@ fn set_variable_tail(rest: &[Tok]) -> Option<&'static str> {
         if matches!(token, Tok::Eq) {
             let rhs = &rest[index + 1..];
             if rhs.is_empty() {
+                if let Some(variable) = set_variable_name_before_eq(rest, index)
+                    && let Some(clause) = set_variable_value_clause(&variable)
+                {
+                    return Some(clause);
+                }
                 return Some("mysql-expression");
             }
             if matches!(rhs.last(), Some(Tok::Comma)) {
@@ -451,6 +523,14 @@ fn grant_on_clause(
                 });
             }
             if first != "TABLE" {
+                let state = if first == "FUNCTION" {
+                    "drop-function-name"
+                } else {
+                    "call"
+                };
+                if rest.last().is_some_and(|t| matches!(t, Tok::Dot)) {
+                    return Some(state);
+                }
                 return Some(NO_SUGGEST);
             }
             // TABLE db.tbl: table names / qualifier completion.
@@ -625,7 +705,7 @@ pub(super) fn show_clause(tokens: &[Tok]) -> Option<&'static str> {
         "WARNINGS" | "ERRORS" => {
             let rest = &after[1..];
             if rest.is_empty() {
-                return Some("mysql-limit-number");
+                return Some("mysql-show-warnings-tail");
             }
             if is_word(&rest[0], "LIMIT") {
                 return Some("mysql-limit-number");
@@ -688,6 +768,9 @@ fn show_word_then(rest: &[Tok], expected: &'static str) -> Option<&'static str> 
         });
     }
     if is_word(&rest[0], expected) {
+        if expected == "EVENTS" {
+            return Some("mysql-show-events-tail");
+        }
         return Some(NO_SUGGEST);
     }
     Some(NO_SUGGEST)
@@ -795,7 +878,7 @@ fn show_columns_clause(rest: &[Tok]) -> Option<&'static str> {
             if count == 0 {
                 Some("mysql-show-columns-from")
             } else if count == 1 {
-                Some("mysql-show-like-where")
+                Some("mysql-show-columns-tail")
             } else {
                 Some("mysql-show-like-where")
             }
@@ -862,6 +945,13 @@ fn show_create_clause(rest: &[Tok]) -> Option<&'static str> {
         "USER" => {
             if tail.is_empty() {
                 Some("mysql-show-create-user")
+            } else {
+                Some(NO_SUGGEST)
+            }
+        }
+        "SEQUENCE" => {
+            if tail.is_empty() {
+                Some("mysql-show-create-sequence")
             } else {
                 Some(NO_SUGGEST)
             }
@@ -1061,6 +1151,19 @@ fn explain_body_clause(body: &[Tok], dialect: Option<Dialect>) -> Option<&'stati
 
 pub(super) fn maintenance_clause(tokens: &[Tok], verb: &str) -> Option<&'static str> {
     let after = &tokens[1..];
+    if verb == "ANALYZE" && after.first().is_some_and(|t| is_word(t, "FORMAT")) {
+        let mut rest = &after[1..];
+        if matches!(rest.first(), Some(Tok::Eq)) {
+            rest = &rest[1..];
+        }
+        if !rest.is_empty() {
+            rest = &rest[1..];
+        }
+        if rest.is_empty() {
+            return Some("mysql-analyze-format-tail");
+        }
+        return select_clause(rest, None);
+    }
     let mut i = 0usize;
     while i < after.len() {
         if matches!(word(&after[i]), Some("NO_WRITE_TO_BINLOG" | "LOCAL")) {
@@ -1099,14 +1202,12 @@ pub(super) fn maintenance_clause(tokens: &[Tok], verb: &str) -> Option<&'static 
         }
         return Some("mysql-maintenance-tail");
     }
-    if last == "PARTITION" {
-        return Some("mysql-partition-open");
+    if matches!(tables.last(), Some(Tok::Close)) && tail_has_word(tables, "PARTITION") {
+        // After a closed PARTITION (...) list.
+        return Some("mysql-maintenance-tail");
     }
-    if matches!(tables.last(), Some(Tok::Close)) {
-        // After PARTITION (...) or after table name? If last top-level was PARTITION list closed.
-        if tail_has_word(tables, "PARTITION") {
-            return Some("mysql-maintenance-tail");
-        }
+    if tables.last().is_some_and(|t| is_word(t, "PARTITION")) {
+        return Some("mysql-partition-open");
     }
     // Last item may have multiple words: table name + option tail.
     if words.len() >= 2 {
@@ -1314,6 +1415,9 @@ pub(super) fn stop_clause(tokens: &[Tok]) -> Option<&'static str> {
     if after.is_empty() {
         return Some("mysql-stop-options");
     }
+    if after.len() == 1 && matches!(word(&after[0]), Some("REPLICA" | "SLAVE")) {
+        return Some("mysql-stop-thread-options");
+    }
     Some(NO_SUGGEST)
 }
 
@@ -1327,6 +1431,18 @@ pub(super) fn transaction_clause(
         "BEGIN" => {
             if after.is_empty() {
                 Some("mysql-begin")
+            } else if is_word(&after[0], "NOT") {
+                if after.len() == 1 {
+                    Some("mysql-not-atomic")
+                } else if is_word(&after[1], "ATOMIC") {
+                    if after.len() == 2 {
+                        Some("mysql-program-statement")
+                    } else {
+                        dispatch_program_body(&after[2..], _dialect)
+                    }
+                } else {
+                    Some(NO_SUGGEST)
+                }
             } else {
                 Some(NO_SUGGEST)
             }
@@ -1533,7 +1649,10 @@ pub(super) fn declare_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
     // Cursor declaration: DECLARE name [INSENSITIVE] [SCROLL] CURSOR FOR select
     let words = top_level_word_positions(after);
     if let Some(cursor_pos) = words.iter().find(|(_, w)| *w == "CURSOR").map(|(p, _)| *p) {
-        let tail = &after[cursor_pos + 1..];
+        let mut tail = &after[cursor_pos + 1..];
+        while tail.first().is_some_and(|t| is_word(t, "INSENSITIVE") || is_word(t, "SCROLL")) {
+            tail = &tail[1..];
+        }
         if tail.is_empty() {
             return Some("mysql-declare-cursor-for");
         }
@@ -1698,8 +1817,8 @@ pub(super) fn program_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
                 return Some("mysql-end-kind");
             }
             let next = word(&tokens[1])?;
-            if matches!(next, "IF" | "CASE" | "LOOP" | "REPEAT" | "WHILE") && tokens.len() == 2 {
-                return Some(NO_SUGGEST);
+            if matches!(next, "IF" | "CASE" | "LOOP" | "REPEAT" | "WHILE" | "FOR") && tokens.len() == 2 {
+                return Some("mysql-program-statement");
             }
             Some(NO_SUGGEST)
         }
@@ -1736,6 +1855,9 @@ pub(super) fn program_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
             if last == "DO" {
                 return Some("mysql-program-statement");
             }
+            if last == "END" {
+                return Some("mysql-end-kind");
+            }
             if is_condition_complete(tokens) {
                 Some("mysql-while-do")
             } else {
@@ -1745,6 +1867,12 @@ pub(super) fn program_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
         "UNTIL" => {
             if tokens.len() == 1 {
                 return Some("mysql-expression");
+            }
+            let last = last_word(tokens).unwrap_or("");
+            if tokens.iter().any(|t| is_word(t, "END"))
+                && matches!(last, "REPEAT" | "FOR" | "WHILE" | "LOOP")
+            {
+                return Some("mysql-program-statement");
             }
             Some("mysql-expression")
         }

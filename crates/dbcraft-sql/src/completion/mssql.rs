@@ -12,9 +12,11 @@ use super::{CompletionCandidate, CompletionKind};
 mod states;
 
 pub(crate) use states::{
-    index_target_table, mssql_clause, opens_on_comma, opens_on_equals, opens_on_open_paren,
-    bulk_target_table, opens_on_space, referenced_table, statistics_target_table,
-    table_definition_columns,
+    index_target_table, mssql_clause, mssql_merge_update_complete, mssql_system_time_complete,
+    opens_on_comma,
+    opens_on_equals, opens_on_open_paren, bulk_target_table, insert_target_table,
+    opens_on_space, referenced_table, statistics_target_table, table_definition_columns,
+    trigger_target_table, update_statistics_target_table,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1307,7 +1309,7 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         }
         "mssql-system-time-of" => keyword_entries(&["OF"]),
         "mssql-system-time-in" => keyword_entries(&["IN"]),
-        "mssql-group-by-tail" => keyword_entries(&["WITH"]),
+        "mssql-group-by-tail" => keyword_entries(&["WITH", "HAVING", "ORDER BY", "OPTION"]),
         "mssql-group-by-with" => keyword_entries(&["ROLLUP", "CUBE"]),
         "mssql-grouping-type" => keyword_entries(&["SETS"]),
         "mssql-pivot-for" => keyword_entries(&["FOR"]),
@@ -1478,6 +1480,11 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         "mssql-fetch-from" => keyword_entries(&["FROM"]),
         "mssql-exec-params" => Vec::new(),
         "mssql-grant-object" => Vec::new(),
+        "mssql-query-hint-expand" => keyword_entries(&["VIEWS"]),
+        "mssql-query-hint-force" => keyword_entries(&["ORDER"]),
+        "mssql-query-hint-keep" => keyword_entries(&["PLAN"]),
+        "mssql-query-hint-keepfixed" => keyword_entries(&["PLAN"]),
+        "mssql-query-hint-robust" => keyword_entries(&["PLAN"]),
         "mssql-query-hint-read" => keyword_entries(&["COMMITTED", "UNCOMMITTED"]),
         "mssql-query-hint-repeatable" => keyword_entries(&["READ"]),
         "mssql-query-hint-optimize" => keyword_entries(&["FOR"]),
@@ -1569,6 +1576,79 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         "mssql-merge-insert" => keyword_entries(&["VALUES", "DEFAULT", "OUTPUT"]),
         "mssql-merge-insert-default" => keyword_entries(&["VALUES"]),
         "mssql-data-type" => data_type_entries(),
+        "mssql-declare-type" => {
+            let mut items = data_type_entries();
+            items.extend(keyword_entries(&["TABLE", "CURSOR"]));
+            items
+        }
+        "mssql-declare-var-name" => keyword_entries(&["@b"]),
+        "mssql-select-start" => keyword_entries(&["SELECT", "WITH"]),
+        "mssql-create-or-alter-objects" => {
+            keyword_entries(&["VIEW", "PROCEDURE", "PROC", "FUNCTION", "TRIGGER"])
+        }
+        "mssql-constraint-after-columns" => keyword_entries(&["WITH", "ON"]),
+        "mssql-constraint-after-with" => keyword_entries(&["ON"]),
+        "mssql-fk-on-tail" => keyword_entries(&["ON"]),
+        "mssql-drop-column-with" => keyword_entries(&["WITH"]),
+        "mssql-table-after-on" => keyword_entries(&["TEXTIMAGE_ON", "FILESTREAM_ON"]),
+        "mssql-table-after-textimage" => keyword_entries(&["FILESTREAM_ON"]),
+        "mssql-index-after-on" => keyword_entries(&["FILESTREAM_ON"]),
+        "mssql-alter-index-reorganize-after" => keyword_entries(&["WITH"]),
+        "mssql-login-from-windows" => keyword_entries(&["WITH"]),
+        "mssql-login-onoff" => keyword_entries(&["ON", "OFF"]),
+        "mssql-login-language" => option_list(LANGUAGES),
+        "mssql-login-name" => keyword_entries(&["sa", "l1"]),
+        "mssql-grant-user-name" => keyword_entries(&["u1"]),
+        "mssql-grant-role-name" => keyword_entries(&["r1"]),
+        "mssql-grant-server-name" => keyword_entries(&["sa"]),
+        "mssql-grant-type-name" => keyword_entries(&["dbo.t"]),
+        "mssql-grant-login-name" => keyword_entries(&["l1"]),
+        "mssql-drop-user-name" => keyword_entries(&["u1"]),
+        "mssql-drop-role-name" => keyword_entries(&["r1"]),
+        "mssql-drop-login-name" => keyword_entries(&["l1"]),
+        "mssql-drop-type-name" => keyword_entries(&["dbo.t"]),
+        "mssql-drop-sequence-name" => keyword_entries(&["dbo.s"]),
+        "mssql-drop-synonym-name" => keyword_entries(&["dbo.s"]),
+        "mssql-drop-assembly-name" => Vec::new(),
+        "mssql-raiserror-with" => keyword_entries(&["LOG", "NOWAIT", "SETERROR"]),
+        "mssql-exec-result-sets" => keyword_entries(&["("]),
+        "mssql-exec-result-sets-open" => keyword_entries(&["("]),
+        "mssql-database-set-with" => keyword_entries(&["ROLLBACK", "NO_WAIT"]),
+        "mssql-function-null-on" => keyword_entries(&["NULL"]),
+        "mssql-partition-function-name" => keyword_entries(&["pf"]),
+        "mssql-partition-scheme-open" => keyword_entries(&["("]),
+        "mssql-update-statistics-index" => Vec::new(),
+        "mssql-xml-index-base-name" => Vec::new(),
+        "mssql-system-variable" => keyword_entries(&[
+            "ROWCOUNT",
+            "IDENTITY",
+            "TRANCOUNT",
+            "ERROR",
+            "VERSION",
+            "SERVERNAME",
+            "SPID",
+            "LANGUAGE",
+            "FETCH_STATUS",
+            "NESTLEVEL",
+            "OPTIONS",
+            "PROCID",
+            "DBTS",
+            "MAX_CONNECTIONS",
+            "PACK_RECEIVED",
+            "PACK_SENT",
+            "PACKET_ERRORS",
+            "TOTAL_READ",
+            "TOTAL_WRITE",
+            "TEXTSIZE",
+            "DATEFIRST",
+        ]),
+        "mssql-window-spec" => keyword_entries(&["PARTITION BY", "ORDER BY", "ROWS", "RANGE"]),
+        "mssql-window-order-tail" => keyword_entries(&["ROWS", "RANGE", "ASC", "DESC"]),
+        "mssql-cte-body" => keyword_entries(&["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE"]),
+        "mssql-try-end" => keyword_entries(&["BEGIN", "CATCH"]),
+        "mssql-group-by-after" => keyword_entries(&["HAVING", "ORDER BY", "OPTION"]),
+        "mssql-select-into-from" => keyword_entries(&["FROM"]),
+        "mssql-assembly-options" => keyword_entries(&["PERMISSION_SET"]),
         "mssql-table-def-start" => option_list(TABLE_CONSTRAINT_STARTERS),
         "mssql-constraint-kind" => option_list(CONSTRAINT_KINDS),
         "mssql-column-options" => option_list(COLUMN_OPTIONS),
@@ -1635,6 +1715,21 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         "mssql-xml-index-for-target" => keyword_entries(&["VALUE", "PATH", "PROPERTY"]),
         "mssql-columnstore-columns" => keyword_entries(&["ORDER", "WITH", "ON"]),
         "mssql-insert-after-target" => option_list(INSERT_AFTER_TARGET),
+        "mssql-insert-after-columns" => option_list(INSERT_AFTER_TARGET),
+        "mssql-insert-after-with" => {
+            let mut items = keyword_entries(&["("]);
+            items.extend(option_list(INSERT_AFTER_TARGET));
+            items
+        }
+        "mssql-insert-after-output" => option_list(INSERT_AFTER_TARGET),
+        "mssql-insert-values-paren" => keyword_entries(&["(", "DEFAULT", "NULL"]),
+        "mssql-insert-values-comma" => keyword_entries(&["(", "DEFAULT", "NULL"]),
+        "mssql-insert-columns" | "mssql-bulk-columns" => Vec::new(),
+        "mssql-update-after-with" => option_list(UPDATE_AFTER_TARGET),
+        "mssql-delete-after-with" => option_list(DELETE_AFTER_TARGET),
+        "mssql-merge-after-on" | "mssql-merge-after-action" => {
+            keyword_entries(&["WHEN", "OUTPUT", "OPTION"])
+        }
         "mssql-update-after-target" => option_list(UPDATE_AFTER_TARGET),
         "mssql-delete-after-target" => option_list(DELETE_AFTER_TARGET),
         "mssql-insert-default" => keyword_entries(&["VALUES"]),
@@ -1922,6 +2017,12 @@ enum Owner {
     IndexOrderColumns,
     TableDef,
     RoutineParams,
+    SelectStart,
+    AssemblyWith,
+    PartitionFunctionValues,
+    UnpivotParen,
+    UnpivotValues,
+    WindowSpec,
     DatabaseFileSpec,
     ConstraintColumns,
     ReferencedColumns,
@@ -2165,6 +2266,7 @@ fn with_owner(tokens: &[Tok], open: usize) -> Owner {
             Some(("INDEX", _)) => Owner::IndexOption,
             Some(("TABLE", _)) => Owner::TableOption,
             Some(("STATISTICS", _)) => Owner::StatisticsWith,
+            Some(("ASSEMBLY", _)) => Owner::AssemblyWith,
             _ => Owner::TableHint,
         },
         "ALTER" => {
@@ -2189,6 +2291,10 @@ fn with_owner(tokens: &[Tok], open: usize) -> Owner {
             } else if is_table_statement(before) {
                 if before.iter().any(|token| is_word(token, "REBUILD")) {
                     Owner::IndexOption
+                } else if before.iter().any(|token| is_word(token, "DROP"))
+                    && before.iter().any(|token| is_word(token, "COLUMN"))
+                {
+                    Owner::DropIndexWith
                 } else {
                     Owner::TableOption
                 }
@@ -2295,6 +2401,59 @@ fn base_owner(
     let open = stack[depth];
     let prev = word_before(tokens, open);
     let prev2 = prev_word_before(tokens, open);
+    if prev == Some("WITH") {
+        if prev2 == Some("MASKED") {
+            return Some(Owner::MaskedWith);
+        }
+        if prev2 == Some("ENCRYPTED") {
+            return Some(Owner::EncryptedWith);
+        }
+        if first_word(tokens) == Some("CREATE")
+            && matches!(create_object_word(tokens), Some(("ASSEMBLY", _)))
+        {
+            return Some(Owner::AssemblyWith);
+        }
+    }
+    if prev == Some("OVER") {
+        return Some(Owner::WindowSpec);
+    }
+    if prev == Some("UPDATE")
+        && first_word(tokens) == Some("CREATE")
+        && find_word(&tokens[..open], "TRIGGER").is_some()
+        && find_word(&tokens[..open], "IF").is_some()
+    {
+        return Some(Owner::IndexEnableColumns);
+    }
+    if prev == Some("AS")
+        && matches!(first_word(tokens), Some("SELECT" | "WITH"))
+        && find_word(&tokens[..open], "WINDOW").is_some()
+    {
+        return Some(Owner::WindowSpec);
+    }
+    if prev == Some("RETURN") && open + 1 >= tokens.len() {
+        return Some(Owner::SelectStart);
+    }
+    if first_word(tokens) == Some("WITH")
+        && prev == Some("AS")
+        && open + 1 >= tokens.len()
+    {
+        return Some(Owner::SelectStart);
+    }
+    if prev == Some("VALUES")
+        && first_word(tokens) == Some("CREATE")
+        && matches!(
+            tokens.get(1),
+            Some(token) if is_word(token, "PARTITION")
+        )
+        && tokens
+            .get(2)
+            .is_some_and(|token| is_word(token, "FUNCTION"))
+    {
+        return Some(Owner::PartitionFunctionValues);
+    }
+    if matches!(prev, Some("OPENROWSET" | "OPENQUERY" | "OPENJSON")) {
+        return Some(Owner::NoSuggest);
+    }
     if let Some(prev_word) = prev {
         match prev_word {
             "OPTION" if depth == 0 => return Some(Owner::QueryHint),
@@ -2391,6 +2550,12 @@ fn base_owner(
         }
         return Some(Owner::PivotArg);
     }
+    if parent == Some(Owner::UnpivotParen) {
+        if prev == Some("IN") {
+            return Some(Owner::UnpivotValues);
+        }
+        return Some(Owner::PivotArg);
+    }
     if matches!(first_word(tokens), Some("DBCC" | "RAISERROR")) && parent.is_none() {
         return Some(Owner::NoSuggest);
     }
@@ -2409,8 +2574,11 @@ fn base_owner(
     if prev == Some("CHANGE_DATA_CAPTURE") {
         return Some(Owner::CdcOption);
     }
-    if prev == Some("PIVOT") || prev == Some("UNPIVOT") {
+    if prev == Some("PIVOT") {
         return Some(Owner::PivotParen);
+    }
+    if prev == Some("UNPIVOT") {
+        return Some(Owner::UnpivotParen);
     }
     if first_word(tokens) == Some("CREATE")
         && tokens.get(1).is_some_and(|token| is_word(token, "PARTITION"))
@@ -2640,16 +2808,10 @@ fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static
                 NO_SUGGEST
             });
         }
-        Owner::PartitionFilegroups => {
-            return Some(if hint_words.is_empty() {
-                "mssql-partition-filegroup"
-            } else {
-                NO_SUGGEST
-            });
-        }
+        Owner::PartitionFilegroups => return Some("mssql-partition-filegroup"),
         Owner::UpdateStatisticsList => {
             return Some(if hint_words.is_empty() {
-                "mssql-update-statistics-target"
+                "mssql-update-statistics-index"
             } else {
                 NO_SUGGEST
             });
@@ -2657,6 +2819,27 @@ fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static
         Owner::ComputedExpression => {
             return Some(if hint_words.is_empty() {
                 "mssql-computed-expression"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::SelectStart => return Some("mssql-select-start"),
+        Owner::WindowSpec => return Some(window_spec_paren(inner)),
+        Owner::AssemblyWith => {
+            return Some(if hint_words.is_empty() {
+                "mssql-assembly-options"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PartitionFunctionValues => return Some(NO_SUGGEST),
+        Owner::UnpivotValues => return Some("mssql-column-name"),
+        Owner::UnpivotParen => {
+            let last = hint_words.last().copied().unwrap_or("");
+            return Some(if hint_words.is_empty() || last == "FOR" {
+                "select"
+            } else if last == "IN" {
+                NO_SUGGEST
             } else {
                 NO_SUGGEST
             });
@@ -2787,12 +2970,76 @@ fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static
     }
 }
 
+fn window_spec_paren(inner: &[Tok]) -> &'static str {
+    let words: Vec<&str> = inner.iter().filter_map(|token| word(token)).collect();
+    if words.is_empty() {
+        return "mssql-window-spec";
+    }
+    if let Some(order_pos) = words.iter().rposition(|word| *word == "ORDER") {
+        if words.get(order_pos + 1).copied() == Some("BY") {
+            if order_pos + 2 >= words.len() {
+                return "mssql-column-name";
+            }
+            let last = *words.last().unwrap_or(&"");
+            if matches!(last, "ASC" | "DESC") {
+                return "mssql-window-order-tail";
+            }
+            if matches!(
+                inner.last(),
+                Some(Tok::Word(_) | Tok::Close | Tok::Other('\''))
+            ) {
+                return "mssql-window-order-tail";
+            }
+            return "mssql-column-name";
+        }
+    }
+    if words.iter().any(|word| *word == "PARTITION") {
+        return "mssql-column-name";
+    }
+    "mssql-window-spec"
+}
+
 fn query_hint_paren(words: &[&str], ended_close: bool) -> &'static str {
     if words.is_empty() {
         return "query-hint";
     }
     let first = words[0];
     match first {
+        "EXPAND" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-expand"
+            } else {
+                NO_SUGGEST
+            };
+        }
+        "FORCE" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-force"
+            } else {
+                NO_SUGGEST
+            };
+        }
+        "KEEP" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-keep"
+            } else {
+                NO_SUGGEST
+            };
+        }
+        "KEEPFIXED" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-keepfixed"
+            } else {
+                NO_SUGGEST
+            };
+        }
+        "ROBUST" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-robust"
+            } else {
+                NO_SUGGEST
+            };
+        }
         "PARAMETERIZATION" => {
             if words.len() == 1 {
                 return "query-hint-parameterization";
@@ -3162,7 +3409,82 @@ fn routine_params_paren(words: &[&str]) -> &'static str {
     NO_SUGGEST
 }
 
+fn last_top_level_item(tokens: &[Tok]) -> &[Tok] {
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Tok::Open => depth += 1,
+            Tok::Close => depth -= 1,
+            Tok::Comma if depth == 0 => start = index + 1,
+            _ => {}
+        }
+    }
+    &tokens[start..]
+}
+
+fn matching_open_back(tokens: &[Tok], close_index: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut index = close_index;
+    loop {
+        match &tokens[index] {
+            Tok::Close => depth += 1,
+            Tok::Open => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        if index == 0 {
+            return None;
+        }
+        index -= 1;
+    }
+}
+
+fn constraint_trailing_clause(inner: &[Tok]) -> Option<&'static str> {
+    let item = last_top_level_item(inner);
+    let last = item.last()?;
+    if matches!(last, Tok::Close) {
+        let open = matching_open_back(item, item.len() - 1)?;
+        let before = &item[..open];
+        let before_words: Vec<&str> = before.iter().filter_map(|token| word(token)).collect();
+        if before_words.last() == Some(&"WITH") {
+            return Some("mssql-constraint-after-with");
+        }
+        let item_words: Vec<&str> = item.iter().filter_map(|token| word(token)).collect();
+        let first = *item_words.first()?;
+        let is_constraint = matches!(
+            first,
+            "PRIMARY" | "UNIQUE" | "FOREIGN" | "INDEX" | "KEY" | "CONSTRAINT"
+        );
+        if is_constraint {
+            if item_words.contains(&"REFERENCES") {
+                return Some("mssql-fk-on-tail");
+            }
+            if !item_words.contains(&"CHECK") {
+                return Some("mssql-constraint-after-columns");
+            }
+        }
+        return None;
+    }
+    if let Some(last_word) = word(last) {
+        if last_word == "FOR" {
+            let prev = item.len().checked_sub(2).and_then(|index| word(&item[index]));
+            if prev == Some("NOT") {
+                return Some("mssql-for-replication");
+            }
+        }
+    }
+    None
+}
+
 fn table_def_paren(inner: &[Tok]) -> &'static str {
+    if let Some(clause) = constraint_trailing_clause(inner) {
+        return clause;
+    }
     let items = split_top_items(inner);
     let words = top_words(&items);
     let current = current_item(&items);

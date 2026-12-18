@@ -540,3 +540,24 @@
 - P1 DDL：CREATE/ALTER TABLE 表选项补全（`DATA/INDEX DIRECTORY`、`COMPRESSION`、`TABLESPACE`、`UNION = (tables)`、`STATS_*`、`PACK_KEYS`、`CHECKSUM`、`INSERT_METHOD`、`DELAY_KEY_WRITE`、`ENGINE_ATTRIBUTE`/`SECONDARY_ENGINE_ATTRIBUTE` 等）并完成选项值后的尾部回退；`ALTER ... FIRST` 按语法回表选项尾部（`AFTER` 仍补列名）；表定义内索引属性的 `ENGINE_ATTRIBUTE`；`CREATE TABLESPACE`、`CREATE SERVER FOREIGN DATA WRAPPER`、`CREATE/ALTER LOGFILE GROUP` 的完整选项链；触发器 `FOLLOWS/PRECEDES other` 后直接进入触发器体。
 - P2 存储程序/管理：`CREATE/ALTER PROCEDURE/FUNCTION` 分别使用过程/函数特性列表，修复 `LANGUAGE SQL` 后的错误状态、`SQL SECURITY` 起始状态与 `ALTER` 特性列表（不含 `RETURNS`）；`CREATE ROLE IF NOT EXISTS` 状态；`ALTER USER ... ,` 继续补已有用户；`GRANT ... WITH GRANT OPTION` 后不重复自身并补 `AS`；`REVOKE GRANT OPTION FOR` 补权限、`REVOKE ADMIN OPTION FOR` 补角色/`FROM`；`INSERT ... SET` 的 `AS`/`ON DUPLICATE KEY UPDATE`；`INSERT` 行别名列清单与 `REPLACE VALUES` 尾部；`LOAD ... IGNORE n LINES` 后续选项；`DELETE FROM t PARTITION (...)` 尾部；`SET PASSWORD` 值完成后的安静状态；`SHOW ... WHERE` 按 SHOW 对象提供列（TABLES/COLUMNS/INDEX/TABLE STATUS/VARIABLES/TRIGGERS/EVENTS/STATUS/OPEN TABLES/COLLATION/CHARACTER SET），`LIKE/WHERE` 条件完成后不再重复提示；`SHOW BUDGET_SPILL` 关键字；`DROP ... IF EXISTS` 后不再重复提示 `IF`；`COMMIT WORK AND NO CHAIN`/`ROLLBACK TO SAVEPOINT name` 尾部；`DECLARE CURSOR` 的 `INSENSITIVE/SCROLL` 组合状态；`ANALYZE NO_WRITE_TO_BINLOG` 只补 `TABLE`。
 - P4 元数据：补充 `CREATE/ALTER TABLE ... TABLESPACE [=] name` 与分区定义 `TABLESPACE [=] name` 的已有表空间补全（仍使用 `Catalog.tablespaces` 与 `mysql-tablespace-option-name`）。
+
+## 22. MySQL 全量语法复核第二轮（2026-12-18）
+
+针对 `SELECT * FROM table alias ` 等表源位置重新核对 `prd/MySQL_SYNTAX.md`，补齐并回归测试以下问题（新增 `mysql_partition_alias_and_full_syntax_audit_fixes_are_covered`）：
+
+- 表源尾部：`mysql-from-after-source` 现在在 `FROM table [alias] ` 提供 `PARTITION`、`USE INDEX`、`IGNORE INDEX`、`FORCE INDEX`（此前只有 JOIN/WHERE 尾部，导致 `SELECT * FROM gp_test p ` 看不到 `PARTITION`）；`PARTITION ` 进入 `(` 状态（`mysql-partition-open`），支持 `table PARTITION (...)` 与 `table alias PARTITION (...)` 两种位置；`UPDATE table ` 同样补 `PARTITION`/索引提示并接受 `PARTITION (...)`；`DELETE FROM table [alias] ` 与 `DELETE ... USING table JOIN ...` 修正 alias/`USING`/join condition 状态。
+- 查询与表达式：`GROUP ` / `ORDER ` 在表源后补 `BY`；`IN `、`NOT IN `、`EXISTS `、`NOT EXISTS ` 进入 `(` 状态（同时避免误伤 `DROP ... IF EXISTS`、`CREATE ... IF NOT EXISTS`、`LOCK IN`）；`SELECT expr AS ` 安静；`PROCEDURE ANALYSE` 的 `ANALYSE`、`(`、闭合后尾部状态；`SHOW WARNINGS/ERRORS ` 补 `LIMIT`。
+- DML/DDL/管理：`INSERT/REPLACE ... PARTITION (p0) ` 在分区列表后回到列清单/`VALUES`/`SET`/`SELECT` 候选，`PARTITION (p0) (` 正确按列清单补列（扩展 `INSERT_COLUMN_RE` 并修复 paren owner）；`INSERT ... SELECT ... ON DUPLICATE KEY UPDATE` 进入赋值列/表达式状态；列定义/索引定义中 `COMMENT '...'`、`ENGINE_ATTRIBUTE = '...'` 完成后回到列/索引选项；`CREATE EVENT ... AT/STARTS/ENDS '...' ` 回到事件尾部；`ANALYZE/CHECK 等 TABLE ... PARTITION (...)` 完成后回维护尾部而非重新提示 `(`；`ALTER TABLE ... DROP/TRUNCATE/REORGANIZE ... PARTITION p0, ` 继续补分区名；`DROP TABLESPACE/LOGFILE GROUP IF EXISTS ` 支持已有对象名；`HANDLER ` 补表名；`CREATE USER ... IDENTIFIED WITH ` 补常用认证插件；`SUBPARTITION [BY]` 只补 `BY` / `HASH|KEY|LINEAR`。
+- 系统变量取值：`SET autocommit =` 等布尔变量补 `ON/OFF/0/1/DEFAULT`，`sql_mode` 补常用模式枚举，`transaction_isolation`、`binlog_format`、`gtid_mode` 补枚举值，`default_storage_engine` 补引擎列表；`SET @user_var =` 仍保持表达式补全。
+- 测试：`cargo test -p dbcraft-sql`（lib 14 + completion_reference 33 + mssql 24 + mysql 16）、`cargo test -p dbcraft-app --bin dbcraft`（147 passed, 4 ignored）全部通过。
+
+## 23. MySQL 语法扫描第三轮（2026-12-18）
+
+再次按 `prd/MySQL_SYNTAX.md` 扫描补全覆盖，补齐以下剩余细节并加入回归断言：
+
+- 存储程序体：`routine_body_clause` 在 `DECLARE`、`BEGIN`、`SELECT` 等语句起始词出现后直接交给程序/查询解析，修复 `BEGIN DECLARE a, ` 被误判回 routine 特性列表的问题；`DECLARE a, b ` 正确进入数据类型。
+- 索引/表空间：`UNIQUE KEY ... (id) USING BTREE `、`KEY_BLOCK_SIZE = 8 ` 等索引选项值完成后回到索引选项；`ALTER TABLESPACE ... DROP/ADD DATAFILE 'f' ` 完成后安静。
+- 权限对象：`GRANT/REVOKE ... ON FUNCTION db.`、`ON PROCEDURE db.` 支持限定名后的例程补全。
+- 查询：`SELECT EXTRACT(YEAR FROM NOW()) ` 等完整表达式不再被通用扫描器按函数括号内的 FROM 误判为 FROM 表补全；`WHERE ... COLLATE ` 补排序规则；`SELECT ... INTO ` 候选增加 `@`（用户变量）；`UNION/INTERSECT/EXCEPT ALL|DISTINCT ` 后不再重复提示 ALL/DISTINCT。
+- 事件/实例：`CREATE EVENT ... AT/STARTS ... + ` 补 `INTERVAL`，`+ INTERVAL ` 进入表达式/数量位置；新增 `ALTER INSTANCE ENABLE` 对称支持（`ENABLE INNODB REDO_LOG`）。
+- 管理/账号：`SET RESOURCE GROUP group ` 只提示 `FOR`，`FOR ` 后等待线程 ID；`ALTER USER ... PASSWORD EXPIRE INTERVAL ` 后安静，不再回退到账号选项列表。

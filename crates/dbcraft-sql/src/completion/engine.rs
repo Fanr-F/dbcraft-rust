@@ -606,6 +606,8 @@ fn mysql_show_where_candidates(statement: &str, database: &str) -> Vec<Completio
         .into_iter()
         .map(str::to_string)
         .collect()
+    } else if upper.starts_with("SHOW DATABASES") || upper.starts_with("SHOW SCHEMAS") {
+        vec!["Database".to_string()]
     } else if upper.starts_with("SHOW")
         && upper.contains(" TABLES")
         && !upper.contains("OPEN TABLES")
@@ -1340,7 +1342,7 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
     }
     if matches!(
         context.clause.as_str(),
-        "mysql-create-index-columns" | "mysql-index-columns"
+        "mysql-create-index-columns" | "mysql-index-columns" | "mysql-index-column-tail"
     ) {
         let mut items = Vec::new();
         let upper = context.statement.trim_start().to_ascii_uppercase();
@@ -1608,6 +1610,59 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         if !items.is_empty() {
             return items;
         }
+    }
+    if dialect == Dialect::MsSql && context.clause == "mssql-column-name" {
+        if let Some(raw) = super::mssql::trigger_target_table(&context.statement) {
+            return load_columns(&raw.replace(' ', ""));
+        }
+    }
+    if context.clause == "mssql-update-statistics-index" {
+        let mut items = Vec::new();
+        if let Some(raw) = super::mssql::update_statistics_target_table(&context.statement) {
+            let name = raw.replace(' ', "");
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            for index in provider.load_indexes(&identity, &name) {
+                if index.name.is_empty() {
+                    continue;
+                }
+                let mut item = CompletionCandidate::new(index.name, CompletionKind::Index);
+                item.detail = Some("统计信息索引名".to_string());
+                item.priority = Some(completion_kind_priority(CompletionKind::Index));
+                items.push(item);
+            }
+        }
+        let mut all = CompletionCandidate::new("ALL", CompletionKind::Keyword);
+        all.detail = Some("更新表的所有统计信息".to_string());
+        all.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+        items.push(all);
+        return items;
+    }
+    if context.clause == "mssql-xml-index-base-name" {
+        let mut items = Vec::new();
+        if let Some(raw) = super::mssql::index_target_table(&context.statement) {
+            let name = raw.replace(' ', "");
+            let identity = profile.table_identity(&name, &dialect_env(env));
+            for index in provider.load_indexes(&identity, &name) {
+                if index.name.is_empty() {
+                    continue;
+                }
+                let mut item = CompletionCandidate::new(index.name, CompletionKind::Index);
+                item.detail = Some("被引用的 XML 索引基表索引".to_string());
+                item.priority = Some(completion_kind_priority(CompletionKind::Index));
+                items.push(item);
+            }
+        }
+        return items;
+    }
+    if context.clause == "mssql-insert-columns" {
+        return super::mssql::insert_target_table(&context.statement)
+            .map(|raw| load_columns(&raw.replace(' ', "")))
+            .unwrap_or_default();
+    }
+    if context.clause == "mssql-bulk-columns" {
+        return super::mssql::bulk_target_table(&context.statement)
+            .map(|raw| load_columns(&raw.replace(' ', "")))
+            .unwrap_or_default();
     }
     if matches!(
         context.clause.as_str(),
@@ -1899,6 +1954,25 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
                         .cloned()
                     {
                         let objects = load_all_objects(&database_match);
+                        let upper_statement = context.statement.to_ascii_uppercase();
+                        let objects: Vec<CompletionObject> =
+                            if upper_statement.contains(" ON FUNCTION ") {
+                                objects
+                                    .into_iter()
+                                    .filter(|object| {
+                                        object.kind == CompletionObjectKind::Function
+                                    })
+                                    .collect()
+                            } else if upper_statement.contains(" ON PROCEDURE ") {
+                                objects
+                                    .into_iter()
+                                    .filter(|object| {
+                                        object.kind == CompletionObjectKind::Procedure
+                                    })
+                                    .collect()
+                            } else {
+                                objects
+                            };
                         return pick(object_candidates(
                             &objects,
                             false,
@@ -1906,6 +1980,21 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
                             profile,
                             lower_case,
                         ));
+                    }
+                    // INSERT ... AS row_alias / trigger-like alias qualifier.
+                    if reference.is_none() {
+                        let upper_statement = context.statement.to_ascii_uppercase();
+                        let marker = format!(" AS {}", last.to_ascii_uppercase());
+                        if (upper_statement.trim_start().starts_with("INSERT")
+                            || upper_statement.trim_start().starts_with("REPLACE"))
+                            && upper_statement.contains(&marker)
+                        {
+                            if let Some(first) = context.tables.first()
+                                && let Some(table_name) = resolve_table(first)
+                            {
+                                return load_columns(&table_name);
+                            }
+                        }
                     }
                     return columns_for_reference().unwrap_or_else(|| load_columns(&last));
                 }
@@ -1962,11 +2051,42 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         let mut seen_tables = HashSet::new();
         let mut tables: Vec<String> = Vec::new();
         for reference in &context.tables {
-            if let Some(name) = resolve_table(reference)
+            let mut resolved = resolve_table(reference);
+            if dialect == Dialect::MsSql
+                && matches!(
+                    reference.table.to_ascii_lowercase().as_str(),
+                    "inserted" | "deleted"
+                )
+                && let Some(target) = super::mssql::trigger_target_table(&context.statement)
+            {
+                resolved = Some(target);
+            }
+            if let Some(name) = resolved
                 && !name.is_empty()
                 && seen_tables.insert(name.to_lowercase())
             {
                 tables.push(name);
+            }
+        }
+        if tables.is_empty()
+            && (matches!(
+                context.clause.as_str(),
+                "mysql-expression-columns" | "mysql-grant-columns"
+            ) || (dialect == Dialect::MsSql && context.clause == "select"))
+        {
+            for (index, object) in env
+                .active_schema
+                .iter()
+                .filter(|object| {
+                    matches!(object.kind, CompletionObjectKind::Table | CompletionObjectKind::View)
+                })
+                .enumerate()
+            {
+                let mut columns = load_columns(&object.name);
+                for column in &mut columns {
+                    column.priority = Some(index as i32);
+                }
+                items.extend(columns);
             }
         }
         for (index, table_name) in tables.iter().enumerate() {
@@ -2563,7 +2683,11 @@ impl CompletionEngine {
         };
         let extra = complete_with_provider(&provider, self.dialect, &context, &env);
         let groups = self.base_groups(&env);
-        let base = completion_candidates_for_context(&context, &groups);
+        let base = completion_candidates_for_context_with_dialect(
+            &context,
+            &groups,
+            Some(self.dialect),
+        );
         let snippets = self.all_snippets();
         let snippet_candidates = completion_snippet_candidates(&snippets, &context, Some(self.dialect));
 

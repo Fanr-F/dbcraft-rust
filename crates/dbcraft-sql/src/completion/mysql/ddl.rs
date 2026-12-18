@@ -170,6 +170,9 @@ fn alter_tablespace_clause(tokens: &[Tok], tablespace_pos: usize) -> Option<&'st
     } else {
         ""
     };
+    if matches!(rest.last(), Some(Tok::String)) {
+        return Some(NO_SUGGEST);
+    }
     if matches!(last, "ENGINE") {
         return Some("mysql-table-engine");
     }
@@ -344,8 +347,8 @@ fn logfile_group_options_clause(tail: &[Tok]) -> Option<&'static str> {
 // ---------------------------------------------------------------------------
 
 pub(super) fn create_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
-    if let Some(result) = create_view_header_clause(tokens, dialect) {
-        return result;
+    if let Some(Some(result)) = create_view_header_clause(tokens, dialect) {
+        return Some(result);
     }
     // Locate the object keyword, skipping modifiers such as OR REPLACE,
     // TEMPORARY, UNIQUE/FULLTEXT/SPATIAL, DEFINER = ..., ALGORITHM = ..., SQL SECURITY ...
@@ -391,7 +394,10 @@ pub(super) fn create_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<
                             return Some("mysql-create-spatial-ref-system");
                         }
                         if is_word(&tokens[i + 2], "SYSTEM") {
-                            return Some(NO_SUGGEST);
+                            if tokens.len() <= i + 3 {
+                                return Some(NO_SUGGEST);
+                            }
+                            return Some("mysql-spatial-ref-options");
                         }
                         return Some("mysql-create-spatial-ref-system");
                     }
@@ -511,9 +517,9 @@ pub(super) fn create_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<
                 }
                 "SEQUENCE" if is_mariadb_dialect(dialect) => {
                     if i + 1 >= tokens.len() {
-                        return Some("mysql-routine-name");
+                        return Some("mysql-sequence-name");
                     }
-                    return Some(NO_SUGGEST);
+                    return sequence_clause(&tokens[i + 1..]);
                 }
                 _ => return Some(NO_SUGGEST),
             },
@@ -521,6 +527,32 @@ pub(super) fn create_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<
         }
     }
     Some("mysql-create-keywords")
+}
+
+fn sequence_clause(after: &[Tok]) -> Option<&'static str> {
+    let mut i = 0usize;
+    if is_word(after.get(i).unwrap_or(&Tok::Comma), "IF") {
+        i += 1;
+        if is_word(after.get(i).unwrap_or(&Tok::Comma), "NOT") {
+            i += 1;
+        }
+        if is_word(after.get(i).unwrap_or(&Tok::Comma), "EXISTS") {
+            i += 1;
+        }
+    }
+    let Some(end) = skip_identifier(after, i) else {
+        return Some("mysql-sequence-name");
+    };
+    let rest = &after[end..];
+    if rest.is_empty() {
+        return Some("mysql-sequence-options");
+    }
+    let words: Vec<&str> = rest.iter().filter_map(word).collect();
+    let last = words.last().copied().unwrap_or("");
+    if last == "AS" {
+        return Some("mysql-sequence-type");
+    }
+    Some("mysql-sequence-options")
 }
 
 fn create_option_value(tokens: &[Tok], keyword_pos: usize, clause: &'static str) -> Option<&'static str> {
@@ -645,6 +677,21 @@ fn create_table_tail(tail: &[Tok]) -> Option<&'static str> {
     if tail.is_empty() {
         return Some("mysql-table-after-definition");
     }
+    {
+        let tail_words: Vec<&str> = tail.iter().filter_map(word).collect();
+        if tail_words.last() == Some(&"SYSTEM")
+            && tail_words.len() >= 2
+            && tail_words[tail_words.len() - 2] == "WITH"
+        {
+            return Some("mysql-with-system");
+        }
+        if tail_words
+            .windows(3)
+            .any(|w| w == ["WITH", "SYSTEM", "VERSIONING"])
+        {
+            return Some("mysql-table-options");
+        }
+    }
     // CREATE TABLE ... [options] AS SELECT / SELECT ...
     let top = top_level_word_positions(tail);
     if let Some((as_pos, w)) = top.iter().find(|(_, w)| *w == "AS").copied() {
@@ -763,11 +810,14 @@ fn table_option_value_clause(option: &str) -> &'static str {
         "COLLATE" => "mysql-collation-name",
         "ROW_FORMAT" => "mysql-row-format",
         "ENCRYPTION" => "mysql-encryption-value",
+        "COMPRESSION" => "mysql-compression-value",
+        "DELAY_KEY_WRITE" => "mysql-delay-key-write",
+        "STATS_SAMPLE_PAGES" => "mysql-collation-option",
         "PACK_KEYS" => "mysql-pack-keys",
         "CHECKSUM" => "mysql-checksum-value",
         "INSERT_METHOD" => "mysql-insert-method",
         "STATS_AUTO_RECALC" | "STATS_PERSISTENT" => "mysql-collation-option",
-        "COMMENT" | "COMPRESSION" | "DATA" | "INDEX" | "DIRECTORY" | "ENGINE_ATTRIBUTE"
+        "COMMENT" | "DATA" | "INDEX" | "DIRECTORY" | "ENGINE_ATTRIBUTE"
         | "SECONDARY_ENGINE_ATTRIBUTE" => "mysql-string-value",
         "TABLESPACE" => "mysql-tablespace-option-name",
         "UNION" => "mysql-index-columns-paren",
@@ -826,6 +876,11 @@ pub(crate) fn table_def_paren(inner: &[Tok]) -> &'static str {
     } else {
         ""
     };
+    if matches!(current.last(), Some(Tok::String))
+        && matches!(last, "COMMENT" | "ENGINE_ATTRIBUTE" | "SECONDARY_ENGINE_ATTRIBUTE")
+    {
+        return "mysql-column-options";
+    }
     // Foreign key / references tail inside column definition.
     if words.contains(&"REFERENCES") {
         if let Some(fk) = foreign_key_tail(&words) {
@@ -952,6 +1007,11 @@ fn constraint_clause(words: &[&str], current: &[Tok]) -> &'static str {
         ""
     };
     let has_close = current.iter().any(|t| matches!(t, Tok::Close));
+    if matches!(current.last(), Some(Tok::String))
+        && matches!(last, "COMMENT" | "ENGINE_ATTRIBUTE" | "SECONDARY_ENGINE_ATTRIBUTE")
+    {
+        return "mysql-index-options";
+    }
     // Index type before the key_part list: `PRIMARY KEY USING ` / `INDEX idx USING BTREE `.
     if !has_close {
         if last == "USING" {
@@ -988,6 +1048,11 @@ fn constraint_clause(words: &[&str], current: &[Tok]) -> &'static str {
             return index_option_tail_word(last);
         }
         if matches!(current.last(), Some(Tok::Close)) {
+            return "mysql-index-options";
+        }
+        // Index option value consumed after the key-part list, e.g.
+        // `UNIQUE KEY uk (id) USING BTREE ` or `KEY_BLOCK_SIZE = 8 `.
+        if matches!(current.last(), Some(Tok::Word(_) | Tok::String)) {
             return "mysql-index-options";
         }
     }
@@ -1626,6 +1691,57 @@ fn routine_body_clause(
     if tail.is_empty() {
         return Some(complete_clause);
     }
+    // Once any statement starter appears (possibly after characteristics),
+    // the routine body has begun; commas inside it must not be treated as
+    // characteristic separators.
+    let body_start = top_level_word_positions(tail)
+        .into_iter()
+        .find(|(_, word)| {
+            matches!(
+                *word,
+                "BEGIN"
+                    | "SELECT"
+                    | "WITH"
+                    | "TABLE"
+                    | "VALUES"
+                    | "INSERT"
+                    | "REPLACE"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "SET"
+                    | "DECLARE"
+                    | "IF"
+                    | "CASE"
+                    | "LOOP"
+                    | "REPEAT"
+                    | "WHILE"
+                    | "RETURN"
+                    | "CALL"
+                    | "SIGNAL"
+                    | "RESIGNAL"
+                    | "GET"
+                    | "OPEN"
+                    | "FETCH"
+                    | "CLOSE"
+                    | "LEAVE"
+                    | "ITERATE"
+                    | "DO"
+                    | "START"
+                    | "COMMIT"
+                    | "ROLLBACK"
+            )
+        });
+    if let Some((body_pos, first)) = body_start {
+        let body = &tail[body_pos..];
+        return match first {
+            "SELECT" | "WITH" | "TABLE" | "VALUES" => select_clause(body, dialect),
+            "INSERT" => super::dml::insert_clause(body, dialect),
+            "REPLACE" => super::dml::replace_clause(body, dialect),
+            "UPDATE" => super::dml::update_clause(body),
+            "DELETE" => super::dml::delete_clause(body),
+            _ => super::admin::program_clause(body, dialect),
+        };
+    }
     // Characteristics are a sequence; inspect last words.
     let items = split_top_items(tail);
     let current = current_item(&items);
@@ -1641,27 +1757,6 @@ fn routine_body_clause(
     };
     if matches!(current.last(), Some(Tok::String)) && last == "COMMENT" {
         return Some(complete_clause);
-    }
-    if words.iter().any(|word| *word == "RETURN") {
-        return Some("mysql-expression");
-    }
-    // If a body statement has started, delegate to program/query handling.
-    if let Some(first) = words.first() {
-        if matches!(*first, "BEGIN" | "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "SET" | "DECLARE" | "IF" | "CASE" | "LOOP" | "REPEAT" | "WHILE" | "RETURN" | "CALL") {
-            if matches!(*first, "SELECT") {
-                return select_clause(tail, dialect);
-            }
-            if matches!(*first, "INSERT") {
-                return super::dml::insert_clause(tail, dialect);
-            }
-            if matches!(*first, "UPDATE") {
-                return super::dml::update_clause(tail);
-            }
-            if matches!(*first, "DELETE") {
-                return super::dml::delete_clause(tail);
-            }
-            return super::admin::program_clause(tail, dialect);
-        }
     }
     match last {
         "RETURNS" => Some("mysql-data-type"),
@@ -1834,12 +1929,23 @@ fn event_tail_clause(rest: &[Tok]) -> Option<&'static str> {
         }
         return super::admin::program_clause(body, None);
     }
+    if matches!(rest.last(), Some(Tok::Other('+'))) {
+        return Some("mysql-event-plus-tail");
+    }
+    if let Some(Tok::Word(word)) = rest.last()
+        && word == "INTERVAL"
+    {
+        return Some("mysql-expression");
+    }
     let (last_pos, last) = *words.last()?;
     let prev = if words.len() >= 2 {
         words[words.len() - 2].1
     } else {
         ""
     };
+    if matches!(rest.last(), Some(Tok::String)) && matches!(last, "AT" | "STARTS" | "ENDS") {
+        return Some("mysql-event-tail");
+    }
     match last {
         "ON" => {
             if prev == "DISABLE" {
@@ -1994,6 +2100,9 @@ fn user_tail_clause(rest: &[Tok]) -> Option<&'static str> {
             "HISTORY" => return Some("mysql-user-password-history"),
             "REUSE" => return Some("mysql-user-password-reuse"),
             "INTERVAL" if words.iter().any(|word| *word == "REUSE") => {
+                return Some(NO_SUGGEST);
+            }
+            "INTERVAL" if words.iter().any(|word| *word == "EXPIRE") => {
                 return Some(NO_SUGGEST);
             }
             "REQUIRE" => return Some("mysql-user-password-require"),
@@ -2318,6 +2427,12 @@ pub(super) fn alter_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&
                     }
                     return alter_tablespace_clause(tokens, i);
                 }
+                "SEQUENCE" if is_mariadb_dialect(dialect) => {
+                    if i + 1 >= tokens.len() {
+                        return Some("mysql-sequence-name");
+                    }
+                    return sequence_alter_clause(&tokens[i + 1..]);
+                }
                 "SERVER" => {
                     if i + 1 >= tokens.len() {
                         return Some("mysql-alter-server-name");
@@ -2360,6 +2475,24 @@ pub(super) fn alter_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&
         }
     }
     Some("mysql-alter-keywords")
+}
+
+fn sequence_alter_clause(after: &[Tok]) -> Option<&'static str> {
+    let mut i = 0usize;
+    if is_word(after.get(i).unwrap_or(&Tok::Comma), "IF") {
+        i += 1;
+        if is_word(after.get(i).unwrap_or(&Tok::Comma), "EXISTS") {
+            i += 1;
+        }
+    }
+    let Some(end) = skip_identifier(after, i) else {
+        return Some("mysql-sequence-name");
+    };
+    let rest = &after[end..];
+    if rest.is_empty() {
+        return Some("mysql-alter-sequence-options");
+    }
+    Some("mysql-alter-sequence-options")
 }
 
 fn alter_routine_clause(tokens: &[Tok], kind_pos: usize) -> Option<&'static str> {
@@ -2482,6 +2615,7 @@ fn alter_user_clause(tokens: &[Tok], user_pos: usize) -> Option<&'static str> {
             "HISTORY" => return Some("mysql-user-password-history"),
             "REUSE" => return Some("mysql-user-password-reuse"),
             "INTERVAL" if word_list.contains(&"REUSE") => return Some(NO_SUGGEST),
+            "INTERVAL" if word_list.contains(&"EXPIRE") => return Some(NO_SUGGEST),
             "REQUIRE" => return Some("mysql-user-password-require"),
             "CURRENT" | "DEFAULT" if word_list.contains(&"REQUIRE") => {
                 return Some("mysql-alter-user-tail");
@@ -2524,13 +2658,13 @@ fn instance_clause(tokens: &[Tok], instance_pos: usize) -> Option<&'static str> 
     let (_, last) = *words.last()?;
     match last {
         "ROTATE" => Some("mysql-instance-rotate"),
-        "INNODB" if words.len() >= 2 && words[words.len() - 2].1 == "DISABLE" => {
+        "INNODB" if words.len() >= 2 && matches!(words[words.len() - 2].1, "DISABLE" | "ENABLE") => {
             Some("mysql-instance-redolog")
         }
         "INNODB" | "BINLOG" => Some("mysql-instance-master"),
         "MASTER" => Some("mysql-instance-key"),
         "RELOAD" => Some("mysql-instance-reload"),
-        "DISABLE" => Some("mysql-instance-disable"),
+        "DISABLE" | "ENABLE" => Some("mysql-instance-disable"),
         _ => Some(NO_SUGGEST),
     }
 }
@@ -2563,6 +2697,17 @@ fn alter_table_clause(tokens: &[Tok], table_pos: usize, dialect: Option<Dialect>
     if current.is_empty() || matches!(current.last(), Some(Tok::Comma)) {
         if let Some(previous) = options.len().checked_sub(2).and_then(|index| options.get(index)) {
             let previous_words: Vec<&str> = previous.iter().filter_map(word).collect();
+            if previous_words.get(1) == Some(&"PARTITION")
+                && matches!(
+                    previous_words.first().copied(),
+                    Some(
+                        "DROP" | "TRUNCATE" | "ANALYZE" | "CHECK" | "OPTIMIZE" | "REBUILD"
+                            | "REPAIR" | "REORGANIZE"
+                    )
+                )
+            {
+                return Some("mysql-partition-name");
+            }
             if previous_words.first() == Some(&"ORDER")
                 && previous_words.get(1) == Some(&"BY")
             {
@@ -2609,6 +2754,12 @@ fn alter_option_clause(
         "ADD" => {
             if words.len() == 1 {
                 return Some("mysql-alter-table-add");
+            }
+            if matches!(current.get(1), Some(Tok::Open))
+                && skip_closed_group(current, 1) == Some(current.len())
+                && current[1..].iter().any(|t| matches!(t, Tok::Comma))
+            {
+                return Some("mysql-alter-table-tail");
             }
             return alter_add_clause(&words[1..], current, all, dialect);
         }
@@ -2798,11 +2949,19 @@ fn alter_alter_clause(words: &[&str], current: &[Tok], _all: &[Tok]) -> Option<&
             match last {
                 "SET" => Some("mysql-alter-column-set"),
                 "DROP" => Some("mysql-alter-column-drop"),
-                "DEFAULT" if prev == "SET" => Some("mysql-expression"),
+                "DEFAULT" if prev == "SET" => {
+                    if matches!(current.last(), Some(Tok::String)) {
+                        Some("mysql-alter-table-tail")
+                    } else {
+                        Some("mysql-expression")
+                    }
+                }
                 "DEFAULT" => Some("mysql-alter-table-tail"),
                 "VISIBLE" | "INVISIBLE" => Some("mysql-alter-table-tail"),
                 _ => {
-                    if words.iter().any(|word| *word == "DEFAULT") {
+                    if matches!(current.last(), Some(Tok::String))
+                        || words.iter().any(|word| *word == "DEFAULT")
+                    {
                         Some("mysql-alter-table-tail")
                     } else {
                         Some("mysql-alter-column-set")
@@ -2820,6 +2979,9 @@ fn alter_alter_clause(words: &[&str], current: &[Tok], _all: &[Tok]) -> Option<&
                 } else {
                     "mysql-alter-index-name"
                 });
+            }
+            if last == "NOT" {
+                return Some("mysql-alter-index-not");
             }
             Some("mysql-alter-table-tail")
         }
@@ -2920,10 +3082,11 @@ fn alter_drop_clause(words: &[&str], current: &[Tok], _all: &[Tok]) -> Option<&'
         }
         "DEFAULT" => Some("mysql-alter-table-tail"),
         _ => {
-            // DROP [COLUMN] omitted
+            // DROP [COLUMN] omitted; a complete identifier means the column
+            // name has been typed and the statement returns to the alter tail.
             if words.len() == 1 {
                 if matches!(current.last(), Some(Tok::Word(_))) {
-                    return Some("mysql-alter-table-column-name");
+                    return Some("mysql-alter-table-tail");
                 }
                 return Some("mysql-alter-table-column-name");
             }
@@ -3164,7 +3327,7 @@ fn alter_table_option_clause(
             }
         }
         "CHARACTER" | "CHARSET" => {
-            if words.len() == 1 || last == "CHARACTER" || last == "CHARSET" {
+            if words.len() == 1 || last == "CHARACTER" || last == "CHARSET" || last == "SET" {
                 Some("mysql-charset-name")
             } else if matches!(current.last(), Some(Tok::Eq)) {
                 Some("mysql-charset-name")
@@ -3195,7 +3358,9 @@ fn alter_table_option_clause(
             }
         }
         "COMMENT" => {
-            if words.len() == 1 || matches!(current.last(), Some(Tok::Eq)) {
+            if matches!(current.last(), Some(Tok::String)) {
+                Some("mysql-alter-table-tail")
+            } else if words.len() == 1 || matches!(current.last(), Some(Tok::Eq)) {
                 Some("mysql-string-value")
             } else {
                 Some("mysql-alter-table-tail")
@@ -3272,7 +3437,7 @@ fn alter_table_option_clause(
             if words.len() == 1 {
                 Some("mysql-discard-import")
             } else {
-                Some("mysql-alter-table-tail")
+                Some(NO_SUGGEST)
             }
         }
         "PARTITION" => {
@@ -3358,7 +3523,7 @@ fn alter_table_option_clause(
                 Some("mysql-alter-table-tail")
             }
         }
-        "SECONDARY_LOAD" | "SECONDARY_UNLOAD" => Some("mysql-alter-table-tail"),
+        "SECONDARY_LOAD" | "SECONDARY_UNLOAD" => Some(NO_SUGGEST),
         _ => {
             let _ = prev;
             Some("mysql-alter-table-tail")
@@ -3431,8 +3596,9 @@ fn partition_by_clause(words: &[&str]) -> Option<&'static str> {
         "COLUMNS" => Some("mysql-partition-open"),
         "ALGORITHM" => Some("mysql-partition-algorithm"),
         "PARTITIONS" => Some("mysql-partition-count"),
-        "SUBPARTITION" => Some("mysql-partition-by"),
-        "BY" if prev == "SUBPARTITION" || prev == "PARTITION" => Some("mysql-partition-kind"),
+        "SUBPARTITION" => Some("mysql-subpartition-by"),
+        "BY" if prev == "SUBPARTITION" => Some("mysql-subpartition-kind"),
+        "BY" if prev == "PARTITION" => Some("mysql-partition-kind"),
         "SUBPARTITIONS" => Some("mysql-partition-count"),
         _ => {
             if words.iter().any(|w| *w == "SUBPARTITION")
@@ -3457,7 +3623,7 @@ fn partition_by_clause(words: &[&str]) -> Option<&'static str> {
 // ---------------------------------------------------------------------------
 
 pub(super) fn drop_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
-    let Some(object_pos) = tokens.iter().position(|t| is_word(t, "TABLE") || is_word(t, "VIEW") || is_word(t, "INDEX") || is_word(t, "DATABASE") || is_word(t, "SCHEMA") || is_word(t, "PROCEDURE") || is_word(t, "FUNCTION") || is_word(t, "TRIGGER") || is_word(t, "EVENT") || is_word(t, "USER") || is_word(t, "ROLE") || is_word(t, "TABLESPACE") || is_word(t, "SERVER") || is_word(t, "LOGFILE") || is_word(t, "SPATIAL") || is_word(t, "REFERENCE") || is_word(t, "TEMPORARY")) else {
+    let Some(object_pos) = tokens.iter().position(|t| is_word(t, "TABLE") || is_word(t, "VIEW") || is_word(t, "INDEX") || is_word(t, "DATABASE") || is_word(t, "SCHEMA") || is_word(t, "PROCEDURE") || is_word(t, "FUNCTION") || is_word(t, "TRIGGER") || is_word(t, "EVENT") || is_word(t, "USER") || is_word(t, "ROLE") || is_word(t, "TABLESPACE") || is_word(t, "SERVER") || is_word(t, "LOGFILE") || is_word(t, "SPATIAL") || is_word(t, "REFERENCE") || is_word(t, "TEMPORARY") || is_word(t, "SEQUENCE")) else {
         return Some("mysql-drop-keywords");
     };
     let object = word(&tokens[object_pos])?.to_string();
@@ -3487,6 +3653,22 @@ pub(super) fn drop_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'
         "SERVER" => drop_named(tokens, object_pos, "mysql-drop-server-name", "mysql-drop-if"),
         "LOGFILE" => drop_logfile_clause(tokens, object_pos),
         "SPATIAL" | "REFERENCE" => drop_spatial_reference_clause(tokens, object_pos),
+        "SEQUENCE" => {
+            let after = &tokens[object_pos + 1..];
+            if after.is_empty() {
+                Some("mysql-sequence-name")
+            } else if is_word(&after[0], "IF") {
+                if after.len() == 1 {
+                    Some("mysql-if-exists")
+                } else if is_word(&after[1], "EXISTS") && after.len() == 2 {
+                    Some("mysql-sequence-name")
+                } else {
+                    Some(NO_SUGGEST)
+                }
+            } else {
+                Some(NO_SUGGEST)
+            }
+        }
         _ => Some(NO_SUGGEST),
     }
 }
@@ -3500,6 +3682,20 @@ fn drop_logfile_clause(tokens: &[Tok], logfile_pos: usize) -> Option<&'static st
         return Some(NO_SUGGEST);
     }
     let rest = &after[1..];
+    let mut rest = rest;
+    if is_word(rest.first().unwrap_or(&Tok::Comma), "IF") {
+        if rest.len() == 1 {
+            return Some("mysql-if-exists");
+        }
+        if is_word(&rest[1], "EXISTS") {
+            if rest.len() == 2 {
+                return Some("mysql-drop-logrp-name");
+            }
+            rest = &rest[2..];
+        } else {
+            return Some(NO_SUGGEST);
+        }
+    }
     let Some(name_end) = skip_identifier(rest, 0) else {
         return Some("mysql-drop-logrp-name");
     };
@@ -3517,6 +3713,20 @@ fn drop_tablespace_clause(tokens: &[Tok], tablespace_pos: usize) -> Option<&'sta
     let after = &tokens[tablespace_pos + 1..];
     if after.is_empty() {
         return Some("mysql-drop-tablespace-name");
+    }
+    let mut after = after;
+    if is_word(&after[0], "IF") {
+        if after.len() == 1 {
+            return Some("mysql-if-exists");
+        }
+        if is_word(&after[1], "EXISTS") {
+            if after.len() == 2 {
+                return Some("mysql-drop-tablespace-name");
+            }
+            after = &after[2..];
+        } else {
+            return Some(NO_SUGGEST);
+        }
     }
     let Some(name_end) = skip_identifier(after, 0) else {
         return Some("mysql-drop-tablespace-name");

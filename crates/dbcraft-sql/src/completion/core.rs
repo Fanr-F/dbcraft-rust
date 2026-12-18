@@ -44,6 +44,7 @@ pub fn relation_kinds_for_clause(clause: &str) -> Vec<CompletionKind> {
                 | "mysql-delete-target-only"
                 | "mysql-delete-from-target"
                 | "mysql-delete-using"
+                | "mysql-handler-start"
                 | "mysql-load-table"
                 | "mysql-create-table-like"
                 | "mysql-create-index-on"
@@ -121,6 +122,7 @@ pub fn completion_expectation(context: &CompletionContext) -> CompletionExpectat
                 | "mysql-delete-target-only"
                 | "mysql-delete-from-target"
                 | "mysql-delete-using"
+                | "mysql-handler-start"
                 | "mysql-load-table"
                 | "mysql-create-table-like"
                 | "mysql-create-index-on"
@@ -526,13 +528,21 @@ pub fn completion_candidates_for_context(
     context: &CompletionContext,
     groups: &CompletionGroups,
 ) -> Vec<CompletionCandidate> {
+    completion_candidates_for_context_with_dialect(context, groups, None)
+}
+
+pub fn completion_candidates_for_context_with_dialect(
+    context: &CompletionContext,
+    groups: &CompletionGroups,
+    dialect: Option<Dialect>,
+) -> Vec<CompletionCandidate> {
     if context.insert_column_list {
         return Vec::new();
     }
     if !context.qualifier.is_empty() || context.wildcard {
         return Vec::new();
     }
-    if let Some(items) = super::mysql::candidates(&context.clause, None) {
+    if let Some(items) = super::mysql::candidates(&context.clause, dialect) {
         return items;
     }
     if let Some(items) = super::mssql::mssql_candidates(&context.clause) {
@@ -770,7 +780,73 @@ pub fn completion_candidates_for_context(
             .collect();
     }
     let mut items = Vec::new();
+    let modifier_filtered = matches!(
+        context.clause.as_str(),
+        "where" | "having" | "group by" | "order by" | "on" | "set" | "mysql-expression"
+    );
+    let mssql_expr_clause = dialect == Some(Dialect::MsSql)
+        && matches!(
+            context.clause.as_str(),
+            "where" | "having" | "group by" | "order by" | "on" | "set"
+        );
     for label in &groups.keywords {
+        if modifier_filtered
+            && matches!(
+                label.to_ascii_uppercase().as_str(),
+                "ALL"
+                    | "DISTINCT"
+                    | "DISTINCTROW"
+                    | "HIGH_PRIORITY"
+                    | "STRAIGHT_JOIN"
+                    | "SQL_SMALL_RESULT"
+                    | "SQL_BIG_RESULT"
+                    | "SQL_BUFFER_RESULT"
+                    | "SQL_NO_CACHE"
+                    | "SQL_CALC_FOUND_ROWS"
+                    | "INTO"
+            )
+        {
+            continue;
+        }
+        if mssql_expr_clause
+            && matches!(
+                label.to_ascii_uppercase().as_str(),
+                "ALTER"
+                    | "DATABASE"
+                    | "CREATE"
+                    | "DROP"
+                    | "EXEC"
+                    | "EXECUTE"
+                    | "GRANT"
+                    | "DENY"
+                    | "REVOKE"
+                    | "BACKUP"
+                    | "RESTORE"
+                    | "DBCC"
+                    | "TRUNCATE"
+                    | "MERGE"
+                    | "DECLARE"
+                    | "PRINT"
+                    | "RAISERROR"
+                    | "THROW"
+                    | "WAITFOR"
+                    | "BEGIN"
+                    | "COMMIT"
+                    | "ROLLBACK"
+                    | "SAVE"
+                    | "USE"
+                    | "KILL"
+                    | "SHUTDOWN"
+                    | "RECONFIGURE"
+                    | "CHECKPOINT"
+                    | "OPEN"
+                    | "CLOSE"
+                    | "DEALLOCATE"
+                    | "FETCH"
+            )
+        {
+            continue;
+        }
         let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Keyword);
         item.priority = Some(completion_kind_priority(CompletionKind::Keyword));
         item.boost = keyword_clause_boost(&context.clause, label);
@@ -1465,9 +1541,10 @@ static CTE_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("cte regex")
 });
 static DERIVED_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\(\s*select\b").expect("derived regex"));
+    LazyLock::new(|| Regex::new(r"(?i)\(\s*(?:select|values)\b").expect("derived regex"));
 static DERIVED_ALIAS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^\s*(?:as\s+)?([A-Za-z_][A-Za-z0-9_$]*)").expect("derived alias regex")
+    Regex::new(r"(?i)^\s*(?:as\s+)?([A-Za-z_][A-Za-z0-9_$`]*)\s*(?:\(([^()]*)\))?")
+        .expect("derived alias regex")
 });
 static FROM_JOIN_COMMA_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:from|join|,)\s*(?:lateral\s*)?$").expect("derived before regex"));
@@ -1583,11 +1660,23 @@ pub fn extract_virtual_tables(statement: &str, dialect: Option<Dialect>) -> Vec<
         if is_keyword(&alias) || !FROM_JOIN_COMMA_RE.is_match(&masked[..open]) {
             continue;
         }
-        push(
-            alias,
-            select_list_columns(&masked[open + 1..close]),
-            &mut tables,
-        );
+        let explicit_columns: Vec<String> = captures
+            .get(2)
+            .map(|value| {
+                value
+                    .as_str()
+                    .split(',')
+                    .map(|part| part.trim().trim_matches('`').to_string())
+                    .filter(|part| !part.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let columns = if explicit_columns.is_empty() {
+            select_list_columns(&masked[open + 1..close])
+        } else {
+            explicit_columns
+        };
+        push(alias, columns, &mut tables);
     }
     if matches!(dialect, Some(Dialect::MySql | Dialect::MariaDb)) {
         for table in extract_json_table_tables(statement) {
@@ -2457,7 +2546,20 @@ static TABLE_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
 pub(crate) fn parse_tables(statement: &str) -> Vec<TableReference> {
     let mut tables = Vec::new();
     for relation in RELATION_RE.find_iter(statement) {
-        let rest = &statement[relation.end()..];
+        let mut rest = &statement[relation.end()..];
+        if relation.as_str().eq_ignore_ascii_case("UPDATE") {
+            loop {
+                let trimmed = rest.trim_start();
+                let mut parts = trimmed.splitn(2, char::is_whitespace);
+                let first = parts.next().unwrap_or("");
+                if first.eq_ignore_ascii_case("LOW_PRIORITY") || first.eq_ignore_ascii_case("IGNORE") {
+                    rest = parts.next().unwrap_or("");
+                } else {
+                    rest = trimmed;
+                    break;
+                }
+            }
+        }
         let segment = match RELATION_STOP_RE.find(rest) {
             Some(found) => &rest[..found.start()],
             None => rest,
@@ -2502,8 +2604,25 @@ pub(crate) fn parse_tables(statement: &str) -> Vec<TableReference> {
                 .get(2)
                 .map(|value| value.as_str().to_string())
                 .unwrap_or_default();
-            let alias = (!alias_candidate.is_empty() && !is_keyword(&alias_candidate))
-                .then_some(alias_candidate);
+            let alias = (!alias_candidate.is_empty()
+                && !is_keyword(&alias_candidate)
+                && !matches!(
+                    alias_candidate.to_ascii_uppercase().as_str(),
+                    "PARTITION"
+                        | "USE"
+                        | "IGNORE"
+                        | "FORCE"
+                        | "SET"
+                        | "WHERE"
+                        | "ORDER"
+                        | "GROUP"
+                        | "LIMIT"
+                        | "JOIN"
+                        | "ON"
+                        | "USING"
+                        | "VALUES"
+                ))
+            .then_some(alias_candidate);
             let schema = (parts.len() >= 3).then(|| parts[parts.len() - 2].clone());
             let database = (parts.len() >= 3).then(|| parts[0].clone());
             tables.push(TableReference {
@@ -3257,7 +3376,7 @@ fn prev_non_space(text: &str, index: usize) -> Option<(usize, char)> {
 }
 
 static INSERT_COLUMN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[;\n])\s*(?:insert|replace)\s+(?:(?:low_priority|delayed|high_priority|ignore)\s+)*(?:into\s+)?([`"\[\]A-Za-z0-9_$#.]+)\s*$"#)
+    Regex::new(r#"(?i)(?:^|[;\n])\s*(?:insert|replace)\s+(?:(?:low_priority|delayed|high_priority|ignore)\s+)*(?:into\s+)?([`"\[\]A-Za-z0-9_$#.]+)\s*(?:partition\s*\([^)]*\)\s*)?$"#)
         .expect("insert column regex")
 });
 
@@ -3365,6 +3484,19 @@ pub fn extract_completion_context(
         qualifier.clear();
         replace_start = *variable_start;
     }
+    let is_mssql = dialect == Some(Dialect::MsSql);
+    let mssql_system_variable = is_mssql
+        && text
+            .get(..safe_cursor)
+            .unwrap_or("")
+            .trim_end()
+            .ends_with("@@");
+    if mssql_system_variable {
+        prefix.clear();
+        needle.clear();
+        qualifier.clear();
+        replace_start = safe_cursor;
+    }
     let (masked_statement, masked_before) = if is_mysql_family {
         (
             super::mysql::mysql_mask_text(raw_statement),
@@ -3454,6 +3586,42 @@ pub fn extract_completion_context(
         || DBCC_WITH_PARTIAL_RE.is_match(&masked_before);
     let clause = if mysql_system_variable.is_some() {
         "mysql-system-variable".to_string()
+    } else if mssql_system_variable {
+        "mssql-system-variable".to_string()
+    } else if dialect == Some(Dialect::MsSql)
+        && raw_before.trim().is_empty()
+        && !text.trim().is_empty()
+    {
+        "mssql-statement-start".to_string()
+    } else if is_mysql_family
+        && text
+            .get(..safe_cursor)
+            .unwrap_or("")
+            .trim_start()
+            .to_ascii_uppercase()
+            .starts_with("BEGIN NOT ATOMIC")
+        && raw_before.trim_start().to_ascii_uppercase().starts_with("END")
+    {
+        "mysql-no-suggest".to_string()
+    } else if is_mysql_family
+        && raw_before.trim().is_empty()
+        && !raw_before.is_empty()
+    {
+        let full_before = text.get(..safe_cursor).unwrap_or("");
+        let upper = full_before.trim_start().to_ascii_uppercase();
+        let starts_program = ["CREATE PROCEDURE", "CREATE FUNCTION", "CREATE TRIGGER", "CREATE EVENT", "CREATE DEFINER"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+            || upper.starts_with("BEGIN NOT ATOMIC");
+        if starts_program && upper.contains("BEGIN") {
+            if upper.starts_with("BEGIN NOT ATOMIC") {
+                "mysql-no-suggest".to_string()
+            } else {
+                "mysql-program-statement".to_string()
+            }
+        } else {
+            "mysql-statement-start".to_string()
+        }
     } else if let Some(hint) = optimizer_hint {
         hint.to_string()
     } else if dbcc_context {
@@ -3472,13 +3640,33 @@ pub fn extract_completion_context(
             .unwrap_or(masked_before.as_str());
         if is_mysql_family {
             let raw_clause_source = raw_before.get(..fragment_end).unwrap_or(raw_before);
-            if let Some(expr) = super::mysql::mysql_expression_clause(raw_clause_source) {
+            let trimmed_source = raw_clause_source.trim_start();
+            let first_word: String = trimmed_source
+                .chars()
+                .take_while(|c| c.is_alphanumeric() || *c == '_')
+                .collect::<String>()
+                .to_ascii_uppercase();
+            let skip_expression_override = matches!(
+                first_word.as_str(),
+                "CREATE" | "ALTER" | "DROP" | "BEGIN" | "START" | "DELIMITER"
+            );
+            if !skip_expression_override
+                && let Some(expr) = super::mysql::mysql_expression_clause(raw_clause_source)
+            {
                 expr.to_string()
             } else if let Some(mysql) = super::mysql::mysql_clause(raw_clause_source, dialect) {
                 mysql.to_string()
             } else {
                 clause_at(clause_source)
             }
+        } else if dialect == Some(Dialect::MsSql)
+            && super::mssql::mssql_system_time_complete(raw_before)
+        {
+            "mssql-from-after-source".to_string()
+        } else if dialect == Some(Dialect::MsSql)
+            && super::mssql::mssql_merge_update_complete(raw_before)
+        {
+            "mssql-merge-after-action".to_string()
         } else if dialect == Some(Dialect::MsSql)
             && let Some(mssql) = super::mssql::mssql_clause(clause_source)
         {

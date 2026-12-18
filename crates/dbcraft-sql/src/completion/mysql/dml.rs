@@ -42,25 +42,26 @@ pub(super) fn insert_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<
     // If cursor is inside target identifier, clause extraction excludes the
     // fragment, so target_end == tokens.len() means target typed with trailing
     // space or still incomplete; treat as after target.
-    let rest = &tokens[target_end..];
+    let mut rest = &tokens[target_end..];
     if rest.is_empty() {
         return Some("mysql-insert-after-table");
     }
     // PARTITION (...)
-    let mut pos = 0usize;
-    if is_word(&rest[pos], "PARTITION") {
-        pos += 1;
-        if matches!(rest.get(pos), Some(Tok::Open)) {
-            // open handled by paren_state
-            return Some(NO_SUGGEST);
-        }
-        if pos >= rest.len() {
+    if is_word(&rest[0], "PARTITION") {
+        if rest.len() == 1 {
             return Some("mysql-partition-open");
         }
-    }
-    let rest = &rest[pos..];
-    if rest.is_empty() {
-        return Some("mysql-insert-after-table");
+        if !matches!(rest.get(1), Some(Tok::Open)) {
+            return Some(NO_SUGGEST);
+        }
+        let Some(close) = skip_closed_group(rest, 1) else {
+            // Inside `PARTITION (...)` is handled by paren_state.
+            return Some(NO_SUGGEST);
+        };
+        rest = &rest[close..];
+        if rest.is_empty() {
+            return Some("mysql-insert-after-partition");
+        }
     }
     match &rest[0] {
         Tok::Open => {
@@ -85,17 +86,44 @@ pub(super) fn insert_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<
             insert_set_clause(&rest[1..], dialect)
         }
         Tok::Word(w) if matches!(w.as_str(), "SELECT" | "WITH" | "TABLE") => {
-            // Body is a query; delegate to select/insert logic.
-            if w == "WITH" {
-                select_clause(rest, dialect)
-            } else if w == "SELECT" {
-                select_clause(rest, dialect)
-            } else {
-                select_clause(rest, dialect)
-            }
+            insert_select_clause(rest, dialect)
         }
         _ => Some(NO_SUGGEST),
     }
+}
+
+/// `INSERT ... SELECT ...` may end with `ON DUPLICATE KEY UPDATE`, which must
+/// not be mistaken for a JOIN `ON` condition inside the SELECT.
+fn insert_select_clause(rest: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
+    let words = top_level_word_positions(rest);
+    for (index, &(pos, word)) in words.iter().enumerate() {
+        if word == "ON"
+            && words.get(index + 1).is_some_and(|(_, w)| *w == "DUPLICATE")
+            && words.get(index + 2).is_some_and(|(_, w)| *w == "KEY")
+            && words.get(index + 3).is_some_and(|(_, w)| *w == "UPDATE")
+        {
+            return duplicate_clause(&rest[pos..], dialect);
+        }
+    }
+    let clause = select_clause(rest, dialect);
+    if matches!(dialect, Some(Dialect::MariaDb))
+        && matches!(
+            clause,
+            Some(
+                "mysql-from-after-source"
+                    | "mysql-after-join-source"
+                    | "mysql-group-tail"
+                    | "mysql-order-tail"
+                    | "mysql-having-tail"
+                    | "mysql-where-tail"
+                    | "mysql-order-by"
+                    | "mysql-group-by"
+            )
+        )
+    {
+        return Some("mysql-insert-select-tail");
+    }
+    clause
 }
 
 fn insert_after_columns(
@@ -114,7 +142,7 @@ fn insert_after_columns(
             insert_set_clause(&rest[1..], dialect)
         }
         Tok::Word(w) if matches!(w.as_str(), "SELECT" | "WITH" | "TABLE") => {
-            select_clause(rest, dialect)
+            insert_select_clause(rest, dialect)
         }
         _ => Some(NO_SUGGEST),
     }
@@ -300,33 +328,41 @@ pub(super) fn replace_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
     if rest.is_empty() {
         return Some("mysql-insert-after-table");
     }
-    let mut pos = 0;
-    if is_word(&rest[pos], "PARTITION") {
-        pos += 1;
-    }
-    let rest = &rest[pos..];
-    if rest.is_empty() {
-        return Some("mysql-insert-after-table");
+    let mut rest = rest;
+    if is_word(&rest[0], "PARTITION") {
+        if rest.len() == 1 {
+            return Some("mysql-partition-open");
+        }
+        if !matches!(rest.get(1), Some(Tok::Open)) {
+            return Some(NO_SUGGEST);
+        }
+        let Some(close) = skip_closed_group(rest, 1) else {
+            return Some(NO_SUGGEST);
+        };
+        rest = &rest[close..];
+        if rest.is_empty() {
+            return Some("mysql-insert-after-partition");
+        }
     }
     match &rest[0] {
         Tok::Open => {
             if let Some(close) = skip_closed_group(rest, 0) {
                 let tail = &rest[close..];
                 if tail.is_empty() {
-                    return Some("mysql-insert-after-columns");
+                    return Some("mysql-replace-tail");
                 }
-                return insert_after_columns(tail, dialect, NO_SUGGEST);
+                return insert_after_columns(tail, dialect, "mysql-replace-tail");
             }
             Some("mysql-insert-columns")
         }
         Tok::Word(w) if matches!(w.as_str(), "VALUES" | "VALUE") => {
-            insert_values_clause(&rest[1..], dialect, NO_SUGGEST)
+            insert_values_clause(&rest[1..], dialect, "mysql-replace-tail")
         }
         Tok::Word(w) if w == "SET" => {
             if rest.len() == 1 {
                 Some("set")
             } else {
-                assignment_list_clause(&rest[1..], true, "mysql-insert-assignment-tail")
+                assignment_list_clause(&rest[1..], true, "mysql-replace-set-tail")
             }
         }
         Tok::Word(w) if matches!(w.as_str(), "SELECT" | "WITH" | "TABLE") => {
@@ -362,7 +398,7 @@ pub(super) fn update_clause(tokens: &[Tok]) -> Option<&'static str> {
         // Validate there is a target before SET.
         let tail = &tokens[set_pos + 1..];
         if tail.is_empty() {
-            return Some("set");
+            return Some("mysql-update-set-columns");
         }
         // If WHERE / ORDER / LIMIT follow the assignment list, let generic
         // scanner handle them.
@@ -384,6 +420,9 @@ pub(super) fn update_clause(tokens: &[Tok]) -> Option<&'static str> {
     // Index hint states.
     if let Some(hint) = update_index_hint_clause(tail) {
         return Some(hint);
+    }
+    if tail.last().is_some_and(|t| is_word(t, "PARTITION")) {
+        return Some("mysql-partition-open");
     }
     // Find last join keyword and source.
     if let Some(join_pos) = words
@@ -500,34 +539,9 @@ fn join_keyword_state(words: &[(usize, &str)]) -> Option<&'static str> {
     }
 }
 
-fn is_source_alias_word(word: &str) -> bool {
-    !matches!(
-        word,
-        "ON" | "USING" | "SET" | "WHERE" | "ORDER" | "LIMIT" | "GROUP" | "HAVING"
-            | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "CROSS" | "NATURAL" | "OUTER"
-            | "STRAIGHT_JOIN" | "FORCE" | "USE" | "IGNORE" | "PARTITION" | "LOCK"
-            | "UNION" | "INTERSECT" | "EXCEPT" | "AS" | "OFFSET" | "WINDOW" | "FOR"
-            | "INTO" | "VALUES"
-    )
-}
-
 fn update_source_complete(source: &[Tok]) -> bool {
-    // Table identifier + optional alias / index hints.
-    let Some(end) = skip_identifier(source, 0) else {
-        return false;
-    };
-    if end == source.len() {
-        return true;
-    }
-    // Alias
-    if is_word(&source[end], "AS") {
-        return matches!(source.get(end + 1), Some(Tok::Word(_)))
-            && end + 2 == source.len();
-    }
-    if let Some(Tok::Word(word)) = source.get(end) {
-        return is_source_alias_word(word) && end + 1 == source.len();
-    }
-    false
+    // Table identifier + optional PARTITION / alias / index hints.
+    skip_table_source(source) == source.len()
 }
 
 fn update_tail_after_set(tokens: &[Tok], set_pos: usize) -> Option<&'static str> {
@@ -565,7 +579,13 @@ fn update_tail_after_set(tokens: &[Tok], set_pos: usize) -> Option<&'static str>
                 Some("where")
             }
         }
-        "order by" => Some("mysql-dml-order-tail"),
+        "order by" => {
+            if tail.is_empty() || matches!(last_tok, Some(Tok::Comma)) {
+                Some("mysql-dml-order-columns")
+            } else {
+                Some("mysql-dml-order-tail")
+            }
+        }
         "limit" => {
             if matches!(last_tok, Some(Tok::Comma)) || matches!(last_tok, Some(Tok::Word(w)) if w == "OFFSET") {
                 Some("mysql-limit-number")
@@ -672,7 +692,14 @@ pub(super) fn delete_clause(tokens: &[Tok]) -> Option<&'static str> {
         .iter()
         .rev()
         .find(|(_, w)| *w == "USING")
-        .map(|(p, _)| *p);
+        .map(|(p, _)| *p)
+        .filter(|using| {
+            // `... JOIN ... USING (col)` is a join condition, not the
+            // multi-table `DELETE FROM ... USING table_references` keyword.
+            !words
+                .iter()
+                .any(|(p, w)| *p < *using && matches!(*w, "JOIN" | "STRAIGHT_JOIN"))
+        });
     if let Some(using) = using_pos {
         let after = &tokens[using + 1..];
         if after.is_empty() {
@@ -685,15 +712,13 @@ pub(super) fn delete_clause(tokens: &[Tok]) -> Option<&'static str> {
         if words.iter().any(|(p, w)| *p > using && matches!(*w, "WHERE" | "ORDER" | "LIMIT")) {
             return delete_tail_clause(tokens, using);
         }
-        let source_complete = skip_identifier(after, 0).is_some_and(|end| {
-            end == after.len()
-                || (after.get(end).is_some_and(|t| is_word(t, "AS"))
-                    && after.get(end + 1).is_some_and(|t| matches!(t, Tok::Word(_)))
-                    && end + 2 == after.len())
-                || (matches!(after.get(end), Some(Tok::Word(word)) if is_source_alias_word(word))
-                    && end + 1 == after.len())
-        });
-        if source_complete {
+        if top_level_word_positions(after)
+            .iter()
+            .any(|(_, word)| matches!(*word, "JOIN" | "STRAIGHT_JOIN"))
+        {
+            return delete_multi_from_clause(after);
+        }
+        if update_source_complete(after) {
             return Some("mysql-delete-after-multi");
         }
         return Some("mysql-delete-using");
@@ -751,6 +776,12 @@ pub(super) fn delete_clause(tokens: &[Tok]) -> Option<&'static str> {
         if matches!(current.last(), Some(Tok::Word(w)) if matches!(w.as_str(), "USING" | "WHERE" | "ORDER" | "LIMIT")) {
             return Some("mysql-delete-from-target");
         }
+        if after_from.last().is_some_and(|t| is_word(t, "PARTITION")) {
+            return Some("mysql-partition-open");
+        }
+        if update_source_complete(after_from) {
+            return Some("mysql-delete-after-table");
+        }
         if let Some(table_end) = skip_identifier(after_from, 0) {
             let mut end = table_end;
             if after_from.get(end).is_some_and(|t| is_word(t, "PARTITION"))
@@ -762,16 +793,6 @@ pub(super) fn delete_clause(tokens: &[Tok]) -> Option<&'static str> {
             }
             if end >= after_from.len() {
                 return Some("mysql-delete-after-table");
-            }
-        }
-        // If target has alias + whitespace
-        if current.len() >= 1 {
-            let ends_at_ident = matches!(current.last(), Some(Tok::Word(_) | Tok::Close | Tok::Other('*')));
-            if ends_at_ident {
-                let has_expression = current.len() > 1 && !current.iter().any(|t| matches!(t, Tok::Dot));
-                if has_expression {
-                    return Some("mysql-delete-from-target");
-                }
             }
         }
         return Some("mysql-delete-after-table");
@@ -807,6 +828,25 @@ fn delete_multi_from_clause(after_from: &[Tok]) -> Option<&'static str> {
         if source.is_empty() {
             return Some("join");
         }
+        if let Some(using_pos) = top_level_word_positions(source)
+            .iter()
+            .find(|(_, word)| *word == "USING")
+            .map(|(pos, _)| *pos)
+        {
+            let condition = &source[using_pos + 1..];
+            if condition.is_empty() {
+                return Some("mysql-join-using-paren");
+            }
+            if matches!(condition[0], Tok::Open) {
+                if let Some(close) = skip_closed_group(condition, 0) {
+                    if close == condition.len() {
+                        return Some("mysql-delete-after-multi");
+                    }
+                }
+                return Some("mysql-join-using-columns");
+            }
+            return Some("mysql-join-using-paren");
+        }
         if let Some(on_pos) = top_level_word_positions(source)
             .iter()
             .find(|(_, word)| *word == "ON")
@@ -830,9 +870,6 @@ fn delete_multi_from_clause(after_from: &[Tok]) -> Option<&'static str> {
         }
         if update_source_complete(source) {
             return Some("mysql-join-on");
-        }
-        if last_word(source).is_some_and(|w| w == "USING") {
-            return Some("on");
         }
         return Some(if source.len() <= 1 { "join" } else { "on" });
     }
@@ -1057,6 +1094,9 @@ fn load_after_table_clause(tail: &[Tok], is_xml: bool) -> Option<&'static str> {
     if matches!(current.last(), Some(Tok::String)) {
         // After a string value: return to option tail depending on preceding keyword
         let prev = current.iter().rev().filter_map(word).find(|w| !matches!(*w, "BY")).unwrap_or("");
+        if is_xml && prev == "IDENTIFIED" && current.iter().any(|t| is_word(t, "ROWS")) {
+            return Some("mysql-load-xml-rows-tail");
+        }
         return Some(match prev {
             "TERMINATED" | "STARTING" => "mysql-load-fields-tail",
             "ENCLOSED" | "ESCAPED" => "mysql-load-fields-tail",
@@ -1071,6 +1111,12 @@ fn load_after_table_clause(tail: &[Tok], is_xml: bool) -> Option<&'static str> {
     } else {
         ""
     };
+    if last == "LINES"
+        && words.iter().any(|w| *w == "IGNORE")
+        && words.iter().any(|w| w.chars().all(|c| c.is_ascii_digit()))
+    {
+        return Some("mysql-load-after-ignore-lines");
+    }
     match last {
         "PARTITION" => Some("mysql-partition-open"),
         "CHARACTER" => Some("mysql-charset-keyword"),

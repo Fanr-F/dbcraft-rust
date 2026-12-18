@@ -928,6 +928,17 @@ fn paren_expression_clause(tokens: &[Tok], stack: &[usize]) -> Option<&'static s
             }
         }
     }
+    if matches!(func, "SETVAL" | "NEXTVAL" | "PREVVAL") {
+        return Some(NO_SUGGEST);
+    }
+    if func == "VALUES" && before_open.iter().any(|token| is_word(token, "UPDATE")) {
+        return Some("mysql-values-columns");
+    }
+    if !func.is_empty()
+        && matches!(inner.last(), Some(Tok::Word(word)) if matches!(word.as_str(), "DISTINCT" | "ALL"))
+    {
+        return Some("mysql-expression-columns");
+    }
     match func {
         "CAST" => return cast_paren_clause(inner),
         "CONVERT" => return convert_paren_clause(inner),
@@ -1011,10 +1022,66 @@ pub(crate) fn mysql_expression_clause(before: &str) -> Option<&'static str> {
     if let Some(clause) = trailing_interval_clause(&tokens) {
         return Some(clause);
     }
+    if tokens.last().is_some_and(|token| is_word(token, "COLLATE")) {
+        return Some("mysql-collation-name");
+    }
+    if tokens.last().is_some_and(|token| is_word(token, "ESCAPE")) {
+        return Some("mysql-string-value");
+    }
     if let Some(clause) = quantified_open_clause(&tokens) {
         return Some(clause);
     }
+    if let Some(clause) = keyword_paren_open_clause(&tokens) {
+        return Some(clause);
+    }
     case_clause(&tokens)
+}
+
+fn keyword_paren_open_clause(tokens: &[Tok]) -> Option<&'static str> {
+    let Tok::Word(last_word) = tokens.last()? else {
+        return None;
+    };
+    if !matches!(last_word.as_str(), "IN" | "EXISTS") {
+        return None;
+    }
+    let first = first_word(tokens)?;
+    let query_context = matches!(
+        first,
+        "SELECT" | "WITH" | "TABLE" | "VALUES" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE"
+            | "DO" | "CALL" | "EXPLAIN"
+    ) || top_level_word_positions(tokens)
+        .iter()
+        .any(|(_, word)| matches!(*word, "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE"));
+    if !query_context {
+        return None;
+    }
+    let prev = tokens
+        .len()
+        .checked_sub(2)
+        .and_then(|index| tokens.get(index))
+        .and_then(word);
+    if last_word == "IN" {
+        if prev == Some("LOCK") {
+            return None;
+        }
+        return Some("mysql-quantified-open");
+    }
+    // `DROP ... IF EXISTS` / `CREATE ... IF NOT EXISTS` modifiers are handled
+    // by the DDL clause parser, not as `EXISTS (subquery)`.
+    if prev == Some("IF") {
+        return None;
+    }
+    if prev == Some("NOT") {
+        let prev2 = tokens
+            .len()
+            .checked_sub(3)
+            .and_then(|index| tokens.get(index))
+            .and_then(word);
+        if prev2 == Some("IF") {
+            return None;
+        }
+    }
+    Some("mysql-quantified-open")
 }
 
 fn quantified_open_clause(tokens: &[Tok]) -> Option<&'static str> {
@@ -1986,7 +2053,15 @@ const JOIN_TAIL: &[(&str, &str)] = &[
     ("EXCEPT", "差集"),
     ("FOR UPDATE", "锁定读"),
     ("LOCK IN SHARE MODE", "共享锁旧语法"),
+    ("PROCEDURE", "PROCEDURE ANALYSE(...)"),
     ("INTO", "SELECT ... INTO"),
+];
+
+const TABLE_SOURCE_TAIL: &[(&str, &str)] = &[
+    ("PARTITION", "PARTITION (partition_names)"),
+    ("USE INDEX", "USE INDEX (index_list)"),
+    ("IGNORE INDEX", "IGNORE INDEX (index_list)"),
+    ("FORCE INDEX", "FORCE INDEX (index_list)"),
 ];
 
 const ORDER_TAIL: &[(&str, &str)] = &[
@@ -2018,6 +2093,7 @@ const GROUP_TAIL: &[(&str, &str)] = &[
 ];
 
 const HAVING_TAIL: &[(&str, &str)] = &[
+    ("HAVING", "分组过滤"),
     ("WINDOW", "命名窗口"),
     ("ORDER BY", "排序"),
     ("LIMIT", "限制行数"),
@@ -2059,6 +2135,10 @@ const INSERT_AFTER_TARGET: &[(&str, &str)] = &[
 
 const UPDATE_AFTER_TARGET: &[(&str, &str)] = &[
     ("SET", "SET assignment_list"),
+    ("PARTITION", "PARTITION (partition_names)"),
+    ("USE INDEX", "USE INDEX (index_list)"),
+    ("IGNORE INDEX", "IGNORE INDEX (index_list)"),
+    ("FORCE INDEX", "FORCE INDEX (index_list)"),
     ("JOIN", "JOIN 多表更新"),
     ("INNER JOIN", "INNER JOIN"),
     ("LEFT JOIN", "LEFT JOIN"),
@@ -2278,7 +2358,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
             "SQL_CALC_FOUND_ROWS",
         ]),
         "mysql-select-start" => option_list(SELECT_START),
-        "mysql-select-into" => keyword_entries(&["OUTFILE", "DUMPFILE"]),
+        "mysql-select-into" => keyword_entries(&["OUTFILE", "DUMPFILE", "@"]),
         "mysql-outfile-tail" => keyword_entries(&["CHARACTER SET", "FIELDS", "LINES"]),
         "mysql-outfile-option-tail" => keyword_entries(&[
             "CHARACTER SET",
@@ -2303,8 +2383,23 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-terminated-by" => keyword_entries(&["BY"]),
         "mysql-starting-by" => keyword_entries(&["BY"]),
         "mysql-identifier-list" => Vec::new(),
-        "mysql-from-after-source" => option_list(JOIN_TAIL),
+        "mysql-from-after-source" => {
+            let mut items = option_list(TABLE_SOURCE_TAIL);
+            items.extend(option_list(JOIN_TAIL));
+            items
+        }
         "mysql-after-join-source" => option_list(JOIN_TAIL),
+        "mysql-group-by" => keyword_entries(&["BY"]),
+        "mysql-procedure-name" => keyword_entries(&["ANALYSE"]),
+        "mysql-procedure-open" => keyword_entries(&["("]),
+        "mysql-procedure-tail" => keyword_entries(&[
+            "INTO",
+            "FOR UPDATE",
+            "LOCK IN SHARE MODE",
+            "UNION",
+            "INTERSECT",
+            "EXCEPT",
+        ]),
         "mysql-join-on" => keyword_entries(&["ON", "USING"]),
         "mysql-join-using-paren" => keyword_entries(&["("]),
         "mysql-join-using-columns" => Vec::new(),
@@ -2350,6 +2445,9 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-window-name" => Vec::new(),
         "mysql-window-after-name" => keyword_entries(&["AS"]),
         "mysql-window-spec" => keyword_entries(&["PARTITION BY", "ORDER BY", "ROWS", "RANGE"]),
+        "mysql-window-order-tail" => {
+            keyword_entries(&["ASC", "DESC", "ROWS", "RANGE"])
+        }
         "mysql-window-frame" => keyword_entries(&[
             "BETWEEN",
             "UNBOUNDED PRECEDING",
@@ -2392,6 +2490,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
             "EXCEPT",
         ]),
         "mysql-set-op-tail" => keyword_entries(&["ALL", "DISTINCT", "SELECT", "TABLE", "VALUES"]),
+        "mysql-set-op-after" => keyword_entries(&["SELECT", "TABLE", "VALUES", "("]),
         "mysql-with-start" => keyword_entries(&["RECURSIVE"]),
         "mysql-with-rollup" => keyword_entries(&["ROLLUP", "CHECK", "CASCADED", "LOCAL"]),
         "mysql-with-check" => keyword_entries(&["CHECK"]),
@@ -2412,6 +2511,41 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-extract-from" => keyword_entries(&["FROM"]),
         "mysql-interval-unit" => option_list(INTERVAL_UNITS),
         "mysql-set-var-eq" => keyword_entries(&["="]),
+        "mysql-set-boolean-value" => keyword_entries(&["ON", "OFF", "0", "1", "DEFAULT"]),
+        "mysql-set-isolation-value" => keyword_entries(&[
+            "READ UNCOMMITTED",
+            "READ COMMITTED",
+            "REPEATABLE READ",
+            "SERIALIZABLE",
+            "DEFAULT",
+        ]),
+        "mysql-set-binlog-format-value" => keyword_entries(&["ROW", "STATEMENT", "MIXED"]),
+        "mysql-set-gtid-mode-value" => keyword_entries(&[
+            "OFF",
+            "OFF_PERMISSIVE",
+            "ON_PERMISSIVE",
+            "ON",
+        ]),
+        "mysql-set-sql-mode-value" => keyword_entries(&[
+            "STRICT_TRANS_TABLES",
+            "STRICT_ALL_TABLES",
+            "ONLY_FULL_GROUP_BY",
+            "NO_ZERO_IN_DATE",
+            "NO_ZERO_DATE",
+            "ERROR_FOR_DIVISION_BY_ZERO",
+            "NO_ENGINE_SUBSTITUTION",
+            "ANSI_QUOTES",
+            "NO_BACKSLASH_ESCAPES",
+            "PIPES_AS_CONCAT",
+            "ALLOW_INVALID_DATES",
+            "NO_UNSIGNED_SUBTRACTION",
+            "NO_AUTO_VALUE_ON_ZERO",
+            "IGNORE_SPACE",
+            "PAD_CHAR_TO_FULL_LENGTH",
+            "TRADITIONAL",
+            "ANSI",
+            "DEFAULT",
+        ]),
         "mysql-optimizer-hint-table" => Vec::new(),
         "mysql-optimizer-hint-semijoin" => keyword_entries(&[
             "DUPSWEEDOUT",
@@ -2429,34 +2563,72 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-insert-target" => keyword_entries(&["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE", "INTO"]),
         "mysql-insert-target-only" => Vec::new(),
         "mysql-insert-after-table" => option_list(INSERT_AFTER_TARGET),
+        "mysql-insert-after-partition" => keyword_entries(&["(", "VALUES", "VALUE", "SET", "SELECT", "TABLE", "WITH"]),
         "mysql-insert-columns" => Vec::new(),
         "mysql-insert-after-columns" => keyword_entries(&["VALUES", "VALUE", "SET", "SELECT", "TABLE", "WITH"]),
         "mysql-insert-values-start" => keyword_entries(&["("]),
-        "mysql-insert-values-tail" => keyword_entries(&[
-            "ON DUPLICATE KEY UPDATE",
-            "AS",
-            "RETURNING",
-        ]),
-        "mysql-insert-row-alias-tail" => keyword_entries(&[
-            "(",
-            "ON DUPLICATE KEY UPDATE",
-            "RETURNING",
-        ]),
-        "mysql-insert-row-alias-columns-tail" => keyword_entries(&[
-            "ON DUPLICATE KEY UPDATE",
-            "RETURNING",
-        ]),
-        "mysql-insert-set-tail" => keyword_entries(&[
-            "AS",
-            "ON DUPLICATE KEY UPDATE",
-            "RETURNING",
-        ]),
+        "mysql-insert-values-tail" => {
+            let mut items = keyword_entries(&["ON DUPLICATE KEY UPDATE", "AS"]);
+            if is_mariadb {
+                items.extend(keyword_entries(&["RETURNING"]));
+            }
+            items
+        }
+        "mysql-insert-row-alias-tail" => {
+            let mut items = keyword_entries(&["(", "ON DUPLICATE KEY UPDATE"]);
+            if is_mariadb {
+                items.extend(keyword_entries(&["RETURNING"]));
+            }
+            items
+        }
+        "mysql-insert-row-alias-columns-tail" => {
+            let mut items = keyword_entries(&["ON DUPLICATE KEY UPDATE"]);
+            if is_mariadb {
+                items.extend(keyword_entries(&["RETURNING"]));
+            }
+            items
+        }
+        "mysql-insert-set-tail" => {
+            let mut items = keyword_entries(&["AS", "ON DUPLICATE KEY UPDATE"]);
+            if is_mariadb {
+                items.extend(keyword_entries(&["RETURNING"]));
+            }
+            items
+        }
         "mysql-insert-values-paren" => keyword_entries(&["("]),
         "mysql-on-duplicate" => keyword_entries(&["DUPLICATE"]),
         "mysql-on-duplicate-key" => keyword_entries(&["KEY"]),
         "mysql-on-duplicate-update" => keyword_entries(&["UPDATE"]),
         "mysql-as-row-alias" => Vec::new(),
         "mysql-returning" => Vec::new(),
+        "mysql-replace-tail" => {
+            if is_mariadb {
+                keyword_entries(&["RETURNING"])
+            } else {
+                Vec::new()
+            }
+        }
+        "mysql-replace-set-tail" => {
+            if is_mariadb {
+                keyword_entries(&["RETURNING"])
+            } else {
+                Vec::new()
+            }
+        }
+        "mysql-insert-select-tail" => {
+            let mut items = option_list(TABLE_SOURCE_TAIL);
+            items.extend(option_list(JOIN_TAIL));
+            items.extend(keyword_entries(&["RETURNING"]));
+            items
+        }
+        "mysql-delete-returning-tail" => {
+            let mut items = keyword_entries(&[
+                "AND", "OR", "XOR", "GROUP BY", "HAVING", "WINDOW", "ORDER BY", "LIMIT",
+                "FOR UPDATE", "LOCK IN SHARE MODE", "INTO", "UNION", "INTERSECT", "EXCEPT",
+            ]);
+            items.extend(keyword_entries(&["RETURNING"]));
+            items
+        }
         // UPDATE / DELETE
         "mysql-update-target" => keyword_entries(&["LOW_PRIORITY", "IGNORE"]),
         "mysql-update-after-table" => option_list(UPDATE_AFTER_TARGET),
@@ -2466,6 +2638,17 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-set-operator" => keyword_entries(&["=", ":="]),
         "mysql-update-set-tail" => keyword_entries(&["WHERE", "ORDER BY", "LIMIT"]),
         "mysql-expression" => return None,
+        "mysql-expression-columns" | "mysql-values-columns" | "mysql-grant-columns" => Vec::new(),
+        "mysql-update-set-columns" => super::function_completions(Dialect::MySql)
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let mut item = CompletionCandidate::new(*label, CompletionKind::Function);
+                item.priority = Some(completion_kind_priority(CompletionKind::Function));
+                item.boost = 100 - index as i32;
+                item
+            })
+            .collect(),
         "mysql-delete-target" => keyword_entries(&["LOW_PRIORITY", "QUICK", "IGNORE", "FROM"]),
         "mysql-delete-from-target" => Vec::new(),
         "mysql-delete-after-table" => option_list(DELETE_AFTER_TABLE),
@@ -2489,6 +2672,8 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-load-lines-tail" => keyword_entries(&["STARTING BY", "TERMINATED BY", "IGNORE", "SET"]),
         "mysql-load-after-terminated" => keyword_entries(&["BY"]),
         "mysql-load-tail" => option_list(LOAD_TAIL_OPTIONS),
+        "mysql-load-xml-rows-tail" => keyword_entries(&["(", "SET"]),
+        "mysql-load-after-ignore-lines" => keyword_entries(&["SET", "FIELDS", "COLUMNS", "("]),
         // Transactions / SET
         "mysql-start-options" => option_list(START_OPTIONS),
         "mysql-start-transaction" => keyword_entries(&["WITH CONSISTENT SNAPSHOT", "READ WRITE", "READ ONLY"]),
@@ -2531,7 +2716,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-set-default-role-to" => keyword_entries(&["TO"]),
         "mysql-set-password" => keyword_entries(&["FOR", "="]),
         "mysql-set-password-value" => keyword_entries(&["PASSWORD"]),
-        "mysql-set-resource-group" => keyword_entries(&["FOR", "THREAD_PRIORITY", "ENABLE", "DISABLE"]),
+        "mysql-set-resource-group" => keyword_entries(&["FOR"]),
         "mysql-source" => Vec::new(),
         "mysql-replica" => Vec::new(),
         "mysql-binary" => keyword_entries(&["BINARY"]),
@@ -2562,7 +2747,14 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-user-identified" => keyword_entries(&["BY", "WITH"]),
         "mysql-user-identified-by" => keyword_entries(&["RANDOM PASSWORD"]),
         "mysql-user-random" => keyword_entries(&["PASSWORD"]),
-        "mysql-user-plugin" => Vec::new(),
+        "mysql-user-plugin" => keyword_entries(&[
+            "caching_sha2_password",
+            "mysql_native_password",
+            "sha256_password",
+            "mysql_clear_password",
+            "auth_socket",
+            "mysql_no_login",
+        ]),
         "mysql-user-auth-tail" => keyword_entries(&["BY", "AS"]),
         "mysql-user-tail" => keyword_entries(&["IDENTIFIED BY", "IDENTIFIED WITH", "REQUIRE", "PASSWORD", "ACCOUNT", "WITH"]),
         "mysql-user-require" => keyword_entries(&[
@@ -2625,10 +2817,24 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-create-table-like" => Vec::new(),
         "mysql-create-table-options" => option_list(TABLE_OPTIONS),
         "mysql-table-options" => option_list(TABLE_OPTIONS),
-        "mysql-table-after-definition" => option_list(TABLE_AFTER_DEFINITION),
+        "mysql-table-after-definition" => {
+            let mut items = option_list(TABLE_OPTIONS);
+            for item in option_list(TABLE_AFTER_DEFINITION) {
+                if !items.iter().any(|existing| existing.label == item.label) {
+                    items.push(item);
+                }
+            }
+            items
+        }
         "mysql-table-engine" => option_list(TABLE_ENGINES),
         "mysql-row-format" => option_list(ROW_FORMATS),
         "mysql-encryption-value" => option_list(ENCRYPTION_VALUES),
+        "mysql-compression-value" => option_list(&[
+            ("'ZLIB'", "ZLIB 压缩"),
+            ("'LZ4'", "LZ4 压缩"),
+            ("'NONE'", "不压缩"),
+        ]),
+        "mysql-delay-key-write" => option_list(&[("0", "关闭"), ("1", "开启")]),
         "mysql-pack-keys" => option_list(PACK_KEYS_VALUES),
         "mysql-checksum-value" => option_list(CHECKSUM_TABLE_VALUES),
         "mysql-insert-method" => option_list(INSERT_METHOD_VALUES),
@@ -2659,6 +2865,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-using" => keyword_entries(&["USING"]),
         "mysql-index-using-type" => option_list(INDEX_USING_TYPES),
         "mysql-index-column-sort" => keyword_entries(&["ASC", "DESC"]),
+        "mysql-index-column-tail" => keyword_entries(&["ASC", "DESC"]),
         "mysql-index-columns" => Vec::new(),
         "mysql-index-columns-paren" => keyword_entries(&["("]),
         "mysql-index-options" => option_list(INDEX_OPTIONS),
@@ -2723,7 +2930,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-alter-column-action" => keyword_entries(&["SET", "DROP"]),
         "mysql-alter-column-drop" => keyword_entries(&["DEFAULT"]),
         "mysql-alter-index-name" => Vec::new(),
-        "mysql-alter-index-visibility" => keyword_entries(&["VISIBLE", "INVISIBLE"]),
+        "mysql-alter-index-visibility" => keyword_entries(&["VISIBLE", "INVISIBLE", "IGNORED"]),
         "mysql-alter-check-name" => Vec::new(),
         "mysql-alter-check-tail" => keyword_entries(&["ENFORCED", "NOT ENFORCED"]),
         "mysql-alter-table-index-name" => Vec::new(),
@@ -2737,7 +2944,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-convert-to" => option_list(CONVERT_TARGET),
         "mysql-convert-character" => keyword_entries(&["CHARACTER"]),
         "mysql-convert-set" => keyword_entries(&["SET"]),
-        "mysql-convert-tail" => keyword_entries(&["COLLATE"]),
+        "mysql-convert-tail" => keyword_entries(&["COLLATE", "ADD"]),
         "mysql-alter-algorithm-lock-tail" => keyword_entries(&["ALGORITHM", "LOCK"]),
         "mysql-alter-order-columns" => Vec::new(),
         "mysql-alter-table-tail" => option_list(ALTER_TABLE_ACTIONS),
@@ -2765,10 +2972,31 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-partition-validation" => keyword_entries(&["VALIDATION"]),
         "mysql-partition-reorganize-open" => keyword_entries(&["("]),
         "mysql-subpartition-by" => keyword_entries(&["BY"]),
+        "mysql-subpartition-kind" => keyword_entries(&["HASH", "KEY", "LINEAR"]),
         "mysql-subpartitions" => keyword_entries(&["SUBPARTITIONS"]),
         "mysql-partition-name" => Vec::new(),
         "mysql-partition-coalesce" => keyword_entries(&["PARTITION"]),
         "mysql-partition-item-start" => keyword_entries(&["PARTITION"]),
+        "mysql-spatial-ref-options" => keyword_entries(&["NAME", "DEFINITION"]),
+        "mysql-sequence-name" => Vec::new(),
+        "mysql-sequence-value" => Vec::new(),
+        "mysql-sequence-options" => keyword_entries(&[
+            "AS", "START", "INCREMENT", "MINVALUE", "MAXVALUE", "CYCLE", "CACHE",
+            "RESTART",
+        ]),
+        "mysql-sequence-type" => keyword_entries(&["INT", "BIGINT", "SMALLINT", "TINYINT", "MEDIUMINT"]),
+        "mysql-alter-sequence-options" => keyword_entries(&[
+            "RESTART", "INCREMENT", "MINVALUE", "MAXVALUE", "CACHE", "CYCLE",
+        ]),
+        "mysql-show-create-sequence" => Vec::new(),
+        "mysql-alter-index-not" => keyword_entries(&["IGNORED"]),
+        "mysql-with-system" => keyword_entries(&["VERSIONING"]),
+        "mysql-not-atomic" => keyword_entries(&["ATOMIC"]),
+        "mysql-from" => keyword_entries(&["FROM"]),
+        "mysql-show-columns-tail" => keyword_entries(&["FROM", "IN", "LIKE", "WHERE"]),
+        "mysql-show-events-tail" => keyword_entries(&["IN", "FROM", "LIMIT"]),
+        "mysql-stop-thread-options" => keyword_entries(&["IO_THREAD", "SQL_THREAD"]),
+        "mysql-analyze-format-tail" => keyword_entries(&["SELECT", "TABLE", "WITH"]),
         "mysql-partition-options" => keyword_entries(&[
             "VALUES",
             "ENGINE",
@@ -2854,7 +3082,21 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-routine-sql" => keyword_entries(&["SQL"]),
         "mysql-routine-sql-data" => keyword_entries(&["DATA"]),
         "mysql-routine-body" => option_list(PROGRAM_STARTS),
-        "mysql-program-statement" => option_list(PROGRAM_STARTS),
+        "mysql-program-statement" => {
+            let mut list = option_list(PROGRAM_STARTS);
+            if is_mariadb {
+                list.push(CompletionCandidate::new("FOR", CompletionKind::Keyword));
+            }
+            list
+        }
+        "mysql-statement-start" => keyword_entries(&[
+            "SELECT", "WITH", "INSERT", "REPLACE", "UPDATE", "DELETE", "CREATE", "ALTER",
+            "DROP", "SHOW", "DESCRIBE", "EXPLAIN", "SET", "BEGIN", "START", "COMMIT",
+            "ROLLBACK", "CALL", "DO", "LOAD", "HANDLER", "GRANT", "REVOKE", "RENAME",
+            "TRUNCATE", "ANALYZE", "CHECK", "OPTIMIZE", "REPAIR", "LOCK", "UNLOCK", "USE",
+            "XA", "DECLARE", "IMPORT", "CLONE", "INSTALL", "UNINSTALL", "KILL", "FLUSH",
+            "RESET", "PURGE", "STOP", "RESTART", "SHUTDOWN", "HELP", "DELIMITER",
+        ]),
         "mysql-trigger-name" => Vec::new(),
         "mysql-trigger-timing" => keyword_entries(&["BEFORE", "AFTER"]),
         "mysql-trigger-event" => keyword_entries(&["INSERT", "UPDATE", "DELETE"]),
@@ -2887,8 +3129,11 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         ]),
         "mysql-event-on-completion" => keyword_entries(&["COMPLETION"]),
         "mysql-event-completion-tail" => keyword_entries(&["NOT", "PRESERVE"]),
+        "mysql-event-plus-tail" => keyword_entries(&["INTERVAL"]),
         "mysql-event-do" => keyword_entries(&["DO"]),
-        "mysql-event-enable-disable" => keyword_entries(&["ON", "REPLICA"]),
+        "mysql-event-enable-disable" => {
+            keyword_entries(&["ON", "REPLICA", "COMMENT", "DO", "ON COMPLETION"])
+        }
         "mysql-event-disable-on" => keyword_entries(&["REPLICA"]),
         "mysql-event-body" => option_list(PROGRAM_STARTS),
         "mysql-event-do-start" => option_list(PROGRAM_STARTS),
@@ -2905,7 +3150,14 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-show-like-where" => option_list(SHOW_LIKE_WHERE),
         "mysql-show-like" => Vec::new(),
         "mysql-show-where" => Vec::new(),
-        "mysql-show-create" => option_list(SHOW_CREATE_OBJECTS),
+        "mysql-show-warnings-tail" => keyword_entries(&["LIMIT"]),
+        "mysql-show-create" => {
+            let mut items = option_list(SHOW_CREATE_OBJECTS);
+            if is_mariadb {
+                items.push(CompletionCandidate::new("SEQUENCE", CompletionKind::Keyword));
+            }
+            items
+        }
         "mysql-show-create-table" => Vec::new(),
         "mysql-show-create-view" => Vec::new(),
         "mysql-show-create-routine" => Vec::new(),
@@ -3010,7 +3262,13 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-declare-cursor-for" => keyword_entries(&["FOR"]),
         "mysql-if-then" => keyword_entries(&["THEN"]),
         "mysql-elseif" => keyword_entries(&["ELSEIF", "ELSE", "END"]),
-        "mysql-end-kind" => keyword_entries(&["IF", "CASE", "LOOP", "REPEAT", "WHILE"]),
+        "mysql-end-kind" => {
+            let mut items = keyword_entries(&["IF", "CASE", "LOOP", "REPEAT", "WHILE"]);
+            if is_mariadb {
+                items.extend(keyword_entries(&["FOR"]));
+            }
+            items
+        }
         "mysql-case-start" => keyword_entries(&["WHEN"]),
         "mysql-case-when-then" => keyword_entries(&["THEN"]),
         "mysql-while-do" => keyword_entries(&["DO"]),
@@ -3117,6 +3375,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-instance-options" => keyword_entries(&[
             "ROTATE",
             "RELOAD",
+            "ENABLE",
             "DISABLE",
         ]),
         "mysql-instance-rotate" => keyword_entries(&["INNODB", "BINLOG"]),
@@ -3155,7 +3414,8 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-help" => Vec::new(),
         "mysql-restart" => Vec::new(),
         "mysql-shutdown" => Vec::new(),
-        "mysql-clone" => Vec::new(),
+        "mysql-clone" => keyword_entries(&["LOCAL", "INSTANCE"]),
+        "mysql-clone-target" => keyword_entries(&["FROM"]),
         "mysql-import" => keyword_entries(&["TABLE"]),
         "mysql-import-table" => keyword_entries(&["TABLE"]),
         "mysql-values-row" => keyword_entries(&["ROW"]),
@@ -3233,6 +3493,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-load-ignore-count" => Vec::new(),
         "mysql-order-by" => keyword_entries(&["BY"]),
         "mysql-dml-order-tail" => keyword_entries(&["ASC", "DESC", "LIMIT"]),
+        "mysql-dml-order-columns" => Vec::new(),
         "mysql-dml-limit-tail" => Vec::new(),
         "mysql-column-on" => keyword_entries(&["UPDATE"]),
         "mysql-table-order-columns" => return None,

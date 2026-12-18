@@ -1016,7 +1016,17 @@ impl<'a> Analyzer<'a> {
                 close
             };
         }
-        table.alias = alias;
+        if table.table.eq_ignore_ascii_case("OPENJSON") {
+            if let Some(alias) = alias {
+                self.push_derived(TsqlDerivedTable {
+                    name: alias,
+                    columns: vec!["key".into(), "value".into(), "type".into()],
+                });
+            }
+            table.alias = None;
+        } else {
+            table.alias = alias;
+        }
         // Table hints: WITH (NOLOCK, ...), TABLESAMPLE (...), FOR SYSTEM_TIME.
         loop {
             if self.is_token_kind(index, TokenKind::OpenParen) {
@@ -1050,6 +1060,30 @@ impl<'a> Analyzer<'a> {
                     close
                 };
                 continue;
+            }
+            if (self.is_keyword(index, "PIVOT") || self.is_keyword(index, "UNPIVOT"))
+                && self.is_token_kind(index + 1, TokenKind::OpenParen)
+            {
+                let is_unpivot = self.is_keyword(index, "UNPIVOT");
+                if let Some((inner_start, inner_end)) = self.group_bounds(index + 1) {
+                    let inner =
+                        &self.tokens[inner_start..min(inner_end, self.tokens.len())];
+                    let columns = pivot_output_columns(inner, is_unpivot);
+                    let after_group = if inner_end < self.tokens.len() {
+                        inner_end + 1
+                    } else {
+                        inner_end
+                    };
+                    let (alias, next) = self.parse_alias(after_group);
+                    if let Some(alias) = alias {
+                        self.push_derived(TsqlDerivedTable {
+                            name: alias,
+                            columns,
+                        });
+                    }
+                    index = next;
+                    continue;
+                }
             }
             if self.is_keyword(index, "FOR") && self.is_keyword(index + 1, "SYSTEM_TIME") {
                 index += 2;
@@ -1322,6 +1356,70 @@ fn analyze_tokens(tokens: &[Token]) -> TsqlAnalysis {
         ctes: analyzer.ctes,
         derived_tables: analyzer.derived_tables,
     }
+}
+
+fn pivot_output_columns(inner: &[Token], is_unpivot: bool) -> Vec<String> {
+    if is_unpivot {
+        let mut value_column = None;
+        let mut pivot_column = None;
+        let mut i = 0usize;
+        while i < inner.len() {
+            if inner[i].is_keyword("FOR") {
+                if i > 0 && inner[i - 1].is_plain_identifier() {
+                    value_column = Some(inner[i - 1].text.clone());
+                }
+                if i + 1 < inner.len() && inner[i + 1].is_plain_identifier() {
+                    pivot_column = Some(inner[i + 1].text.clone());
+                }
+                break;
+            }
+            i += 1;
+        }
+        let mut columns = Vec::new();
+        if let Some(column) = value_column {
+            columns.push(column);
+        }
+        if let Some(column) = pivot_column {
+            columns.push(column);
+        }
+        return columns;
+    }
+    // PIVOT (agg FOR col IN (v1, v2)): output columns are the IN values.
+    let mut index = 0usize;
+    while index < inner.len() {
+        if inner[index].is_keyword("IN")
+            && index + 1 < inner.len()
+            && inner[index + 1].kind == TokenKind::OpenParen
+        {
+            let mut depth = 0i32;
+            let mut start = None;
+            let mut end = inner.len();
+            for (offset, token) in inner[index + 1..].iter().enumerate() {
+                match token.kind {
+                    TokenKind::OpenParen => {
+                        depth += 1;
+                        if depth == 1 {
+                            start = Some(index + 1 + offset + 1);
+                        }
+                    }
+                    TokenKind::CloseParen => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = index + 1 + offset;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(start) = start {
+                return identifier_list(&inner[start..min(end, inner.len())]);
+            }
+            return Vec::new();
+        }
+        index += 1;
+    }
+    Vec::new()
 }
 
 fn identifier_list(tokens: &[Token]) -> Vec<String> {

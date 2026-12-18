@@ -269,7 +269,8 @@ fn mysql_dml_and_load_data_completion_follow_prd() {
     assert_has("INSERT INTO users (id, name) ", &["VALUES", "SET", "SELECT", "TABLE"]);
     assert_has("INSERT INTO users (id, name) VALUES ", &["("]);
     assert_has("INSERT INTO users (id, name) VALUES (", &["DEFAULT", "NULL", "NOW"]);
-    assert_has("INSERT INTO users (id, name) VALUES (1, 'a') ", &["ON DUPLICATE KEY UPDATE", "AS", "RETURNING"]);
+    assert_has("INSERT INTO users (id, name) VALUES (1, 'a') ", &["ON DUPLICATE KEY UPDATE", "AS"]);
+    assert_absent("INSERT INTO users (id, name) VALUES (1, 'a') ", &["RETURNING"]);
     assert_has("INSERT INTO users (id, name) VALUES (1, 'a') ON ", &["DUPLICATE"]);
     assert_has("INSERT INTO users (id, name) VALUES (1, 'a') ON DUPLICATE KEY ", &["UPDATE"]);
     assert_has("INSERT INTO users (id, name) VALUES (1, 'a') ON DUPLICATE KEY UPDATE ", &["name", "email", "status"]);
@@ -608,10 +609,13 @@ fn mysql_set_transactions_and_stored_programs_follow_prd() {
     assert_has("SET TRANSACTION ISOLATION LEVEL REPEATABLE ", &["READ"]);
     assert_has("SET TRANSACTION READ ", &["WRITE", "ONLY"]);
     assert_has("SET autocommit ", &["=", ":="]);
-    assert_has("SET autocommit = ", &["NOW", "CONCAT"]);
+    assert_has("SET autocommit = ", &["ON", "OFF", "0", "1", "DEFAULT"]);
     assert_has("SET autocommit = 1, ", &["sql_mode", "autocommit"]);
     assert_has("SET @x ", &["=", ":="]);
-    assert_has("SET @@session.sql_mode = ", &["NOW", "CONCAT"]);
+    assert_has(
+        "SET @@session.sql_mode = ",
+        &["STRICT_TRANS_TABLES", "ONLY_FULL_GROUP_BY", "ANSI_QUOTES", "DEFAULT"],
+    );
 
     assert_has("START ", &["TRANSACTION", "REPLICA", "GROUP_REPLICATION"]);
     assert_has("START TRANSACTION ", &["WITH CONSISTENT SNAPSHOT", "READ WRITE", "READ ONLY"]);
@@ -1297,7 +1301,13 @@ fn mysql_p2_program_admin_gaps_are_covered() {
     assert_has("SET @@global.", &["autocommit", "sql_mode"]);
     assert_has("SET @@session.sql", &["sql_mode", "sql_safe_updates"]);
     assert_has("SET @@session.sql_mode ", &["=", ":="]);
-    assert_has("SET @@session.sql_mode = ", &["NOW", "CONCAT"]);
+    assert_has(
+        "SET @@session.sql_mode = ",
+        &["STRICT_TRANS_TABLES", "ONLY_FULL_GROUP_BY", "DEFAULT"],
+    );
+    assert_has("SET @@session.autocommit = ", &["ON", "OFF", "0", "1"]);
+    assert_has("SET binlog_format = ", &["ROW", "STATEMENT", "MIXED"]);
+    assert_has("SET gtid_mode = ", &["OFF", "ON", "OFF_PERMISSIVE", "ON_PERMISSIVE"]);
     assert_has("SELECT @@", &["autocommit", "sql_mode", "version"]);
     assert_has("SELECT @@session.", &["autocommit", "sql_mode"]);
     assert_has("SELECT @@version", &["version"]);
@@ -1659,4 +1669,166 @@ fn mysql_followup_scope_gaps_are_covered() {
     assert_empty("SHOW BUDGET_SPILL ");
     assert_has("CREATE FUNCTION f(a INT) RETURNS INT LANGUAGE SQL ", &["COMMENT"]);
     assert_absent("CREATE FUNCTION f(a INT) RETURNS INT LANGUAGE SQL ", &["SECURITY"]);
+}
+
+#[test]
+fn mysql_partition_alias_and_full_syntax_audit_fixes_are_covered() {
+    // Table source modifiers after a table name or alias.
+    assert_has(
+        "SELECT * FROM users p ",
+        &[
+            "PARTITION",
+            "USE INDEX",
+            "IGNORE INDEX",
+            "FORCE INDEX",
+            "JOIN",
+            "WHERE",
+        ],
+    );
+    assert_has("SELECT * FROM users ", &["PARTITION", "USE INDEX"]);
+    assert_has("SELECT * FROM users PARTITION ", &["("]);
+    assert_has("SELECT * FROM users p PARTITION ", &["("]);
+    assert_has("SELECT * FROM users p PARTITION (p0) ", &["WHERE", "JOIN"]);
+    assert_has("SELECT * FROM users p USE INDEX (", &["PRIMARY", "idx_users_email"]);
+    assert_has("SELECT * FROM users p USE INDEX (idx_users_email) ", &["WHERE"]);
+
+    // Partial/incomplete clauses and expression openers.
+    assert_has("SELECT * FROM users GROUP ", &["BY"]);
+    assert_has("SELECT * FROM users ORDER ", &["BY"]);
+    assert_has("SELECT * FROM users WHERE id IN ", &["("]);
+    assert_has("SELECT * FROM users WHERE id NOT IN ", &["("]);
+    assert_has("SELECT * FROM users WHERE EXISTS ", &["("]);
+    assert_has("SELECT * FROM users WHERE NOT EXISTS ", &["("]);
+    assert_empty("SELECT id AS ");
+
+    // INSERT/REPLACE partition and INSERT ... SELECT ON DUPLICATE KEY UPDATE.
+    assert_has(
+        "INSERT INTO users PARTITION (p0) ",
+        &["(", "VALUES", "SET", "SELECT", "TABLE"],
+    );
+    assert_has("INSERT INTO users PARTITION (p0) (", &["email", "id", "name"]);
+    assert_has(
+        "INSERT INTO users PARTITION (p0) (id, name) ",
+        &["VALUES", "SET", "SELECT"],
+    );
+    assert_has("REPLACE INTO users PARTITION (p0) ", &["VALUES", "SET", "SELECT"]);
+    assert_has(
+        "INSERT INTO users (id) SELECT id FROM orders ON DUPLICATE KEY UPDATE ",
+        &["id", "name", "email", "user_id"],
+    );
+    assert_has(
+        "INSERT INTO users (id) SELECT id FROM orders ON DUPLICATE KEY UPDATE name = ",
+        &["NOW", "CONCAT"],
+    );
+    assert_has(
+        "INSERT INTO users (id) SELECT id FROM orders ON DUPLICATE KEY UPDATE name = 'x', ",
+        &["id", "name", "email"],
+    );
+
+    // UPDATE / DELETE table sources and USING/JOIN tails.
+    assert_has("UPDATE users ", &["SET", "PARTITION", "USE INDEX", "JOIN"]);
+    assert_has("UPDATE users PARTITION ", &["("]);
+    assert_has("UPDATE users PARTITION (p0) ", &["SET"]);
+    assert_has("UPDATE users USE INDEX (idx_users_email) ", &["SET"]);
+    assert_has("DELETE FROM users p ", &["WHERE", "ORDER BY", "LIMIT"]);
+    assert_has("DELETE FROM users AS p ", &["WHERE", "ORDER BY", "LIMIT"]);
+    assert_has("DELETE FROM users PARTITION ", &["("]);
+    assert_has("DELETE FROM users USING users JOIN orders ON ", &["id", "email", "amount"]);
+    assert_has(
+        "DELETE FROM users USING users JOIN orders ON users.id = orders.user_id ",
+        &["WHERE"],
+    );
+    assert_has("DELETE FROM users u JOIN orders o USING (id) ", &["WHERE"]);
+    assert_has("DELETE FROM users u JOIN orders o USING (id) WHERE ", &["id", "email", "status"]);
+    assert_has("HANDLER ", &["users", "orders"]);
+
+    // DDL/event/admin tails that previously fell back to string/tableView states.
+    assert_has(
+        "CREATE TABLE t (id INT COMMENT 'x' ",
+        &["NOT", "DEFAULT", "AUTO_INCREMENT", "COMMENT"],
+    );
+    assert_has(
+        "CREATE TABLE t (id INT, INDEX idx (id) COMMENT 'x' ",
+        &["USING", "COMMENT", "VISIBLE", "ALGORITHM"],
+    );
+    assert_has(
+        "CREATE EVENT ev ON SCHEDULE AT '2026-01-01' ",
+        &["ON COMPLETION", "ENABLE", "DISABLE", "DO"],
+    );
+    assert_has(
+        "CREATE EVENT ev ON SCHEDULE EVERY 1 DAY STARTS '2026-01-01' ",
+        &["ON COMPLETION", "ENDS", "DO"],
+    );
+    assert_has(
+        "ANALYZE TABLE users PARTITION (p0) ",
+        &["QUICK", "FOR UPGRADE", "MEDIUM"],
+    );
+    assert_absent("ANALYZE TABLE users PARTITION (p0) ", &["("]);
+    assert_has("ALTER TABLE users DROP PARTITION p0, ", &["p0", "p1"]);
+    assert_has("ALTER TABLE users TRUNCATE PARTITION p0, ", &["p0", "p1"]);
+    assert_has("ALTER TABLE users REORGANIZE PARTITION p0, ", &["p0", "p1"]);
+    assert_has("DROP TABLESPACE IF ", &["EXISTS"]);
+    assert_has("DROP TABLESPACE IF EXISTS ", &["ts_users", "ts_archive"]);
+    assert_has("DROP LOGFILE GROUP IF ", &["EXISTS"]);
+    assert_has("DROP LOGFILE GROUP IF EXISTS ", &["lg_users"]);
+    assert_has("DROP USER IF EXISTS ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has("SHOW DATABASES WHERE ", &["Database"]);
+    assert_has("SHOW WARNINGS ", &["LIMIT"]);
+    assert_has(
+        "CREATE USER 'new'@'%' IDENTIFIED WITH ",
+        &["caching_sha2_password", "mysql_native_password", "sha256_password"],
+    );
+    assert_has(
+        "CREATE TABLE t (id INT) PARTITION BY HASH (id) SUBPARTITION ",
+        &["BY"],
+    );
+    assert_has(
+        "CREATE TABLE t (id INT) PARTITION BY HASH (id) SUBPARTITION BY ",
+        &["HASH", "KEY", "LINEAR"],
+    );
+    assert_absent(
+        "CREATE TABLE t (id INT) PARTITION BY HASH (id) SUBPARTITION BY ",
+        &["RANGE", "LIST", "COLUMNS"],
+    );
+
+    // SELECT ... PROCEDURE ANALYSE and SET system variable value enums.
+    assert_has("SELECT * FROM users PROCEDURE ", &["ANALYSE"]);
+    assert_has("SELECT * FROM users PROCEDURE ANALYSE ", &["("]);
+    assert_has(
+        "SELECT * FROM users PROCEDURE ANALYSE (100, 100) ",
+        &["INTO", "FOR UPDATE", "UNION"],
+    );
+    assert_has("SET autocommit = ", &["ON", "OFF", "0", "1", "DEFAULT"]);
+    assert_has("SET GLOBAL transaction_isolation = ", &["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"]);
+    assert_has("SET @@session.autocommit = ", &["ON", "OFF", "0", "1"]);
+    assert_has("SET binlog_format = ", &["ROW", "STATEMENT", "MIXED"]);
+    assert_has("SET gtid_mode = ", &["OFF", "ON", "OFF_PERMISSIVE", "ON_PERMISSIVE"]);
+    assert_has("SET default_storage_engine = ", &["InnoDB", "MyISAM"]);
+    assert_has("SET @x = ", &["NOW", "CONCAT"]);
+
+    // Second full scan: routine body commas, qualified grants, column/index
+    // tails, tablespace datafile, COLLATE, SELECT INTO and union qualifiers.
+    assert_empty("CREATE PROCEDURE p () BEGIN DECLARE a, ");
+    assert_has("CREATE PROCEDURE p () BEGIN DECLARE a, b ", &["INT", "VARCHAR"]);
+    assert_has(
+        "CREATE TABLE t (id INT, UNIQUE KEY uk (id) USING BTREE ",
+        &["USING", "COMMENT", "VISIBLE", "ALGORITHM"],
+    );
+    assert_empty("ALTER TABLESPACE ts_users DROP DATAFILE 'f' ");
+    assert_has("GRANT SELECT ON FUNCTION app. ", &["fn_total"]);
+    assert_has("GRANT SELECT ON PROCEDURE app. ", &["sp_rebuild"]);
+    assert_has("SELECT * FROM users WHERE name = 'a' COLLATE ", &["utf8mb4_0900_ai_ci", "utf8mb4_bin"]);
+    assert_has("SELECT id INTO ", &["OUTFILE", "DUMPFILE", "@"]);
+    assert_absent("SELECT EXTRACT(YEAR FROM NOW()) ", &["orders", "v_users"]);
+    assert_has("CREATE EVENT ev ON SCHEDULE AT '2026-01-01' + ", &["INTERVAL"]);
+    assert_has("ALTER INSTANCE ", &["ROTATE", "RELOAD", "ENABLE", "DISABLE"]);
+    assert_has("ALTER INSTANCE ENABLE ", &["INNODB"]);
+    assert_has("ALTER INSTANCE ENABLE INNODB ", &["REDO_LOG"]);
+    assert_absent("SELECT * FROM users UNION ALL ", &["ALL", "DISTINCT"]);
+    assert_has("SELECT * FROM users UNION ", &["ALL", "DISTINCT", "SELECT"]);
+    assert_has("SET RESOURCE GROUP rg ", &["FOR"]);
+    assert_absent("SET RESOURCE GROUP rg ", &["THREAD_PRIORITY", "ENABLE"]);
+    assert_empty("SET RESOURCE GROUP rg FOR ");
+    assert_empty("ALTER USER 'alice'@'%' PASSWORD EXPIRE INTERVAL ");
+    assert_empty("SELECT * FROM users WHERE name LIKE 'a%' ESCAPE ");
 }
