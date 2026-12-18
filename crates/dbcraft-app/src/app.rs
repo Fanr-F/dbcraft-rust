@@ -25124,6 +25124,7 @@ mod app_tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             triggers: Vec::new(),
+            partitions: Vec::new(),
         }
     }
 
@@ -25787,6 +25788,7 @@ mod app_tests {
                 events: "INSERT".into(),
                 disabled: false,
             }],
+            partitions: Vec::new(),
         };
         let ddl = mssql_table_view_ddl(
             &table,
@@ -26397,6 +26399,7 @@ mod app_tests {
                 expression: "([name]<>'')".into(),
             }],
             triggers: Vec::new(),
+            partitions: Vec::new(),
         };
         let ddl = mssql_create_table_ddl(&table);
         assert!(ddl.contains("CREATE TABLE [dbo].[users]"));

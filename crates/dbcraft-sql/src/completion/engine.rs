@@ -360,6 +360,52 @@ impl CompletionMetadataProvider for CatalogProvider<'_> {
             .map(|table| table.constraints.clone())
             .unwrap_or_default()
     }
+
+    fn load_partitions(
+        &self,
+        target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<String> {
+        self.find_catalog_table(target)
+            .map(|table| table.partitions.clone())
+            .unwrap_or_default()
+    }
+
+    fn load_events(&self, database: &str) -> Vec<String> {
+        self.engine
+            .catalog
+            .events
+            .iter()
+            .filter(|event| {
+                database.is_empty()
+                    || event
+                        .database
+                        .as_deref()
+                        .is_none_or(|value| value.eq_ignore_ascii_case(database))
+            })
+            .map(|event| event.name.clone())
+            .collect()
+    }
+
+    fn load_users(&self) -> Vec<String> {
+        self.engine.catalog.users.clone()
+    }
+
+    fn load_roles(&self) -> Vec<String> {
+        self.engine.catalog.roles.clone()
+    }
+
+    fn load_tablespaces(&self) -> Vec<String> {
+        self.engine.catalog.tablespaces.clone()
+    }
+
+    fn load_servers(&self) -> Vec<String> {
+        self.engine.catalog.servers.clone()
+    }
+
+    fn load_logfile_groups(&self) -> Vec<String> {
+        self.engine.catalog.logfile_groups.clone()
+    }
 }
 
 fn object_relation_kind(kind: CompletionObjectKind) -> CompletionKind {
@@ -487,6 +533,237 @@ fn database_candidates(databases: &[String], dialect: Dialect) -> Vec<Completion
         .map(|label| {
             let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Database);
             item.insert_text = Some(quote_object_name(dialect, DialectProfile::new(dialect), label));
+            item
+        })
+        .collect()
+}
+
+fn push_mysql_drop_if(
+    items: &mut Vec<CompletionCandidate>,
+    clause: &str,
+    statement: &str,
+) {
+    let is_drop = matches!(
+        clause,
+        "mysql-drop-trigger-name"
+            | "mysql-drop-procedure-name"
+            | "mysql-drop-function-name"
+            | "mysql-drop-event-name"
+            | "mysql-drop-user-name"
+            | "mysql-drop-role-name"
+            | "mysql-drop-server-name"
+    );
+    if is_drop && !statement.to_ascii_uppercase().contains("IF EXISTS") {
+        let mut item = CompletionCandidate::new("IF", CompletionKind::Keyword);
+        item.detail = Some("IF EXISTS".to_string());
+        item.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+        item.boost = 25;
+        items.push(item);
+    }
+}
+
+fn mysql_name_candidates(names: &[String], detail: &str) -> Vec<CompletionCandidate> {
+    names
+        .iter()
+        .filter(|name| !name.trim().is_empty())
+        .map(|name| {
+            let mut item = CompletionCandidate::new(name.clone(), CompletionKind::Table);
+            item.detail = Some(detail.to_string());
+            item.priority = Some(completion_kind_priority(CompletionKind::Table));
+            item
+        })
+        .collect()
+}
+
+fn mysql_show_where_candidates(statement: &str, database: &str) -> Vec<CompletionCandidate> {
+    let upper = statement.trim_start().to_ascii_uppercase();
+    let tables_column = if database.is_empty() {
+        "Tables_in_db".to_string()
+    } else {
+        format!("Tables_in_{database}")
+    };
+    let labels: Vec<String> = if upper.starts_with("SHOW") && upper.contains("TABLE STATUS") {
+        [
+            "Name",
+            "Engine",
+            "Version",
+            "Row_format",
+            "Rows",
+            "Avg_row_length",
+            "Data_length",
+            "Max_data_length",
+            "Index_length",
+            "Data_free",
+            "Auto_increment",
+            "Create_time",
+            "Update_time",
+            "Check_time",
+            "Collation",
+            "Checksum",
+            "Create_options",
+            "Comment",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if upper.starts_with("SHOW")
+        && upper.contains(" TABLES")
+        && !upper.contains("OPEN TABLES")
+    {
+        vec![tables_column, "Table_type".to_string()]
+    } else if upper.starts_with("SHOW")
+        && (upper.contains("COLUMNS") || upper.contains("FIELDS"))
+    {
+        ["Field", "Type", "Null", "Key", "Default", "Extra"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else if upper.starts_with("SHOW")
+        && (upper.contains("INDEX") || upper.contains("INDEXES") || upper.contains(" KEYS"))
+    {
+        [
+            "Table",
+            "Non_unique",
+            "Key_name",
+            "Seq_in_index",
+            "Column_name",
+            "Collation",
+            "Cardinality",
+            "Sub_part",
+            "Packed",
+            "Null",
+            "Index_type",
+            "Comment",
+            "Index_comment",
+            "Visible",
+            "Expression",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if upper.starts_with("SHOW")
+        && (upper.contains(" VARIABLES") || upper.contains(" STATUS"))
+        && !upper.contains("PROCEDURE")
+        && !upper.contains("FUNCTION")
+    {
+        ["Variable_name", "Value"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else if upper.starts_with("SHOW") && upper.contains("TRIGGERS") {
+        [
+            "Trigger",
+            "Event",
+            "Table",
+            "Statement",
+            "Timing",
+            "Created",
+            "sql_mode",
+            "Definer",
+            "character_set_client",
+            "collation_connection",
+            "Database Collation",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if upper.starts_with("SHOW") && upper.contains("EVENTS") {
+        [
+            "Db",
+            "Name",
+            "Definer",
+            "Time zone",
+            "Type",
+            "Execute at",
+            "Interval value",
+            "Interval field",
+            "Starts",
+            "Ends",
+            "Status",
+            "Originator",
+            "character_set_client",
+            "collation_connection",
+            "Database Collation",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if upper.starts_with("SHOW")
+        && (upper.contains("PROCEDURE") || upper.contains("FUNCTION"))
+        && upper.contains("STATUS")
+    {
+        [
+            "Db",
+            "Name",
+            "Type",
+            "Definer",
+            "Modified",
+            "Created",
+            "Security_type",
+            "Comment",
+            "character_set_client",
+            "collation_connection",
+            "Database Collation",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if upper.starts_with("SHOW") && upper.contains("OPEN TABLES") {
+        ["Database", "Table", "In_use", "Name_locked"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else if upper.starts_with("SHOW")
+        && (upper.contains("COLLATION") || upper.contains("COLLATIONS"))
+    {
+        [
+            "Collation",
+            "Charset",
+            "Id",
+            "Default",
+            "Compiled",
+            "Sortlen",
+            "Pad_attribute",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else if upper.starts_with("SHOW")
+        && (upper.contains("CHARACTER SET") || upper.contains("CHARSET"))
+    {
+        ["Charset", "Description", "Default collation", "Maxlen"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else if upper.starts_with("SHOW") && upper.contains("PLUGINS") {
+        ["Name", "Status", "Type", "Library", "License"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    } else if upper.starts_with("SHOW") && upper.contains("ENGINES") {
+        [
+            "Engine",
+            "Support",
+            "Comment",
+            "Transactions",
+            "XA",
+            "Savepoints",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    } else {
+        Vec::new()
+    };
+    labels
+        .into_iter()
+        .map(|label| {
+            let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Column);
+            if label.contains(' ') {
+                item.insert_text = Some(format!("`{}`", label.replace('`', "``")));
+            }
+            item.detail = Some("SHOW WHERE 列".to_string());
+            item.priority = Some(completion_kind_priority(CompletionKind::Column));
             item
         })
         .collect()
@@ -943,6 +1220,94 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
     if context.clause == "mysql-drop-database-name" {
         return database_candidates(&databases, dialect);
     }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-partition-list"
+            | "mysql-partition-name"
+            | "mysql-partition-action-all"
+            | "mysql-partition-name-list"
+    ) {
+        let target = super::mysql::mysql_partition_target_table(&context.statement)
+            .or_else(|| context.tables.last().and_then(resolve_table));
+        let Some(raw) = target else {
+            return Vec::new();
+        };
+        let name = raw.replace(' ', "");
+        let identity = profile.table_identity(&name, &dialect_env(env));
+        let partitions = provider.load_partitions(&identity, &name);
+        return mysql_name_candidates(&partitions, "分区");
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-drop-event-name" | "mysql-show-create-event" | "mysql-alter-event-name"
+    ) {
+        let mut items = mysql_name_candidates(&provider.load_events(&database), "事件");
+        push_mysql_drop_if(&mut items, &context.clause, &context.statement);
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-existing-user-name"
+            | "mysql-drop-user-name"
+            | "mysql-show-create-user"
+            | "mysql-show-grants-user"
+            | "mysql-grant-as"
+    ) {
+        let mut items = mysql_name_candidates(&provider.load_users(), "用户");
+        push_mysql_drop_if(&mut items, &context.clause, &context.statement);
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-existing-role-name"
+            | "mysql-drop-role-name"
+            | "mysql-set-role"
+            | "mysql-set-role-role-name"
+            | "mysql-set-role-after-except"
+            | "mysql-set-default-role"
+            | "mysql-grant-privileges"
+    ) {
+        let mut items = mysql_name_candidates(&provider.load_roles(), "角色");
+        push_mysql_drop_if(&mut items, &context.clause, &context.statement);
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-alter-tablespace-name"
+            | "mysql-drop-tablespace-name"
+            | "mysql-tablespace-option-name"
+    ) {
+        return mysql_name_candidates(&provider.load_tablespaces(), "表空间");
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-alter-server-name" | "mysql-drop-server-name"
+    ) {
+        let mut items = mysql_name_candidates(&provider.load_servers(), "服务器");
+        push_mysql_drop_if(&mut items, &context.clause, &context.statement);
+        return items;
+    }
+    if matches!(
+        context.clause.as_str(),
+        "mysql-alter-logrp-name" | "mysql-drop-logrp-name"
+    ) {
+        return mysql_name_candidates(&provider.load_logfile_groups(), "日志文件组");
+    }
+    if context.clause == "mysql-show-where" {
+        return mysql_show_where_candidates(&context.statement, &database);
+    }
+    if context.clause == "mysql-union-tables" {
+        let objects: Vec<CompletionObject> = load_user_objects(&database)
+            .into_iter()
+            .filter(|object| {
+                matches!(
+                    object.kind,
+                    CompletionObjectKind::Table | CompletionObjectKind::View
+                )
+            })
+            .collect();
+        return object_candidates(&objects, false, dialect, profile, lower_case);
+    }
     if context.clause == "mysql-index-hint-index" {
         let mut items = Vec::new();
         if let Some(reference) = context.tables.last()
@@ -1174,6 +1539,7 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
     }
     if context.clause == "mysql-drop-trigger-name" || context.clause == "mysql-show-trigger-name" {
         let mut items = Vec::new();
+        push_mysql_drop_if(&mut items, &context.clause, &context.statement);
         for trigger in provider.load_all_triggers() {
             if trigger.name.is_empty() {
                 continue;
@@ -1190,6 +1556,7 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         "mysql-drop-procedure-name" | "mysql-drop-function-name"
     ) {
         let mut items = Vec::new();
+        push_mysql_drop_if(&mut items, &context.clause, &context.statement);
         let want_procedure = context.clause == "mysql-drop-procedure-name";
         for object in load_all_objects(&database) {
             let matches_kind = if want_procedure {

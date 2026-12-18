@@ -71,18 +71,18 @@ pub(super) fn insert_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<
                 if tail.is_empty() {
                     return Some("mysql-insert-after-columns");
                 }
-                return insert_after_columns(tail, dialect);
+                return insert_after_columns(tail, dialect, "mysql-insert-values-tail");
             }
             Some("mysql-insert-columns")
         }
         Tok::Word(w) if matches!(w.as_str(), "VALUES" | "VALUE") => {
-            insert_values_clause(&rest[1..], dialect)
+            insert_values_clause(&rest[1..], dialect, "mysql-insert-values-tail")
         }
         Tok::Word(w) if w == "SET" => {
             if rest.len() == 1 {
                 return Some("set");
             }
-            assignment_list_clause(&rest[1..], true)
+            insert_set_clause(&rest[1..], dialect)
         }
         Tok::Word(w) if matches!(w.as_str(), "SELECT" | "WITH" | "TABLE") => {
             // Body is a query; delegate to select/insert logic.
@@ -98,16 +98,20 @@ pub(super) fn insert_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<
     }
 }
 
-fn insert_after_columns(rest: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
+fn insert_after_columns(
+    rest: &[Tok],
+    dialect: Option<Dialect>,
+    values_tail_clause: &'static str,
+) -> Option<&'static str> {
     match &rest[0] {
         Tok::Word(w) if matches!(w.as_str(), "VALUES" | "VALUE") => {
-            insert_values_clause(&rest[1..], dialect)
+            insert_values_clause(&rest[1..], dialect, values_tail_clause)
         }
         Tok::Word(w) if w == "SET" => {
             if rest.len() == 1 {
                 return Some("set");
             }
-            assignment_list_clause(&rest[1..], true)
+            insert_set_clause(&rest[1..], dialect)
         }
         Tok::Word(w) if matches!(w.as_str(), "SELECT" | "WITH" | "TABLE") => {
             select_clause(rest, dialect)
@@ -116,7 +120,11 @@ fn insert_after_columns(rest: &[Tok], dialect: Option<Dialect>) -> Option<&'stat
     }
 }
 
-fn insert_values_clause(rest: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
+fn insert_values_clause(
+    rest: &[Tok],
+    dialect: Option<Dialect>,
+    complete_clause: &'static str,
+) -> Option<&'static str> {
     if rest.is_empty() {
         return Some("mysql-insert-values-start");
     }
@@ -138,29 +146,7 @@ fn insert_values_clause(rest: &[Tok], dialect: Option<Dialect>) -> Option<&'stat
                 }
             }
             Tok::Word(w) if w == "AS" => {
-                let tail = &rest[pos + 1..];
-                if tail.is_empty() {
-                    return Some("mysql-as-row-alias");
-                }
-                // row alias then optional column alias list
-                let Some(end) = skip_identifier(tail, 0) else {
-                    return Some("mysql-as-row-alias");
-                };
-                let after_alias = &tail[end..];
-                if after_alias.is_empty() {
-                    return Some("mysql-insert-values-tail");
-                }
-                if matches!(after_alias[0], Tok::Open) {
-                    if skip_closed_group(after_alias, 0).is_some() {
-                        let tail2 = &after_alias[skip_closed_group(after_alias, 0).unwrap()..];
-                        if tail2.is_empty() {
-                            return Some("mysql-insert-values-tail");
-                        }
-                        return duplicate_tail(tail2, dialect);
-                    }
-                    return Some(NO_SUGGEST);
-                }
-                return duplicate_tail(after_alias, dialect);
+                return insert_row_alias_clause(&rest[pos + 1..], dialect);
             }
             Tok::Word(w) if w == "ON" => return duplicate_clause(&rest[pos..], dialect),
             Tok::Word(w) if w == "RETURNING" => {
@@ -172,7 +158,54 @@ fn insert_values_clause(rest: &[Tok], dialect: Option<Dialect>) -> Option<&'stat
             _ => return Some(NO_SUGGEST),
         }
     }
-    Some("mysql-insert-values-tail")
+    Some(complete_clause)
+}
+
+fn insert_row_alias_clause(tail: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
+    if tail.is_empty() {
+        return Some("mysql-as-row-alias");
+    }
+    // row alias then optional column alias list
+    let Some(end) = skip_identifier(tail, 0) else {
+        return Some("mysql-as-row-alias");
+    };
+    let after_alias = &tail[end..];
+    if after_alias.is_empty() {
+        return Some("mysql-insert-row-alias-tail");
+    }
+    if matches!(after_alias[0], Tok::Open) {
+        if let Some(close) = skip_closed_group(after_alias, 0) {
+            let tail2 = &after_alias[close..];
+            if tail2.is_empty() {
+                return Some("mysql-insert-row-alias-columns-tail");
+            }
+            return duplicate_tail(tail2, dialect);
+        }
+        return Some("mysql-insert-values-paren");
+    }
+    duplicate_tail(after_alias, dialect)
+}
+
+fn insert_set_clause(tail: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
+    let words = top_level_word_positions(tail);
+    if let Some(&(pos, keyword)) = words
+        .iter()
+        .find(|(_, word)| matches!(*word, "AS" | "ON"))
+    {
+        let before = &tail[..pos];
+        if !before.is_empty()
+            && matches!(
+                before.last(),
+                Some(Tok::Word(_) | Tok::Close | Tok::String)
+            )
+        {
+            if keyword == "ON" {
+                return duplicate_clause(&tail[pos..], dialect);
+            }
+            return insert_row_alias_clause(&tail[pos + 1..], dialect);
+        }
+    }
+    assignment_list_clause(tail, true, "mysql-insert-set-tail")
 }
 
 fn duplicate_tail(rest: &[Tok], dialect: Option<Dialect>) -> Option<&'static str> {
@@ -210,7 +243,7 @@ fn duplicate_clause(rest: &[Tok], dialect: Option<Dialect>) -> Option<&'static s
             if tail.is_empty() {
                 return Some("mysql-assignment-columns");
             }
-            assignment_list_clause(tail, true)
+            assignment_list_clause(tail, true, "mysql-insert-assignment-tail")
         }
     }
 }
@@ -282,18 +315,18 @@ pub(super) fn replace_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
                 if tail.is_empty() {
                     return Some("mysql-insert-after-columns");
                 }
-                return insert_after_columns(tail, dialect);
+                return insert_after_columns(tail, dialect, NO_SUGGEST);
             }
             Some("mysql-insert-columns")
         }
         Tok::Word(w) if matches!(w.as_str(), "VALUES" | "VALUE") => {
-            insert_values_clause(&rest[1..], dialect)
+            insert_values_clause(&rest[1..], dialect, NO_SUGGEST)
         }
         Tok::Word(w) if w == "SET" => {
             if rest.len() == 1 {
                 Some("set")
             } else {
-                assignment_list_clause(&rest[1..], true)
+                assignment_list_clause(&rest[1..], true, "mysql-insert-assignment-tail")
             }
         }
         Tok::Word(w) if matches!(w.as_str(), "SELECT" | "WITH" | "TABLE") => {
@@ -336,7 +369,7 @@ pub(super) fn update_clause(tokens: &[Tok]) -> Option<&'static str> {
         if let Some(tail_clause) = update_tail_after_set(tokens, set_pos) {
             return Some(tail_clause);
         }
-        return assignment_list_clause(tail, false);
+        return assignment_list_clause(tail, false, "mysql-update-set-tail");
     }
     // No SET yet: analyze table references.
     let tail = &tokens[i..];
@@ -366,6 +399,27 @@ pub(super) fn update_clause(tokens: &[Tok]) -> Option<&'static str> {
         if matches!(source.last(), Some(Tok::Comma)) {
             return Some("mysql-update-target-only");
         }
+        if let Some(on_pos) = top_level_word_positions(source)
+            .iter()
+            .find(|(_, word)| *word == "ON")
+            .map(|(pos, _)| *pos)
+        {
+            let condition = &source[on_pos + 1..];
+            if condition.is_empty() {
+                return Some("on");
+            }
+            let complete = condition.last().is_some_and(|token| {
+                matches!(token, Tok::Word(_) | Tok::Close | Tok::String)
+                    && !is_incomplete_expression_keyword(
+                        last_word(condition).unwrap_or(""),
+                    )
+            });
+            return Some(if complete {
+                "mysql-update-after-table"
+            } else {
+                "on"
+            });
+        }
         if update_source_complete(source) {
             return Some(if words.iter().any(|(p, w)| *p < join_pos && *w == "CROSS" || *w == "NATURAL") {
                 "mysql-update-after-table"
@@ -373,7 +427,7 @@ pub(super) fn update_clause(tokens: &[Tok]) -> Option<&'static str> {
                 "mysql-update-join-on"
             });
         }
-        if last_word(source).is_some_and(|w| w == "ON" || w == "USING") {
+        if last_word(source).is_some_and(|w| w == "USING") {
             return Some("on");
         }
         return Some(if source.len() <= 1 { "join" } else { "on" });
@@ -446,6 +500,17 @@ fn join_keyword_state(words: &[(usize, &str)]) -> Option<&'static str> {
     }
 }
 
+fn is_source_alias_word(word: &str) -> bool {
+    !matches!(
+        word,
+        "ON" | "USING" | "SET" | "WHERE" | "ORDER" | "LIMIT" | "GROUP" | "HAVING"
+            | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "CROSS" | "NATURAL" | "OUTER"
+            | "STRAIGHT_JOIN" | "FORCE" | "USE" | "IGNORE" | "PARTITION" | "LOCK"
+            | "UNION" | "INTERSECT" | "EXCEPT" | "AS" | "OFFSET" | "WINDOW" | "FOR"
+            | "INTO" | "VALUES"
+    )
+}
+
 fn update_source_complete(source: &[Tok]) -> bool {
     // Table identifier + optional alias / index hints.
     let Some(end) = skip_identifier(source, 0) else {
@@ -456,10 +521,11 @@ fn update_source_complete(source: &[Tok]) -> bool {
     }
     // Alias
     if is_word(&source[end], "AS") {
-        return end + 2 <= source.len();
+        return matches!(source.get(end + 1), Some(Tok::Word(_)))
+            && end + 2 == source.len();
     }
-    if matches!(source[end], Tok::Word(_)) {
-        return end + 1 == source.len();
+    if let Some(Tok::Word(word)) = source.get(end) {
+        return is_source_alias_word(word) && end + 1 == source.len();
     }
     false
 }
@@ -513,7 +579,11 @@ fn update_tail_after_set(tokens: &[Tok], set_pos: usize) -> Option<&'static str>
     }
 }
 
-fn assignment_list_clause(tail: &[Tok], insert_style: bool) -> Option<&'static str> {
+fn assignment_list_clause(
+    tail: &[Tok],
+    insert_style: bool,
+    complete_clause: &'static str,
+) -> Option<&'static str> {
     let items = split_top_items(tail);
     let current = current_item(&items);
     if current.is_empty() || matches!(current.last(), Some(Tok::Comma)) {
@@ -557,17 +627,16 @@ fn assignment_list_clause(tail: &[Tok], insert_style: bool) -> Option<&'static s
     if matches!(last, Tok::Other(_)) {
         return Some("mysql-expression");
     }
-    if insert_style {
-        // ON DUPLICATE KEY UPDATE can continue with comma or end; show
-        // tail keywords/columns only when a complete expression is typed.
-        if matches!(rhs.last(), Some(Tok::Word(_) | Tok::Close | Tok::String)) && rhs.len() >= 1 {
-            return Some("mysql-insert-assignment-tail");
-        }
+    if insert_style
+        && matches!(rhs.last(), Some(Tok::Word(_) | Tok::Close | Tok::String))
+        && !rhs.is_empty()
+    {
+        return Some(complete_clause);
     }
     if update_tail_after_set(current, 0).is_some() {
-        return Some("mysql-update-set-tail");
+        return Some(complete_clause);
     }
-    Some("mysql-update-set-tail")
+    Some(complete_clause)
 }
 
 // ---------------------------------------------------------------------------
@@ -621,7 +690,8 @@ pub(super) fn delete_clause(tokens: &[Tok]) -> Option<&'static str> {
                 || (after.get(end).is_some_and(|t| is_word(t, "AS"))
                     && after.get(end + 1).is_some_and(|t| matches!(t, Tok::Word(_)))
                     && end + 2 == after.len())
-                || (matches!(after.get(end), Some(Tok::Word(_))) && end + 1 == after.len())
+                || (matches!(after.get(end), Some(Tok::Word(word)) if is_source_alias_word(word))
+                    && end + 1 == after.len())
         });
         if source_complete {
             return Some("mysql-delete-after-multi");
@@ -667,6 +737,12 @@ pub(super) fn delete_clause(tokens: &[Tok]) -> Option<&'static str> {
         if let Some(tail) = delete_where_order_limit_tail(tokens, from_pos) {
             return Some(tail);
         }
+        if top_level_word_positions(after_from)
+            .iter()
+            .any(|(_, word)| matches!(*word, "JOIN" | "STRAIGHT_JOIN"))
+        {
+            return delete_multi_from_clause(after_from);
+        }
         let items = split_top_items_until_keyword(after_from, &["WHERE", "ORDER", "LIMIT"]);
         let current = current_item(&items);
         if current.is_empty() || matches!(current.last(), Some(Tok::Comma)) {
@@ -674,6 +750,19 @@ pub(super) fn delete_clause(tokens: &[Tok]) -> Option<&'static str> {
         }
         if matches!(current.last(), Some(Tok::Word(w)) if matches!(w.as_str(), "USING" | "WHERE" | "ORDER" | "LIMIT")) {
             return Some("mysql-delete-from-target");
+        }
+        if let Some(table_end) = skip_identifier(after_from, 0) {
+            let mut end = table_end;
+            if after_from.get(end).is_some_and(|t| is_word(t, "PARTITION"))
+                && matches!(after_from.get(end + 1), Some(Tok::Open))
+            {
+                if let Some(after_partition) = skip_closed_group(after_from, end + 1) {
+                    end = after_partition;
+                }
+            }
+            if end >= after_from.len() {
+                return Some("mysql-delete-after-table");
+            }
         }
         // If target has alias + whitespace
         if current.len() >= 1 {
@@ -718,10 +807,31 @@ fn delete_multi_from_clause(after_from: &[Tok]) -> Option<&'static str> {
         if source.is_empty() {
             return Some("join");
         }
+        if let Some(on_pos) = top_level_word_positions(source)
+            .iter()
+            .find(|(_, word)| *word == "ON")
+            .map(|(pos, _)| *pos)
+        {
+            let condition = &source[on_pos + 1..];
+            if condition.is_empty() {
+                return Some("on");
+            }
+            let complete = condition.last().is_some_and(|token| {
+                matches!(token, Tok::Word(_) | Tok::Close | Tok::String)
+                    && !is_incomplete_expression_keyword(
+                        last_word(condition).unwrap_or(""),
+                    )
+            });
+            return Some(if complete {
+                "mysql-delete-after-multi"
+            } else {
+                "on"
+            });
+        }
         if update_source_complete(source) {
             return Some("mysql-join-on");
         }
-        if last_word(source).is_some_and(|w| w == "ON" || w == "USING") {
+        if last_word(source).is_some_and(|w| w == "USING") {
             return Some("on");
         }
         return Some(if source.len() <= 1 { "join" } else { "on" });
@@ -929,7 +1039,7 @@ fn load_after_table_clause(tail: &[Tok], is_xml: bool) -> Option<&'static str> {
             if rest.is_empty() {
                 return Some("mysql-load-set-columns");
             }
-            return assignment_list_clause(rest, false);
+            return assignment_list_clause(rest, false, "mysql-no-suggest");
         }
     }
     let items = split_top_items(tail);
@@ -969,8 +1079,13 @@ fn load_after_table_clause(tail: &[Tok], is_xml: bool) -> Option<&'static str> {
         "COLLATE" => Some("mysql-collation-name"),
         "SET" if words.len() == 1 => Some("mysql-load-set-columns"),
         "FIELDS" | "COLUMNS" => Some("mysql-fields-option"),
-        "LINES" if prev == "IGNORE" || words.len() >= 2 => Some("mysql-load-ignore-after-number"),
-        "LINES" => Some("mysql-lines-option"),
+        "LINES" => {
+            if words.iter().any(|word| *word == "IGNORE") && words.len() >= 3 {
+                Some("mysql-load-tail")
+            } else {
+                Some("mysql-lines-option")
+            }
+        }
         "TERMINATED" | "ENCLOSED" | "ESCAPED" | "STARTING" => Some("mysql-by"),
         "OPTIONALLY" => Some("mysql-optionally-enclosed"),
         "BY" => Some("mysql-string-value"),

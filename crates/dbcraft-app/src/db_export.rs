@@ -1717,6 +1717,7 @@ mod tests {
                 expression: "([name]<>'')".into(),
             }],
             triggers: Vec::new(),
+            partitions: Vec::new(),
         };
         Metadata {
             databases: vec!["fanr".into()],
@@ -1734,6 +1735,7 @@ mod tests {
                 foreign_keys: Vec::new(),
                 check_constraints: Vec::new(),
             triggers: Vec::new(),
+            partitions: Vec::new(),
             }],
             routines: Vec::new(),
             error: None,

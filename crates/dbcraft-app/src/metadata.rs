@@ -19,6 +19,14 @@ fn mysql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''"))
 }
 
+fn format_mysql_account(user: &str, host: &str) -> String {
+    format!(
+        "'{}'@'{}'",
+        user.replace('\'', "''"),
+        host.replace('\'', "''")
+    )
+}
+
 fn scalar_text(session: &dyn Session, sql: &str) -> Option<String> {
     session.execute(sql, 1).ok().and_then(|result| {
         result.rows.first().and_then(|row| match row.first() {
@@ -391,6 +399,18 @@ pub struct Metadata {
     pub tables: Vec<TableMeta>,
     pub views: Vec<TableMeta>,
     pub routines: Vec<RoutineMeta>,
+    /// MySQL scheduled events from `information_schema.EVENTS`.
+    pub events: Vec<EventMeta>,
+    /// Existing MySQL accounts (`'user'@'host'`).
+    pub users: Vec<String>,
+    /// Existing MySQL roles.
+    pub roles: Vec<String>,
+    /// Existing MySQL tablespaces.
+    pub tablespaces: Vec<String>,
+    /// Existing MySQL foreign servers.
+    pub servers: Vec<String>,
+    /// Existing MySQL NDB logfile groups.
+    pub logfile_groups: Vec<String>,
     /// MSSQL system catalog views, DMVs/DMFs and system procedures used by
     /// completion even when the object tree hides system objects.
     pub system_objects: Vec<SystemObjectInfo>,
@@ -412,6 +432,8 @@ pub struct TableMeta {
     pub foreign_keys: Vec<ForeignKeyMeta>,
     pub check_constraints: Vec<CheckMeta>,
     pub triggers: Vec<TriggerMeta>,
+    /// MySQL partition names for `PARTITION (...)` completion.
+    pub partitions: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -455,6 +477,12 @@ pub struct TriggerMeta {
     pub events: String,
     /// Whether the trigger is currently disabled (SQL Server `sys.triggers`).
     pub disabled: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct EventMeta {
+    pub database: Option<String>,
+    pub name: String,
 }
 
 /// Table child objects loaded on demand when a table row is expanded in the
@@ -600,7 +628,8 @@ impl Metadata {
                     Vec::new()
                 },
                 check_constraints: Vec::new(),
-            triggers: Vec::new(),
+                triggers: Vec::new(),
+                partitions: Vec::new(),
             };
             if kind == "view" {
                 metadata.views.push(table);
@@ -851,7 +880,8 @@ impl Metadata {
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
                 check_constraints: Vec::new(),
-            triggers: Vec::new(),
+                triggers: Vec::new(),
+                partitions: Vec::new(),
             };
             if table_type.eq_ignore_ascii_case("VIEW")
                 || table_type.eq_ignore_ascii_case("SYSTEM VIEW")
@@ -1187,6 +1217,47 @@ impl Metadata {
                 metadata.error = Some(format!("读取 MySQL 触发器失败：{error}"));
             }
         }
+
+        // Partitions are optional metadata; permission or version failures
+        // degrade to an empty list without failing the whole catalog load.
+        if let Ok(result) = session.execute(
+            &format!(
+                "SELECT TABLE_SCHEMA, TABLE_NAME, PARTITION_NAME \
+                 FROM information_schema.PARTITIONS \
+                 WHERE {} AND PARTITION_NAME IS NOT NULL \
+                 ORDER BY TABLE_SCHEMA, TABLE_NAME, PARTITION_ORDINAL_POSITION",
+                schema_filter("TABLE_SCHEMA", include_system)
+            ),
+            1_000_000,
+        ) {
+            let mut partitions: HashMap<(String, String), Vec<String>> = HashMap::new();
+            for row in result.rows {
+                let (
+                    Some(DbValue::Text(database)),
+                    Some(DbValue::Text(table)),
+                    Some(DbValue::Text(name)),
+                ) = (row.first(), row.get(1), row.get(2))
+                else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                partitions
+                    .entry((database.clone(), table.clone()))
+                    .or_default()
+                    .push(name.clone());
+            }
+            for table in metadata.tables.iter_mut().chain(metadata.views.iter_mut()) {
+                let key = (
+                    table.database.clone().unwrap_or_default(),
+                    table.name.clone(),
+                );
+                if let Some(list) = partitions.remove(&key) {
+                    table.partitions = list;
+                }
+            }
+        }
         }
 
         match session.execute(
@@ -1227,6 +1298,144 @@ impl Metadata {
             }
             Err(error) => {
                 metadata.error = Some(format!("读取 MySQL 例程失败：{error}"));
+            }
+        }
+
+        if let Ok(result) = session.execute(
+            &format!(
+                "SELECT EVENT_SCHEMA, EVENT_NAME \
+                 FROM information_schema.EVENTS \
+                 WHERE {} \
+                 ORDER BY EVENT_SCHEMA, EVENT_NAME",
+                schema_filter("EVENT_SCHEMA", include_system)
+            ),
+            100_000,
+        ) {
+            for row in result.rows {
+                let (Some(DbValue::Text(database)), Some(DbValue::Text(name))) =
+                    (row.first(), row.get(1))
+                else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                metadata.events.push(EventMeta {
+                    database: Some(database.clone()),
+                    name: name.clone(),
+                });
+            }
+        }
+
+        // Account / server objects live in mysql.* or NDB tables that may be
+        // unreadable for the current user; ignore failed queries.
+        if let Ok(result) = session.execute(
+            "SELECT User, Host FROM mysql.user ORDER BY User, Host",
+            100_000,
+        ) {
+            for row in result.rows {
+                let (Some(DbValue::Text(user)), Some(DbValue::Text(host))) =
+                    (row.first(), row.get(1))
+                else {
+                    continue;
+                };
+                let label = format_mysql_account(user, host);
+                if !metadata
+                    .users
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&label))
+                {
+                    metadata.users.push(label);
+                }
+            }
+        }
+        if let Ok(result) = session.execute(
+            "SELECT DISTINCT FROM_USER, FROM_HOST \
+             FROM mysql.role_edges \
+             ORDER BY FROM_USER, FROM_HOST",
+            100_000,
+        ) {
+            for row in result.rows {
+                let (Some(DbValue::Text(user)), Some(DbValue::Text(host))) =
+                    (row.first(), row.get(1))
+                else {
+                    continue;
+                };
+                let label = format_mysql_account(user, host);
+                if !metadata
+                    .roles
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&label))
+                {
+                    metadata.roles.push(label);
+                }
+            }
+        }
+        if let Ok(result) = session.execute(
+            "SELECT NAME FROM information_schema.INNODB_TABLESPACES \
+             WHERE NAME NOT LIKE '%/%' ORDER BY NAME",
+            100_000,
+        ) {
+            for row in result.rows {
+                let Some(DbValue::Text(name)) = row.first() else {
+                    continue;
+                };
+                if name.is_empty()
+                    || name.contains('/')
+                    || name.to_ascii_lowercase().starts_with("innodb_")
+                {
+                    continue;
+                }
+                if !metadata
+                    .tablespaces
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(name))
+                {
+                    metadata.tablespaces.push(name.clone());
+                }
+            }
+        }
+        if let Ok(result) = session.execute(
+            "SELECT Server_name FROM mysql.servers ORDER BY Server_name",
+            100_000,
+        ) {
+            for row in result.rows {
+                let Some(DbValue::Text(name)) = row.first() else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                if !metadata
+                    .servers
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(name))
+                {
+                    metadata.servers.push(name.clone());
+                }
+            }
+        }
+        if let Ok(result) = session.execute(
+            "SELECT DISTINCT LOGFILE_GROUP_NAME \
+             FROM information_schema.FILES \
+             WHERE LOGFILE_GROUP_NAME IS NOT NULL \
+             ORDER BY LOGFILE_GROUP_NAME",
+            100_000,
+        ) {
+            for row in result.rows {
+                let Some(DbValue::Text(name)) = row.first() else {
+                    continue;
+                };
+                if name.is_empty() {
+                    continue;
+                }
+                if !metadata
+                    .logfile_groups
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(name))
+                {
+                    metadata.logfile_groups.push(name.clone());
+                }
             }
         }
 
@@ -1328,6 +1537,24 @@ impl Metadata {
         self.tables.extend(addition.tables);
         self.views.extend(addition.views);
         self.routines.extend(addition.routines);
+        self.events
+            .retain(|event| !matches(event.database.as_deref()));
+        self.events.extend(addition.events);
+        if !addition.users.is_empty() {
+            self.users = addition.users;
+        }
+        if !addition.roles.is_empty() {
+            self.roles = addition.roles;
+        }
+        if !addition.tablespaces.is_empty() {
+            self.tablespaces = addition.tablespaces;
+        }
+        if !addition.servers.is_empty() {
+            self.servers = addition.servers;
+        }
+        if !addition.logfile_groups.is_empty() {
+            self.logfile_groups = addition.logfile_groups;
+        }
         self.system_objects.extend(addition.system_objects);
         if let Some(error) = addition.error {
             append_error(&mut self.error, error);
@@ -1506,7 +1733,8 @@ impl Metadata {
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
                 check_constraints: Vec::new(),
-            triggers: Vec::new(),
+                triggers: Vec::new(),
+                partitions: Vec::new(),
             };
             if table_type.eq_ignore_ascii_case("VIEW") {
                 metadata.views.push(table);
@@ -2149,6 +2377,7 @@ impl Metadata {
                 )
                 .filter(|name| !name.is_empty())
                 .collect(),
+            partitions: table.partitions.clone(),
         };
         Catalog {
             tables: self.tables.iter().map(to_table).collect(),
@@ -2170,6 +2399,19 @@ impl Metadata {
                     table_valued: routine.table_valued,
                 })
                 .collect(),
+            events: self
+                .events
+                .iter()
+                .map(|event| dbcraft_sql::EventInfo {
+                    database: event.database.clone(),
+                    name: event.name.clone(),
+                })
+                .collect(),
+            users: self.users.clone(),
+            roles: self.roles.clone(),
+            tablespaces: self.tablespaces.clone(),
+            servers: self.servers.clone(),
+            logfile_groups: self.logfile_groups.clone(),
             databases: self.databases.clone(),
             active_database: self.current_database.clone(),
             active_schema: self.current_schema.clone(),
@@ -3328,6 +3570,56 @@ mod tests {
                         DbValue::Text("FUNCTION".into()),
                     ],
                 ]
+            } else if sql.starts_with("SELECT TABLE_SCHEMA, TABLE_NAME, PARTITION_NAME") {
+                vec![
+                    vec![
+                        DbValue::Text("dbcraft_test".into()),
+                        DbValue::Text("orders".into()),
+                        DbValue::Text("p_2024".into()),
+                    ],
+                    vec![
+                        DbValue::Text("dbcraft_test".into()),
+                        DbValue::Text("orders".into()),
+                        DbValue::Text("p_2025".into()),
+                    ],
+                ]
+            } else if sql.starts_with("SELECT EVENT_SCHEMA") {
+                vec![
+                    vec![
+                        DbValue::Text("dbcraft_test".into()),
+                        DbValue::Text("ev_cleanup".into()),
+                    ],
+                    vec![
+                        DbValue::Text("analytics".into()),
+                        DbValue::Text("ev_rollup".into()),
+                    ],
+                ]
+            } else if sql.starts_with("SELECT User, Host") {
+                vec![
+                    vec![
+                        DbValue::Text("alice".into()),
+                        DbValue::Text("%".into()),
+                    ],
+                    vec![
+                        DbValue::Text("root".into()),
+                        DbValue::Text("localhost".into()),
+                    ],
+                ]
+            } else if sql.starts_with("SELECT DISTINCT FROM_USER") {
+                vec![vec![
+                    DbValue::Text("report_reader".into()),
+                    DbValue::Text("%".into()),
+                ]]
+            } else if sql.starts_with("SELECT NAME FROM information_schema.INNODB_TABLESPACES") {
+                vec![
+                    vec![DbValue::Text("ts_orders".into())],
+                    vec![DbValue::Text("dbcraft_test/orders".into())],
+                    vec![DbValue::Text("innodb_system".into())],
+                ]
+            } else if sql.starts_with("SELECT Server_name") {
+                vec![vec![DbValue::Text("srv_report".into())]]
+            } else if sql.starts_with("SELECT DISTINCT LOGFILE_GROUP_NAME") {
+                vec![vec![DbValue::Text("lg_data".into())]]
             } else {
                 Vec::new()
             };
@@ -3399,10 +3691,33 @@ mod tests {
         assert!(metadata.find_routine(Some("dbcraft_test"), None, "fn_double").is_some());
         assert!(metadata.find_routine(Some("analytics"), None, "fn_double").is_none());
         assert!(metadata.find_table(Some("analytics"), None, "users").is_none());
+        assert_eq!(orders.partitions, vec!["p_2024", "p_2025"]);
+        assert!(users.partitions.is_empty());
+        assert_eq!(metadata.events.len(), 2);
+        assert_eq!(metadata.events[0].database.as_deref(), Some("dbcraft_test"));
+        assert_eq!(metadata.events[0].name, "ev_cleanup");
+        assert_eq!(metadata.users, vec!["'alice'@'%'", "'root'@'localhost'"]);
+        assert_eq!(metadata.roles, vec!["'report_reader'@'%'"]);
+        assert_eq!(metadata.tablespaces, vec!["ts_orders"]);
+        assert_eq!(metadata.servers, vec!["srv_report"]);
+        assert_eq!(metadata.logfile_groups, vec!["lg_data"]);
+        let catalog = metadata.catalog();
         assert_eq!(
-            metadata.catalog().tables[0].schema.as_deref(),
+            catalog.tables[0].schema.as_deref(),
             Some("dbcraft_test")
         );
+        let orders_info = catalog
+            .tables
+            .iter()
+            .find(|table| table.name == "orders")
+            .unwrap();
+        assert_eq!(orders_info.partitions, vec!["p_2024", "p_2025"]);
+        assert_eq!(catalog.events.len(), 2);
+        assert_eq!(catalog.users, vec!["'alice'@'%'", "'root'@'localhost'"]);
+        assert_eq!(catalog.roles, vec!["'report_reader'@'%'"]);
+        assert_eq!(catalog.tablespaces, vec!["ts_orders"]);
+        assert_eq!(catalog.servers, vec!["srv_report"]);
+        assert_eq!(catalog.logfile_groups, vec!["lg_data"]);
     }
 
     #[test]
@@ -3810,6 +4125,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             triggers: Vec::new(),
+            partitions: Vec::new(),
         };
         let ddl = mssql_create_table_ddl(&table);
         assert!(ddl.contains("[name] nvarchar(100) COLLATE Chinese_PRC_CI_AS NOT NULL"));

@@ -6701,6 +6701,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             triggers: Vec::new(),
+            partitions: Vec::new(),
         });
         let mut map = HashMap::new();
         map.insert(1, metadata);
@@ -6750,6 +6751,7 @@ mod tests {
             foreign_keys: Vec::new(),
             check_constraints: Vec::new(),
             triggers: Vec::new(),
+            partitions: Vec::new(),
         };
         assert!(!connection_can_edit_table(&p, &metadata, &table));
         p.read_only = false;

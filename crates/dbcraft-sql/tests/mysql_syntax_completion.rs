@@ -1,7 +1,7 @@
 use dbcraft_sql::{
-    Catalog, ColumnInfo, CompletionEngine, CompletionKind, Dialect, IndexInfo, RoutineInfo,
-    RoutineKind, TableInfo, TriggerInfo, extract_completion_context, keyword_completions,
-    should_open_completion_on_input,
+    Catalog, ColumnInfo, CompletionEngine, CompletionKind, Dialect, EventInfo, IndexInfo,
+    RoutineInfo, RoutineKind, TableInfo, TriggerInfo, extract_completion_context,
+    keyword_completions, should_open_completion_on_input,
 };
 
 fn catalog() -> Catalog {
@@ -30,6 +30,7 @@ fn catalog() -> Catalog {
                     "fk_users_orders".into(),
                     "chk_users_name".into(),
                 ],
+                partitions: vec!["p0".into(), "p1".into(), "p_future".into()],
                 ..TableInfo::default()
             },
             TableInfo {
@@ -45,6 +46,7 @@ fn catalog() -> Catalog {
                     IndexInfo::new("PRIMARY", vec!["id".into()]),
                     IndexInfo::new("idx_orders_user", vec!["user_id".into()]),
                 ],
+                partitions: vec!["p_2024".into(), "p_2025".into()],
                 ..TableInfo::default()
             },
         ],
@@ -69,6 +71,25 @@ fn catalog() -> Catalog {
                 table_valued: false,
             },
         ],
+        events: vec![
+            EventInfo {
+                database: Some("app".into()),
+                name: "ev_cleanup".into(),
+            },
+            EventInfo {
+                database: Some("app".into()),
+                name: "ev_archive".into(),
+            },
+            EventInfo {
+                database: Some("shop".into()),
+                name: "ev_shop_rollup".into(),
+            },
+        ],
+        users: vec!["'alice'@'%'".into(), "'root'@'localhost'".into()],
+        roles: vec!["'report_reader'@'%'".into(), "'admin_role'@'%'".into()],
+        tablespaces: vec!["ts_users".into(), "ts_archive".into()],
+        servers: vec!["srv_remote".into()],
+        logfile_groups: vec!["lg_users".into()],
         databases: vec!["app".into(), "shop".into()],
         active_database: Some("app".into()),
         ..Catalog::default()
@@ -233,7 +254,7 @@ fn mysql_index_hints_and_partition_lists_complete_indexes() {
         clause("SELECT * FROM users USE INDEX FOR ORDER BY (idx_users_email) "),
         "mysql-from-after-source"
     );
-    assert_empty("SELECT * FROM users PARTITION (");
+    assert_has("SELECT * FROM users PARTITION (", &["p0", "p1", "p_future"]);
 }
 
 #[test]
@@ -387,7 +408,8 @@ fn mysql_alter_table_and_drop_completion_follow_prd() {
     assert_empty("ALTER TABLE users ADD COLUMN ");
     assert_has("ALTER TABLE users ADD COLUMN age ", &["INT", "VARCHAR", "DATETIME", "DECIMAL"]);
     assert_has("ALTER TABLE users ADD COLUMN age INT ", &["NOT", "DEFAULT", "AFTER", "FIRST", "AUTO_INCREMENT"]);
-    assert_has("ALTER TABLE users ADD COLUMN age INT FIRST ", &["id", "name", "email"]);
+    assert_has("ALTER TABLE users ADD COLUMN age INT FIRST ", &["ADD", "DROP", "MODIFY"]);
+    assert_absent("ALTER TABLE users ADD COLUMN age INT FIRST ", &["id", "name", "email"]);
     assert_has("ALTER TABLE users ADD COLUMN age INT AFTER ", &["id", "name", "email"]);
     assert_has("ALTER TABLE users ADD INDEX ", &["USING", "("]);
     assert_has("ALTER TABLE users ADD INDEX idx (", &["id", "name", "email"]);
@@ -1379,4 +1401,262 @@ fn mysql_p2_auto_open_covers_new_states() {
             ctx.clause
         );
     }
+}
+
+#[test]
+fn mysql_p4_metadata_dependent_completions() {
+    // 1. Partitions from table metadata.
+    assert_has("SELECT * FROM users PARTITION (", &["p0", "p1", "p_future"]);
+    assert_absent("SELECT * FROM users PARTITION (", &["p_2024"]);
+    assert_has("SELECT * FROM orders PARTITION (", &["p_2024", "p_2025"]);
+    assert_has("INSERT INTO users PARTITION (", &["p0", "p1"]);
+    assert_has("LOAD DATA INFILE 'x' INTO TABLE users PARTITION (", &["p0", "p1"]);
+    assert_has("DELETE FROM users PARTITION (", &["p0", "p1"]);
+    assert_has("ANALYZE TABLE users PARTITION (", &["p0", "p1"]);
+    assert_has("ALTER TABLE users DROP PARTITION ", &["p0", "p1"]);
+    assert_has("ALTER TABLE users TRUNCATE PARTITION ", &["p0", "p1", "ALL"]);
+    assert_has("ALTER TABLE users ANALYZE PARTITION ", &["p0", "p1", "ALL"]);
+    assert_has("ALTER TABLE users REORGANIZE PARTITION ", &["p0", "p1"]);
+    assert_has("ALTER TABLE users EXCHANGE PARTITION ", &["p0", "p1"]);
+    assert_has("ALTER TABLE users COALESCE ", &["PARTITION"]);
+    assert_empty("ALTER TABLE users COALESCE PARTITION ");
+    assert_absent("ALTER TABLE orders DROP PARTITION ", &["p0"]);
+
+    // 2. Events filtered by active database.
+    assert_has("ALTER EVENT ", &["ev_cleanup", "ev_archive"]);
+    assert_absent("ALTER EVENT ", &["ev_shop_rollup"]);
+    assert_has("DROP EVENT ", &["IF", "ev_cleanup", "ev_archive"]);
+    assert_has("DROP EVENT IF EXISTS ", &["ev_cleanup", "ev_archive"]);
+    assert_has("SHOW CREATE EVENT ", &["ev_cleanup", "ev_archive"]);
+    assert_empty("CREATE EVENT ");
+
+    // 3. Existing user positions (new user names stay quiet).
+    assert_has("ALTER USER ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has("ALTER USER IF EXISTS ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has("DROP USER ", &["IF", "'alice'@'%'", "'root'@'localhost'"]);
+    assert_has("DROP USER IF EXISTS ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has("SET PASSWORD FOR ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has("SHOW CREATE USER ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has("SHOW GRANTS FOR ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has(
+        "SHOW GRANTS FOR 'alice'@'%' USING ",
+        &["'report_reader'@'%'", "'admin_role'@'%'"],
+    );
+    assert_has("GRANT SELECT ON users TO ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has(
+        "GRANT SELECT ON users TO 'alice'@'%', ",
+        &["'alice'@'%'", "'root'@'localhost'"],
+    );
+    assert_has("REVOKE SELECT ON users FROM ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has("CREATE USER ", &["IF"]);
+    assert_absent("CREATE USER ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_empty("RENAME USER 'alice'@'%' TO ");
+
+    // 4. Existing role positions / role grant tails.
+    assert_has("DROP ROLE ", &["IF", "'report_reader'@'%'", "'admin_role'@'%'"]);
+    assert_has("DROP ROLE IF EXISTS ", &["'report_reader'@'%'", "'admin_role'@'%'"]);
+    assert_has("ALTER ROLE ", &["'report_reader'@'%'", "'admin_role'@'%'"]);
+    assert_empty("CREATE ROLE ");
+    assert_has("SET ROLE ", &["DEFAULT", "NONE", "ALL", "EXCEPT", "'report_reader'@'%'"]);
+    assert_has("SET ROLE 'report_reader'@'%', ", &["'report_reader'@'%'", "'admin_role'@'%'"]);
+    assert_has("SET ROLE ALL EXCEPT ", &["'report_reader'@'%'", "'admin_role'@'%'"]);
+    assert_has("SET DEFAULT ROLE ", &["NONE", "ALL", "'report_reader'@'%'"]);
+    assert_has(
+        "SET DEFAULT ROLE 'report_reader'@'%', ",
+        &["'report_reader'@'%'", "'admin_role'@'%'"],
+    );
+    assert_has(
+        "SET DEFAULT ROLE 'report_reader'@'%' TO ",
+        &["'alice'@'%'", "'root'@'localhost'"],
+    );
+    assert_has("GRANT ", &["SELECT", "'report_reader'@'%'"]);
+    assert_has("GRANT 'report_reader'@'%' TO ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has(
+        "GRANT SELECT ON users TO 'alice'@'%' AS ",
+        &["'alice'@'%'", "'root'@'localhost'"],
+    );
+    assert_has(
+        "GRANT SELECT ON users TO 'alice'@'%' WITH ROLE ",
+        &["'report_reader'@'%'", "'admin_role'@'%'"],
+    );
+    assert_has(
+        "GRANT SELECT ON users TO 'alice'@'%' WITH ROLE 'report_reader'@'%', ",
+        &["'report_reader'@'%'", "'admin_role'@'%'"],
+    );
+
+    // 5. Tablespaces, foreign servers and logfile groups.
+    assert_has("ALTER TABLESPACE ", &["ts_users", "ts_archive"]);
+    assert_has("DROP TABLESPACE ", &["ts_users", "ts_archive"]);
+    assert_empty("CREATE TABLESPACE ");
+    assert_has("ALTER SERVER ", &["srv_remote"]);
+    assert_has("DROP SERVER ", &["IF", "srv_remote"]);
+    assert_has("DROP SERVER IF EXISTS ", &["srv_remote"]);
+    assert_empty("CREATE SERVER ");
+    assert_has("ALTER LOGFILE GROUP ", &["lg_users"]);
+    assert_has("DROP LOGFILE GROUP ", &["lg_users"]);
+    assert_empty("DROP LOGFILE GROUP lg_users ");
+}
+
+
+#[test]
+fn mysql_followup_scope_gaps_are_covered() {
+    // P1 table options / ALTER TABLE parity / partitions / CREATE TABLESPACE / SERVER / LOGFILE.
+    assert_has("CREATE TABLE t (id INT) DATA ", &["DIRECTORY"]);
+    assert_empty("CREATE TABLE t (id INT) DATA DIRECTORY ");
+    assert_empty("CREATE TABLE t (id INT) ENGINE_ATTRIBUTE = ");
+    assert_has("CREATE TABLE t (id INT) TABLESPACE ", &["ts_users", "ts_archive"]);
+    assert_has("CREATE TABLE t (id INT) TABLESPACE = ", &["ts_users", "ts_archive"]);
+    assert_has("CREATE TABLE t (id INT) UNION = (", &["users", "orders", "v_users"]);
+    assert_absent("CREATE TABLE t (id INT) UNION = (", &["ABS", "NOW"]);
+    assert_has("ALTER TABLE t DATA ", &["DIRECTORY"]);
+    assert_has("ALTER TABLE t COMPRESSION 'x' ", &["ADD"]);
+    assert_has("ALTER TABLE t ENGINE_ATTRIBUTE 'x' ", &["ADD"]);
+    assert_has("ALTER TABLE t TABLESPACE ", &["ts_users", "ts_archive"]);
+    assert_has("ALTER TABLE t UNION = (", &["users", "orders"]);
+    assert_has("CREATE TABLE t (id INT) PARTITION BY HASH (id) ", &["ALGORITHM"]);
+    assert_absent("CREATE TABLE t (id INT) PARTITION BY RANGE (id) ", &["ALGORITHM"]);
+    assert_has(
+        "CREATE TABLE t (id INT) PARTITION BY HASH (id) (PARTITION p0 TABLESPACE = ",
+        &["ts_users", "ts_archive"],
+    );
+
+    assert_has("CREATE TABLESPACE ts ADD DATAFILE 'f' ENGINE ", &["InnoDB", "MyISAM"]);
+    assert_has("CREATE TABLESPACE ts ENGINE = ", &["InnoDB", "MyISAM"]);
+    assert_has("CREATE TABLESPACE ts ENGINE = InnoDB ", &["ENGINE"]);
+    assert_has("CREATE SERVER srv ", &["FOREIGN"]);
+    assert_has("CREATE SERVER srv FOREIGN ", &["DATA"]);
+    assert_has("CREATE SERVER srv FOREIGN DATA ", &["WRAPPER"]);
+    assert_empty("CREATE SERVER srv FOREIGN DATA WRAPPER ");
+    assert_has("CREATE SERVER srv FOREIGN DATA WRAPPER mysql ", &["OPTIONS"]);
+    assert_has("CREATE LOGFILE GROUP lg ", &["ADD UNDOFILE", "ENGINE"]);
+    assert_has("CREATE LOGFILE GROUP lg ADD ", &["UNDOFILE"]);
+    assert_empty("CREATE LOGFILE GROUP lg ADD UNDOFILE ");
+    assert_has("CREATE LOGFILE GROUP lg ADD UNDOFILE 'f' ENGINE ", &["InnoDB", "MyISAM"]);
+    assert_empty("ALTER LOGFILE GROUP lg INITIAL_SIZE = ");
+
+    // Routine characteristics and procedure/function distinctions.
+    assert_has("CREATE PROCEDURE p() LANGUAGE SQL ", &["COMMENT", "LANGUAGE"]);
+    assert_absent("CREATE PROCEDURE p() LANGUAGE SQL ", &["SECURITY", "RETURNS"]);
+    assert_has("CREATE PROCEDURE p() ", &["COMMENT", "DETERMINISTIC", "BEGIN", "SELECT"]);
+    assert_absent("CREATE PROCEDURE p() ", &["RETURNS"]);
+    assert_has("CREATE FUNCTION f(a INT) RETURNS INT SQL ", &["SECURITY"]);
+    assert_absent("CREATE FUNCTION f(a INT) RETURNS INT SQL ", &["DATA"]);
+    assert_has("ALTER PROCEDURE p ", &["COMMENT", "LANGUAGE"]);
+    assert_absent("ALTER PROCEDURE p ", &["RETURNS"]);
+    assert_has("ALTER PROCEDURE p LANGUAGE SQL ", &["COMMENT"]);
+    assert_absent("ALTER PROCEDURE p LANGUAGE SQL ", &["SECURITY"]);
+
+    // Trigger / event tails.
+    assert_has(
+        "CREATE TRIGGER trg BEFORE INSERT ON users FOR EACH ROW FOLLOWS trg_users_ai ",
+        &["SELECT", "BEGIN"],
+    );
+    assert_absent(
+        "CREATE TRIGGER trg BEFORE INSERT ON users FOR EACH ROW FOLLOWS trg_users_ai ",
+        &["FOLLOWS", "PRECEDES"],
+    );
+    assert_has("ALTER EVENT ev ", &["ON SCHEDULE", "ON COMPLETION"]);
+
+    // Role / user / DROP IF EXISTS.
+    assert_has("CREATE ROLE IF ", &["NOT"]);
+    assert_has("CREATE ROLE IF NOT ", &["EXISTS"]);
+    assert_empty("CREATE ROLE IF NOT EXISTS ");
+    assert_has("ALTER USER 'alice'@'%', ", &["'alice'@'%'", "'root'@'localhost'"]);
+    assert_has("DROP EVENT IF EXISTS ", &["ev_cleanup"]);
+    assert_absent("DROP EVENT IF EXISTS ", &["IF"]);
+    assert_has("DROP TRIGGER IF EXISTS ", &["trg_users_ai"]);
+    assert_absent("DROP TRIGGER IF EXISTS ", &["IF"]);
+    assert_has("DROP PROCEDURE IF EXISTS ", &["sp_rebuild"]);
+    assert_absent("DROP PROCEDURE IF EXISTS ", &["IF"]);
+    assert_has("DROP EVENT ", &["IF", "ev_cleanup"]);
+
+    // GRANT / REVOKE.
+    assert_has(
+        "GRANT SELECT ON users TO 'alice'@'%' WITH GRANT OPTION ",
+        &["AS"],
+    );
+    assert_absent(
+        "GRANT SELECT ON users TO 'alice'@'%' WITH GRANT OPTION ",
+        &["WITH GRANT OPTION"],
+    );
+    assert_has("REVOKE GRANT OPTION FOR ", &["SELECT", "INSERT"]);
+    assert_has("REVOKE ADMIN OPTION FOR ", &["'report_reader'@'%'"]);
+    assert_has(
+        "REVOKE ADMIN OPTION FOR 'report_reader'@'%' ",
+        &["FROM"],
+    );
+
+    // SHOW WHERE fields / after LIKE or condition stays quiet.
+    assert_has("SHOW TABLES WHERE ", &["Tables_in_app", "Table_type"]);
+    assert_has("SHOW COLUMNS FROM users WHERE ", &["Field", "Type", "Null"]);
+    assert_has("SHOW PROCEDURE STATUS WHERE ", &["Db", "Name", "Definer"]);
+    assert_absent("SHOW PROCEDURE STATUS WHERE ", &["Variable_name"]);
+    assert_has("SHOW OPEN TABLES WHERE ", &["Database", "Table", "In_use"]);
+    assert_empty("SHOW TABLES LIKE 'a%' ");
+    assert_empty("SHOW SCHEMAS WHERE Tables_in_app ");
+
+    // SELECT / DML tails.
+    assert_has("SELECT * FROM users JOIN orders ON ", &["id", "email", "amount", "user_id"]);
+    assert_has(
+        "SELECT * FROM users JOIN orders ON users.id = orders.user_id ",
+        &["WHERE", "JOIN"],
+    );
+    assert_has(
+        "SELECT * FROM users JOIN orders ON users.id = orders.user_id AND ",
+        &["id", "email", "status", "amount"],
+    );
+    assert_has(
+        "SELECT * FROM users WHERE id IN (SELECT id FROM users) AND ",
+        &["id", "name"],
+    );
+    assert_has("SELECT * FROM LATERAL (", &["SELECT", "WITH"]);
+    assert_empty("SELECT * FROM (SELECT id FROM users) d (");
+    assert_empty("SELECT * FROM users AS u (");
+    assert_has("SELECT * FROM users WHERE EXISTS (", &["SELECT", "WITH"]);
+    assert_has("SELECT * FROM users WHERE id = ANY ", &["("]);
+    assert_has("SELECT GROUP_CONCAT(name ", &["ORDER BY", "SEPARATOR"]);
+    assert_has("SELECT GROUP_CONCAT(name ORDER BY id ASC ", &["SEPARATOR"]);
+    assert_empty("SELECT GROUP_CONCAT(name SEPARATOR ");
+    assert_empty("SELECT CAST(id AS DECIMAL(");
+    assert_has("SELECT /*+ SEMIJOIN(", &["MATERIALIZATION", "DUPSWEEDOUT"]);
+    assert_absent("SELECT /*+ SEMIJOIN(", &["users"]);
+
+    assert_has("UPDATE users JOIN orders ON ", &["id", "email", "amount", "user_id"]);
+    assert_has("UPDATE users JOIN orders ON users.id = orders.user_id ", &["SET"]);
+    assert_has("UPDATE users, ", &["users", "orders"]);
+    assert_has("DELETE FROM users JOIN orders ON ", &["id", "email", "amount"]);
+    assert_has(
+        "DELETE FROM users JOIN orders ON users.id = orders.user_id ",
+        &["WHERE"],
+    );
+    assert_has("DELETE users, ", &["orders", "users"]);
+    assert_has("DELETE FROM users PARTITION (p0) ", &["WHERE", "ORDER BY", "LIMIT"]);
+    assert_has("INSERT INTO users SET name = 'x' ON ", &["DUPLICATE"]);
+    assert_has("INSERT INTO users SET name = 'x' AS new ", &["ON DUPLICATE KEY UPDATE"]);
+    assert_empty("INSERT INTO users VALUES (1) AS new (a, ");
+    assert_empty("REPLACE INTO users (id) VALUES (1) ");
+    assert_has(
+        "LOAD DATA INFILE 'f' INTO TABLE users IGNORE 1 LINES ",
+        &["SET", "FIELDS"],
+    );
+
+    // Misc admin / transaction / program tails.
+    assert_has("SET PASSWORD FOR 'alice'@'%' = ", &["PASSWORD"]);
+    assert_empty("SET PASSWORD FOR 'alice'@'%' = PASSWORD('x') ");
+    assert_has("SET PASSWORD FOR 'alice'@'%' = PASSWORD(", &["NOW", "CONCAT"]);
+    assert_has("ANALYZE NO_WRITE_TO_BINLOG ", &["TABLE"]);
+    assert_absent("ANALYZE NO_WRITE_TO_BINLOG ", &["LOCAL"]);
+    assert_empty("ROLLBACK TO SAVEPOINT sp1 ");
+    assert_has("COMMIT WORK AND NO CHAIN ", &["RELEASE"]);
+    assert_absent("COMMIT WORK AND NO CHAIN ", &["CHAIN"]);
+    assert_has("ROLLBACK WORK AND CHAIN NO ", &["RELEASE"]);
+    assert_absent("ROLLBACK WORK AND CHAIN NO ", &["CHAIN"]);
+    assert_has("DECLARE cur INSENSITIVE SCROLL ", &["CURSOR"]);
+    assert_absent("DECLARE cur INSENSITIVE SCROLL ", &["INSENSITIVE", "SCROLL"]);
+    assert_has("DECLARE cur SCROLL ", &["INSENSITIVE", "CURSOR"]);
+    assert_absent("DECLARE cur SCROLL ", &["SCROLL"]);
+    assert_has("EXPLAIN FORMAT = JSON FOR CONNECTION 1 ", &["FORMAT"]);
+    assert_empty("SHOW BUDGET_SPILL ");
+    assert_has("CREATE FUNCTION f(a INT) RETURNS INT LANGUAGE SQL ", &["COMMENT"]);
+    assert_absent("CREATE FUNCTION f(a INT) RETURNS INT LANGUAGE SQL ", &["SECURITY"]);
 }

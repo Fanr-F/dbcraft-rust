@@ -169,6 +169,7 @@ impl TempExtractor<'_> {
                 indexes: Vec::new(),
                 triggers: Vec::new(),
                 constraints: Vec::new(),
+                partitions: Vec::new(),
             },
             close + 1,
         ))
@@ -206,6 +207,7 @@ impl TempExtractor<'_> {
                 indexes: Vec::new(),
                 triggers: Vec::new(),
                 constraints: Vec::new(),
+                partitions: Vec::new(),
             },
             close + 1,
         ))
@@ -271,6 +273,7 @@ impl TempExtractor<'_> {
                 indexes: Vec::new(),
                 triggers: Vec::new(),
                 constraints: Vec::new(),
+                partitions: Vec::new(),
             },
                     statement_end,
                 ));
@@ -305,6 +308,7 @@ impl TempExtractor<'_> {
                 indexes: Vec::new(),
                 triggers: Vec::new(),
                 constraints: Vec::new(),
+                partitions: Vec::new(),
             });
         }
         let chars: Vec<char> = body.chars().collect();

@@ -521,3 +521,22 @@
 - SET / 系统变量：核心上下文识别 `@@`、`@@session.`、`@@global.`、`@@local.` 与变量片段（`SELECT @@version` 等），生成系统变量候选（补充 version/hostname/port/datadir 等常用变量）；`SET @x := ` 正确进入表达式。
 - 事务/锁/管理：`LOCK TABLES tbl [AS] alias ` 补 `READ/WRITE`；`SHOW PROFILE ` 补分析类型/`FOR/LIMIT`；`FLUSH BINARY/ENGINE/ERROR/GENERAL/SLOW/RELAY ` 补 `LOGS`，`FLUSH TABLES ` 补 `WITH`+表名，`WITH READ ` 补 `LOCK`，`FLUSH TABLES users` 补表；`RESET PERSIST/PERSIST_ONLY` 补系统变量，`IF ` 补 `EXISTS`。
 - 账号/权限：`REQUIRE SSL/X509/NONE ` 续补 `AND/CIPHER/ISSUER/SUBJECT/...`，`REQUIRE CIPHER 'x' ` 回 require 尾部；`PASSWORD HISTORY`→`DEFAULT/MAX`、`PASSWORD REUSE`→`INTERVAL`、`PASSWORD REQUIRE`→`CURRENT/DEFAULT`（CREATE/ALTER USER）；`GRANT ... AS user WITH ` 补 `ROLE`。
+
+## 20. MySQL P4 元数据依赖补全（2026-12-17）
+
+新增回归测试 `mysql_p4_metadata_dependent_completions`，并把以下元数据接入 `Catalog` / `CompletionMetadataProvider`（provider 默认实现为空，不影响其他方言与自定义 provider）：
+
+- 分区：`TableInfo.partitions` / `TableMeta.partitions`，从 `information_schema.PARTITIONS` 按 `PARTITION_ORDINAL_POSITION` 加载；补全覆盖 `SELECT/INSERT/REPLACE/DELETE/LOAD DATA|XML/ANALYZE TABLE ... PARTITION (...)` 的括号内分区名列表，以及 `ALTER TABLE ... DROP/TRUNCATE/ANALYZE/REORGANIZE/EXCHANGE PARTITION` 的已有分区名（`TRUNCATE/ANALYZE ... PARTITION` 同时保留 `ALL`）。`PARTITION` 目标表通过 `mysql_partition_target_table` 从 ALTER/LOAD/FROM/INTO/UPDATE/TABLE/JOIN 语句解析。`COALESCE ` 补 `PARTITION` 关键字（修复原先把该位置误映射为分区名的状态）。
+- 事件：`Catalog.events`（`EventInfo { database, name }`）从 `information_schema.EVENTS` 加载；按当前/活动数据库过滤 `ALTER EVENT`、`DROP [EVENT] [IF EXISTS]`、`SHOW CREATE EVENT` 的已有事件名；`CREATE EVENT` 的新事件名保持安静，`DROP EVENT` 同时保留 `IF`。
+- 用户与角色：`Catalog.users` / `Catalog.roles` 从 `mysql.user` 和 `mysql.role_edges` 以 `'user'@'host'` 形式加载。已有账号位补全覆盖 `ALTER USER`、`DROP USER`、`SET PASSWORD FOR`、`SHOW CREATE USER`、`SHOW GRANTS FOR`、`GRANT/REVOKE ... TO/FROM`、`GRANT ... AS`、`RENAME USER` 的旧账号（新账号名保持安静）；已有角色位覆盖 `ALTER/DROP ROLE`、`SET ROLE` / `ALL EXCEPT` 角色列表、`SET DEFAULT ROLE` 角色与 `TO` 用户列表、`SHOW GRANTS ... USING`、`GRANT/REVOKE` 角色列表与 `WITH ROLE` 角色列表。`CREATE USER` / `CREATE ROLE` 仍只提示创建选项/保持安静。
+- 表空间/服务器/日志文件组：`Catalog.tablespaces`（`information_schema.INNODB_TABLESPACES` 用户表空间）、`Catalog.servers`（`mysql.servers`）、`Catalog.logfile_groups`（`information_schema.FILES.LOGFILE_GROUP_NAME`）分别用于 `ALTER/DROP TABLESPACE`、`ALTER/DROP SERVER`、`ALTER/DROP LOGFILE GROUP` 的已有对象名；`CREATE ...` 新对象名保持安静。
+- 元数据加载：`dbcraft-app` 的 `Metadata` 新增 `events/users/roles/tablespaces/servers/logfile_groups` 字段，`Metadata::catalog()` 映射到 `Catalog`；`merge_database_objects` 按数据库合并事件并更新全局账号/对象列表。所有 P4 可选元数据查询均采用 `if let Ok(...)` 静默降级，权限不足或版本缺少对应系统表不影响主元数据加载与补全。
+
+## 21. P0/P1/P2/P4 复核与补漏（2026-12-17）
+
+再次按 `prd/MySQL_SYNTAX.md` 全量探测补全位置，补齐以下剩余缺口（新增回归测试 `mysql_followup_scope_gaps_are_covered`）：
+
+- P0 查询/表达式：JOIN `ON` 条件完成后回到 JOIN 尾部（`WHERE/JOIN/...`）、条件表达式未完成（含 `IN (SELECT ...) AND`）正确进入列/表达式上下文；`EXISTS (` 进入子查询起始；`LATERAL (` 分支；`ANY/SOME/ALL (` 量化子查询括号；表子查询/表别名后的列别名列表保持安静；`GROUP_CONCAT` 的 `ORDER BY`/`SEPARATOR` 与 `CAST(... AS DECIMAL(` 类型参数状态；优化器提示 `SEMIJOIN`/`SUBQUERY` 策略参数。
+- P1 DDL：CREATE/ALTER TABLE 表选项补全（`DATA/INDEX DIRECTORY`、`COMPRESSION`、`TABLESPACE`、`UNION = (tables)`、`STATS_*`、`PACK_KEYS`、`CHECKSUM`、`INSERT_METHOD`、`DELAY_KEY_WRITE`、`ENGINE_ATTRIBUTE`/`SECONDARY_ENGINE_ATTRIBUTE` 等）并完成选项值后的尾部回退；`ALTER ... FIRST` 按语法回表选项尾部（`AFTER` 仍补列名）；表定义内索引属性的 `ENGINE_ATTRIBUTE`；`CREATE TABLESPACE`、`CREATE SERVER FOREIGN DATA WRAPPER`、`CREATE/ALTER LOGFILE GROUP` 的完整选项链；触发器 `FOLLOWS/PRECEDES other` 后直接进入触发器体。
+- P2 存储程序/管理：`CREATE/ALTER PROCEDURE/FUNCTION` 分别使用过程/函数特性列表，修复 `LANGUAGE SQL` 后的错误状态、`SQL SECURITY` 起始状态与 `ALTER` 特性列表（不含 `RETURNS`）；`CREATE ROLE IF NOT EXISTS` 状态；`ALTER USER ... ,` 继续补已有用户；`GRANT ... WITH GRANT OPTION` 后不重复自身并补 `AS`；`REVOKE GRANT OPTION FOR` 补权限、`REVOKE ADMIN OPTION FOR` 补角色/`FROM`；`INSERT ... SET` 的 `AS`/`ON DUPLICATE KEY UPDATE`；`INSERT` 行别名列清单与 `REPLACE VALUES` 尾部；`LOAD ... IGNORE n LINES` 后续选项；`DELETE FROM t PARTITION (...)` 尾部；`SET PASSWORD` 值完成后的安静状态；`SHOW ... WHERE` 按 SHOW 对象提供列（TABLES/COLUMNS/INDEX/TABLE STATUS/VARIABLES/TRIGGERS/EVENTS/STATUS/OPEN TABLES/COLLATION/CHARACTER SET），`LIKE/WHERE` 条件完成后不再重复提示；`SHOW BUDGET_SPILL` 关键字；`DROP ... IF EXISTS` 后不再重复提示 `IF`；`COMMIT WORK AND NO CHAIN`/`ROLLBACK TO SAVEPOINT name` 尾部；`DECLARE CURSOR` 的 `INSENSITIVE/SCROLL` 组合状态；`ANALYZE NO_WRITE_TO_BINLOG` 只补 `TABLE`。
+- P4 元数据：补充 `CREATE/ALTER TABLE ... TABLESPACE [=] name` 与分区定义 `TABLESPACE [=] name` 的已有表空间补全（仍使用 `Catalog.tablespaces` 与 `mysql-tablespace-option-name`）。

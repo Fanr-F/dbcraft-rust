@@ -678,7 +678,7 @@ fn query_tail_clause(tokens: &[Tok]) -> Option<&'static str> {
     match clause_word {
         "group by" => {
             if !complete {
-                return None;
+                return Some("group by");
             }
             if last == "WITH" {
                 return Some("mysql-group-with");
@@ -693,7 +693,7 @@ fn query_tail_clause(tokens: &[Tok]) -> Option<&'static str> {
         }
         "order by" => {
             if !complete {
-                return None;
+                return Some("order by");
             }
             if matches!(last, "ASC" | "DESC") {
                 return Some("mysql-order-tail");
@@ -702,7 +702,7 @@ fn query_tail_clause(tokens: &[Tok]) -> Option<&'static str> {
         }
         "having" => {
             if !complete {
-                return None;
+                return Some("having");
             }
             Some("mysql-having-tail")
         }
@@ -728,7 +728,7 @@ fn query_tail_clause(tokens: &[Tok]) -> Option<&'static str> {
         "window" => None,
         "where" => {
             if !complete {
-                return None;
+                return Some("where");
             }
             Some("mysql-where-tail")
         }
@@ -736,7 +736,7 @@ fn query_tail_clause(tokens: &[Tok]) -> Option<&'static str> {
     }
 }
 
-fn is_incomplete_expression_keyword(word: &str) -> bool {
+pub(crate) fn is_incomplete_expression_keyword(word: &str) -> bool {
     matches!(
         word,
         "AND" | "OR" | "XOR" | "NOT" | "IS" | "LIKE" | "REGEXP" | "RLIKE" | "IN" | "BETWEEN"
@@ -828,6 +828,25 @@ fn from_tail_clause(tokens: &[Tok], from_pos: usize, dialect: Option<Dialect>) -
         if source_tail.len() == 1 && is_word(&source_tail[0], "FROM") {
             return Some("from");
         }
+    }
+    if let Some(on_pos) = top_level_word_positions(source_tail)
+        .iter()
+        .find(|(_, word)| *word == "ON")
+        .map(|(pos, _)| *pos)
+    {
+        let condition = &source_tail[on_pos + 1..];
+        if condition.is_empty() {
+            return Some("on");
+        }
+        let complete = condition.last().is_some_and(|token| {
+            matches!(token, Tok::Word(_) | Tok::Close | Tok::String)
+                && !is_incomplete_expression_keyword(last_word(condition).unwrap_or(""))
+        });
+        return Some(if complete {
+            "mysql-after-join-source"
+        } else {
+            "on"
+        });
     }
     // Check if source is complete (table + optional alias + partition + hints).
     let consumed = skip_table_source(source_tail);
@@ -1122,6 +1141,7 @@ pub(crate) enum ParenOwner {
     PartitionExpression,
     PartitionColumns,
     PartitionValues,
+    UnionTables,
     InsertValues,
     JoinUsingColumns,
     JsonTableColumns,
@@ -1184,11 +1204,12 @@ pub(crate) fn paren_state(tokens: &[Tok], stack: &[usize], dialect: Option<Diale
         ParenOwner::WindowSpec => Some(window_spec_paren(inner)),
         ParenOwner::CheckExpression => Some("mysql-table-def-columns"),
         ParenOwner::GeneratedExpression => Some("mysql-table-def-columns"),
-        ParenOwner::PartitionList => Some(NO_SUGGEST),
+        ParenOwner::PartitionList => Some("mysql-partition-list"),
         ParenOwner::PartitionDefinition => Some(partition_definitions_clause(inner)),
         ParenOwner::PartitionExpression => Some("mysql-partition-expression"),
         ParenOwner::PartitionColumns => Some("mysql-partition-columns"),
         ParenOwner::PartitionValues => Some("mysql-expression"),
+        ParenOwner::UnionTables => Some("mysql-union-tables"),
         ParenOwner::InsertValues => Some("mysql-value-expression"),
         ParenOwner::JoinUsingColumns => Some("mysql-join-using-columns"),
         ParenOwner::JsonTableColumns => Some(json_table_columns_clause(inner)),
@@ -1236,6 +1257,24 @@ fn paren_owner(
         && tokens.get(open + 1).is_none()
     {
         return ParenOwner::Subquery;
+    }
+    // LATERAL (subquery)
+    if prev_word == Some("LATERAL") {
+        return ParenOwner::Subquery;
+    }
+    // EXISTS (subquery)
+    if prev_word == Some("EXISTS") {
+        return ParenOwner::Subquery;
+    }
+    // INSERT/REPLACE ... AS row_alias (col_alias, ...) — names are being defined.
+    if is_insert_row_alias_columns_open(tokens, open) {
+        return ParenOwner::NoSuggest;
+    }
+    // SET PASSWORD = PASSWORD('...') — parentheses hold an expression.
+    if first_word(tokens) == Some("SET")
+        && prev_word == Some("PASSWORD")
+    {
+        return ParenOwner::HandlerValues;
     }
     // HANDLER tbl READ index_name = (value_list)
     if first_word(tokens) == Some("HANDLER")
@@ -1286,6 +1325,10 @@ fn paren_owner(
     // JOIN ... USING (col_list)
     if prev_word == Some("USING") {
         return ParenOwner::JoinUsingColumns;
+    }
+    // Derived/table alias column list: FROM (SELECT ...) d (a, b) / FROM t AS x (a, b)
+    if is_from_alias_columns_open(tokens, open) {
+        return ParenOwner::NoSuggest;
     }
     // WINDOW / OVER (window_spec)
     if prev_word.is_some_and(|w| w == "OVER") || is_window_named_open(before) {
@@ -1358,6 +1401,9 @@ fn paren_owner(
             }
             _ => {}
         }
+    }
+    if is_union_tables_open(tokens, open) {
+        return ParenOwner::UnionTables;
     }
     // ALTER TABLE top-level parentheses.
     if let Some(owner) = alter_paren_owner(before) {
@@ -1659,6 +1705,72 @@ fn is_cte_columns_open(tokens: &[Tok], open: usize) -> bool {
     segment.len() == 1 && matches!(segment.first(), Some(Tok::Word(_)))
 }
 
+fn is_union_tables_open(tokens: &[Tok], open: usize) -> bool {
+    if !matches!(first_word(tokens), Some("CREATE" | "ALTER")) {
+        return false;
+    }
+    let before = &tokens[..open];
+    let words = top_level_word_positions(before);
+    let Some(&(union_pos, _)) = words.iter().rev().find(|(_, word)| *word == "UNION") else {
+        return false;
+    };
+    let after = &before[union_pos + 1..];
+    after.is_empty() || matches!(after, [Tok::Eq])
+}
+
+fn is_insert_row_alias_columns_open(tokens: &[Tok], open: usize) -> bool {
+    if !matches!(first_word(tokens), Some("INSERT" | "REPLACE")) {
+        return false;
+    }
+    open >= 2
+        && is_word(&tokens[open - 2], "AS")
+        && matches!(tokens[open - 1], Tok::Word(_))
+}
+
+fn is_from_alias_stop_word(word: &str) -> bool {
+    matches!(
+        word,
+        "FROM" | "JOIN" | "INNER" | "LEFT" | "RIGHT" | "CROSS" | "NATURAL" | "OUTER"
+            | "STRAIGHT_JOIN" | "ON" | "USING" | "WHERE" | "GROUP" | "BY" | "HAVING"
+            | "ORDER" | "LIMIT" | "OFFSET" | "WINDOW" | "FOR" | "INTO" | "UNION"
+            | "INTERSECT" | "EXCEPT" | "SET" | "VALUES" | "PARTITION" | "INDEX" | "KEY"
+            | "USE" | "IGNORE" | "FORCE" | "AS" | "LOCK" | "AND" | "OR" | "XOR" | "NOT"
+            | "IS" | "LIKE" | "REGEXP" | "RLIKE" | "IN" | "BETWEEN" | "CASE" | "WHEN"
+            | "THEN" | "ELSE" | "DIV" | "MOD" | "COLLATE" | "SELECT"
+    )
+}
+
+fn is_from_alias_columns_open(tokens: &[Tok], open: usize) -> bool {
+    if open < 2 {
+        return false;
+    }
+    if !matches!(
+        first_word(tokens),
+        Some("SELECT" | "WITH" | "TABLE" | "VALUES")
+    ) {
+        return false;
+    }
+    let before = &tokens[..open];
+    if !top_level_word_positions(before)
+        .iter()
+        .any(|(_, word)| *word == "FROM")
+    {
+        return false;
+    }
+    let Some(Tok::Word(alias)) = tokens.get(open - 1) else {
+        return false;
+    };
+    if is_from_alias_stop_word(alias.as_str()) {
+        return false;
+    }
+    match &tokens[open - 2] {
+        Tok::Close => true,
+        Tok::Word(prev) if prev == "AS" => true,
+        Tok::Word(prev) => !is_from_alias_stop_word(prev.as_str()),
+        _ => false,
+    }
+}
+
 fn is_insert_values_open(before: &[Tok]) -> bool {
     // `VALUES ROW(...), ROW(...)`: a ROW tuple after VALUES.
     if matches!(before.last(), Some(Tok::Word(word)) if word == "ROW")
@@ -1943,6 +2055,7 @@ fn partition_definitions_clause(inner: &[Tok]) -> &'static str {
     if matches!(last_tok, Tok::Eq) {
         return match last {
             "ENGINE" => "mysql-table-engine",
+            "TABLESPACE" => "mysql-tablespace-option-name",
             "MAX_ROWS" | "MIN_ROWS" => "mysql-table-option-number",
             "COMMENT" | "DIRECTORY" => "mysql-string-value",
             _ => "mysql-partition-options",
@@ -1961,7 +2074,8 @@ fn partition_definitions_clause(inner: &[Tok]) -> &'static str {
         "ENGINE" => "mysql-table-engine",
         "COMMENT" | "DIRECTORY" => "mysql-string-value",
         "DATA" | "INDEX" => "mysql-partition-directory-keyword",
-        "MAX_ROWS" | "MIN_ROWS" | "TABLESPACE" => "mysql-table-option-eq",
+        "TABLESPACE" => "mysql-tablespace-option-name",
+        "MAX_ROWS" | "MIN_ROWS" => "mysql-table-option-eq",
         _ => "mysql-partition-options",
     }
 }
@@ -1977,6 +2091,9 @@ fn json_table_columns_clause(inner: &[Tok]) -> &'static str {
         return "mysql-data-type";
     }
     let last = *words.last().unwrap_or(&"");
+    if matches!(current.last(), Some(Tok::String)) && last == "PATH" {
+        return "mysql-json-table-tail";
+    }
     match last {
         "PATH" => "mysql-string-value",
         "DEFAULT" => "mysql-expression",
@@ -1995,7 +2112,9 @@ pub(crate) fn is_mysql_table_clause(clause: &str) -> bool {
             | "mysql-replace-target"
             | "mysql-replace-target-only"
             | "mysql-update-target"
+            | "mysql-update-target-only"
             | "mysql-delete-target"
+            | "mysql-delete-target-only"
             | "mysql-delete-from-target"
             | "mysql-delete-using"
             | "mysql-load-table"
@@ -2122,6 +2241,26 @@ pub(crate) fn mysql_opens_on_space(clause: &str) -> bool {
         | "mysql-partition-by"
         | "mysql-partition-kind"
         | "mysql-partition-tail"
+        | "mysql-partition-tail-hash"
+        | "mysql-tablespace-option-name"
+        | "mysql-table-option-directory"
+        | "mysql-union-tables"
+        | "mysql-show-where"
+        | "mysql-insert-row-alias-tail"
+        | "mysql-insert-row-alias-columns-tail"
+        | "mysql-insert-set-tail"
+        | "mysql-group-concat-tail"
+        | "mysql-group-concat-order-tail"
+        | "mysql-quantified-open"
+        | "mysql-alter-routine-characteristics"
+        | "mysql-routine-sql-security-keyword"
+        | "mysql-transaction-release"
+        | "mysql-transaction-after-chain"
+        | "mysql-declare-cursor"
+        | "mysql-declare-cursor-after-insensitive"
+        | "mysql-declare-cursor-after-scroll"
+        | "mysql-revoke-tail"
+        | "mysql-grant-after-option"
         | "mysql-partition-action"
         | "mysql-privileges"
         | "mysql-grant-privileges"
@@ -2147,6 +2286,7 @@ pub(crate) fn mysql_opens_on_space(clause: &str) -> bool {
         | "mysql-transaction-after-no"
         | "mysql-xa-actions"
         | "mysql-maintenance-verb"
+        | "mysql-maintenance-table-keyword"
         | "mysql-flush-target"
         | "mysql-kill-options"
         | "mysql-reset-options"
@@ -2591,6 +2731,26 @@ pub(crate) fn mysql_describe_target_table(statement: &str) -> Option<String> {
             .expect("mysql describe regex")
     });
     let captures = DESC_RE.captures(statement)?;
+    let raw = captures.get(1)?.as_str();
+    Some(raw.chars().filter(|c| !c.is_whitespace()).collect())
+}
+
+/// Target table for a `PARTITION (...)` / partition-name clause used in
+/// SELECT/DML/LOAD/maintenance statements.
+pub(crate) fn mysql_partition_target_table(statement: &str) -> Option<String> {
+    if let Some(target) = mysql_alter_target_table(statement) {
+        return Some(target);
+    }
+    if let Some(target) = mysql_load_target_table(statement) {
+        return Some(target);
+    }
+    static PARTITION_SOURCE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?is)(?:^|\b(?:FROM|INTO|UPDATE|TABLE|JOIN))\s+([`\w.$]+(?:\s*\.\s*[`\w.$]+)*)\s+(?:(?:AS\s+[`\w$]+\s+)|(?:[`\w$]+\s+))?PARTITION\s*\("#,
+        )
+        .expect("mysql partition target regex")
+    });
+    let captures = PARTITION_SOURCE_RE.captures(statement)?;
     let raw = captures.get(1)?.as_str();
     Some(raw.chars().filter(|c| !c.is_whitespace()).collect())
 }

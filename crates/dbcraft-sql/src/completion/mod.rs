@@ -78,11 +78,30 @@ pub struct RoutineInfo {
     pub table_valued: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventInfo {
+    /// MySQL database that owns the event.
+    pub database: Option<String>,
+    pub name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Catalog {
     pub tables: Vec<TableInfo>,
     pub views: Vec<TableInfo>,
     pub routines: Vec<RoutineInfo>,
+    /// MySQL scheduled events loaded from `information_schema.EVENTS`.
+    pub events: Vec<EventInfo>,
+    /// Existing MySQL accounts (`'user'@'host'`) for account-management clauses.
+    pub users: Vec<String>,
+    /// Existing MySQL roles for role-management clauses.
+    pub roles: Vec<String>,
+    /// Existing MySQL tablespaces.
+    pub tablespaces: Vec<String>,
+    /// Existing MySQL foreign servers.
+    pub servers: Vec<String>,
+    /// Existing MySQL NDB logfile groups.
+    pub logfile_groups: Vec<String>,
     /// Databases known for the connection (MSSQL / MySQL; SQLite may list
     /// `main` and attached databases).
     pub databases: Vec<String>,
@@ -178,6 +197,8 @@ pub struct TableInfo {
     pub triggers: Vec<TriggerInfo>,
     /// Constraint names (primary/unique/FK/CHECK) for `DROP CONSTRAINT` etc.
     pub constraints: Vec<String>,
+    /// Partition names for MySQL `PARTITION (...)` clauses.
+    pub partitions: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -417,6 +438,31 @@ pub trait CompletionMetadataProvider {
         _target: &MetadataTarget,
         _qualified_name: &str,
     ) -> Vec<String> {
+        Vec::new()
+    }
+    fn load_partitions(
+        &self,
+        _target: &MetadataTarget,
+        _qualified_name: &str,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+    fn load_events(&self, _database: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn load_users(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn load_roles(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn load_tablespaces(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn load_servers(&self) -> Vec<String> {
+        Vec::new()
+    }
+    fn load_logfile_groups(&self) -> Vec<String> {
         Vec::new()
     }
 }

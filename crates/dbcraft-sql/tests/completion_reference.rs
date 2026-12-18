@@ -2129,7 +2129,14 @@ fn ddl_phases_do_not_spam_keywords() {
             items.iter().all(|item| item.kind == CompletionKind::Keyword) && items.iter().all(|item| !item.label.is_empty()),
             "{dialect:?}"
         );
-        assert!(items.len() <= 40, "{dialect:?} action list too long: {}", items.len());
+        // MySQL ALTER TABLE exposes the full PRD table_options set in addition
+        // to structural actions; keep the list bounded while covering both.
+        let action_limit = if matches!(dialect, Dialect::MySql | Dialect::MariaDb) {
+            60
+        } else {
+            40
+        };
+        assert!(items.len() <= action_limit, "{dialect:?} action list too long: {}", items.len());
         assert!(items.iter().any(|item| item.label == "ADD"));
         assert!(items.iter().all(|item| item.label != "SELECT"));
         let mysql_family = matches!(dialect, Dialect::MySql | Dialect::MariaDb);

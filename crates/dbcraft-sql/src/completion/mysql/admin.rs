@@ -108,16 +108,24 @@ pub(super) fn set_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'s
                 if tail.is_empty() {
                     return Some("mysql-set-default-role");
                 }
-                match last_word(tail) {
-                    Some("TO") => Some("mysql-user-name"),
-                    Some("NONE") | Some("ALL") => Some("mysql-set-default-role-to"),
-                    _ => {
-                        if !tail.iter().any(|t| is_word(t, "TO")) {
-                            Some("mysql-set-default-role-to")
-                        } else {
-                            Some(NO_SUGGEST)
-                        }
+                if let Some(to_pos) = top_level_word_positions(tail)
+                    .iter()
+                    .rev()
+                    .find(|(_, w)| *w == "TO")
+                    .map(|(pos, _)| *pos)
+                {
+                    let after_to = &tail[to_pos + 1..];
+                    if after_to.is_empty() || matches!(after_to.last(), Some(Tok::Comma)) {
+                        return Some("mysql-existing-user-name");
                     }
+                    return Some(NO_SUGGEST);
+                }
+                if matches!(tail.last(), Some(Tok::Comma)) {
+                    return Some("mysql-existing-role-name");
+                }
+                match last_word(tail) {
+                    Some("NONE") | Some("ALL") => Some("mysql-set-default-role-to"),
+                    _ => Some("mysql-set-default-role-to"),
                 }
             } else if is_word(&rest[0], "CHARACTER") {
                 let tail = &rest[1..];
@@ -149,20 +157,22 @@ pub(super) fn set_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option<&'s
             }
             if is_word(&rest[0], "FOR") {
                 if rest.len() == 1 {
-                    return Some("mysql-user-name");
+                    return Some("mysql-existing-user-name");
                 }
                 let tail = &rest[1..];
-                if tail.iter().any(|t| matches!(t, Tok::Eq)) {
-                    return Some("mysql-set-password-value");
+                if let Some(eq_pos) = tail.iter().rposition(|t| matches!(t, Tok::Eq)) {
+                    if eq_pos + 1 >= tail.len() {
+                        return Some("mysql-set-password-value");
+                    }
+                    return Some(NO_SUGGEST);
                 }
                 return Some("mysql-set-operator");
             }
-            if matches!(rest.last(), Some(Tok::Eq)) {
-                let tail_before = &rest[..rest.len() - 1];
-                if tail_before.iter().any(|t| matches!(t, Tok::Eq)) {
+            if matches!(rest[0], Tok::Eq) {
+                if rest.len() == 1 {
                     return Some("mysql-set-password-value");
                 }
-                return Some("mysql-set-password-value");
+                return Some(NO_SUGGEST);
             }
             Some("mysql-set-password")
         }
@@ -350,6 +360,36 @@ pub(super) fn grant_clause(
     }
     let after = &tokens[1..];
     let words = top_level_word_positions(after);
+    if verb == "REVOKE" {
+        if words.first().is_some_and(|(_, word)| *word == "GRANT")
+            && words.get(1).is_some_and(|(_, word)| *word == "OPTION")
+            && words.get(2).is_some_and(|(_, word)| *word == "FOR")
+        {
+            let rest = &after[words[2].0 + 1..];
+            if rest.is_empty() {
+                return Some("mysql-grant-privileges");
+            }
+            let mut synthetic = vec![Tok::Word("REVOKE".into())];
+            synthetic.extend_from_slice(rest);
+            return grant_clause(&synthetic, dialect, "REVOKE");
+        }
+        if words.first().is_some_and(|(_, word)| *word == "ADMIN")
+            && words.get(1).is_some_and(|(_, word)| *word == "OPTION")
+            && words.get(2).is_some_and(|(_, word)| *word == "FOR")
+        {
+            let rest = &after[words[2].0 + 1..];
+            if rest.is_empty() || matches!(rest.last(), Some(Tok::Comma)) {
+                return Some("mysql-existing-role-name");
+            }
+            if top_level_word_positions(rest)
+                .iter()
+                .any(|(_, word)| *word == "FROM")
+            {
+                return grant_principal_clause(rest, verb);
+            }
+            return Some("mysql-revoke-role-from");
+        }
+    }
     let on_pos = words.iter().find(|(_, w)| *w == "ON").map(|(p, _)| *p);
     if let Some(on_pos) = on_pos {
         let after_on = &after[on_pos + 1..];
@@ -395,7 +435,7 @@ fn grant_on_clause(
     if let Some(pos) = to_pos {
         let after_to = &after_on[pos + 1..];
         if after_to.is_empty() {
-            return Some("mysql-user-name");
+            return Some("mysql-existing-user-name");
         }
         return grant_principal_clause(after_to, verb);
     }
@@ -442,20 +482,46 @@ fn grant_on_clause(
     None
 }
 
-fn grant_principal_clause(tail: &[Tok], _verb: &str) -> Option<&'static str> {
-    // tail begins after TO/FROM; user list may be quoted 'user'@'host'.
-    if tail.is_empty() {
-        return Some("mysql-user-name");
+fn grant_principal_clause(tail: &[Tok], verb: &str) -> Option<&'static str> {
+    // Role grants omit ON, so the slice passed from `grant_clause` still
+    // contains the role list and TO/FROM. Focus on the grantee section.
+    let words = top_level_word_positions(tail);
+    if let Some((pos, _)) = words
+        .iter()
+        .rev()
+        .find(|(_, w)| matches!(*w, "TO" | "FROM"))
+        .copied()
+    {
+        return grant_grantee_clause(&tail[pos + 1..], verb);
     }
-    if matches!(tail.last(), Some(Tok::Comma)) {
-        return Some("mysql-user-name");
+    grant_grantee_clause(tail, verb)
+}
+
+fn grant_grantee_clause(tail: &[Tok], verb: &str) -> Option<&'static str> {
+    if tail.is_empty() {
+        return Some("mysql-existing-user-name");
     }
     let words = top_level_word_positions(tail);
+    let role_list = words
+        .windows(2)
+        .any(|pair| pair[0].1 == "WITH" && pair[1].1 == "ROLE");
+    if matches!(tail.last(), Some(Tok::Comma)) {
+        return Some(if role_list {
+            "mysql-existing-role-name"
+        } else {
+            "mysql-existing-user-name"
+        });
+    }
     let last = words.last().map(|(_, w)| *w).unwrap_or("");
     let prev = if words.len() >= 2 {
         words[words.len() - 2].1
     } else {
         ""
+    };
+    let tail_clause = if verb == "REVOKE" {
+        "mysql-revoke-tail"
+    } else {
+        "mysql-grant-tail"
     };
     match last {
         "WITH" => {
@@ -466,21 +532,27 @@ fn grant_principal_clause(tail: &[Tok], _verb: &str) -> Option<&'static str> {
             }
         }
         "GRANT" | "ADMIN" if prev == "WITH" => Some("mysql-grant-with-option"),
-        "OPTION" if prev == "GRANT" || prev == "ADMIN" => Some("mysql-grant-tail"),
+        "OPTION" if prev == "GRANT" || prev == "ADMIN" => {
+            if verb == "GRANT" {
+                Some("mysql-grant-after-option")
+            } else {
+                Some(NO_SUGGEST)
+            }
+        }
         "AS" => Some("mysql-grant-as"),
         "CASCADE" | "RESTRICT" => Some(NO_SUGGEST),
-        "USING" => Some("mysql-user-name"),
-        "ROLE" if prev == "WITH" => Some("mysql-role-name"),
+        "USING" => Some("mysql-existing-role-name"),
+        "ROLE" if prev == "WITH" => Some("mysql-existing-role-name"),
         _ => {
             if matches!(tail.last(), Some(Tok::String)) {
-                return Some("mysql-grant-tail");
+                return Some(tail_clause);
             }
             if words.iter().any(|(_, w)| *w == "WITH") && !tail.iter().any(|t| is_word(t, "OPTION")) {
                 if last == "GRANT" || last == "ADMIN" {
                     return Some("mysql-grant-with-option");
                 }
             }
-            Some("mysql-grant-tail")
+            Some(tail_clause)
         }
     }
 }
@@ -544,7 +616,9 @@ pub(super) fn show_clause(tokens: &[Tok]) -> Option<&'static str> {
         "VARIABLES" | "STATUS" => show_like_where_tail(&after[1..]),
         "PROCESSLIST" => Some(NO_SUGGEST),
         "GRANTS" => show_grants_clause(&after[1..]),
-        "ENGINES" | "PRIVILEGES" | "PLUGINS" | "PROFILES" | "REPLICAS" => Some(NO_SUGGEST),
+        "ENGINES" | "PRIVILEGES" | "PLUGINS" | "PROFILES" | "REPLICAS" | "BUDGET_SPILL" => {
+            Some(NO_SUGGEST)
+        }
         "COLLATION" | "COLLATIONS" | "CHARSET" | "CHARACTER" => {
             show_like_where_tail(&after[1..])
         }
@@ -623,14 +697,24 @@ fn show_like_where_tail(rest: &[Tok]) -> Option<&'static str> {
     if rest.is_empty() {
         return Some("mysql-show-like-where");
     }
-    let last = last_word(rest).unwrap_or("");
+    if matches!(rest.last(), Some(Tok::String)) {
+        return Some(NO_SUGGEST);
+    }
+    let words = top_level_word_positions(rest);
+    let last = words.last().map(|(_, word)| *word).unwrap_or("");
     if last == "LIKE" {
         return Some("mysql-string-value");
     }
     if last == "WHERE" {
         return Some("mysql-show-where");
     }
-    if matches!(rest.last(), Some(Tok::String)) {
+    if words.iter().any(|(_, word)| *word == "WHERE") {
+        let token = rest.last();
+        if matches!(token, Some(Tok::Eq | Tok::Comma | Tok::Other('<' | '>' | '=' | '!')))
+            || matches!(last, "AND" | "OR" | "NOT" | "IS" | "LIKE" | "IN")
+        {
+            return Some("mysql-show-where");
+        }
         return Some(NO_SUGGEST);
     }
     Some("mysql-show-like-where")
@@ -640,12 +724,26 @@ fn show_from_db_tail(rest: &[Tok]) -> Option<&'static str> {
     if rest.is_empty() {
         return Some("mysql-show-tables-tail");
     }
+    if matches!(rest.last(), Some(Tok::String)) {
+        return Some(NO_SUGGEST);
+    }
     let words = top_level_word_positions(rest);
     let last = words.last().map(|(_, w)| *w).unwrap_or("");
+    if last == "WHERE" {
+        return Some("mysql-show-where");
+    }
+    if words.iter().any(|(_, word)| *word == "WHERE") {
+        let token = rest.last();
+        if matches!(token, Some(Tok::Eq | Tok::Comma | Tok::Other('<' | '>' | '=' | '!')))
+            || matches!(last, "AND" | "OR" | "NOT" | "IS" | "LIKE" | "IN")
+        {
+            return Some("mysql-show-where");
+        }
+        return Some(NO_SUGGEST);
+    }
     match last {
         "FROM" | "IN" => Some("use"),
         "LIKE" => Some("mysql-string-value"),
-        "WHERE" => Some("mysql-show-where"),
         _ => {
             if words.iter().any(|(_, w)| matches!(*w, "FROM" | "IN")) {
                 match last {
@@ -663,8 +761,23 @@ fn show_columns_clause(rest: &[Tok]) -> Option<&'static str> {
     if rest.is_empty() {
         return Some("mysql-show-columns-from");
     }
+    if matches!(rest.last(), Some(Tok::String)) {
+        return Some(NO_SUGGEST);
+    }
     let words = top_level_word_positions(rest);
     let last = words.last().map(|(_, w)| *w).unwrap_or("");
+    if last == "WHERE" {
+        return Some("mysql-show-where");
+    }
+    if words.iter().any(|(_, word)| *word == "WHERE") {
+        let token = rest.last();
+        if matches!(token, Some(Tok::Eq | Tok::Comma | Tok::Other('<' | '>' | '=' | '!')))
+            || matches!(last, "AND" | "OR" | "NOT" | "IS" | "LIKE" | "IN")
+        {
+            return Some("mysql-show-where");
+        }
+        return Some(NO_SUGGEST);
+    }
     match last {
         "FROM" | "IN" => {
             // if a FROM/IN appeared earlier, this is the database; otherwise table
@@ -739,7 +852,20 @@ fn show_create_clause(rest: &[Tok]) -> Option<&'static str> {
                 Some(NO_SUGGEST)
             }
         }
-        "EVENT" | "USER" => Some(NO_SUGGEST),
+        "EVENT" => {
+            if tail.is_empty() {
+                Some("mysql-show-create-event")
+            } else {
+                Some(NO_SUGGEST)
+            }
+        }
+        "USER" => {
+            if tail.is_empty() {
+                Some("mysql-show-create-user")
+            } else {
+                Some(NO_SUGGEST)
+            }
+        }
         _ => Some("mysql-show-create"),
     }
 }
@@ -749,10 +875,10 @@ fn show_grants_clause(rest: &[Tok]) -> Option<&'static str> {
         return Some("mysql-show-grants-for");
     }
     if rest.last().is_some_and(|t| is_word(t, "FOR")) {
-        return Some("mysql-user-name");
+        return Some("mysql-existing-user-name");
     }
     if rest.last().is_some_and(|t| is_word(t, "USING")) {
-        return Some("mysql-role-name");
+        return Some("mysql-existing-role-name");
     }
     let words = top_level_word_positions(rest);
     if words.iter().any(|(_, w)| *w == "USING") {
@@ -761,7 +887,7 @@ fn show_grants_clause(rest: &[Tok]) -> Option<&'static str> {
         if rest.len() >= 2 {
             Some("mysql-show-grants-using")
         } else {
-            Some("mysql-user-name")
+            Some("mysql-existing-user-name")
         }
     } else {
         Some("mysql-show-grants-for")
@@ -854,6 +980,9 @@ fn explain_clause(after: &[Tok], dialect: Option<Dialect>) -> Option<&'static st
             if body.is_empty() {
                 return Some("mysql-explain-body");
             }
+            if is_word(&body[0], "FOR") {
+                return explain_clause(body, dialect);
+            }
             return explain_body_clause(body, dialect);
         }
         "ANALYZE" => {
@@ -941,7 +1070,11 @@ pub(super) fn maintenance_clause(tokens: &[Tok], verb: &str) -> Option<&'static 
         }
     }
     if i >= after.len() {
-        return Some("mysql-maintenance-verb");
+        return Some(if i > 0 {
+            "mysql-maintenance-table-keyword"
+        } else {
+            "mysql-maintenance-verb"
+        });
     }
     if !is_word(&after[i], "TABLE") {
         return Some("mysql-maintenance-verb");
@@ -1090,7 +1223,7 @@ pub(super) fn reset_clause(tokens: &[Tok]) -> Option<&'static str> {
                 if rest.len() == 1 {
                     Some("mysql-if-exists")
                 } else if is_word(&rest[1], "EXISTS") {
-                    if rest.len() == 2 {
+                    if rest.len() == 2 || matches!(rest.last(), Some(Tok::Comma)) {
                         Some("mysql-reset-persist")
                     } else {
                         Some(NO_SUGGEST)
@@ -1234,16 +1367,14 @@ fn commit_rollback_clause(after: &[Tok], rollback: bool) -> Option<&'static str>
     }
     let words = top_level_word_positions(after);
     let last = words.last().map(|(_, w)| *w).unwrap_or("");
-    let prev = if words.len() >= 2 {
-        words[words.len() - 2].1
-    } else {
-        ""
-    };
-    if rollback && last == "TO" {
-        return Some("mysql-rollback-to");
-    }
-    if rollback && prev == "TO" {
-        if last == "SAVEPOINT" {
+    if rollback
+        && let Some(to_index) = words.iter().rposition(|(_, word)| *word == "TO")
+    {
+        let after_to = &words[to_index + 1..];
+        if after_to.is_empty() {
+            return Some("mysql-rollback-to");
+        }
+        if after_to.len() == 1 && after_to[0].1 == "SAVEPOINT" {
             return Some("mysql-savepoint-name");
         }
         return Some(NO_SUGGEST);
@@ -1251,8 +1382,11 @@ fn commit_rollback_clause(after: &[Tok], rollback: bool) -> Option<&'static str>
     match last {
         "WORK" => Some("mysql-transaction-after-work"),
         "AND" => Some("mysql-transaction-after-and"),
+        "NO" if words.iter().any(|(_, word)| *word == "CHAIN") => {
+            Some("mysql-transaction-release")
+        }
         "NO" => Some("mysql-transaction-after-no"),
-        "CHAIN" => Some("mysql-transaction-after-no"),
+        "CHAIN" => Some("mysql-transaction-after-chain"),
         "RELEASE" => Some(NO_SUGGEST),
         "TO" if rollback => Some("mysql-rollback-to"),
         _ => Some("mysql-transaction-after-commit"),
@@ -1411,8 +1545,18 @@ pub(super) fn declare_clause(tokens: &[Tok], dialect: Option<Dialect>) -> Option
             return select_clause(body, dialect);
         }
         Some("mysql-declare-cursor-for")
-    } else if words.iter().any(|(_, w)| matches!(*w, "INSENSITIVE" | "SCROLL")) && !words.iter().any(|(_, w)| *w == "CURSOR") {
-        Some("mysql-declare-cursor-options")
+    } else if words.iter().any(|(_, w)| matches!(*w, "INSENSITIVE" | "SCROLL"))
+        && !words.iter().any(|(_, w)| *w == "CURSOR")
+    {
+        let has_insensitive = words.iter().any(|(_, w)| *w == "INSENSITIVE");
+        let has_scroll = words.iter().any(|(_, w)| *w == "SCROLL");
+        if has_insensitive && has_scroll {
+            Some("mysql-declare-cursor")
+        } else if has_insensitive {
+            Some("mysql-declare-cursor-after-insensitive")
+        } else {
+            Some("mysql-declare-cursor-after-scroll")
+        }
     } else if let Some(cond_pos) = words.iter().find(|(_, w)| *w == "CONDITION").map(|(p, _)| *p) {
         let tail = &after[cond_pos + 1..];
         if tail.is_empty() {
