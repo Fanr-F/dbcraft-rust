@@ -4081,16 +4081,12 @@ impl<'a> TreeUi<'a> {
             name_max,
         );
         let summary = match profile.kind {
-            ConnectionKind::Sqlite => Path::new(&profile.target)
-                .file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or(profile.target.as_str())
-                .to_string(),
-            _ => profile
-                .database
-                .clone()
-                .filter(|database| !database.trim().is_empty())
-                .unwrap_or_else(|| "未选择数据库".into()),
+            // SQLite 显示完整文件路径。
+            ConnectionKind::Sqlite => profile.target.clone(),
+            // 连接级只显示服务地址（IP/主机），不显示数据库名。
+            ConnectionKind::Mysql | ConnectionKind::Mssql => {
+                connection_target_label(profile)
+            }
         };
         let mut subtitle_parts = vec![profile.kind.label().to_string()];
         if let Some(server_name) = profile
