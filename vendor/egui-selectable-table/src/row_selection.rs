@@ -406,6 +406,23 @@ where
         self.active_rows.clear();
     }
 
+    /// Selects every cell in `column` and clears any previous selection.
+    pub fn select_column(&mut self, column: &F) {
+        if self.formatted_rows.is_empty() || !self.column_number.contains_key(column) {
+            return;
+        }
+        self.active_columns.clear();
+        self.active_columns.insert(column.clone());
+        self.active_rows.clear();
+        self.last_active_row = None;
+        self.last_active_column = None;
+        for row in &mut self.formatted_rows {
+            row.selected_columns.clear();
+            row.selected_columns.insert(column.clone());
+            self.active_rows.insert(row.id);
+        }
+    }
+
     /// Selects all rows and columns in the table.
     ///
     /// After calling this method, all rows will have all columns selected and visible immediately.
@@ -415,15 +432,15 @@ where
     /// table.select_all(); // Selects all rows and columns.
     /// ```
     pub fn select_all(&mut self) {
+        self.active_columns.clear();
         self.active_columns.extend(self.all_columns.clone());
         self.active_rows.clear();
         self.last_active_row = None;
         self.last_active_column = None;
 
         for row in &mut self.formatted_rows {
-            if row.selected_columns.len() != self.all_columns.len() {
-                row.selected_columns.extend(self.all_columns.clone());
-            }
+            row.selected_columns.clear();
+            row.selected_columns.extend(self.all_columns.clone());
             self.active_rows.insert(row.id);
         }
     }
@@ -558,10 +575,14 @@ where
                     }
                     first_field = false;
                     if row.selected_columns.contains(&ongoing_column) {
-                        let text = ongoing_column.column_text(&row.row_data);
-                        to_copy.push_str(
-                            &text.replace('\t', " ").replace(['\r', '\n'], " "),
-                        );
+                        let text = ongoing_column.clipboard_text(&row.row_data);
+                        if text.contains(['\t', '\r', '\n', '"']) {
+                            to_copy.push('"');
+                            to_copy.push_str(&text.replace('"', "\"\""));
+                            to_copy.push('"');
+                        } else {
+                            to_copy.push_str(&text);
+                        }
                     }
                 }
                 if self.last_column() == ongoing_column {

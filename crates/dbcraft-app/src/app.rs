@@ -13,8 +13,8 @@ use dbcraft_sql::highlight::HighlightKind;
 use dbcraft_sql::{Catalog, Dialect, check_statement, split_statements, statement_at};
 use dbcraft_storage::{
     AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, CustomSnippet, DraftStore,
-    HistoryEntry, HistoryMeta, HistoryStore, ParsedSnippetFile, QueryDraft, SnippetDialect,
-    SqlKeywordCase, ThemeMode, default_snippets, merge_snippets, normalize_shortcut,
+    GridLayoutSettings, HistoryEntry, HistoryMeta, HistoryStore, ParsedSnippetFile, QueryDraft,
+    SnippetDialect, SqlKeywordCase, ThemeMode, default_snippets, merge_snippets, normalize_shortcut,
     normalize_snippets, overwrite_with_imported, parse_snippet_file, serialize_snippets,
     snippet_scopes_conflict,
 };
@@ -456,6 +456,14 @@ impl Session for ReadOnlySession {
     fn interrupt(&self) {
         self.inner.interrupt();
     }
+}
+
+fn grid_layout_key(connection_id: u64, table: &TableData) -> String {
+    format!(
+        "{connection_id}:{}:{}",
+        table.database.as_deref().unwrap_or(""),
+        table.table
+    )
 }
 
 struct QueryTab {
@@ -1367,10 +1375,11 @@ struct ExportRequest {
 /// State of the reference-style result export modal (`ExportDialog`).
 #[derive(Clone)]
 struct ResultExportDraft {
-    result_index: usize,
-    result_count: usize,
+    connection_id: u64,
     connection_kind: ConnectionKind,
-    title: String,
+    /// Database bound to the source tab; `None` follows the connection's
+    /// current database when opening the generated SQL in a new query tab.
+    database: Option<String>,
     columns: Vec<String>,
     rows: Vec<Vec<DbValue>>,
     format: ExportKind,
@@ -1378,8 +1387,41 @@ struct ResultExportDraft {
     header: bool,
     null_marker: String,
     table_name: String,
-    selected_only: bool,
     error: Option<String>,
+}
+
+/// Connection context captured from a result grid's source tab so the
+/// export dialog can both save SQL and open it in a query tab bound to the
+/// same connection/database.
+#[derive(Clone)]
+struct ResultExportContext {
+    connection_id: u64,
+    connection_kind: ConnectionKind,
+    database: Option<String>,
+}
+
+impl ResultExportContext {
+    fn from_tab(tab: &QueryTab) -> Self {
+        let table_database = tab
+            .table
+            .as_ref()
+            .and_then(|table| table.database.as_deref());
+        Self {
+            connection_id: tab.connection_id,
+            connection_kind: tab.kind,
+            database: result_export_database(table_database, tab.completion_database.as_deref()),
+        }
+    }
+}
+
+fn result_export_database(
+    table_database: Option<&str>,
+    completion_database: Option<&str>,
+) -> Option<String> {
+    table_database
+        .filter(|database| !database.trim().is_empty())
+        .or_else(|| completion_database.filter(|database| !database.trim().is_empty()))
+        .map(str::to_string)
 }
 
 #[derive(Clone)]
@@ -1474,7 +1516,10 @@ enum SearchAction {
 
 impl DbCraftApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let data_dir = paths::data_dir();
+        Self::new_in(cc, paths::data_dir())
+    }
+
+    fn new_in(cc: &eframe::CreationContext<'_>, data_dir: PathBuf) -> Self {
         let _ = std::fs::create_dir_all(&data_dir);
 
         let mut settings = AppSettings::load_or_default(paths::settings_path(&data_dir));
@@ -5629,7 +5674,7 @@ impl DbCraftApp {
 
     fn poll_jobs(&mut self, ctx: &egui::Context) {
         let mut history_events: Vec<(String, u64, bool, HistoryMeta)> = Vec::new();
-        let mut use_events: Vec<(u64, String)> = Vec::new();
+        let mut use_events: Vec<(usize, u64, String)> = Vec::new();
         let mut any_running = false;
 
         for index in 0..self.tabs.len() {
@@ -5639,6 +5684,13 @@ impl DbCraftApp {
             let mut keep = true;
             let connection_id = self.tabs[index].connection_id;
             let tab_kind = self.tabs[index].kind;
+            let layout_key = self.tabs[index]
+                .table
+                .as_ref()
+                .map(|table| grid_layout_key(connection_id, table));
+            let saved_layout = layout_key
+                .as_ref()
+                .and_then(|key| self.settings.grid_layouts.get(key).cloned());
             let history_meta = HistoryMeta {
                 connection_id: Some(connection_id),
                 connection_name: self
@@ -5710,6 +5762,22 @@ impl DbCraftApp {
                                 grid.set_result(&result);
                                 grid.set_statement(tab.current_sql.clone());
                                 if let Some(table) = &tab.table {
+                                    if let Some(key) = &layout_key {
+                                        grid.set_layout_key(Some(key.clone()));
+                                        if let Some(layout) = &saved_layout {
+                                            grid.apply_layout(layout);
+                                        }
+                                        grid.set_required_columns(
+                                            table
+                                                .columns
+                                                .iter()
+                                                .filter(|column| {
+                                                    column.not_null && !column.auto_increment
+                                                })
+                                                .map(|column| column.name.clone())
+                                                .collect(),
+                                        );
+                                    }
                                     if let Some(rowid) = &table.rowid {
                                         grid.hide_column(rowid);
                                     }
@@ -5764,7 +5832,7 @@ impl DbCraftApp {
                             } else if tab.error.is_none() {
                                 tab.summary = format!("完成 / {elapsed_ms:.1} ms");
                                 if let Some(database) = applied_use.take() {
-                                    use_events.push((connection_id, database));
+                                    use_events.push((index, connection_id, database));
                                 }
                             }
                             keep = false;
@@ -5792,7 +5860,10 @@ impl DbCraftApp {
             self.save_history();
         }
 
-        for (connection_id, database) in use_events {
+        for (tab_index, connection_id, database) in use_events {
+            if let Some(tab) = self.tabs.get_mut(tab_index) {
+                tab.completion_database = Some(database.clone());
+            }
             self.apply_current_database(connection_id, database);
         }
 
@@ -8034,11 +8105,14 @@ impl DbCraftApp {
 
     fn show_results(&mut self, ui: &mut egui::Ui) {
         let mut export: Option<ResultExportDraft> = None;
+        let mut layout_update: Option<(String, GridLayoutSettings)> = None;
+        let mut post_status: Option<String> = None;
         let mut activated_cell: Option<(String, DbValue)> = None;
         let mut sort_request: Option<(usize, String, bool)> = None;
         let mut view_toggle: Option<ResultPane> = None;
         let mut reload_table = false;
         let mut open_insert = false;
+        let mut paste_clipboard = false;
         let mut delete_rows = false;
         let mut save_edits = false;
 
@@ -8117,10 +8191,7 @@ impl DbCraftApp {
                 } else {
                     Some(("尚未执行".to_string(), false))
                 };
-                let has_export = has_result;
                 let show_columns_hint = !editable && has_result;
-                let export_title = tab.title.clone();
-                let export_count = tab.results.len();
                 let read_only_hint = if table.read_only {
                     "当前为只读连接：禁止编辑数据与结构".to_string()
                 } else if !supports_inline_edit(table.kind) {
@@ -8176,19 +8247,6 @@ impl DbCraftApp {
                             );
                         }
                     }
-                    bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if has_export {
-                            result_export_menu(
-                                ui,
-                                &mut tab.results[selected],
-                                selected,
-                                export_count,
-                                tab.kind,
-                                &export_title,
-                                &mut export,
-                            );
-                        }
-                    });
                 }
 
                 egui::Frame::new()
@@ -8545,6 +8603,20 @@ impl DbCraftApp {
                                 }
                                 if pane_button(
                                     ui,
+                                    "从 Excel 粘贴",
+                                    PaneButtonKind::Default,
+                                    editing_now && !running,
+                                    &tokens,
+                                )
+                                .on_hover_text(
+                                    "从 Excel / 剪贴板批量粘贴多行多列；从首个可写单元格开始写入待提交修改。按位置粘贴请用网格内 Ctrl+V",
+                                )
+                                .clicked()
+                                {
+                                    paste_clipboard = true;
+                                }
+                                if pane_button(
+                                    ui,
                                     "撤销",
                                     PaneButtonKind::Default,
                                     editing_now && can_undo > 0 && !running,
@@ -8777,25 +8849,6 @@ impl DbCraftApp {
                                 .color(tokens.text.muted),
                         );
                     }
-                    bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !show_plan
-                            && !show_responses
-                            && result_set_indices.len() == 1
-                            && let Some(result_index) = result_set_indices.first().copied()
-                        {
-                            let export_title = tab.title.clone();
-                            let kind = tab.kind;
-                            result_export_menu(
-                                ui,
-                                &mut tab.results[result_index],
-                                0,
-                                1,
-                                kind,
-                                &export_title,
-                                &mut export,
-                            );
-                        }
-                    });
                 }
                 if show_plan {
                     render_plan_inline(ui, tab, &tokens);
@@ -8833,6 +8886,35 @@ impl DbCraftApp {
             if let Some(view) = view_toggle {
                 tab.result_pane = view;
             }
+            for grid in &mut tab.results {
+                if let Some(update) = grid.take_layout_update() {
+                    layout_update = Some(update);
+                }
+                if tab.table.is_some() && grid.take_delete_request() {
+                    delete_rows = true;
+                }
+            }
+            if paste_clipboard {
+                let pasted = arboard::Clipboard::new()
+                    .ok()
+                    .and_then(|mut clipboard| clipboard.get_text().ok())
+                    .unwrap_or_default();
+                post_status = Some(if pasted.is_empty() {
+                    "剪贴板没有可粘贴的文本".into()
+                } else {
+                    let selected = tab.selected_result;
+                    let count = tab
+                        .results
+                        .get_mut(selected)
+                        .map(|grid| grid.paste_clipboard_at_start(&pasted))
+                        .unwrap_or(0);
+                    if count > 0 {
+                        format!("已粘贴 {count} 个单元格（待提交修改）")
+                    } else {
+                        "没有可粘贴的单元格，或当前网格不在编辑状态".into()
+                    }
+                });
+            }
             if let Some((column, value)) = activated_cell {
                 self.cell_viewer = Some(CellViewer::from_value(column, value));
             }
@@ -8855,6 +8937,13 @@ impl DbCraftApp {
             }
         } else {
             ui.weak("没有打开的查询");
+        }
+        if let Some((key, layout)) = layout_update {
+            self.settings.grid_layouts.insert(key, layout);
+            self.save_settings();
+        }
+        if let Some(message) = post_status {
+            self.status = message;
         }
     }
 
@@ -15777,51 +15866,25 @@ impl DbCraftApp {
     }
 
     fn perform_result_export(&mut self, draft: &ResultExportDraft) -> Result<bool, String> {
-        if draft.format == ExportKind::Sql && draft.table_name.trim().is_empty() {
-            return Err("SQL Insert 需要填写目标表名。".into());
-        }
+        let sql_script = if draft.format == ExportKind::Sql {
+            Some(result_export_insert_sql(draft)?)
+        } else {
+            None
+        };
         let (extension, label) = match draft.format {
             ExportKind::Csv => ("csv", "CSV"),
             ExportKind::Json => ("json", "JSON"),
             ExportKind::Sql => ("sql", "SQL"),
             ExportKind::Xlsx => ("xlsx", "Excel"),
         };
-        let suffix = if draft.result_count > 1 {
-            format!("_{}", draft.result_index + 1)
-        } else {
-            String::new()
-        };
-        let selection = if draft.selected_only { "_selection" } else { "" };
-        let base = match draft.format {
-            ExportKind::Sql => {
-                let cleaned: String = draft
-                    .table_name
-                    .trim()
-                    .chars()
-                    .map(|character| {
-                        if "\\/:*?\"<>|".contains(character) {
-                            '_'
-                        } else {
-                            character
-                        }
-                    })
-                    .collect();
-                if cleaned.trim().is_empty() {
-                    "result".into()
-                } else {
-                    cleaned.trim().to_string()
-                }
-            }
-            _ => "result".to_string(),
-        };
-        let default_name = format!("{base}{suffix}{selection}.{extension}");
+        let default_name = result_export_default_filename(draft);
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(&default_name)
             .add_filter(label, &[extension])
             .set_title("导出结果")
             .save_file()
         else {
-            return Ok(false);
+            return Ok(true);
         };
         let content: Vec<u8> = match draft.format {
             ExportKind::Csv => {
@@ -15836,26 +15899,52 @@ impl DbCraftApp {
                 csv.into_bytes()
             }
             ExportKind::Json => to_json(&draft.columns, &draft.rows).into_bytes(),
-            ExportKind::Sql => {
-                let dialect = match draft.connection_kind {
-                    ConnectionKind::Sqlite => InsertDialect::Sqlite,
-                    ConnectionKind::Mysql => InsertDialect::Mysql,
-                    ConnectionKind::Mssql => InsertDialect::Mssql,
-                };
-                to_insert_sql_dialect(
-                    draft.table_name.trim(),
-                    &draft.columns,
-                    &draft.rows,
-                    dialect,
-                )
-                .into_bytes()
-            }
+            ExportKind::Sql => sql_script.unwrap_or_default().into_bytes(),
             ExportKind::Xlsx => to_xlsx(&draft.columns, &draft.rows)
                 .map_err(|error| format!("导出失败：{error}"))?,
         };
         std::fs::write(&path, content).map_err(|error| format!("导出失败：{error}"))?;
         self.status = format!("已导出 {}", path.display());
         Ok(true)
+    }
+
+    fn open_result_sql_in_query(&mut self, draft: &ResultExportDraft) -> Result<(), String> {
+        if draft.format != ExportKind::Sql {
+            return Err("只有 SQL Insert 支持在查询中打开。".into());
+        }
+        if draft.rows.is_empty() {
+            return Err("没有可导出的数据。".into());
+        }
+        let sql = result_export_insert_sql(draft)?;
+        if self.connections.get(draft.connection_id).is_none() {
+            return Err("原连接已不存在，无法在查询中打开。".into());
+        }
+        let Some(index) =
+            self.create_empty_query_tab(draft.connection_id, draft.database.as_deref())
+        else {
+            return Err(format!("无法在查询中打开：{}", self.status));
+        };
+        let table = draft.table_name.trim();
+        let title = format!("SQL 导出 · {table}");
+        let row_count = draft.rows.len();
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.editor.load(&sql);
+            tab.title = title;
+            tab.summary = format!("已生成 {row_count} 条 INSERT 语句");
+            tab.results.clear();
+            tab.selected_result = 0;
+            tab.error = None;
+            tab.current_sql.clear();
+            tab.statement_total = 0;
+            tab.failed_statement = None;
+            tab.plans.clear();
+            tab.plan_labels.clear();
+            tab.plan_selected = 0;
+            tab.plan_error = None;
+            tab.plan_actual = false;
+        }
+        self.status = format!("已在新查询中打开 {row_count} 条 INSERT 语句");
+        Ok(())
     }
 
     fn show_result_export_dialog(&mut self, ctx: &egui::Context) {
@@ -15865,11 +15954,20 @@ impl DbCraftApp {
         let tokens = Tokens::of(ctx);
         let mut close = false;
         let mut do_export = false;
-        let subtitle = format!(
-            "将 {} 行 × {} 列导出为文件；数据以数据库返回值为准。",
-            draft.rows.len(),
-            draft.columns.len()
-        );
+        let mut do_open_in_query = false;
+        let subtitle = if draft.format == ExportKind::Sql {
+            format!(
+                "将 {} 行 × {} 列导出为 SQL Insert 文件，或直接在查询中打开；数据以数据库返回值为准。",
+                draft.rows.len(),
+                draft.columns.len()
+            )
+        } else {
+            format!(
+                "将 {} 行 × {} 列导出为文件；数据以数据库返回值为准。",
+                draft.rows.len(),
+                draft.columns.len()
+            )
+        };
         let row_count = draft.rows.len();
         let can_export = row_count > 0;
         let response = egui::Modal::new(egui::Id::unique("result-export-dialog"))
@@ -15966,7 +16064,7 @@ impl DbCraftApp {
                     modal_note(
                         ui,
                         &format!(
-                            "CSV 使用 UTF-8 BOM + CRLF，NULL 按上方选项输出；JSON 区分 null 与空串；SQL Insert 按当前方言转义标识符与字符串；Excel 生成单工作表 .xlsx，数字保持数值、NULL 留空。导出只包含已加载的 {row_count} 行。"
+                            "CSV 使用 UTF-8 BOM + CRLF，NULL 按上方选项输出；JSON 区分 null 与空串；SQL Insert 按当前方言转义标识符与字符串；Excel 生成单工作表 .xlsx，数字保持数值、NULL 留空。导出只包含已加载的 {row_count} 行。SQL Insert 还可选择「在查询中打开」直接载入新查询标签，不会自动执行。"
                         ),
                         &tokens,
                     );
@@ -15983,16 +16081,35 @@ impl DbCraftApp {
                         can_export,
                         &tokens,
                     )
+                    .on_hover_text("选择保存位置并导出为文件")
                     .clicked()
                     {
                         do_export = true;
+                    }
+                    if draft.format == ExportKind::Sql
+                        && pane_button(
+                            ui,
+                            "在查询中打开",
+                            PaneButtonKind::Default,
+                            can_export,
+                            &tokens,
+                        )
+                        .on_hover_text("生成 SQL Insert 并载入新的查询标签，不会自动执行")
+                        .clicked()
+                    {
+                        do_open_in_query = true;
                     }
                 });
             });
         if response.should_close() {
             close = true;
         }
-        if do_export {
+        if do_open_in_query {
+            if let Err(error) = self.open_result_sql_in_query(&draft) {
+                draft.error = Some(error);
+                self.result_export_dialog = Some(draft);
+            }
+        } else if do_export {
             match self.perform_result_export(&draft) {
                 Ok(true) => {}
                 Ok(false) => self.result_export_dialog = Some(draft),
@@ -17364,11 +17481,13 @@ fn render_result_body(
         return;
     }
 
+    let export_context = ResultExportContext::from_tab(tab);
     if mode == ResultBodyMode::All {
         render_generic_results(
             ui,
             tab,
             tokens,
+            &export_context,
             export,
             activated_cell,
             sort_request,
@@ -17411,6 +17530,7 @@ fn render_result_body(
                 let height = (ui.available_height() - 2.0).max(180.0);
                 let grid = &mut tab.results[result_index];
                 grid.show_sized(ui, height);
+                take_grid_export_request(grid, &export_context, export);
                 if let Some((column, value)) = grid.take_activated_cell() {
                     *activated_cell = Some((column, value));
                 }
@@ -17453,8 +17573,6 @@ fn render_result_body(
                             let statement =
                                 tab.results[result_index].statement().to_string();
                             let meta = tab.results[result_index].meta_text();
-                            let title = tab.title.clone();
-                            let kind = tab.kind;
                             let prev = if display_index > 0 {
                                 let prev_index = indices[display_index - 1];
                                 Some((
@@ -17486,17 +17604,7 @@ fn render_result_body(
                                         &meta,
                                         &statement,
                                         tokens,
-                                        |ui| {
-                                            result_export_menu(
-                                                ui,
-                                                &mut tab.results[result_index],
-                                                display_index,
-                                                result_count,
-                                                kind,
-                                                &title,
-                                                export,
-                                            );
-                                        },
+                                        |_| {},
                                     );
                                 });
                                 render_card_divider(ui, tokens);
@@ -17513,6 +17621,7 @@ fn render_result_body(
                                             script_card_height(tab, result_index, rows);
                                         let grid = &mut tab.results[result_index];
                                         grid.show_sized(ui, height);
+                                        take_grid_export_request(grid, &export_context, export);
                                         if let Some((column, value)) =
                                             grid.take_activated_cell()
                                         {
@@ -17560,6 +17669,7 @@ fn render_generic_results(
     ui: &mut egui::Ui,
     tab: &mut QueryTab,
     tokens: &Tokens,
+    export_context: &ResultExportContext,
     export: &mut Option<ResultExportDraft>,
     activated_cell: &mut Option<(String, DbValue)>,
     sort_request: &mut Option<(usize, String, bool)>,
@@ -17594,6 +17704,7 @@ fn render_generic_results(
                 let height = (ui.available_height() - 2.0).max(180.0);
                 let grid = &mut tab.results[0];
                 grid.show_sized(ui, height);
+                take_grid_export_request(grid, export_context, export);
                 if let Some((column, value)) = grid.take_activated_cell() {
                     *activated_cell = Some((column, value));
                 }
@@ -17604,7 +17715,6 @@ fn render_generic_results(
         return;
     }
     let tab_id = tab.id;
-    let result_count = tab.results.len();
     egui::ScrollArea::vertical()
         .id_salt(("results-scroll", tab_id))
         .auto_shrink([false, false])
@@ -17624,19 +17734,7 @@ fn render_generic_results(
                                 &meta,
                                 &statement,
                                 tokens,
-                                |ui| {
-                                    let title = tab.title.clone();
-                                    let kind = tab.kind;
-                                    result_export_menu(
-                                        ui,
-                                        &mut tab.results[result_index],
-                                        result_index,
-                                        result_count,
-                                        kind,
-                                        &title,
-                                        export,
-                                    );
-                                },
+                                |_| {},
                             );
                         });
                         render_card_divider(ui, tokens);
@@ -17652,6 +17750,7 @@ fn render_generic_results(
                                     let height = script_grid_height(rows);
                                     let grid = &mut tab.results[result_index];
                                     grid.show_sized(ui, height);
+                                    take_grid_export_request(grid, export_context, export);
                                     if let Some((column, value)) =
                                         grid.take_activated_cell()
                                     {
@@ -18144,72 +18243,15 @@ fn render_result_error(ui: &mut egui::Ui, error: &str, tokens: &Tokens) {
         });
 }
 
-fn result_export_menu(
-    ui: &mut egui::Ui,
+fn result_export_draft_from_selection(
     grid: &mut ResultGrid,
-    result_index: usize,
-    result_count: usize,
-    kind: ConnectionKind,
-    title: &str,
-    export: &mut Option<ResultExportDraft>,
-) {
-    if !grid.has_result() {
-        return;
-    }
-    let selected_count = grid.selected_cell_count();
-    let title = title.to_string();
-    ui.menu_button("导出", |ui| {
-        if ui.button("导出结果…").clicked() {
-            if let Some(draft) = open_export_draft(
-                grid,
-                result_index,
-                result_count,
-                kind,
-                &title,
-                false,
-            ) {
-                *export = Some(draft);
-            }
-            ui.close();
-        }
-        if selected_count > 0
-            && ui
-                .button(format!("导出选中区域…（{selected_count} 格）"))
-                .clicked()
-        {
-            if let Some(draft) = open_export_draft(
-                grid,
-                result_index,
-                result_count,
-                kind,
-                &title,
-                true,
-            ) {
-                *export = Some(draft);
-            }
-            ui.close();
-        }
-    });
-}
-
-fn open_export_draft(
-    grid: &mut ResultGrid,
-    selected: usize,
-    result_count: usize,
-    kind: ConnectionKind,
-    title: &str,
-    selected_only: bool,
+    context: &ResultExportContext,
 ) -> Option<ResultExportDraft> {
-    let (columns, rows) = if selected_only {
-        grid.selected_cells()?
-    } else {
-        (grid.column_names(), grid.rows())
-    };
+    let (columns, rows) = grid.take_export_request()?;
     Some(ResultExportDraft {
-        result_index: selected,
-        result_count,
-        connection_kind: kind,
-        title: title.to_string(),
+        connection_id: context.connection_id,
+        connection_kind: context.connection_kind,
+        database: context.database.clone(),
         columns,
         rows,
         format: ExportKind::Csv,
@@ -18217,9 +18259,68 @@ fn open_export_draft(
         header: true,
         null_marker: String::new(),
         table_name: "export_data".into(),
-        selected_only,
         error: None,
     })
+}
+
+fn result_export_insert_sql(draft: &ResultExportDraft) -> Result<String, String> {
+    let table = draft.table_name.trim();
+    if table.is_empty() {
+        return Err("SQL Insert 需要填写目标表名。".into());
+    }
+    let dialect = match draft.connection_kind {
+        ConnectionKind::Sqlite => InsertDialect::Sqlite,
+        ConnectionKind::Mysql => InsertDialect::Mysql,
+        ConnectionKind::Mssql => InsertDialect::Mssql,
+    };
+    Ok(to_insert_sql_dialect(
+        table,
+        &draft.columns,
+        &draft.rows,
+        dialect,
+    ))
+}
+
+fn result_export_default_filename(draft: &ResultExportDraft) -> String {
+    let extension = match draft.format {
+        ExportKind::Csv => "csv",
+        ExportKind::Json => "json",
+        ExportKind::Sql => "sql",
+        ExportKind::Xlsx => "xlsx",
+    };
+    let base = match draft.format {
+        ExportKind::Sql => {
+            let cleaned: String = draft
+                .table_name
+                .trim()
+                .chars()
+                .map(|character| {
+                    if "\\/:*?\"<>|".contains(character) {
+                        '_'
+                    } else {
+                        character
+                    }
+                })
+                .collect();
+            if cleaned.trim().is_empty() {
+                "result".into()
+            } else {
+                cleaned.trim().to_string()
+            }
+        }
+        _ => "result".to_string(),
+    };
+    format!("{base}.{extension}")
+}
+
+fn take_grid_export_request(
+    grid: &mut ResultGrid,
+    context: &ResultExportContext,
+    export: &mut Option<ResultExportDraft>,
+) {
+    if let Some(draft) = result_export_draft_from_selection(grid, context) {
+        *export = Some(draft);
+    }
 }
 
 fn to_csv_with_options(
@@ -20582,7 +20683,11 @@ fn pane_button(
             painter.rect_filled(rect, 5.0, tokens.surface.raised);
         }
         painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, label_color);
-        return response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, enabled, label)
+        });
+        return response;
     }
     let painter = ui.painter();
     painter.rect_filled(rect, 7.0, fill);
@@ -20593,11 +20698,13 @@ fn pane_button(
         egui::StrokeKind::Inside,
     );
     painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, label_color);
-    if enabled {
+    let response = if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
         response
-    }
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response
 }
 
 /// The reference editor toolbar's single 执行 / 取消 button with play/stop icon.
@@ -25245,6 +25352,312 @@ FROM n;
 #[cfg(test)]
 mod app_tests {
     use super::*;
+
+    #[test]
+    fn result_export_default_names_follow_reference_rules() {
+        let mut draft = ResultExportDraft {
+            connection_id: 7,
+            connection_kind: ConnectionKind::Sqlite,
+            database: Some("sales".into()),
+            columns: vec!["id".into()],
+            rows: vec![vec![DbValue::Integer(1)]],
+            format: ExportKind::Csv,
+            delimiter: ",".into(),
+            header: true,
+            null_marker: String::new(),
+            table_name: "export_data".into(),
+            error: None,
+        };
+        assert_eq!(result_export_default_filename(&draft), "result.csv");
+        draft.format = ExportKind::Json;
+        assert_eq!(result_export_default_filename(&draft), "result.json");
+        draft.format = ExportKind::Xlsx;
+        assert_eq!(result_export_default_filename(&draft), "result.xlsx");
+        draft.format = ExportKind::Sql;
+        draft.table_name = "orders".into();
+        assert_eq!(result_export_default_filename(&draft), "orders.sql");
+        draft.table_name = "a/b:c".into();
+        assert_eq!(result_export_default_filename(&draft), "a_b_c.sql");
+        draft.table_name = "   ".into();
+        assert_eq!(result_export_default_filename(&draft), "result.sql");
+    }
+
+    #[test]
+    fn result_export_sql_uses_dialect_and_requires_table_name() {
+        let mut draft = ResultExportDraft {
+            connection_id: 3,
+            connection_kind: ConnectionKind::Sqlite,
+            database: None,
+            columns: vec!["id".into(), "note".into()],
+            rows: vec![
+                vec![DbValue::Integer(1), DbValue::Text("it's".into())],
+                vec![DbValue::Null, DbValue::Text("b".into())],
+            ],
+            format: ExportKind::Sql,
+            delimiter: ",".into(),
+            header: true,
+            null_marker: String::new(),
+            table_name: " members ".into(),
+            error: None,
+        };
+        assert_eq!(
+            result_export_insert_sql(&draft).unwrap(),
+            "INSERT INTO \"members\" (\"id\", \"note\") VALUES (1, 'it''s');\n\
+             INSERT INTO \"members\" (\"id\", \"note\") VALUES (NULL, 'b');\n"
+        );
+
+        draft.connection_kind = ConnectionKind::Mysql;
+        draft.table_name = "orders".into();
+        assert!(
+            result_export_insert_sql(&draft)
+                .unwrap()
+                .starts_with("INSERT INTO `orders` (`id`, `note`) VALUES (1, 'it''s');")
+        );
+
+        draft.connection_kind = ConnectionKind::Mssql;
+        assert!(
+            result_export_insert_sql(&draft)
+                .unwrap()
+                .starts_with("INSERT INTO [orders] ([id], [note]) VALUES (1, 'it''s');")
+        );
+
+        draft.table_name = "   ".into();
+        assert_eq!(
+            result_export_insert_sql(&draft).unwrap_err(),
+            "SQL Insert 需要填写目标表名。"
+        );
+    }
+
+    #[test]
+    fn result_export_context_prefers_table_database_over_completion_database() {
+        assert_eq!(
+            result_export_database(Some("sales"), Some("stale")),
+            Some("sales".into())
+        );
+        assert_eq!(
+            result_export_database(None, Some("analytics")),
+            Some("analytics".into())
+        );
+        assert_eq!(result_export_database(Some("  "), Some(" ")), None);
+        assert_eq!(result_export_database(None, None), None);
+    }
+
+    fn sample_result_sql_draft(connection_id: u64) -> ResultExportDraft {
+        ResultExportDraft {
+            connection_id,
+            connection_kind: ConnectionKind::Sqlite,
+            database: None,
+            columns: vec!["id".into(), "note".into()],
+            rows: vec![
+                vec![DbValue::Integer(1), DbValue::Text("a".into())],
+                vec![DbValue::Integer(2), DbValue::Null],
+            ],
+            format: ExportKind::Sql,
+            delimiter: ",".into(),
+            header: true,
+            null_marker: String::new(),
+            table_name: "members".into(),
+            error: None,
+        }
+    }
+
+    fn test_app() -> (DbCraftApp, egui::Context, PathBuf) {
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = NEXT_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        let data_dir = std::env::temp_dir().join(format!(
+            "dbcraft-result-export-test-{}-{nanos}-{unique}",
+            std::process::id()
+        ));
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let app = DbCraftApp::new_in(&cc, data_dir.clone());
+        (app, ctx, data_dir)
+    }
+
+    fn export_modal_frame(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 650.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| app.show_result_export_dialog(ui.ctx()));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn accesskit_rect(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+        let update = output.platform_output.accesskit_update.as_ref()?;
+        update.nodes.iter().find_map(|(_, node)| {
+            if node.label() != Some(label) {
+                return None;
+            }
+            let bounds = node.bounds()?;
+            Some(egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            ))
+        })
+    }
+
+    fn click_export_modal_button(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        time: &mut f64,
+        label: &str,
+    ) {
+        let _ = export_modal_frame(ctx, app, vec![], time);
+        let output = export_modal_frame(ctx, app, vec![], time);
+        let rect = accesskit_rect(&output, label)
+            .unwrap_or_else(|| panic!("export modal button {label} not found"));
+        let pos = rect.center();
+        let _ = export_modal_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerMoved(pos)],
+            time,
+        );
+        let _ = export_modal_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+        let _ = export_modal_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+        let _ = export_modal_frame(ctx, app, vec![], time);
+    }
+
+    #[test]
+    fn result_export_dialog_opens_sql_in_query_tab() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let before = app.tabs.len();
+        app.result_export_dialog = Some(sample_result_sql_draft(connection_id));
+        let mut time = 0.0;
+        let first = export_modal_frame(&ctx, &mut app, vec![], &mut time);
+        let second = export_modal_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&first, "在查询中打开").is_some()
+                || accesskit_rect(&second, "在查询中打开").is_some(),
+            "SQL Insert export dialog must expose the open-in-query action"
+        );
+        click_export_modal_button(&ctx, &mut app, &mut time, "在查询中打开");
+
+        assert!(app.result_export_dialog.is_none());
+        assert_eq!(app.tabs.len(), before + 1);
+        let index = app.active_tab.expect("new query tab must be active");
+        let tab = &app.tabs[index];
+        assert_eq!(tab.connection_id, connection_id);
+        assert_eq!(tab.title, "SQL 导出 · members");
+        assert_eq!(
+            tab.editor.text(),
+            "INSERT INTO \"members\" (\"id\", \"note\") VALUES (1, 'a');\n\
+             INSERT INTO \"members\" (\"id\", \"note\") VALUES (2, NULL);\n"
+        );
+        assert!(!tab.editor.is_dirty());
+        assert!(tab.table.is_none());
+        assert!(tab.results.is_empty());
+        assert_eq!(app.status, "已在新查询中打开 2 条 INSERT 语句");
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn result_export_dialog_only_offers_open_in_query_for_sql() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let mut draft = sample_result_sql_draft(connection_id);
+        draft.format = ExportKind::Csv;
+        app.result_export_dialog = Some(draft);
+        let mut time = 0.0;
+        let first = export_modal_frame(&ctx, &mut app, vec![], &mut time);
+        let second = export_modal_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(accesskit_rect(&first, "在查询中打开").is_none());
+        assert!(accesskit_rect(&second, "在查询中打开").is_none());
+
+        app.result_export_dialog
+            .as_mut()
+            .expect("csv draft stays open")
+            .format = ExportKind::Sql;
+        let sql_first = export_modal_frame(&ctx, &mut app, vec![], &mut time);
+        let sql_second = export_modal_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&sql_first, "在查询中打开").is_some()
+                || accesskit_rect(&sql_second, "在查询中打开").is_some(),
+            "switching to SQL Insert must reveal the open-in-query action"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn open_result_sql_in_query_validates_before_creating_tab() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let before = app.tabs.len();
+        let mut draft = sample_result_sql_draft(connection_id);
+
+        draft.table_name = "  ".into();
+        assert_eq!(
+            app.open_result_sql_in_query(&draft).unwrap_err(),
+            "SQL Insert 需要填写目标表名。"
+        );
+        assert_eq!(app.tabs.len(), before);
+
+        draft.table_name = "members".into();
+        draft.rows.clear();
+        assert_eq!(
+            app.open_result_sql_in_query(&draft).unwrap_err(),
+            "没有可导出的数据。"
+        );
+        assert_eq!(app.tabs.len(), before);
+
+        draft.rows = sample_result_sql_draft(connection_id).rows;
+        draft.connection_id = connection_id.saturating_add(10_000);
+        assert!(
+            app.open_result_sql_in_query(&draft)
+                .unwrap_err()
+                .contains("原连接已不存在")
+        );
+        assert_eq!(app.tabs.len(), before);
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
 
     #[test]
     fn separates_statement_responses_from_result_sets() {

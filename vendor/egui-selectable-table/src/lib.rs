@@ -1,4 +1,4 @@
-#![cfg_attr(docsrs, feature(doc_cfg))]
+﻿#![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod auto_reload;
 mod auto_scroll;
@@ -158,6 +158,11 @@ where
     /// # Returns
     /// * `String` - The text representation of this column for the row.
     fn column_text(&self, row: &Row) -> String;
+
+    /// Text copied to the clipboard for this cell. Defaults to [`Self::column_text`].
+    fn clipboard_text(&self, row: &Row) -> String {
+        self.column_text(row)
+    }
 }
 
 /// Represents a row in a table with selectable columns.
@@ -259,6 +264,11 @@ where
     matcher: Matcher,
     /// Whether to capture Ctrl+A for selecting all rows
     no_ctrl_a_capture: bool,
+    /// Whether the built-in Ctrl+C copy handler is disabled.
+    no_copy_capture: bool,
+    /// Incremented when the host applies external column widths so the
+    /// TableBuilder state is rebuilt from the new initial widths.
+    layout_revision: u64,
     /// Row count above which rayon is used for parallel processing
     #[cfg(feature = "rayon")]
     rayon_threshold: usize,
@@ -326,6 +336,8 @@ where
             #[cfg(feature = "fuzzy-matching")]
             matcher: Matcher::default(),
             no_ctrl_a_capture: false,
+            no_copy_capture: false,
+            layout_revision: 0,
             #[cfg(feature = "rayon")]
             rayon_threshold: 5000,
         }
@@ -399,8 +411,9 @@ where
         // and overwrites copied editor text with an empty selection.
         let text_edit_focused = ui.ctx().text_edit_focused();
         let key_a_pressed = !text_edit_focused && ui.ctx().input(|i| i.key_pressed(Key::A));
-        let copy_initiated =
-            !text_edit_focused && ui.ctx().input(|i| i.events.contains(&Event::Copy));
+        let copy_initiated = !self.no_copy_capture
+            && !text_edit_focused
+            && ui.ctx().input(|i| i.events.contains(&Event::Copy));
         let ctx = ui.ctx().clone();
 
         if copy_initiated {
@@ -415,7 +428,7 @@ where
 
         if self.horizontal_scroll {
             ScrollArea::horizontal().show(ui, |ui| {
-                let mut table = TableBuilder::new(ui);
+                let mut table = TableBuilder::new(ui).id_salt(("selectable-table", self.layout_revision));
 
                 if self.add_serial_column {
                     table = table.column(Column::initial(25.0).clip(true));
@@ -445,7 +458,7 @@ where
                 self.update_scroll_offset(scroll_offset);
             });
         } else {
-            let mut table = TableBuilder::new(ui);
+            let mut table = TableBuilder::new(ui).id_salt(("selectable-table", self.layout_revision));
 
             if self.add_serial_column {
                 table = table.column(Column::initial(25.0).clip(true));
@@ -490,8 +503,9 @@ where
         // and overwrites copied editor text with an empty selection.
         let text_edit_focused = ui.ctx().text_edit_focused();
         let key_a_pressed = !text_edit_focused && ui.ctx().input(|i| i.key_pressed(Key::A));
-        let copy_initiated =
-            !text_edit_focused && ui.ctx().input(|i| i.events.contains(&Event::Copy));
+        let copy_initiated = !self.no_copy_capture
+            && !text_edit_focused
+            && ui.ctx().input(|i| i.events.contains(&Event::Copy));
         let ctx = ui.ctx().clone();
 
         if copy_initiated {
@@ -513,7 +527,7 @@ where
         if frozen == 0 || frozen >= all_columns.len() {
             if self.horizontal_scroll {
                 ScrollArea::horizontal().show(ui, |ui| {
-                    let mut table = TableBuilder::new(ui);
+                    let mut table = TableBuilder::new(ui).id_salt(("selectable-table", self.layout_revision));
                     if self.add_serial_column {
                         table = table.column(Column::initial(25.0).clip(true));
                     }
@@ -539,7 +553,7 @@ where
                     self.update_scroll_offset(scroll_offset);
                 });
             } else {
-                let mut table = TableBuilder::new(ui);
+                let mut table = TableBuilder::new(ui).id_salt(("selectable-table", self.layout_revision));
                 if self.add_serial_column {
                     table = table.column(Column::initial(25.0).clip(true));
                 }
@@ -580,7 +594,7 @@ where
                 egui::vec2(frozen_width, available_height),
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
-                    let mut table = TableBuilder::new(ui).id_salt("dbcraft-frozen-pane");
+                    let mut table = TableBuilder::new(ui).id_salt(("dbcraft-frozen-pane", self.layout_revision));
                     if self.add_serial_column {
                         table = table.column(Column::initial(25.0).clip(true));
                     }
@@ -611,7 +625,7 @@ where
                 egui::Layout::top_down(egui::Align::Min),
                 |ui| {
                     ScrollArea::horizontal().show(ui, |ui| {
-                        let mut table = TableBuilder::new(ui).id_salt("dbcraft-scroll-pane");
+                        let mut table = TableBuilder::new(ui).id_salt(("dbcraft-scroll-pane", self.layout_revision));
                         table = table_builder(table, &scroll_cols);
                         table = table
                             .vertical_scroll_offset(shared_offset)
@@ -657,7 +671,11 @@ where
     ) {
         if include_serial && self.add_serial_column {
             header.col(|ui| {
-                ui.add_sized(ui.available_size(), Label::new(""));
+                let response = ui.allocate_rect(ui.max_rect(), Sense::click());
+                if response.clicked() {
+                    ui.memory_mut(|memory| memory.stop_text_input());
+                    self.select_all();
+                }
             });
         }
         for column_name in columns {
@@ -863,6 +881,17 @@ where
 
                 // Drag sense is forced otherwise there is no point of this library.
                 resp = resp.interact(Sense::drag());
+
+                if resp.secondary_clicked() {
+                    // Right-click inside the current selection keeps the range
+                    // (for copy/export); right-click outside collapses to the
+                    // clicked cell, matching spreadsheet behavior.
+                    if !row_data.selected_columns.contains(column_name) {
+                        self.unselect_all();
+                    }
+                    self.select_single_row_cell(row_data.id, column_name);
+                    ui.memory_mut(|memory| memory.stop_text_input());
+                }
 
                 if resp.drag_started() {
                     // If CTRL is not pressed down and the mouse right click is not pressed, unselect all cells
@@ -1095,5 +1124,21 @@ where
     /// ```
     pub const fn set_no_ctrl_a_capture(&mut self, status: bool) {
         self.no_ctrl_a_capture = status;
+    }
+
+    /// Enables or disables the built-in Ctrl+C copy capture.
+    pub const fn set_no_copy_capture(&mut self, status: bool) {
+        self.no_copy_capture = status;
+    }
+
+    /// Forces the next render to rebuild column widths from the column
+    /// definitions instead of reusing cached TableBuilder widths.
+    pub const fn bump_layout_revision(&mut self) {
+        self.layout_revision = self.layout_revision.wrapping_add(1);
+    }
+
+    /// Sets an explicit layout revision (used by hosts that rebuild the table).
+    pub const fn set_layout_revision(&mut self, revision: u64) {
+        self.layout_revision = revision;
     }
 }

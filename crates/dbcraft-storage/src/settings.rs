@@ -647,7 +647,17 @@ pub fn record_snippet_usage(usage: &mut BTreeMap<String, SnippetUsage>, id: &str
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GridLayoutSettings {
+    #[serde(default)]
+    pub widths: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub hidden: Vec<String>,
+    #[serde(default)]
+    pub pinned: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemeMode,
     pub max_result_rows: usize,
@@ -672,6 +682,9 @@ pub struct AppSettings {
     /// Remembered width of the object-tree side panel, in logical pixels.
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: u32,
+    /// Per-table grid layout memory: key is `connectionId:database:table`.
+    #[serde(default)]
+    pub grid_layouts: BTreeMap<String, GridLayoutSettings>,
     /// Completion labels pinned to the top by the user.
     #[serde(default)]
     pub pinned_completions: Vec<String>,
@@ -731,6 +744,7 @@ impl Default for AppSettings {
             query_timeout_secs: default_query_timeout_secs(),
             collapsed_tree_nodes: Vec::new(),
             sidebar_width: default_sidebar_width(),
+            grid_layouts: BTreeMap::new(),
             pinned_completions: Vec::new(),
             update_manifest_url: String::new(),
             auto_check_updates: false,
