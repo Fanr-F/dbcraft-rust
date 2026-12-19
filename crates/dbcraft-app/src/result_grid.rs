@@ -882,6 +882,7 @@ impl ResultGrid {
     }
 
     /// Number of selected cells across all selected rows.
+    #[cfg(test)]
     pub fn selected_cell_count(&mut self) -> usize {
         let hidden = self.table.config.hidden.clone();
         self.table

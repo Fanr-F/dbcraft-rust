@@ -8,7 +8,7 @@ use dbcraft_core::{
     DbError, DbValue, MssqlConfig, MssqlSession, MysqlConfig, MysqlSession, ParamStatement,
     Session, SqliteSession,
 };
-use dbcraft_export::{InsertDialect, to_csv, to_insert_sql_dialect, to_json, to_xlsx};
+use dbcraft_export::{InsertDialect, to_insert_sql_dialect, to_json, to_xlsx};
 use dbcraft_sql::highlight::HighlightKind;
 use dbcraft_sql::{Catalog, Dialect, check_statement, split_statements, statement_at};
 use dbcraft_storage::{
@@ -258,7 +258,6 @@ pub struct DbCraftApp {
     rename_column_dialog: Option<RenameColumnDraft>,
     modify_column_dialog: Option<ModifyColumnDraft>,
     column_attr_dialog: Option<ColumnAttrDraft>,
-    agent_window: Option<AgentWindowState>,
     rename_table_dialog: Option<RenameTableDraft>,
     rebuild_table_dialog: Option<RebuildTableDraft>,
     pending_rebuild: Option<RebuildTableDraft>,
@@ -269,7 +268,6 @@ pub struct DbCraftApp {
     pending_check_drop: Option<PendingCheckDrop>,
     view_dialog: Option<ViewDraft>,
     view_edit_dialog: Option<ViewEditDraft>,
-    routine_dialog: Option<RoutineDraft>,
     rename_routine_dialog: Option<RenameRoutineDraft>,
     pending_routine_drop: Option<(u64, RoutineRef)>,
     pending_trigger_drop: Option<PendingTriggerDrop>,
@@ -674,16 +672,6 @@ struct AgentJob {
     running: bool,
 }
 
-struct AgentWindowState {
-    connection_id: u64,
-    jobs: Vec<AgentJob>,
-    selected: Option<usize>,
-    history_for: Option<String>,
-    history: Vec<String>,
-    message: Option<String>,
-    error: Option<String>,
-}
-
 /// State carried by an "作业 · name" detail tab (reference app opens Agent
 /// job details as a tab instead of a modal window).
 #[derive(Clone, Debug)]
@@ -798,18 +786,6 @@ struct ViewEditDraft {
     error: Option<String>,
 }
 
-struct RoutineDraft {
-    connection_id: u64,
-    database: Option<String>,
-    schema: Option<String>,
-    kind: RoutineKind,
-    name: String,
-    params: String,
-    returns: String,
-    body: String,
-    error: Option<String>,
-}
-
 struct TabRenameDraft {
     tab_id: u64,
     name: String,
@@ -913,18 +889,12 @@ enum DefinitionTarget {
 
 #[derive(Clone)]
 enum TreeAction {
-    OpenFile,
-    OpenServer(ConnectionKind),
     NewTab(u64),
-    Refresh(u64),
-    Remove(u64),
-    ToggleProduction(u64),
     QueryTable(u64, TableRef),
     TableData(u64, TableRef),
     ShowDdl(u64, TableRef),
     ExportDatabase(u64, Option<String>),
     ExportMysqlUsers(u64),
-    CreateTable(u64),
     CreateIndex(u64, TableRef),
     EditIndex(u64, TableRef, crate::metadata::IndexMeta),
     DropIndex(u64, TableRef, String),
@@ -938,35 +908,27 @@ enum TreeAction {
     DropForeignKey(u64, TableRef, String),
     AddCheck(u64, TableRef),
     DropCheck(u64, TableRef, String),
-    CreateView(u64, Option<String>),
     EditView(u64, TableRef),
-    CreateRoutine(u64, Option<String>, Option<String>, RoutineKind),
     CallRoutine(u64, RoutineRef),
     RenameRoutine(u64, RoutineRef),
     DropRoutine(u64, RoutineRef),
     MoveToGroup(u64, Option<String>),
-    ShowTrigger(u64, TableRef, String),
     DropTrigger(u64, TableRef, String),
     CreateTrigger(u64, TableRef),
     ShowRoutine(u64, RoutineRef),
-    ShowAgent(u64),
     RenameTable(u64, TableRef),
     RebuildTable(u64, TableRef),
     TruncateTable(u64, TableRef),
     EditTableComment(u64, TableRef),
     Rename(u64),
     Group(u64),
-    EditServer(u64),
-    Duplicate(u64),
     TestConnection(u64),
     ExportConnections,
     ImportConnections,
     OpenObjectSearch(String),
-    ToggleSystemObjects(bool),
     DropObject(u64, TableRef, bool),
     NewConnection,
     OpenExportConnectionPicker,
-    ExportConnection(u64),
     OpenTree(u64),
     OpenObjectSearchFor {
         connection_id: u64,
@@ -986,12 +948,6 @@ enum TreeAction {
     NewViewIn {
         connection_id: u64,
         database: Option<String>,
-    },
-    NewRoutineIn {
-        connection_id: u64,
-        database: Option<String>,
-        schema: Option<String>,
-        kind: RoutineKind,
     },
     ToggleSystemObjectsFor(u64, bool),
     SetCurrentDatabase(u64, String),
@@ -1395,14 +1351,6 @@ enum ExportFormat {
     Xlsx,
 }
 
-struct ExportRequest {
-    kind: ExportKind,
-    connection_kind: ConnectionKind,
-    columns: Vec<String>,
-    rows: Vec<Vec<DbValue>>,
-    default_name: String,
-}
-
 /// State of the reference-style result export modal (`ExportDialog`).
 #[derive(Clone)]
 struct ResultExportDraft {
@@ -1677,7 +1625,6 @@ impl DbCraftApp {
             rename_column_dialog: None,
             modify_column_dialog: None,
             column_attr_dialog: None,
-            agent_window: None,
             rename_table_dialog: None,
             rebuild_table_dialog: None,
             pending_rebuild: None,
@@ -1687,7 +1634,6 @@ impl DbCraftApp {
             pending_check_drop: None,
             view_dialog: None,
             view_edit_dialog: None,
-            routine_dialog: None,
             rename_routine_dialog: None,
             pending_routine_drop: None,
             pending_trigger_drop: None,
@@ -2193,16 +2139,6 @@ impl DbCraftApp {
         }
     }
 
-    fn open_sqlite_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("SQLite 数据库", &["db", "sqlite", "sqlite3"])
-            .set_title("打开 SQLite 数据库")
-            .pick_file()
-        {
-            self.open_sqlite_path(path);
-        }
-    }
-
     fn open_mysql_dialog(&mut self) {
         self.open_server_dialog(ConnectionKind::Mysql);
     }
@@ -2483,40 +2419,6 @@ impl DbCraftApp {
         self.settings.recent_sql_files.insert(0, value);
         self.settings.recent_sql_files.truncate(10);
         self.save_settings();
-    }
-
-    fn open_sqlite_path(&mut self, path: PathBuf) {
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
-        let target = path.to_string_lossy().to_string();
-
-        if let Some(profile) = self
-            .connections
-            .list()
-            .iter()
-            .find(|profile| profile.target.eq_ignore_ascii_case(&target))
-        {
-            let id = profile.id;
-            self.status = format!(
-                "连接「{}」已存在；双击连接打开对象树，右击选择「查询」创建标签。",
-                profile.name
-            );
-            let _ = id;
-            return;
-        }
-
-        let name = unique_connection_name(
-            self.connections.list(),
-            path.file_stem()
-                .and_then(|stem| stem.to_str())
-                .unwrap_or("SQLite"),
-        );
-        let display_name = name.clone();
-        let id = self.connections.add(name, ConnectionKind::Sqlite, &target);
-        self.metadata.insert(id, Metadata::load(&target));
-        self.save_connections();
-        self.status = format!(
-            "已保存 SQLite 连接「{display_name}」；双击连接打开对象树，右击选择「查询」创建标签。"
-        );
     }
 
     /// Builds the catalog snapshot used to seed an editor's completion
@@ -5361,20 +5263,6 @@ impl DbCraftApp {
         self.sync_completion_catalogs();
     }
 
-    fn toggle_production(&mut self, id: u64) {
-        if let Some(profile) = self.connections.get_mut(id) {
-            profile.production = !profile.production;
-            let production = profile.production;
-            self.save_connections();
-            self.status = if production {
-                "已标记为生产连接"
-            } else {
-                "已取消生产标记"
-            }
-            .into();
-        }
-    }
-
     fn rename_connection(&mut self, id: u64) {
         let Some(profile) = self.connections.get(id) else {
             return;
@@ -5977,52 +5865,6 @@ impl DbCraftApp {
         self.refresh_metadata(connection_id);
         self.sync_completion_catalogs();
         self.status = format!("{name} 当前库已切换为 {database}");
-    }
-
-    fn export(&mut self, request: ExportRequest) {
-        let (extension, label) = match request.kind {
-            ExportKind::Csv => ("csv", "CSV"),
-            ExportKind::Json => ("json", "JSON"),
-            ExportKind::Sql => ("sql", "SQL"),
-            ExportKind::Xlsx => ("xlsx", "Excel"),
-        };
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&request.default_name)
-            .add_filter(label, &[extension])
-            .save_file()
-        else {
-            return;
-        };
-
-        let content: Vec<u8> = match request.kind {
-            ExportKind::Csv => {
-                let mut csv = to_csv(&request.columns, &request.rows);
-                csv.insert(0, '\u{feff}');
-                csv.into_bytes()
-            }
-            ExportKind::Json => to_json(&request.columns, &request.rows).into_bytes(),
-            ExportKind::Sql => {
-                let table = request.default_name.split('.').next().unwrap_or("result");
-                let dialect = match request.connection_kind {
-                    ConnectionKind::Sqlite => InsertDialect::Sqlite,
-                    ConnectionKind::Mysql => InsertDialect::Mysql,
-                    ConnectionKind::Mssql => InsertDialect::Mssql,
-                };
-                to_insert_sql_dialect(table, &request.columns, &request.rows, dialect).into_bytes()
-            }
-            ExportKind::Xlsx => match to_xlsx(&request.columns, &request.rows) {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    self.status = format!("导出失败：{error}");
-                    return;
-                }
-            },
-        };
-
-        match std::fs::write(&path, content) {
-            Ok(()) => self.status = format!("已导出 {}", path.display()),
-            Err(error) => self.status = format!("导出失败：{error}"),
-        }
     }
 
     fn export_mysql_users(&mut self, connection_id: u64) {
@@ -12411,43 +12253,6 @@ impl DbCraftApp {
         }
     }
 
-    fn open_routine_dialog(
-        &mut self,
-        connection_id: u64,
-        database: Option<String>,
-        schema: Option<String>,
-        kind: RoutineKind,
-    ) {
-        let Some(profile) = self.connections.get(connection_id) else {
-            return;
-        };
-        if profile.kind == ConnectionKind::Sqlite {
-            self.status = "SQLite 不支持存储过程或函数".into();
-            return;
-        }
-        let body = match (profile.kind, kind) {
-            (ConnectionKind::Mssql, RoutineKind::Procedure) => "    SELECT 1;".to_string(),
-            (ConnectionKind::Mssql, RoutineKind::Function) => "    RETURN 1;".to_string(),
-            (_, RoutineKind::Procedure) => "  SELECT 1;".to_string(),
-            (_, RoutineKind::Function) => "  RETURN 1;".to_string(),
-        };
-        self.routine_dialog = Some(RoutineDraft {
-            connection_id,
-            database,
-            schema,
-            kind,
-            name: String::new(),
-            params: String::new(),
-            returns: if kind == RoutineKind::Function {
-                "INT".into()
-            } else {
-                String::new()
-            },
-            body,
-            error: None,
-        });
-    }
-
     fn open_routine_call(&mut self, connection_id: u64, routine: &RoutineRef) {
         let Some(profile) = self.connections.get(connection_id).cloned() else {
             return;
@@ -12467,35 +12272,6 @@ impl DbCraftApp {
             tab.summary = "例程调用模板".into();
         }
         self.status = format!("已生成{} {} 的调用 SQL", routine.kind.label(), routine.label());
-    }
-
-    fn create_routine(&mut self, mut draft: RoutineDraft) {
-        let Some(profile) = self.connections.get(draft.connection_id).cloned() else {
-            return;
-        };
-        let sql = match create_routine_sql(profile.kind, &draft) {
-            Ok(sql) => sql,
-            Err(error) => {
-                draft.error = Some(error);
-                self.routine_dialog = Some(draft);
-                return;
-            }
-        };
-        match self.run_admin_sql(draft.connection_id, &sql) {
-            Ok(()) => {
-                self.refresh_metadata(draft.connection_id);
-                self.status = format!(
-                    "已创建{} {}",
-                    draft.kind.label(),
-                    draft.name.trim()
-                );
-                self.routine_dialog = None;
-            }
-            Err(error) => {
-                draft.error = Some(error);
-                self.routine_dialog = Some(draft);
-            }
-        }
     }
 
     fn execute_routine_drop(&mut self, connection_id: u64, routine: RoutineRef) {
@@ -12728,111 +12504,6 @@ impl DbCraftApp {
         }
     }
 
-    fn show_routine_window(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.routine_dialog.take() else {
-            return;
-        };
-        let mut open = true;
-        let mut create = false;
-        let mut cancelled = false;
-        let kind = self
-            .connections
-            .get(draft.connection_id)
-            .map(|profile| profile.kind)
-            .unwrap_or(ConnectionKind::Sqlite);
-        let preview = create_routine_sql(kind, &draft).ok();
-        let title = format!("新建{}", draft.kind.label());
-        let params_hint = match kind {
-            ConnectionKind::Mssql => "@p_id INT",
-            _ => "IN p_id INT",
-        };
-        reference_window(title)
-            .open(&mut open)
-            .default_width(640.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                let mut scope = Vec::new();
-                if let Some(database) = &draft.database {
-                    scope.push(database.clone());
-                }
-                if let Some(schema) = &draft.schema {
-                    scope.push(schema.clone());
-                }
-                if !scope.is_empty() {
-                    ui.weak(format!("范围 {}", scope.join(".")));
-                }
-                ui.horizontal(|ui| {
-                    ui.label("类型");
-                    for kind_option in [RoutineKind::Procedure, RoutineKind::Function] {
-                        ui.selectable_value(
-                            &mut draft.kind,
-                            kind_option,
-                            kind_option.label(),
-                        );
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("名称");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.name)
-                            .desired_width(360.0)
-                            .hint_text("usp_get_user"),
-                    );
-                });
-                ui.horizontal(|ui| {
-                    ui.label("参数");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.params)
-                            .desired_width(420.0)
-                            .hint_text(params_hint),
-                    );
-                });
-                if draft.kind == RoutineKind::Function {
-                    ui.horizontal(|ui| {
-                        ui.label("返回类型");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut draft.returns)
-                                .desired_width(200.0)
-                                .hint_text("INT"),
-                        );
-                    });
-                }
-                ui.label("过程体 / 函数体");
-                ui.add(
-                    egui::TextEdit::multiline(&mut draft.body)
-                        .desired_rows(8)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                );
-                if let Some(sql) = &preview {
-                    ui.separator();
-                    ui.weak("SQL 预览");
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(sql).monospace())
-                            .wrap()
-                            .selectable(true),
-                    );
-                }
-                if let Some(error) = &draft.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("创建").clicked() {
-                        create = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        cancelled = true;
-                    }
-                });
-            });
-        if create {
-            self.create_routine(draft);
-        } else if open && !cancelled {
-            self.routine_dialog = Some(draft);
-        }
-    }
-
     fn show_routine_drop_modal(&mut self, ctx: &egui::Context) {
         let Some((connection_id, routine)) = self.pending_routine_drop.take() else {
             return;
@@ -12863,36 +12534,12 @@ impl DbCraftApp {
         }
     }
 
-    fn open_agent_window(&mut self, connection_id: u64) {
-        let (jobs, error) = match self.load_agent_jobs(connection_id) {
-            Ok(jobs) => (jobs, None),
-            Err(error) => (Vec::new(), Some(error)),
-        };
-        self.agent_window = Some(AgentWindowState {
-            connection_id,
-            selected: (!jobs.is_empty()).then_some(0),
-            jobs,
-            history_for: None,
-            history: Vec::new(),
-            message: None,
-            error,
-        });
-    }
-
     fn connect_mssql_admin(&self, connection_id: u64) -> Result<MssqlSession, String> {
         let Some(ServerConfig::Mssql(config)) = self.server_configs.get(&connection_id).cloned()
         else {
             return Err("该 MSSQL 连接缺少密码，请重新编辑连接".into());
         };
         MssqlSession::connect(config).map_err(|error| error.to_string())
-    }
-
-    fn load_agent_jobs(&self, connection_id: u64) -> Result<Vec<AgentJob>, String> {
-        let session = self.connect_mssql_admin(connection_id)?;
-        let result = session
-            .execute(mssql_agent_jobs_sql(), 10_000)
-            .map_err(|error| error.to_string())?;
-        Ok(parse_agent_jobs(&result))
     }
 
     fn load_agent_history(&self, connection_id: u64, job: &str) -> Result<Vec<String>, String> {
@@ -12914,172 +12561,6 @@ impl DbCraftApp {
             .execute(&mssql_agent_action_sql(action, job), 10)
             .map(|_| ())
             .map_err(|error| error.to_string())
-    }
-
-    fn show_agent_window(&mut self, ctx: &egui::Context) {
-        let Some(mut state) = self.agent_window.take() else {
-            return;
-        };
-        let mut open = true;
-        let mut pending: Option<(AgentAction, String)> = None;
-        let mut refresh = false;
-        let mut copy_script: Option<String> = None;
-        let mut load_history_for: Option<String> = None;
-
-        reference_window("SQL Server Agent")
-            .open(&mut open)
-            .default_size([760.0, 520.0])
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("刷新").clicked() {
-                        refresh = true;
-                    }
-                    ui.weak("作业列表来自 msdb.dbo.sysjobs");
-                });
-                if let Some(error) = &state.error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
-                }
-                if let Some(message) = &state.message {
-                    ui.weak(message);
-                }
-                ui.separator();
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
-                        ui.strong("作业");
-                        if state.jobs.is_empty() {
-                            ui.weak("没有作业或无法读取 msdb");
-                        }
-                        egui::ScrollArea::vertical()
-                            .max_height(380.0)
-                            .show(ui, |ui| {
-                                for (index, job) in state.jobs.iter().enumerate() {
-                                    let label = if job.enabled {
-                                        job.name.clone()
-                                    } else {
-                                        format!("{}（已禁用）", job.name)
-                                    };
-                                    if ui
-                                        .selectable_label(state.selected == Some(index), label)
-                                        .clicked()
-                                    {
-                                        state.selected = Some(index);
-                                    }
-                                }
-                            });
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        let Some(job) = state.selected.and_then(|index| state.jobs.get(index))
-                        else {
-                            ui.weak("请选择一个作业");
-                            return;
-                        };
-                        ui.strong(&job.name);
-                        ui.label(if job.enabled { "已启用" } else { "已禁用" });
-                        if job.running {
-                            ui.colored_label(egui::Color32::from_rgb(56, 189, 248), "运行中");
-                        }
-                        if job.multi_server {
-                            ui.weak("多服务器作业（MSX）");
-                        }
-                        if let Some(last) = &job.last_run_at {
-                            ui.weak(format!("上次运行：{last}"));
-                        }
-                        if !job.description.trim().is_empty() {
-                            ui.weak(job.description.trim());
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("启动").clicked() {
-                                pending = Some((AgentAction::Start, job.name.clone()));
-                            }
-                            if ui.button("停止").clicked() {
-                                pending = Some((AgentAction::Stop, job.name.clone()));
-                            }
-                            if !job.enabled && ui.button("启用").clicked() {
-                                pending = Some((AgentAction::Enable, job.name.clone()));
-                            }
-                            if job.enabled && ui.button("禁用").clicked() {
-                                pending = Some((AgentAction::Disable, job.name.clone()));
-                            }
-                            if ui.button("复制 sp_update_job 脚本").clicked() {
-                                copy_script = Some(mssql_agent_update_script(&job.name));
-                            }
-                        });
-                        ui.separator();
-                        ui.strong("最近历史");
-                        if state.history_for.as_deref() != Some(job.name.as_str()) {
-                            load_history_for = Some(job.name.clone());
-                        }
-                        if state.history.is_empty() {
-                            ui.weak("暂无历史记录");
-                        } else {
-                            egui::ScrollArea::vertical()
-                                .max_height(240.0)
-                                .show(ui, |ui| {
-                                    for line in &state.history {
-                                        ui.label(line);
-                                    }
-                                });
-                        }
-                    });
-                });
-            });
-
-        if let Some(script) = copy_script {
-            ctx.copy_text(script);
-            state.message = Some("已复制 sp_update_job 脚本".into());
-        }
-        if let Some((action, job)) = pending {
-            match self.run_agent_action(state.connection_id, action, &job) {
-                Ok(()) => {
-                    state.message = Some(format!("{}：{job}（已提交）", action.label()));
-                    state.error = None;
-                    refresh = true;
-                }
-                Err(error) => {
-                    state.error = Some(format!("{}失败：{error}", action.label()));
-                }
-            }
-        }
-        if refresh {
-            let selected_name = state
-                .selected
-                .and_then(|index| state.jobs.get(index))
-                .map(|job| job.name.clone());
-            match self.load_agent_jobs(state.connection_id) {
-                Ok(jobs) => {
-                    state.selected = selected_name
-                        .as_deref()
-                        .and_then(|name| jobs.iter().position(|job| job.name == name))
-                        .or((!jobs.is_empty()).then_some(0));
-                    state.jobs = jobs;
-                    state.history_for = None;
-                    state.history.clear();
-                    state.error = None;
-                }
-                Err(error) => {
-                    state.error = Some(error);
-                }
-            }
-        }
-        if let Some(job) = load_history_for
-            && state.history_for.as_deref() != Some(job.as_str())
-        {
-            match self.load_agent_history(state.connection_id, &job) {
-                Ok(lines) => {
-                    state.history = lines;
-                    state.history_for = Some(job);
-                }
-                Err(error) => {
-                    state.history.clear();
-                    state.history_for = Some(job);
-                    state.error = Some(format!("读取作业历史失败：{error}"));
-                }
-            }
-        }
-        if open {
-            self.agent_window = Some(state);
-        }
     }
 
     fn show_ddl_window(&mut self, ctx: &egui::Context) {
@@ -19037,10 +18518,6 @@ impl<'a> ReferenceWindow<'a> {
         self
     }
 
-    fn default_height(self, _height: f32) -> Self {
-        self
-    }
-
     fn default_size(mut self, size: [f32; 2]) -> Self {
         self.width = size[0];
         self
@@ -19050,19 +18527,7 @@ impl<'a> ReferenceWindow<'a> {
         self
     }
 
-    fn min_size(self, _size: [f32; 2]) -> Self {
-        self
-    }
-
     fn resizable(self, _resizable: bool) -> Self {
-        self
-    }
-
-    fn collapsible(self, _collapsible: bool) -> Self {
-        self
-    }
-
-    fn frame(self, _frame: egui::Frame) -> Self {
         self
     }
 
@@ -19994,7 +19459,6 @@ impl eframe::App for DbCraftApp {
         self.show_rebuild_table_window(ui.ctx());
         self.show_modify_column_window(ui.ctx());
         self.show_column_attr_window(ui.ctx());
-        self.show_agent_window(ui.ctx());
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
         self.show_export_window(ui.ctx());
@@ -20002,7 +19466,6 @@ impl eframe::App for DbCraftApp {
         self.show_trigger_window(ui.ctx());
         self.show_tab_rename_window(ui.ctx());
         self.show_view_window(ui.ctx());
-        self.show_routine_window(ui.ctx());
         self.show_rename_routine_window(ui.ctx());
         self.show_routine_drop_modal(ui.ctx());
         self.show_view_edit_window(ui.ctx());
@@ -20260,6 +19723,7 @@ fn supports_inline_edit(kind: ConnectionKind) -> bool {
     )
 }
 
+#[cfg(test)]
 fn supports_ddl(kind: ConnectionKind) -> bool {
     matches!(
         kind,
@@ -21225,7 +20689,6 @@ enum PaneButtonKind {
     Primary,
     Run,
     Danger,
-    Plan,
     Tab,
 }
 
@@ -21294,11 +20757,6 @@ fn pane_button(
             mix_color(tokens.surface.canvas, tokens.status.danger, 0.16),
             mix_color(tokens.surface.canvas, tokens.status.danger, 0.45),
             mix_color(tokens.status.danger, tokens.text.strong, 0.25),
-        ),
-        PaneButtonKind::Plan => (
-            mix_color(tokens.surface.canvas, tokens.accent.default, 0.09),
-            mix_color(tokens.surface.canvas, tokens.accent.default, 0.32),
-            tokens.accent.default,
         ),
         PaneButtonKind::Tab => (
             if hovered && !enabled {
@@ -24069,6 +23527,7 @@ fn explain_statement_plans(
 
 /// Generates an estimated plan for one statement using the engine's EXPLAIN
 /// facility.
+#[cfg(test)]
 fn explain_statement(
     session: &dyn Session,
     kind: ConnectionKind,
@@ -24179,6 +23638,7 @@ fn collect_plan_blocks_with_statements(
     }
 }
 
+#[cfg(test)]
 fn collect_plan_blocks(
     session: &dyn Session,
     kind: ConnectionKind,
@@ -24773,6 +24233,7 @@ fn find_snippet_entry<'a>(
     dbcraft_sql::builtin_snippet(dialect, name).map(|body| (body, None))
 }
 
+#[cfg(test)]
 fn find_snippet<'a>(
     custom: &'a [CustomSnippet],
     dialect: Dialect,
@@ -24881,6 +24342,7 @@ fn expand_snippet_full(body: &str, selected: &str) -> ExpandedSnippet {
     }
 }
 
+#[cfg(test)]
 fn expand_snippet(body: &str, selected: &str) -> (String, Vec<usize>) {
     let expanded = expand_snippet_full(body, selected);
     let starts = expanded.stops.iter().map(|stop| stop.start).collect();
@@ -25855,76 +25317,6 @@ fn drop_routine_sql(kind: ConnectionKind, routine: &RoutineRef) -> Result<String
     ))
 }
 
-fn create_routine_sql(kind: ConnectionKind, draft: &RoutineDraft) -> Result<String, String> {
-    if kind == ConnectionKind::Sqlite {
-        return Err("SQLite 不支持存储过程或函数".into());
-    }
-    let name = draft.name.trim();
-    if name.is_empty() {
-        return Err(format!("{}名不能为空", draft.kind.label()));
-    }
-    let params = draft.params.trim();
-    let body = draft.body.trim();
-    if body.is_empty() {
-        return Err("过程体 / 函数体不能为空".into());
-    }
-    let returns = draft.returns.trim();
-    if draft.kind == RoutineKind::Function && returns.is_empty() {
-        return Err("函数返回类型不能为空".into());
-    }
-    Ok(match (kind, draft.kind) {
-        (ConnectionKind::Mysql, RoutineKind::Procedure) => {
-            let qualified = quote_qualified_table(
-                ConnectionKind::Mysql,
-                draft.database.as_deref(),
-                None,
-                name,
-            );
-            format!("CREATE PROCEDURE {qualified}({params})\nBEGIN\n{body}\nEND;")
-        }
-        (ConnectionKind::Mysql, RoutineKind::Function) => {
-            let qualified = quote_qualified_table(
-                ConnectionKind::Mysql,
-                draft.database.as_deref(),
-                None,
-                name,
-            );
-            format!(
-                "CREATE FUNCTION {qualified}({params}) RETURNS {returns}\nBEGIN\n{body}\nEND;"
-            )
-        }
-        (ConnectionKind::Mssql, RoutineKind::Procedure) => {
-            let qualified = quote_qualified_table(
-                ConnectionKind::Mssql,
-                draft.database.as_deref(),
-                draft.schema.as_deref(),
-                name,
-            );
-            if params.is_empty() {
-                format!(
-                    "CREATE PROCEDURE {qualified}\nAS\nBEGIN\n    SET NOCOUNT ON;\n{body}\nEND;"
-                )
-            } else {
-                format!(
-                    "CREATE PROCEDURE {qualified}\n    {params}\nAS\nBEGIN\n    SET NOCOUNT ON;\n{body}\nEND;"
-                )
-            }
-        }
-        (ConnectionKind::Mssql, RoutineKind::Function) => {
-            let qualified = quote_qualified_table(
-                ConnectionKind::Mssql,
-                draft.database.as_deref(),
-                draft.schema.as_deref(),
-                name,
-            );
-            format!(
-                "CREATE FUNCTION {qualified}({params})\nRETURNS {returns}\nAS\nBEGIN\n{body}\nEND;"
-            )
-        }
-        (ConnectionKind::Sqlite, _) => unreachable!(),
-    })
-}
-
 fn create_view_sql(
     kind: ConnectionKind,
     database: Option<&str>,
@@ -26332,47 +25724,6 @@ fn like_pattern(value: &str) -> String {
     }
     pattern.push('%');
     pattern
-}
-
-fn export_request(
-    tab: &mut QueryTab,
-    selected: usize,
-    kind: ExportKind,
-    selected_only: bool,
-) -> Option<ExportRequest> {
-    let result_count = tab.results.len();
-    let grid = tab.results.get_mut(selected)?;
-    if !grid.has_result() {
-        return None;
-    }
-    let extension = match kind {
-        ExportKind::Csv => "csv",
-        ExportKind::Json => "json",
-        ExportKind::Sql => "sql",
-        ExportKind::Xlsx => "xlsx",
-    };
-    let suffix = if result_count > 1 {
-        format!("_{}", selected + 1)
-    } else {
-        String::new()
-    };
-    let suffix = if selected_only {
-        format!("{suffix}_selection")
-    } else {
-        suffix
-    };
-    let (columns, rows) = if selected_only {
-        grid.selected_cells()?
-    } else {
-        (grid.column_names(), grid.rows())
-    };
-    Some(ExportRequest {
-        kind,
-        connection_kind: tab.kind,
-        columns,
-        rows,
-        default_name: format!("{}{}.{}", tab.title.replace(' ', "_"), suffix, extension),
-    })
 }
 
 /// Word frequencies from query history, used to rank completion candidates.
@@ -28312,7 +27663,7 @@ mod app_tests {
         app.tabs[index].plan_view_mode = PlanMode::Graph;
 
         let mut time = 0.0;
-        let mut render = |app: &mut DbCraftApp,
+        let render = |app: &mut DbCraftApp,
                           events: Vec<egui::Event>,
                           time: &mut f64|
          -> Vec<(String, egui::Rect)> {
@@ -29388,7 +28739,7 @@ mod app_tests {
     }
 
     #[test]
-    fn builds_routine_call_drop_and_create_sql() {
+    fn builds_routine_call_and_drop_sql() {
         let procedure = RoutineRef {
             database: Some("db".into()),
             schema: None,
@@ -29428,47 +28779,6 @@ mod app_tests {
             drop_routine_sql(ConnectionKind::Mssql, &function).unwrap(),
             "DROP FUNCTION IF EXISTS [fanr].[dbo].[fn_double];"
         );
-
-        let mut draft = RoutineDraft {
-            connection_id: 1,
-            database: Some("db".into()),
-            schema: None,
-            kind: RoutineKind::Procedure,
-            name: " refresh ".into(),
-            params: "IN p_id INT".into(),
-            returns: String::new(),
-            body: "SELECT p_id;".into(),
-            error: None,
-        };
-        assert_eq!(
-            create_routine_sql(ConnectionKind::Mysql, &draft).unwrap(),
-            "CREATE PROCEDURE `db`.`refresh`(IN p_id INT)\nBEGIN\nSELECT p_id;\nEND;"
-        );
-        draft.kind = RoutineKind::Function;
-        draft.returns = "INT".into();
-        draft.body = "RETURN p_id * 2;".into();
-        assert_eq!(
-            create_routine_sql(ConnectionKind::Mysql, &draft).unwrap(),
-            "CREATE FUNCTION `db`.`refresh`(IN p_id INT) RETURNS INT\nBEGIN\nRETURN p_id * 2;\nEND;"
-        );
-        draft.database = Some("fanr".into());
-        draft.schema = Some("dbo".into());
-        draft.name = "fn_double".into();
-        draft.params = "@p_id INT".into();
-        assert_eq!(
-            create_routine_sql(ConnectionKind::Mssql, &draft).unwrap(),
-            "CREATE FUNCTION [fanr].[dbo].[fn_double](@p_id INT)\nRETURNS INT\nAS\nBEGIN\nRETURN p_id * 2;\nEND;"
-        );
-        draft.kind = RoutineKind::Procedure;
-        draft.name = "usp_do".into();
-        draft.params = String::new();
-        draft.returns = String::new();
-        assert_eq!(
-            create_routine_sql(ConnectionKind::Mssql, &draft).unwrap(),
-            "CREATE PROCEDURE [fanr].[dbo].[usp_do]\nAS\nBEGIN\n    SET NOCOUNT ON;\nRETURN p_id * 2;\nEND;"
-        );
-        draft.name = " ".into();
-        assert!(create_routine_sql(ConnectionKind::Mysql, &draft).is_err());
     }
 
     #[test]

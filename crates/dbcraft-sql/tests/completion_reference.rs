@@ -1888,7 +1888,7 @@ fn statement_keywords_trigger_and_suggest_following_keywords() {
         }
     }
 
-    let mut sqlite = dbcraft_sql::CompletionEngine::new(Dialect::Sqlite);
+    let sqlite = dbcraft_sql::CompletionEngine::new(Dialect::Sqlite);
     assert_eq!(
         sqlite
             .complete("create", 6)
@@ -1933,7 +1933,7 @@ fn statement_keywords_trigger_and_suggest_following_keywords() {
         );
     }
 
-    let mut mssql = dbcraft_sql::CompletionEngine::new(Dialect::MsSql);
+    let mssql = dbcraft_sql::CompletionEngine::new(Dialect::MsSql);
     let items = mssql.complete("CREATE ", 7);
     assert!(items.iter().all(|item| item.kind == CompletionKind::Keyword));
     for expected in [

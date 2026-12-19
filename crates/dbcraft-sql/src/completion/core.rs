@@ -4723,27 +4723,6 @@ pub fn should_open_completion_on_input(
     !context.needle.is_empty()
 }
 
-pub fn should_auto_trigger_after_separator(before: &str, dialect: Dialect) -> bool {
-    if !COMMA_END_RE.is_match(before) {
-        return false;
-    }
-    let context = extract_completion_context(before, before.len(), Some(dialect));
-    [
-        "select",
-        "from",
-        "join",
-        "update",
-        "into",
-        "where",
-        "on",
-        "set",
-        "order by",
-        "group by",
-        "having",
-    ]
-    .contains(&context.clause.as_str())
-}
-
 pub fn apply_completion(
     text: &str,
     start: usize,

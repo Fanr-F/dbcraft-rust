@@ -36,23 +36,6 @@ impl QueryResult {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DbObject {
-    pub schema: Option<String>,
-    pub name: String,
-    pub kind: DbObjectKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DbObjectKind {
-    Table,
-    View,
-    Procedure,
-    Function,
-    Trigger,
-    Index,
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
     #[error("SQLite error: {0}")]

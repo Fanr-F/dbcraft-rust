@@ -33,17 +33,6 @@ impl DbValue {
         }
     }
 
-    /// The database type name, for column tooltips.
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            Self::Null => "NULL",
-            Self::Integer(_) => "INTEGER",
-            Self::Real(_) => "REAL",
-            Self::Text(_) => "TEXT",
-            Self::Blob(_) => "BLOB",
-        }
-    }
-
     pub fn is_null(&self) -> bool {
         matches!(self, Self::Null)
     }

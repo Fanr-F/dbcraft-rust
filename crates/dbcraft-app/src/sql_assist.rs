@@ -133,6 +133,7 @@ impl SqlAssist {
         Self::new_with_usage(catalog, BTreeMap::new(), Vec::new(), Dialect::Sqlite)
     }
 
+    #[cfg(test)]
     pub fn new_with_usage(
         catalog: Catalog,
         usage: BTreeMap<String, u64>,

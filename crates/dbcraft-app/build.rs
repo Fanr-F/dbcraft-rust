@@ -21,4 +21,17 @@ fn main() {
     resource
         .compile()
         .expect("failed to embed the Windows icon resource");
+
+    // winres packs resource.o into libresource.a and emits `-lresource`, but
+    // GNU ld only extracts archive members that satisfy an undefined symbol.
+    // The resource object defines no symbols, so it is silently dropped and
+    // the executable keeps only rustc's default manifest (no icon/version).
+    // Link the compiled object directly for GNU targets.
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        let object = std::path::PathBuf::from(
+            std::env::var("OUT_DIR").expect("OUT_DIR is set by Cargo"),
+        )
+        .join("resource.o");
+        println!("cargo:rustc-link-arg-bins={}", object.display());
+    }
 }

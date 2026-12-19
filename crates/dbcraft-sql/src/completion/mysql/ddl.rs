@@ -821,8 +821,7 @@ fn table_option_value_clause(option: &str) -> &'static str {
         | "SECONDARY_ENGINE_ATTRIBUTE" => "mysql-string-value",
         "TABLESPACE" => "mysql-tablespace-option-name",
         "UNION" => "mysql-index-columns-paren",
-        "AUTO_INCREMENT" | "KEY_BLOCK_SIZE" | "STATS_SAMPLE_PAGES" | "AVG_ROW_LENGTH"
-        | "MAX_ROWS" | "MIN_ROWS" | "DELAY_KEY_WRITE" => {
+        "AUTO_INCREMENT" | "KEY_BLOCK_SIZE" | "AVG_ROW_LENGTH" | "MAX_ROWS" | "MIN_ROWS" => {
             "mysql-table-option-number"
         }
         _ => "mysql-string-value",

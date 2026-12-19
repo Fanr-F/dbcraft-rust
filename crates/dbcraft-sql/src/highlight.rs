@@ -30,13 +30,6 @@ pub enum HighlightKind {
     Operator,
 }
 
-impl HighlightKind {
-    /// Whether this kind renders as ordinary, uncoloured text.
-    pub fn is_plain(self) -> bool {
-        matches!(self, Self::Plain | Self::Identifier)
-    }
-}
-
 /// A token's byte range in the source text and its semantic kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HighlightToken {

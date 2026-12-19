@@ -200,7 +200,6 @@ fn skip_quoted_literal(rest: &[Tok], start: usize) -> Option<usize> {
         Some(Tok::Other('\'')) | Some(Tok::Other('"')) => index += 1,
         _ => return None,
     }
-    let mut depth = 0i32;
     while index < rest.len() {
         match &rest[index] {
             Tok::Other('\'') | Tok::Other('"') => {
@@ -210,9 +209,7 @@ fn skip_quoted_literal(rest: &[Tok], start: usize) -> Option<usize> {
                     index += 1;
                     continue;
                 }
-                if depth == 0 {
-                    return Some(index);
-                }
+                return Some(index);
             }
             _ => index += 1,
         }

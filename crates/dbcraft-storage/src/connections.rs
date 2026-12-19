@@ -63,12 +63,6 @@ pub struct ConnectionProfile {
     pub last_used: u64,
 }
 
-impl ConnectionProfile {
-    pub fn is_demo(&self) -> bool {
-        self.name == "演示数据库"
-    }
-}
-
 /// The portable part of a connection profile. IDs are intentionally left out
 /// so importing several files cannot collide.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

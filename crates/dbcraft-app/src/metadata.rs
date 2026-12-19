@@ -2302,7 +2302,7 @@ impl Metadata {
         true
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn find_routine(
         &self,
         database: Option<&str>,

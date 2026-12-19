@@ -3439,7 +3439,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         ]),
         "mysql-alter-new-column-name" => Vec::new(),
         "mysql-alter-table-column-name" | "mysql-assignment-columns"
-        | "mysql-insert-assignment-columns" | "mysql-update-set-columns"
+        | "mysql-insert-assignment-columns"
         | "mysql-load-columns" | "mysql-load-set-columns" => Vec::new(),
         "mysql-charset-keyword" => keyword_entries(&["SET"]),
         "mysql-create-routine-name" => Vec::new(),

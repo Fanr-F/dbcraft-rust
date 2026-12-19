@@ -189,15 +189,12 @@ pub struct PlanNodeDetail {
     pub logical_operation: Option<String>,
     pub object: Option<String>,
     pub rows: Option<f64>,
-    pub estimated_rows: Option<f64>,
-    pub actual_rows: Option<f64>,
     pub cost: Option<f64>,
     pub cost_percent: Option<f64>,
     pub actual_time_ms: Option<f64>,
     pub parallel: bool,
     pub warnings: Vec<String>,
     pub fields: Vec<(String, String)>,
-    pub raw_detail: String,
 }
 
 /// One entry from a SQL Server Showplan `<MissingIndexes>` section.
@@ -1096,6 +1093,7 @@ impl PlanView {
         self.comparison = comparison;
     }
 
+    #[cfg(test)]
     pub fn node_count(&self) -> usize {
         self.node_count
     }
@@ -1116,6 +1114,7 @@ impl PlanView {
         self.degree_of_parallelism
     }
 
+    #[cfg(test)]
     pub fn warnings_count(&self) -> usize {
         self.warnings_count
     }
@@ -1148,6 +1147,7 @@ impl PlanView {
         }
     }
 
+    #[cfg(test)]
     pub fn select_node(&mut self, id: i64) {
         self.selected = Some(id);
         for node in self.snarl.nodes_mut() {
@@ -1155,6 +1155,7 @@ impl PlanView {
         }
     }
 
+    #[cfg(test)]
     pub fn select_node_by_operation(&mut self, operation: &str) -> bool {
         if let Some(id) = self
             .defs
@@ -2239,15 +2240,12 @@ fn build_node_detail(def: &PlanDef) -> PlanNodeDetail {
         logical_operation: def.logical_operation.clone(),
         object: def.object.clone(),
         rows: def.effective_rows(),
-        estimated_rows: def.estimated_rows,
-        actual_rows: def.actual_rows,
         cost: def.cost,
         cost_percent: def.cost_percent,
         actual_time_ms: def.actual_time_ms,
         parallel: def.parallel,
         warnings: def.warnings.clone(),
         fields: build_detail_fields(def),
-        raw_detail: def.detail.clone(),
     }
 }
 
@@ -4363,13 +4361,10 @@ mod tests {
         assert_eq!(detail.operation, "Clustered Index Seek");
         assert_eq!(detail.logical_operation.as_deref(), Some("Index Seek"));
         assert_eq!(detail.object.as_deref(), Some("dbo.users.PK_users"));
-        assert_eq!(detail.estimated_rows, Some(2.0));
-        assert_eq!(detail.actual_rows, Some(5.0));
         assert_eq!(detail.rows, Some(5.0));
         assert_eq!(detail.actual_time_ms, Some(4.0));
         assert!(!detail.parallel);
         assert_eq!(detail.warnings, vec!["隐式转换影响计划".to_string()]);
-        assert!(detail.raw_detail.contains("actual rows: 5"));
         let field = |label: &str| {
             detail
                 .fields

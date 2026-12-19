@@ -720,8 +720,7 @@ impl DbCraftApp {
 /// Write-oriented tree actions blocked on connections marked read-only.
 fn tree_action_write_connection(action: &TreeAction) -> Option<u64> {
     match action {
-        TreeAction::CreateTable(id)
-        | TreeAction::CreateIndex(id, _)
+        TreeAction::CreateIndex(id, _)
         | TreeAction::EditIndex(id, _, _)
         | TreeAction::DropIndex(id, _, _)
         | TreeAction::AddColumn(id, _)
@@ -734,9 +733,7 @@ fn tree_action_write_connection(action: &TreeAction) -> Option<u64> {
         | TreeAction::DropForeignKey(id, _, _)
         | TreeAction::AddCheck(id, _)
         | TreeAction::DropCheck(id, _, _)
-        | TreeAction::CreateView(id, _)
         | TreeAction::EditView(id, _)
-        | TreeAction::CreateRoutine(id, _, _, _)
         | TreeAction::RenameRoutine(id, _)
         | TreeAction::DropRoutine(id, _)
         | TreeAction::DropTrigger(id, _, _)
@@ -748,7 +745,6 @@ fn tree_action_write_connection(action: &TreeAction) -> Option<u64> {
         | TreeAction::DropObject(id, _, _)
         | TreeAction::NewTableIn { connection_id: id, .. }
         | TreeAction::NewViewIn { connection_id: id, .. }
-        | TreeAction::NewRoutineIn { connection_id: id, .. }
         | TreeAction::NewTableExtra(id, _, _)
         | TreeAction::ToggleTrigger(id, _, _, _) => Some(*id),
         _ => None,
@@ -767,8 +763,6 @@ impl DbCraftApp {
             return;
         }
         match action {
-            TreeAction::OpenFile => self.open_sqlite_dialog(),
-            TreeAction::OpenServer(kind) => self.open_server_dialog(kind),
             TreeAction::NewConnection => {
                 self.new_connection_draft =
                     Some(ConnectionDraft::for_kind(ConnectionKind::Mysql));
@@ -778,13 +772,6 @@ impl DbCraftApp {
                 self.pending_connection_collapse = None;
                 self.create_empty_query_tab(id, None);
             }
-            TreeAction::Refresh(id) => {
-                self.open_connection_tree(ctx, id, None);
-            }
-            TreeAction::Remove(id) => {
-                self.remove_connection(id);
-            }
-            TreeAction::ToggleProduction(id) => self.toggle_production(id),
             TreeAction::QueryTable(id, table) => {
                 self.query_table_preview(id, &table);
             }
@@ -803,9 +790,6 @@ impl DbCraftApp {
             }
             TreeAction::ExportMysqlUsers(id) => {
                 self.export_mysql_users(id);
-            }
-            TreeAction::CreateTable(id) => {
-                self.open_create_table_dialog(id);
             }
             TreeAction::CreateIndex(id, table) => {
                 self.open_index_dialog(id, table);
@@ -858,14 +842,8 @@ impl DbCraftApp {
                     name,
                 });
             }
-            TreeAction::CreateView(id, database) => {
-                self.open_view_dialog(id, database);
-            }
             TreeAction::EditView(id, table) => {
                 self.open_view_edit_dialog(id, table);
-            }
-            TreeAction::CreateRoutine(id, database, schema, kind) => {
-                self.open_routine_dialog(id, database, schema, kind);
             }
             TreeAction::CallRoutine(id, routine) => {
                 self.open_routine_call(id, &routine);
@@ -879,13 +857,6 @@ impl DbCraftApp {
             TreeAction::MoveToGroup(id, group) => {
                 self.move_to_group(id, group);
             }
-            TreeAction::ShowTrigger(id, table, trigger) => {
-                let key = format!("trigger:{id}:{}:{}", table.label(), trigger);
-                if self.allow_definition_open(key) {
-                    self.show_trigger_sql(id, &table, &trigger);
-                    self.open_ddl_tab(id, format!("触发器 · {trigger}"));
-                }
-            }
             TreeAction::ShowRoutine(id, routine) => {
                 let key = format!(
                     "routine:{id}:{}:{}:{}",
@@ -897,9 +868,6 @@ impl DbCraftApp {
                     self.show_routine_sql(id, &routine);
                     self.open_ddl_tab(id, format!("定义 · {}", routine.name));
                 }
-            }
-            TreeAction::ShowAgent(id) => {
-                self.open_agent_window(id);
             }
             TreeAction::RenameTable(id, table) => {
                 self.open_rename_table_dialog(id, table);
@@ -928,8 +896,6 @@ impl DbCraftApp {
             }
             TreeAction::Rename(id) => self.rename_connection(id),
             TreeAction::Group(id) => self.group_connection(id),
-            TreeAction::EditServer(id) => self.open_edit_connection_dialog(id),
-            TreeAction::Duplicate(id) => self.open_duplicate_connection_dialog(id),
             TreeAction::TestConnection(id) => self.test_connection(id),
             TreeAction::ExportConnections => self.export_connections_dialog(),
             TreeAction::ImportConnections => self.import_connections_dialog(),
@@ -970,15 +936,6 @@ impl DbCraftApp {
                 self.show_object_search = true;
                 self.focus_object_search = true;
             }
-            TreeAction::ToggleSystemObjects(value) => {
-                self.settings.show_system_objects = value;
-                self.save_settings();
-                let ids: Vec<u64> = self.connections.list().iter().map(|p| p.id).collect();
-                for id in ids {
-                    self.ensure_tree_state(id).show_system_objects = value;
-                    self.open_connection_tree(ctx, id, None);
-                }
-            }
             TreeAction::DropObject(id, table, is_view) => {
                 self.pending_drop = Some(PendingDrop {
                     connection_id: id,
@@ -988,9 +945,6 @@ impl DbCraftApp {
             }
             TreeAction::OpenExportConnectionPicker => {
                 self.export_connection_picker = true;
-            }
-            TreeAction::ExportConnection(id) => {
-                self.export_single_connection(id);
             }
             TreeAction::OpenTree(id) => {
                 self.browse_connection_id = Some(id);
@@ -1024,14 +978,6 @@ impl DbCraftApp {
                 database,
             } => {
                 self.open_view_dialog_at(connection_id, database, None);
-            }
-            TreeAction::NewRoutineIn {
-                connection_id,
-                database,
-                schema,
-                kind,
-            } => {
-                self.open_routine_dialog(connection_id, database, schema, kind);
             }
             TreeAction::ToggleSystemObjectsFor(connection_id, value) => {
                 if let Some(profile) = self.connections.get_mut(connection_id) {
