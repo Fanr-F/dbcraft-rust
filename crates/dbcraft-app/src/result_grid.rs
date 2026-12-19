@@ -6,6 +6,7 @@ use dbcraft_core::{DbValue, QueryColumn, QueryResult};
 use dbcraft_storage::ConnectionKind;
 use eframe::egui;
 use egui_extras::Column as TableColumn;
+use egui_pop_core::theme::Tokens;
 use egui_selectable_table::{
     ColumnOperations, ColumnOrdering, SelectableRow, SelectableTable, SortOrder,
 };
@@ -193,6 +194,8 @@ pub struct ResultGrid {
     summary: String,
     statement: String,
     has_result: bool,
+    elapsed: Duration,
+    affected_rows: Option<u64>,
     edit_target: Option<(String, Vec<String>)>,
     edit_kind: ConnectionKind,
     edit_database: Option<String>,
@@ -207,6 +210,8 @@ impl Default for ResultGrid {
             summary: String::new(),
             statement: String::new(),
             has_result: false,
+            elapsed: Duration::ZERO,
+            affected_rows: None,
             edit_target: None,
             edit_kind: ConnectionKind::Sqlite,
             edit_database: None,
@@ -439,6 +444,8 @@ impl ResultGrid {
 
         self.table = table;
         self.has_result = true;
+        self.elapsed = result.elapsed;
+        self.affected_rows = result.affected_rows;
         self.summary = if columns.is_empty() {
             match result.affected_rows {
                 Some(affected) => format!("影响 {affected} 行"),
@@ -472,6 +479,27 @@ impl ResultGrid {
 
     pub fn summary(&self) -> &str {
         &self.summary
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.elapsed.as_millis() as u64
+    }
+
+    pub fn affected_rows(&self) -> Option<u64> {
+        self.affected_rows
+    }
+
+    /// Compact execution summary in the reference project's wording.
+    pub fn meta_text(&self) -> String {
+        if self.has_columns() {
+            format!("{} 行 · {} ms", self.row_count(), self.elapsed_ms())
+        } else {
+            format!(
+                "{} 行受影响 · {} ms",
+                self.affected_rows.unwrap_or(0),
+                self.elapsed_ms()
+            )
+        }
     }
 
     pub fn set_statement(&mut self, statement: String) {
@@ -837,7 +865,11 @@ impl ResultGrid {
         {
             self.table.config.frozen_columns = count;
         }
-        self.show_column_bar(ui);
+        // Only the editable table-data page exposes the column bar; query
+        // results stay clean like the reference ResultGrid.
+        if self.edit_target.is_some() {
+            self.show_column_bar(ui);
+        }
 
         let visible = self.visible_indices();
         let max_frozen = visible.len().saturating_sub(1);
@@ -869,25 +901,45 @@ impl ResultGrid {
         };
         self.table.set_frozen_columns(frozen);
         self.table.set_frozen_width(frozen_width);
-        self.table.show_ui_with(ui, |builder, columns| {
-            let mut builder = builder
-                .striped(true)
-                .resizable(true)
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
-            for column in columns {
-                let index = column.0.saturating_sub(1);
-                let width = widths
-                    .get(&index)
-                    .copied()
-                    .unwrap_or(DEFAULT_COLUMN_WIDTH);
-                builder = builder.column(
-                    TableColumn::initial(width)
-                        .at_least(MIN_COLUMN_WIDTH)
-                        .clip(true),
-                );
-            }
-            builder
-        });
+        let tokens = Tokens::of(ui.ctx());
+        let frame_width = ui.available_width();
+        egui::Frame::new()
+            .fill(tokens.surface.canvas)
+            .stroke(egui::Stroke::new(1.0, tokens.border.default))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::same(1))
+            .show(ui, |ui| {
+                ui.set_min_width((frame_width - 2.0).max(0.0));
+                ui.scope(|ui| {
+                    let visuals = ui.visuals_mut();
+                    visuals.faint_bg_color = mix_color(
+                        tokens.surface.canvas,
+                        tokens.surface.panel,
+                        0.45,
+                    );
+                    visuals.widgets.noninteractive.bg_stroke =
+                        egui::Stroke::new(1.0, tokens.border.default);
+                    self.table.show_ui_with(ui, |builder, columns| {
+                        let mut builder = builder
+                            .striped(true)
+                            .resizable(true)
+                            .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+                        for column in columns {
+                            let index = column.0.saturating_sub(1);
+                            let width = widths
+                                .get(&index)
+                                .copied()
+                                .unwrap_or(DEFAULT_COLUMN_WIDTH);
+                            builder = builder.column(
+                                TableColumn::initial(width)
+                                    .at_least(MIN_COLUMN_WIDTH)
+                                    .clip(true),
+                            );
+                        }
+                        builder
+                    });
+                });
+            });
         self.apply_pending_column_action(ui);
     }
 
@@ -1174,6 +1226,16 @@ impl ResultGrid {
     }
 }
 
+fn mix_color(base: egui::Color32, overlay: egui::Color32, amount: f32) -> egui::Color32 {
+    let mix =
+        |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount.clamp(0.0, 1.0)).round() as u8;
+    egui::Color32::from_rgb(
+        mix(base.r(), overlay.r()),
+        mix(base.g(), overlay.g()),
+        mix(base.b(), overlay.b()),
+    )
+}
+
 fn empty_table() -> SelectableTable<Vec<DbValue>, ColumnId, GridConfig> {
     SelectableTable::new(Vec::new())
         .serial_column()
@@ -1331,18 +1393,42 @@ impl ColumnOperations<Vec<DbValue>, ColumnId, GridConfig> for ColumnId {
         }
 
         let value = row.row_data.get(self.0).unwrap_or(&DbValue::Null);
+        let tokens = Tokens::of(ui.ctx());
+        let declared_type = table
+            .config
+            .columns
+            .get(self.0.saturating_sub(1))
+            .and_then(|column| column.declared_type.as_deref())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let date_like = declared_type.contains("date")
+            || declared_type.contains("time")
+            || declared_type.contains("year");
+        let numeric = matches!(value, DbValue::Integer(_) | DbValue::Real(_));
+        let right_aligned = numeric || date_like;
         let response = match value {
-            DbValue::Null => ui.add(
-                egui::Label::new(egui::RichText::new("NULL").weak().italics())
-                    .sense(egui::Sense::click()),
-            ),
+            DbValue::Null => {
+                let label = egui::Label::new(
+                    egui::RichText::new("NULL")
+                        .italics()
+                        .color(tokens.text.muted),
+                )
+                .sense(egui::Sense::click());
+                ui.add(label)
+            }
             _ => {
                 let text = value.display();
-                let response = ui.add(
-                    egui::Label::new(text.clone())
-                        .truncate()
-                        .sense(egui::Sense::click()),
-                );
+                let label = egui::Label::new(text.clone())
+                    .truncate()
+                    .sense(egui::Sense::click());
+                let response = if right_aligned {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(label)
+                    })
+                    .inner
+                } else {
+                    ui.add(label)
+                };
                 if text.chars().count() > 24 {
                     response.on_hover_text(text)
                 } else {

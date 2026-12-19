@@ -311,6 +311,7 @@ impl AssistProvider for SqlAssist {
                         CompletionKind::Column | CompletionKind::Alias | CompletionKind::Index => {
                             ItemKind::Field
                         }
+                        CompletionKind::Variable => ItemKind::Variable,
                         CompletionKind::Snippet => ItemKind::Snippet,
                     })
             })

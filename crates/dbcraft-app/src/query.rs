@@ -15,7 +15,7 @@ pub enum QueryEvent {
     },
     Result {
         index: usize,
-        result: QueryResult,
+        results: Vec<QueryResult>,
     },
     Error {
         index: usize,
@@ -138,12 +138,14 @@ impl QueryJob {
                     sql: statement.clone(),
                 });
 
-                let result = match params.as_ref() {
-                    Some(params) => worker_session.query_params(&statement, params, max_rows),
-                    None => worker_session.execute(&statement, max_rows),
+                let results = match params.as_ref() {
+                    Some(params) => worker_session
+                        .query_params(&statement, params, max_rows)
+                        .map(|result| vec![result]),
+                    None => worker_session.execute_result_sets(&statement, max_rows),
                 };
-                match result {
-                    Ok(result) => {
+                match results {
+                    Ok(mut results) => {
                         // Some MySQL functions (SLEEP, BENCHMARK) return a value
                         // instead of an error when KILL QUERY interrupts them.
                         // Treat any result that arrives after cancellation as
@@ -161,7 +163,10 @@ impl QueryJob {
                             ctx.request_repaint();
                             return;
                         }
-                        let _ = sender.send(QueryEvent::Result { index, result });
+                        if results.is_empty() {
+                            results.push(QueryResult::empty());
+                        }
+                        let _ = sender.send(QueryEvent::Result { index, results });
                     }
                     Err(error) => {
                         let cancelled = worker_cancel.load(Ordering::Relaxed);
@@ -232,6 +237,8 @@ fn format_error(error: &DbError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use dbcraft_core::QueryColumn;
+
     use super::*;
 
     struct SlowSession;
@@ -274,5 +281,69 @@ mod tests {
             message.as_ref().is_some_and(|message| message.contains("超时")),
             "{message:?}"
         );
+    }
+
+    struct MultiResultSetSession;
+
+    impl Session for MultiResultSetSession {
+        fn execute(&self, _sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
+            panic!("multi-result batches should use execute_result_sets")
+        }
+
+        fn execute_result_sets(
+            &self,
+            _sql: &str,
+            _max_rows: usize,
+        ) -> Result<Vec<QueryResult>, DbError> {
+            let set = |value: i64| QueryResult {
+                columns: vec![QueryColumn {
+                    name: "value".into(),
+                    declared_type: Some("int".into()),
+                }],
+                rows: vec![vec![DbValue::Integer(value)]],
+                affected_rows: None,
+                elapsed: Duration::ZERO,
+                truncated: false,
+            };
+            Ok(vec![set(1), set(2)])
+        }
+
+        fn interrupt(&self) {}
+    }
+
+    #[test]
+    fn emits_every_result_set_from_one_statement() {
+        let job = QueryJob::start(
+            Arc::new(MultiResultSetSession),
+            "SELECT 1\nSELECT 2".into(),
+            100,
+            Dialect::MsSql,
+            egui::Context::default(),
+            None,
+        );
+        let mut results = Vec::new();
+        let mut finished = false;
+        while let Ok(event) = job.receiver.recv_timeout(Duration::from_secs(2)) {
+            match event {
+                QueryEvent::Result {
+                    index,
+                    results: sets,
+                } => {
+                    assert_eq!(index, 0);
+                    results = sets;
+                }
+                QueryEvent::Finished { cancelled, .. } => {
+                    assert!(!cancelled);
+                    finished = true;
+                    break;
+                }
+                QueryEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+                QueryEvent::Statement { .. } => {}
+            }
+        }
+        assert!(finished);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].rows, vec![vec![DbValue::Integer(1)]]);
+        assert_eq!(results[1].rows, vec![vec![DbValue::Integer(2)]]);
     }
 }

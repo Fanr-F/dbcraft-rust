@@ -100,6 +100,20 @@ impl ParamStatement {
 pub trait Session: Send + Sync {
     fn execute(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError>;
 
+    /// Executes one submitted statement and returns every result set it
+    /// produced.
+    ///
+    /// SQL Server batches may contain several statements without semicolons,
+    /// so one statement can return multiple result sets. Drivers without
+    /// multi-result support keep single-result [`Session::execute`] behavior.
+    fn execute_result_sets(
+        &self,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<Vec<QueryResult>, DbError> {
+        Ok(vec![self.execute(sql, max_rows)?])
+    }
+
     /// Executes a statement with positional parameters.
     ///
     /// Drivers that cannot bind parameters may return an error; table editing

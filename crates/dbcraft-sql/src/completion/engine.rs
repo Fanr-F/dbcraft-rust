@@ -7,9 +7,8 @@ use super::dialects::{DialectEnvironment, DialectFamily, DialectProfile};
 use super::{
     Catalog, Completion, CompletionCandidate, CompletionColumn, CompletionContext,
     CompletionForeignKey, CompletionGroups, CompletionKind, CompletionMetadataProvider,
-    CompletionObject, CompletionObjectKind, GroupObject, MetadataTarget,
-    IndexInfo, RoutineKind, SnippetInfo, SystemScope, TableInfo, TableReference, TriggerInfo,
-    VirtualTable,
+    CompletionObject, CompletionObjectKind, GroupObject, IndexInfo, MetadataTarget, RoutineKind,
+    SnippetInfo, SystemScope, TableInfo, TableReference, TriggerInfo, VariableInfo, VirtualTable,
 };
 
 /// Options passed per completion request.
@@ -34,6 +33,9 @@ pub struct CompletionEnvironment {
     /// Extra virtual tables (temporary tables / table variables) computed by
     /// the host from the script.
     pub extra_virtual_tables: Vec<VirtualTable>,
+    /// Scalar script-local variables / parameters / cursors visible at the
+    /// cursor.
+    pub variables: Vec<VariableInfo>,
 }
 
 struct CatalogProvider<'a> {
@@ -460,6 +462,136 @@ fn quote_object_name(dialect: Dialect, profile: DialectProfile, label: &str) -> 
 
 fn quote_column_name(dialect: Dialect, label: &str) -> String {
     quote_completion_identifier(Some(dialect), label)
+}
+
+fn variable_detail(info: &VariableInfo) -> String {
+    match (info.data_type.is_empty(), info.detail.as_deref()) {
+        (false, Some(kind)) => format!("{} ({})", info.data_type, kind),
+        (false, None) => format!("{} (变量)", info.data_type),
+        (true, Some(kind)) => kind.to_string(),
+        (true, None) => "变量".to_string(),
+    }
+}
+
+fn variable_candidate(info: &VariableInfo) -> CompletionCandidate {
+    let mut item = CompletionCandidate::new(info.name.clone(), CompletionKind::Variable);
+    item.detail = Some(variable_detail(info));
+    item.insert_text = Some(info.name.clone());
+    item.priority = Some(completion_kind_priority(CompletionKind::Variable));
+    // Stored-program locals/parameters shadow table columns (MySQL rule);
+    // keep them ahead of catalog columns in expression positions.
+    if info.scope == super::SymbolScope::Block {
+        item.boost = 100;
+    } else if info.is_parameter {
+        item.boost = 10;
+    }
+    item
+}
+
+fn variable_candidates(variables: &[VariableInfo]) -> Vec<CompletionCandidate> {
+    variables.iter().map(variable_candidate).collect()
+}
+
+fn mssql_system_variable_candidates() -> Vec<CompletionCandidate> {
+    super::mssql::mssql_candidates("mssql-system-variable")
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut item)| {
+            let label = format!("@@{}", item.label.trim_start_matches('@'));
+            item.label = label.clone();
+            item.insert_text = Some(label);
+            item.kind = CompletionKind::Variable;
+            item.detail = Some("系统变量".to_string());
+            item.priority = Some(completion_kind_priority(CompletionKind::Variable));
+            // Keep built-in system variables below script-local declarations.
+            item.boost = -60 - index as i32;
+            item
+        })
+        .collect()
+}
+
+fn mysql_system_variable_candidates() -> Vec<CompletionCandidate> {
+    super::mysql::mysql_candidates("mysql-system-variable", None)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(index, mut item)| {
+            let label = format!("@@{}", item.label.trim_start_matches('@'));
+            item.label = label.clone();
+            item.insert_text = Some(label);
+            item.kind = CompletionKind::Variable;
+            item.detail = Some("系统变量".to_string());
+            item.priority = Some(completion_kind_priority(CompletionKind::Variable));
+            // Keep built-in system variables below script-local declarations.
+            item.boost = -60 - index as i32;
+            item
+        })
+        .collect()
+}
+
+fn table_variable_candidate(table: &VirtualTable) -> CompletionCandidate {
+    let mut item = CompletionCandidate::new(table.name.clone(), CompletionKind::Table);
+    item.insert_text = Some(table.name.clone());
+    item.detail = table.detail.clone().or_else(|| Some("表变量".to_string()));
+    item.priority = Some(completion_kind_priority(CompletionKind::Table));
+    // Script-scoped table variables outrank catalog objects with the same name.
+    item.boost = 60;
+    item
+}
+
+fn temp_table_candidate(
+    table: &VirtualTable,
+    dialect: Dialect,
+    profile: DialectProfile,
+) -> CompletionCandidate {
+    let mut item = CompletionCandidate::new(table.name.clone(), CompletionKind::Table);
+    item.insert_text = Some(quote_object_name(dialect, profile, &table.name));
+    item.detail = table.detail.clone().or_else(|| Some("临时表".to_string()));
+    item.priority = Some(completion_kind_priority(CompletionKind::Table));
+    // Script-scoped temp tables outrank catalog objects with the same name.
+    item.boost = 60;
+    item
+}
+
+fn filter_symbol_prefix_candidates(
+    candidates: Vec<CompletionCandidate>,
+    context: &CompletionContext,
+    dialect: Dialect,
+) -> Vec<CompletionCandidate> {
+    let needle = context.needle.trim();
+    if context.in_literal
+        || !context.qualifier.is_empty()
+        || needle.is_empty()
+        || matches!(
+            context.clause.as_str(),
+            "mssql-system-variable" | "mysql-system-variable"
+        )
+    {
+        return candidates;
+    }
+    if needle.starts_with('@') && !needle.starts_with("@@") {
+        return candidates
+            .into_iter()
+            .filter(|candidate| {
+                candidate.kind == CompletionKind::Variable
+                    || (candidate.kind == CompletionKind::Table
+                        && candidate.label.starts_with('@')
+                        && candidate.detail.as_deref() == Some("表变量"))
+            })
+            .collect();
+    }
+    if dialect == Dialect::MsSql && needle.starts_with('#') {
+        return candidates
+            .into_iter()
+            .filter(|candidate| {
+                candidate.kind == CompletionKind::Table
+                    && candidate.label.starts_with('#')
+                    && candidate.detail.as_deref() == Some("临时表")
+            })
+            .collect();
+    }
+    candidates
 }
 
 fn column_candidates(
@@ -976,14 +1108,16 @@ fn pick_for_clause(
             .collect();
     }
     if is_column_clause(clause) {
-        // Qualified expression positions may reference columns/aliases or a
-        // schema-qualified function/table, but never stored procedures.
+        // Qualified expression positions may reference columns/aliases,
+        // script variables, or a schema-qualified function/table, but never
+        // stored procedures.
         return candidates
             .into_iter()
             .filter(|candidate| {
                 matches!(
                     candidate.kind,
                     CompletionKind::Column
+                        | CompletionKind::Variable
                         | CompletionKind::Alias
                         | CompletionKind::Function
                         | CompletionKind::Table
@@ -1018,6 +1152,10 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         pick_for_clause(candidates, &context.clause, &context_kinds, allow_schemas)
     };
     let mut virtual_tables = extract_virtual_tables(&context.statement, Some(dialect));
+    // Statement-scoped virtual tables (CTEs / derived tables / JSON_TABLE)
+    // come first; script-scoped temp tables and table variables are appended
+    // only when the name is not already bound, so a same-named CTE wins in its
+    // statement while the temp table stays visible in later statements.
     if !env.extra_virtual_tables.is_empty() {
         let mut names: HashSet<String> = virtual_tables
             .iter()
@@ -1027,6 +1165,44 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
             if names.insert(table.name.to_lowercase()) {
                 virtual_tables.push(table.clone());
             }
+        }
+    }
+
+    let prefix_needle = context.needle.trim();
+    if context.qualifier.is_empty()
+        && !context.wildcard
+        && !matches!(
+            context.clause.as_str(),
+            "mssql-system-variable" | "mysql-system-variable"
+        )
+    {
+        if prefix_needle.starts_with('@') && !prefix_needle.starts_with("@@") {
+            let mut items: Vec<CompletionCandidate> = env
+                .variables
+                .iter()
+                .filter(|info| info.name.starts_with('@'))
+                .map(variable_candidate)
+                .collect();
+            for table in &virtual_tables {
+                if table.name.starts_with('@') {
+                    items.push(table_variable_candidate(table));
+                }
+            }
+            match dialect {
+                Dialect::MsSql => items.extend(mssql_system_variable_candidates()),
+                Dialect::MySql | Dialect::MariaDb => {
+                    items.extend(mysql_system_variable_candidates());
+                }
+                Dialect::Sqlite => {}
+            }
+            return items;
+        }
+        if dialect == Dialect::MsSql && prefix_needle.starts_with('#') {
+            return virtual_tables
+                .iter()
+                .filter(|table| table.name.starts_with('#'))
+                .map(|table| temp_table_candidate(table, dialect, profile))
+                .collect();
         }
     }
 
@@ -2416,6 +2592,9 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
                 });
                 item.detail = table.detail.clone();
                 item.priority = Some(completion_kind_priority(CompletionKind::Table));
+                // Script-scoped temp tables / table variables outrank catalog
+                // objects when the label collides.
+                item.boost = 60;
                 items.push(item);
             }
             let mut schema_names: Vec<String> = Vec::new();
@@ -2440,6 +2619,9 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
             items.extend(schema_candidates(&schema_names, dialect));
             items.extend(database_candidates(&databases, dialect));
         }
+    }
+    if context.slot == CompletionSlot::Expression {
+        items.extend(variable_candidates(&env.variables));
     }
     pick(items)
 }
@@ -2510,7 +2692,16 @@ impl CompletionEngine {
         DialectProfile::new(self.dialect)
     }
 
-    fn environment_for(&self, sql: &str, config: &CompletionConfig) -> CompletionEnvironment {
+    fn environment_for(
+        &self,
+        sql: &str,
+        cursor: usize,
+        config: &CompletionConfig,
+    ) -> CompletionEnvironment {
+        let before = sql
+            .get(..floor_char_boundary(sql, cursor.min(sql.len())))
+            .unwrap_or("");
+        let symbols = super::extract_script_symbols(before, self.dialect, &self.catalog);
         let profile = self.profile();
         let database = config
             .database_override
@@ -2535,7 +2726,7 @@ impl CompletionEngine {
                     databases.push(name.to_string());
                 }
             }
-            for alias in extract_attached_databases(sql) {
+            for alias in extract_attached_databases(before) {
                 if !databases
                     .iter()
                     .any(|existing| existing.eq_ignore_ascii_case(&alias))
@@ -2575,12 +2766,9 @@ impl CompletionEngine {
             active_schema,
             lower_case_table_names: self.catalog.lower_case_table_names,
             completion_table_alias: config.table_alias,
-            extra_virtual_tables: self.extra_virtual_tables(sql),
+            extra_virtual_tables: symbols.temp_tables,
+            variables: symbols.variables,
         }
-    }
-
-    fn extra_virtual_tables(&self, sql: &str) -> Vec<VirtualTable> {
-        super::extras::extra_virtual_tables(sql, self.dialect, &self.catalog)
     }
 
     fn base_groups(&self, env: &CompletionEnvironment) -> CompletionGroups {
@@ -2675,7 +2863,7 @@ impl CompletionEngine {
         if context.in_literal {
             return Vec::new();
         }
-        let env = self.environment_for(sql, &config);
+        let env = self.environment_for(sql, cursor, &config);
         let provider = CatalogProvider {
             engine: self,
             dialect: self.dialect,
@@ -2695,7 +2883,9 @@ impl CompletionEngine {
         merged.extend(extra);
         merged.extend(snippet_candidates);
         merged.extend(base);
-        let mut merged = exclude_referenced_tables(merged, &context);
+        let merged = exclude_referenced_tables(merged, &context);
+        let mut merged =
+            filter_symbol_prefix_candidates(merged, &context, self.dialect);
         for item in &mut merged {
             if self.pinned.contains(&item.label.to_lowercase()) {
                 item.boost = item.boost.saturating_add(1_000_000);

@@ -188,7 +188,7 @@ impl AssistProvider for SqlAssist {
         let mut chars: Vec<char> = (b'a'..=b'z').map(char::from).collect();
         chars.extend((b'A'..=b'Z').map(char::from));
         chars.extend(('0'..='9').collect::<Vec<_>>());
-        chars.extend(['_', '$', '.', ',', ' ', '(', '=', ':']);
+        chars.extend(['_', '$', '.', ',', ' ', '(', '=', ':', '@', '#']);
         chars
     }
 
@@ -492,6 +492,7 @@ fn completion_item(text: &str, completion: Completion, selected_text: &str) -> C
             CompletionKind::Column | CompletionKind::Alias | CompletionKind::Index => {
                 ItemKind::Field
             }
+            CompletionKind::Variable => ItemKind::Variable,
             CompletionKind::Snippet => ItemKind::Snippet,
         });
     item.replace = Some(Span::new(
@@ -601,6 +602,37 @@ mod tests {
         let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
         assist.complete(&request, reply);
         answer.take().expect("provider must answer")
+    }
+
+    #[test]
+    fn at_character_triggers_mssql_variable_completion() {
+        let mut assist = SqlAssist::new_with_usage(
+            Catalog::default(),
+            BTreeMap::new(),
+            Vec::new(),
+            Dialect::MsSql,
+        );
+        assert!(assist.trigger_characters().contains(&'@'));
+        assert!(assist.trigger_characters().contains(&'#'));
+
+        let sql = "SELECT @";
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(3),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count()),
+            trigger: Trigger::Character('@'),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        let items = answer.take().expect("provider must answer");
+        assert!(
+            items.iter().any(|item| item.label == "@@ROWCOUNT"),
+            "{:?}",
+            items.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
     }
 
     #[test]

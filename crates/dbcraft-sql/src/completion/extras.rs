@@ -4,6 +4,18 @@
 use super::{Catalog, ColumnInfo, TableInfo, VirtualTable};
 use crate::dialect::Dialect;
 
+/// Infer the output columns of a `SELECT ... INTO #t` / `CREATE ... AS SELECT`
+/// body using the shared tolerant scanner.
+pub(crate) fn infer_select_columns(
+    body: &str,
+    dialect: Dialect,
+    catalog: &Catalog,
+    known: &[TableInfo],
+) -> Vec<ColumnInfo> {
+    let extractor = TempExtractor { dialect, catalog };
+    extractor.infer_columns(body, known)
+}
+
 pub(crate) fn extra_virtual_tables(
     sql: &str,
     dialect: Dialect,
@@ -320,6 +332,9 @@ impl TempExtractor<'_> {
             find_top_level_word_chars(&chars, "FROM", self.dialect, select_start + 6)
                 .unwrap_or(chars.len());
         let select_list: String = chars[select_start + 6..from_start].iter().collect();
+        // Only expand `*` from the outer SELECT's FROM clause: tables inside
+        // CTE definitions / earlier subqueries must not leak columns.
+        let from_body: String = chars[from_start.min(chars.len())..].iter().collect();
         let mut columns = Vec::new();
         for item in split_top_level(&select_list, self.dialect) {
             let item = item.trim();
@@ -327,7 +342,7 @@ impl TempExtractor<'_> {
                 continue;
             }
             if item == "*" {
-                for table in referenced_from(body, self.dialect, &known) {
+                for table in referenced_from(&from_body, self.dialect, &known) {
                     columns.extend(table.columns.iter().cloned());
                 }
                 continue;
@@ -454,7 +469,7 @@ fn find_statement_end(chars: &[char], start: usize, dialect: Dialect) -> usize {
 
 /// Parses the parenthesized column list of a temporary table, table variable
 /// or `CREATE TABLE` definition. Constraints are skipped.
-fn temp_columns(list: &str, dialect: Dialect) -> Vec<ColumnInfo> {
+pub(crate) fn temp_columns(list: &str, dialect: Dialect) -> Vec<ColumnInfo> {
     let mut columns = Vec::new();
     for segment in split_top_level(list, dialect) {
         let trimmed = segment.trim();
@@ -546,6 +561,13 @@ fn select_item_name(
     if item.is_empty() {
         return (None, String::new());
     }
+    if dialect == Dialect::MsSql
+        && let Some((expression, alias)) = split_tsql_assignment_alias(item)
+    {
+        let data_type = source_column_type(&expression, known)
+            .unwrap_or_else(|| "expression".into());
+        return (Some(alias), data_type);
+    }
     if let Some((expression, alias)) = split_alias(item, dialect) {
         let alias = unquote_identifier(&alias);
         if !alias.is_empty() {
@@ -563,20 +585,75 @@ fn select_item_name(
     }
     let last = simple.rsplit('.').next().unwrap_or(&simple).to_string();
     if !last.is_empty() && last.chars().all(is_word_char) {
-        (Some(last), "expression".into())
+        let data_type = source_column_type(item, known)
+            .unwrap_or_else(|| "expression".into());
+        (Some(last), data_type)
     } else {
         (None, String::new())
     }
 }
 
+/// T-SQL assignment-style alias in a SELECT list: `alias = expression`.
+fn split_tsql_assignment_alias(item: &str) -> Option<(String, String)> {
+    let chars: Vec<char> = item.chars().collect();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut index = 0usize;
+    let mut equals_at = None;
+    while index < chars.len() {
+        let current = chars[index];
+        if let Some(expected) = quote {
+            if current == expected {
+                if chars.get(index + 1) == Some(&expected) {
+                    index += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match current {
+            '\'' | '"' | '`' => quote = Some(current),
+            '[' => quote = Some(']'),
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '=' if depth == 0 => {
+                equals_at = Some(index);
+                break;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    let at = equals_at?;
+    let left: String = chars[..at].iter().collect();
+    let right: String = chars[at + 1..].iter().collect();
+    let alias = unquote_identifier(left.trim());
+    if alias.is_empty()
+        || left.trim().chars().any(char::is_whitespace)
+        || !alias.chars().all(is_word_char)
+        || is_reserved_alias(&alias)
+        || right.trim().is_empty()
+    {
+        return None;
+    }
+    Some((right.trim().to_string(), alias))
+}
+
 fn source_column_type(expression: &str, known: &[TableInfo]) -> Option<String> {
     let expression = expression.trim();
+    if expression.is_empty() || expression.ends_with('*') {
+        return None;
+    }
     let name = unquote_identifier(expression);
+    let last = name.rsplit('.').next().unwrap_or(&name);
     known
         .iter()
         .flat_map(|table| table.columns.iter())
-        .find(|column| column.name.eq_ignore_ascii_case(&name))
+        .find(|column| column.name.eq_ignore_ascii_case(last))
         .map(|column| column.data_type.clone())
+        .filter(|data_type| !data_type.is_empty())
 }
 
 /// Returns `(expression, alias)` for `expr AS alias` or `expr alias`.

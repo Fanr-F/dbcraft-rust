@@ -16,12 +16,17 @@ mod extras;
 mod keywords;
 mod mssql;
 mod mysql;
+mod symbols;
 mod system_objects;
 
 pub use analysis::{analyze_statement, clear_analysis_cache, StatementAnalysis};
 pub use core::*;
 pub use dialects::*;
 pub use engine::*;
+pub use keywords::{SQL_KEYWORD_LIST, dialect_keyword_words};
+pub use symbols::{
+    clear_script_symbols_cache, extract_script_symbols, ScriptSymbols, SymbolScope, VariableInfo,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +40,7 @@ pub enum CompletionKind {
     View,
     Procedure,
     Column,
+    Variable,
     Alias,
     Index,
     Schema,
@@ -280,6 +286,10 @@ pub struct CompletionContext {
     pub statement_start: usize,
     pub tables: Vec<TableReference>,
     pub clause: String,
+    /// Unified position expectation derived from `clause` (and qualifier /
+    /// insert-column-list state). Candidate sources use this instead of
+    /// scattering clause string checks across the engine.
+    pub slot: CompletionSlot,
     pub wildcard: bool,
     pub in_literal: bool,
     pub depth: usize,

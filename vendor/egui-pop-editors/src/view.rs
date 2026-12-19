@@ -281,22 +281,26 @@ fn styled_galley(
     };
     let mut job = LayoutJob::default();
     let mut at = 0;
-    let fmt = |color| TextFormat::simple(g.font.clone(), color);
+    let fmt = |kind: Kind| {
+        let mut format = TextFormat::simple(g.font.clone(), t.kind(kind));
+        format.italics = kind == Kind::Comment;
+        format
+    };
     for r in runs.iter() {
         let (a, b) = (r.bytes.start.min(text.len()), r.bytes.end.min(text.len()));
         if a < at || !text.is_char_boundary(a) || !text.is_char_boundary(b) {
             return plain_galley(painter, g, text, plain);
         }
         if a > at {
-            job.append(&text[at..a], 0.0, fmt(plain));
+            job.append(&text[at..a], 0.0, fmt(Kind::Plain));
         }
         if b > a {
-            job.append(&text[a..b], 0.0, fmt(t.kind(r.kind)));
+            job.append(&text[a..b], 0.0, fmt(r.kind));
         }
         at = b;
     }
     if at < text.len() {
-        job.append(&text[at..], 0.0, fmt(plain));
+        job.append(&text[at..], 0.0, fmt(Kind::Plain));
     }
     painter.layout_job(job)
 }

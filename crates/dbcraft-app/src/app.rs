@@ -9,6 +9,7 @@ use dbcraft_core::{
     Session, SqliteSession,
 };
 use dbcraft_export::{InsertDialect, to_csv, to_insert_sql_dialect, to_json, to_xlsx};
+use dbcraft_sql::highlight::HighlightKind;
 use dbcraft_sql::{Catalog, Dialect, check_statement, split_statements, statement_at};
 use dbcraft_storage::{
     AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, CustomSnippet, DraftStore,
@@ -21,7 +22,6 @@ use eframe::egui;
 use egui_pop_core::icon::Icon;
 use egui_pop_core::theme::Tokens;
 use egui_pop_editors::buffer::Pos;
-use egui_pop_editors::highlight::Kind;
 use egui_pop_editors::history::EditKind;
 use egui_pop_editors::selection::Selection;
 use egui_pop_editors::tokens::EditorTokens;
@@ -38,6 +38,9 @@ use crate::plan_view::{PlanSnapshot, PlanView};
 use crate::query::{QueryEvent, QueryJob};
 use crate::result_grid::{ResultGrid, SortSpec};
 use crate::sql_assist::{CompletionRuntime, SharedCatalog, SqlAssist};
+use crate::sql_highlight::{
+    SqlHighlighter, dialect_for_connection_kind, dialect_for_history_label, egui_kind,
+};
 use crate::update;
 
 mod sidebar;
@@ -198,8 +201,8 @@ pub struct DbCraftApp {
     snippet_search: String,
     snippet_pending_import: Option<ParsedSnippetFile>,
     snippet_message: String,
-    hidden_results: bool,
     results_pane_height: f32,
+    results_pane_current_height: f32,
     show_history: bool,
     confirm_clear_history: bool,
     confirm_clear_history_connection: Option<u64>,
@@ -277,7 +280,6 @@ pub struct DbCraftApp {
     export_dialog: Option<ExportDraft>,
     result_export_dialog: Option<ResultExportDraft>,
     cell_viewer: Option<CellViewer>,
-    show_plan: bool,
     dark: bool,
     status: String,
     frame_count: u64,
@@ -386,6 +388,15 @@ impl Session for ReadOnlySession {
         self.inner.execute(sql, max_rows)
     }
 
+    fn execute_result_sets(
+        &self,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<Vec<dbcraft_core::QueryResult>, DbError> {
+        Self::guard(sql)?;
+        self.inner.execute_result_sets(sql, max_rows)
+    }
+
     fn execute_params(
         &self,
         sql: &str,
@@ -460,6 +471,18 @@ struct QueryTab {
     job: Option<QueryJob>,
     results: Vec<ResultGrid>,
     selected_result: usize,
+    /// Active view tab in the result pane (results / responses / plan), kept
+    /// per query tab like the reference `resultViews` map.
+    result_pane: ResultPane,
+    /// Per-result card heights dragged by the user (keyed by result index).
+    result_heights: HashMap<usize, f32>,
+    /// Results-pane height before dragging the first multi-result card's top
+    /// edge; restored when that edge is double-clicked.
+    result_top_baseline: Option<f32>,
+    /// Failed statement metadata for rendering script error cards.
+    failed_statement: Option<QueryFailure>,
+    /// Whether Ctrl+R hid the result pane for this tab.
+    results_hidden: bool,
     summary: String,
     error: Option<String>,
     current_sql: String,
@@ -490,6 +513,14 @@ struct QueryTab {
     /// Live catalog shared with the editor's completion provider so metadata
     /// reloads reach open tabs without rebuilding the editor.
     completion_catalog: SharedCatalog,
+}
+
+#[derive(Clone, Debug)]
+struct QueryFailure {
+    sql: String,
+    message: String,
+    cancelled: bool,
+    timed_out: bool,
 }
 
 struct PendingRun {
@@ -1503,8 +1534,8 @@ impl DbCraftApp {
             snippet_search: String::new(),
             snippet_pending_import: None,
             snippet_message: String::new(),
-            hidden_results: false,
             results_pane_height: 0.0,
+            results_pane_current_height: 0.0,
             show_history: std::env::var_os("DBCRAFT_SHOW_HISTORY").is_some(),
             confirm_clear_history: false,
             confirm_clear_history_connection: None,
@@ -1580,7 +1611,6 @@ impl DbCraftApp {
             export_dialog: None,
             result_export_dialog: None,
             cell_viewer: None,
-            show_plan: false,
             dark: true,
             status: "就绪".into(),
             frame_count: 0,
@@ -2485,7 +2515,7 @@ impl DbCraftApp {
         let indent = " ".repeat(self.settings.editor_tab_size.clamp(1, 16) as usize);
         let shared = SharedCatalog::new(catalog);
         let editor = EditorState::new(editor_id, sql)
-            .language("sql")
+            .highlighter(Box::new(SqlHighlighter::new(dialect)))
             .indent_with(&indent)
             .assist(Box::new(
                 SqlAssist::new_with_shared_usage(
@@ -2721,6 +2751,11 @@ impl DbCraftApp {
             job: None,
             results: Vec::new(),
             selected_result: 0,
+            result_pane: ResultPane::Results,
+            result_heights: HashMap::new(),
+            result_top_baseline: None,
+            failed_statement: None,
+            results_hidden: false,
             summary: "尚未执行".into(),
             error: None,
             current_sql: String::new(),
@@ -5108,7 +5143,6 @@ impl DbCraftApp {
         while let Some(index) = self.tabs.len().checked_sub(1) {
             self.close_tab(index);
         }
-        self.show_plan = false;
     }
 
     fn duplicate_tab(&mut self, index: usize) {
@@ -5137,8 +5171,11 @@ impl DbCraftApp {
                 tab.summary = "已复制标签".into();
                 tab.results.clear();
                 tab.error = None;
+                tab.result_pane = ResultPane::Results;
+                tab.result_heights.clear();
+                tab.result_top_baseline = None;
+                tab.failed_statement = None;
             }
-            self.show_plan = false;
             self.active_tab = Some(new_index);
             self.results_pane_height = 0.0;
         }
@@ -5572,12 +5609,16 @@ impl DbCraftApp {
         };
         tab.results.clear();
         tab.selected_result = 0;
+        tab.result_pane = ResultPane::Results;
+        tab.result_heights.clear();
+        tab.result_top_baseline = None;
+        tab.failed_statement = None;
+        tab.results_hidden = false;
         tab.error = None;
         tab.summary = "执行中…".into();
         tab.current_sql.clear();
         tab.statement_total = 0;
         tab.job = Some(job);
-        self.hidden_results = false;
     }
 
     fn begin_run_by_id(&mut self, tab_id: u64, sql: String) {
@@ -5638,7 +5679,7 @@ impl DbCraftApp {
                         }
                         QueryEvent::Result {
                             index: statement,
-                            result,
+                            results,
                         } => {
                             if use_candidate
                                 .as_ref()
@@ -5646,31 +5687,37 @@ impl DbCraftApp {
                             {
                                 applied_use = use_candidate.take().map(|(_, database)| database);
                             }
-                            let duration = result.elapsed.as_millis() as u64;
-                            let mut grid = ResultGrid::default();
-                            if let Some(table) = &tab.table
-                                && supports_inline_edit(table.kind)
-                                && !table.read_only
-                            {
-                                grid.set_editable(
-                                    table.table.clone(),
-                                    table.pk_columns.clone(),
-                                    table.kind,
-                                    table.database.clone(),
-                                    table.schema.clone(),
-                                );
-                                grid.set_editing(table.editing);
-                            }
-                            grid.set_result(&result);
-                            grid.set_statement(tab.current_sql.clone());
-                            if let Some(table) = &tab.table {
-                                if let Some(rowid) = &table.rowid {
-                                    grid.hide_column(rowid);
+                            let duration = results
+                                .iter()
+                                .map(|result| result.elapsed.as_millis() as u64)
+                                .max()
+                                .unwrap_or(0);
+                            for result in results {
+                                let mut grid = ResultGrid::default();
+                                if let Some(table) = &tab.table
+                                    && supports_inline_edit(table.kind)
+                                    && !table.read_only
+                                {
+                                    grid.set_editable(
+                                        table.table.clone(),
+                                        table.pk_columns.clone(),
+                                        table.kind,
+                                        table.database.clone(),
+                                        table.schema.clone(),
+                                    );
+                                    grid.set_editing(table.editing);
                                 }
-                                grid.set_server_sort(&table.sort);
+                                grid.set_result(&result);
+                                grid.set_statement(tab.current_sql.clone());
+                                if let Some(table) = &tab.table {
+                                    if let Some(rowid) = &table.rowid {
+                                        grid.hide_column(rowid);
+                                    }
+                                    grid.set_server_sort(&table.sort);
+                                }
+                                tab.results.push(grid);
                             }
-                            tab.results.push(grid);
-                            tab.selected_result = tab.results.len() - 1;
+                            tab.selected_result = tab.results.len().saturating_sub(1);
                             tab.summary = format!(
                                 "第 {}/{} 条完成",
                                 statement + 1,
@@ -5689,6 +5736,12 @@ impl DbCraftApp {
                             {
                                 use_candidate = None;
                             }
+                            tab.failed_statement = Some(QueryFailure {
+                                sql: tab.current_sql.clone(),
+                                message: message.clone(),
+                                cancelled,
+                                timed_out: message.contains("超时"),
+                            });
                             tab.error = Some(message.clone());
                             tab.summary = if cancelled {
                                 "已取消".into()
@@ -6955,9 +7008,6 @@ impl DbCraftApp {
             }
         }
         if let Some(index) = activate {
-            if self.active_tab != Some(index) {
-                self.show_plan = false;
-            }
             self.active_tab = Some(index);
         }
         if let Some(index) = close {
@@ -7702,7 +7752,7 @@ impl DbCraftApp {
         }
         if build_plan && self.tabs[index].job.is_none() {
             self.build_plan(index);
-            self.show_plan = true;
+            self.tabs[index].result_pane = ResultPane::Plan;
         }
         if actual_plan && self.tabs[index].job.is_none() {
             self.pending_actual_plan = Some(index);
@@ -7986,7 +8036,7 @@ impl DbCraftApp {
         let mut export: Option<ResultExportDraft> = None;
         let mut activated_cell: Option<(String, DbValue)> = None;
         let mut sort_request: Option<(usize, String, bool)> = None;
-        let mut view_toggle: Option<bool> = None;
+        let mut view_toggle: Option<ResultPane> = None;
         let mut reload_table = false;
         let mut open_insert = false;
         let mut delete_rows = false;
@@ -7997,11 +8047,24 @@ impl DbCraftApp {
                 self.active_tab = None;
                 return;
             }
-            let show_plan = self.show_plan;
+            let current_results_height = self.results_pane_current_height;
             let tokens = Tokens::of(ui.ctx());
             let tab = &mut self.tabs[index];
             let running = tab.job.is_some();
             let tab_id = tab.id;
+            let show_plan = tab.result_pane == ResultPane::Plan;
+            let requested_responses = tab.result_pane == ResultPane::Responses;
+            let result_set_indices = result_set_indices(&tab.results);
+            let response_indices = response_indices(&tab.results);
+            // When a multi-statement script only produces execution responses
+            // (SET/UPDATE/DDL), show the response tab instead of an empty
+            // result pane. A single change statement keeps the reference
+            // `.grid-empty` success view under the Results tab.
+            let show_responses = !show_plan
+                && (requested_responses
+                    || (is_script_tab(tab)
+                        && result_set_indices.is_empty()
+                        && !response_indices.is_empty()));
 
             if let Some(table) = tab.table.as_mut() {
                 let selected = tab.selected_result;
@@ -8627,14 +8690,20 @@ impl DbCraftApp {
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
                     bar.set_clip_rect(ui.clip_rect().intersect(header_rect));
-                    bar.spacing_mut().item_spacing.x = 6.0;
-                    if result_view_tab(&mut bar, "结果", !show_plan, &tokens).clicked() {
-                        view_toggle = Some(false);
+                    bar.spacing_mut().item_spacing.x = 2.0;
+                    if result_view_tab(&mut bar, "结果", !show_plan && !show_responses, &tokens)
+                        .clicked()
+                    {
+                        view_toggle = Some(ResultPane::Results);
+                    }
+                    if result_view_tab(&mut bar, "响应", show_responses, &tokens).clicked() {
+                        view_toggle = Some(ResultPane::Responses);
                     }
                     if result_view_tab(&mut bar, "执行计划", show_plan, &tokens).clicked() {
-                        view_toggle = Some(true);
+                        view_toggle = Some(ResultPane::Plan);
                     }
-                    bar.add_space(4.0);
+                    bar.spacing_mut().item_spacing.x = 9.0;
+                    bar.add_space(2.0);
                     if show_plan {
                         if let Some(error) = &tab.plan_error {
                             compact_badge(&mut bar, "执行计划失败", tokens.status.danger, &tokens);
@@ -8663,23 +8732,18 @@ impl DbCraftApp {
                             );
                         }
                     } else if running {
-                        bar.spinner();
+                        bar.add(egui::Spinner::new().size(11.0));
                         bar.label(
                             egui::RichText::new("执行中…")
                                 .size(11.0)
                                 .color(tokens.text.muted),
                         );
-                    } else if tab.results.is_empty() && tab.error.is_some() {
-                        compact_badge(&mut bar, "执行失败", tokens.status.danger, &tokens);
-                    } else if tab.results.len() > 1 {
+                    } else if is_script_tab(tab) {
                         let success = tab.results.len();
-                        let total = tab.statement_total.max(success);
-                        let failed = if tab.error.is_some() {
-                            total.saturating_sub(success).max(1)
-                        } else {
-                            total.saturating_sub(success)
-                        };
-                        let mut hint = format!("{success} / {total} 条 · 成功 {success}");
+                        let failed = usize::from(tab.failed_statement.is_some());
+                        let executed = success + failed;
+                        let total = tab.statement_total.max(executed).max(1);
+                        let mut hint = format!("{executed} / {total} 条 · 成功 {success}");
                         if failed > 0 {
                             hint.push_str(&format!(" · 失败 {failed}"));
                         }
@@ -8689,14 +8753,16 @@ impl DbCraftApp {
                                 .size(11.0)
                                 .color(tokens.text.muted),
                         );
+                    } else if tab.error.is_some() {
+                        compact_badge(&mut bar, "执行失败", tokens.status.danger, &tokens);
                     } else if let Some(grid) = tab.results.first() {
                         let hint = if grid.has_columns() {
-                            format!("{} 行 · {:.0} ms", grid.row_count(), tab.last_run_ms)
+                            format!("{} 行 · {} ms", grid.row_count(), grid.elapsed_ms())
                         } else {
                             format!(
-                                "执行成功 · {} · {:.0} ms",
-                                grid.summary(),
-                                tab.last_run_ms
+                                "执行成功 · {} 行受影响 · {} ms",
+                                grid.affected_rows().unwrap_or(0),
+                                grid.elapsed_ms()
                             )
                         };
                         bar.label(
@@ -8712,12 +8778,16 @@ impl DbCraftApp {
                         );
                     }
                     bar.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !show_plan && tab.results.len() == 1 && tab.results[0].has_columns() {
+                        if !show_plan
+                            && !show_responses
+                            && result_set_indices.len() == 1
+                            && let Some(result_index) = result_set_indices.first().copied()
+                        {
                             let export_title = tab.title.clone();
                             let kind = tab.kind;
                             result_export_menu(
                                 ui,
-                                &mut tab.results[0],
+                                &mut tab.results[result_index],
                                 0,
                                 1,
                                 kind,
@@ -8737,6 +8807,13 @@ impl DbCraftApp {
                         &mut export,
                         &mut activated_cell,
                         &mut sort_request,
+                        if show_responses {
+                            ResultBodyMode::Responses
+                        } else {
+                            ResultBodyMode::ResultSets
+                        },
+                        &mut self.results_pane_height,
+                        current_results_height,
                     );
                 }
             } else {
@@ -8747,9 +8824,15 @@ impl DbCraftApp {
                     &mut export,
                     &mut activated_cell,
                     &mut sort_request,
+                    ResultBodyMode::All,
+                    &mut self.results_pane_height,
+                    current_results_height,
                 );
             }
 
+            if let Some(view) = view_toggle {
+                tab.result_pane = view;
+            }
             if let Some((column, value)) = activated_cell {
                 self.cell_viewer = Some(CellViewer::from_value(column, value));
             }
@@ -8758,9 +8841,6 @@ impl DbCraftApp {
             }
             if let Some(request) = export {
                 self.result_export_dialog = Some(request);
-            }
-            if let Some(view) = view_toggle {
-                self.show_plan = view;
             }
             if reload_table {
                 self.run_table_query(index);
@@ -11554,6 +11634,7 @@ impl DbCraftApp {
                                 let wrap_width = (code_inner.width() - 14.0).max(100.0);
                                 let job = sql_preview_job(
                                     &display_sql,
+                                    dialect_for_history_label(&entry.dialect),
                                     font,
                                     &editor_tokens,
                                     wrap_width,
@@ -12952,6 +13033,7 @@ impl DbCraftApp {
             return;
         };
         let metadata = self.metadata.get(&connection.id).cloned().unwrap_or_default();
+        let preview_dialect = dialect_for_connection_kind(connection.kind);
         let visible_databases = object_search_visible_databases(&connection, &metadata);
         let mut scope = self.object_search_scope;
         let mut selected_database = self.object_search_database.clone();
@@ -14140,6 +14222,7 @@ impl DbCraftApp {
                                             ui,
                                             area,
                                             sql,
+                                            preview_dialect,
                                             &tokens,
                                             &editor_tokens,
                                         );
@@ -14464,10 +14547,14 @@ impl DbCraftApp {
     }
 
     fn show_plan_window(&mut self, ctx: &egui::Context) {
-        if !self.show_plan {
+        let show_plan = self
+            .active_tab
+            .and_then(|index| self.tabs.get(index))
+            .is_some_and(|tab| tab.result_pane == ResultPane::Plan);
+        if !show_plan {
             return;
         }
-        let mut open = self.show_plan;
+        let mut open = show_plan;
         let active = self.active_tab;
         let title = active
             .and_then(|index| self.tabs.get(index))
@@ -14528,7 +14615,12 @@ impl DbCraftApp {
                 }
             });
 
-        self.show_plan = open;
+        if !open
+            && let Some(tab) = active.and_then(|index| self.tabs.get_mut(index))
+            && tab.result_pane == ResultPane::Plan
+        {
+            tab.result_pane = ResultPane::Results;
+        }
     }
 
     fn show_actual_plan_modal(&mut self, ctx: &egui::Context) {
@@ -14625,7 +14717,9 @@ impl DbCraftApp {
             Some(true) => {
                 self.pending_actual_plan = None;
                 self.build_actual_plan(index);
-                self.show_plan = true;
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.result_pane = ResultPane::Plan;
+                }
             }
             Some(false) => self.pending_actual_plan = None,
             None => {}
@@ -17075,6 +17169,175 @@ impl DbCraftApp {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultPane {
+    Results,
+    Responses,
+    Plan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultBodyMode {
+    All,
+    ResultSets,
+    Responses,
+}
+
+fn result_set_indices(results: &[ResultGrid]) -> Vec<usize> {
+    results
+        .iter()
+        .enumerate()
+        .filter(|(_, grid)| grid.has_columns())
+        .map(|(index, _)| index)
+        .collect()
+}
+
+fn response_indices(results: &[ResultGrid]) -> Vec<usize> {
+    // The response tab logs every executed statement, including statements
+    // that also returned a result set shown under the Results tab.
+    (0..results.len()).collect()
+}
+
+fn is_script_tab(tab: &QueryTab) -> bool {
+    tab.statement_total > 1 || tab.results.len() > 1
+}
+
+const MIN_SCRIPT_RESULT_HEIGHT: f32 = 120.0;
+const MAX_SCRIPT_RESULT_HEIGHT: f32 = 1600.0;
+
+fn script_grid_height(rows: usize) -> f32 {
+    (rows as f32 * 28.0 + 56.0).clamp(180.0, 460.0)
+}
+
+fn script_card_height(tab: &QueryTab, result_index: usize, rows: usize) -> f32 {
+    tab.result_heights
+        .get(&result_index)
+        .copied()
+        .unwrap_or_else(|| script_grid_height(rows))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptResizeEdge {
+    Top,
+    Bottom,
+}
+
+fn draw_table_icon(painter: &egui::Painter, rect: egui::Rect, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.5, color);
+    let inner = rect.shrink(3.0);
+    painter.rect_stroke(inner, 3.0, stroke, egui::StrokeKind::Inside);
+    painter.hline(inner.x_range(), inner.center().y, stroke);
+    painter.vline(inner.center().x, inner.y_range(), stroke);
+}
+
+fn render_result_running(ui: &mut egui::Ui, tokens: &Tokens) {
+    let available = ui.available_rect_before_wrap();
+    let rect = egui::Rect::from_min_size(
+        available.min,
+        egui::vec2(available.width(), available.height().max(200.0)),
+    );
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
+        egui::pos2(rect.right() - 10.0, rect.bottom() - 10.0),
+    );
+    if inner.width() > 1.0 && inner.height() > 1.0 {
+        ui.painter().rect_filled(
+            inner,
+            8.0,
+            mix_color(tokens.surface.canvas, tokens.surface.overlay, 0.45),
+        );
+        ui.painter().rect_stroke(
+            inner,
+            8.0,
+            egui::Stroke::new(1.0, tokens.border.strong),
+            egui::StrokeKind::Inside,
+        );
+        let clip = ui.clip_rect().intersect(inner);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+        );
+        child.set_clip_rect(clip);
+        child.add_space((inner.height() * 0.28).max(24.0));
+        child.add(egui::Spinner::new().size(18.0));
+        child.add_space(8.0);
+        child.label(
+            egui::RichText::new("执行中…")
+                .strong()
+                .size(13.0)
+                .color(tokens.text.default),
+        );
+        child.add_space(3.0);
+        child.label(
+            egui::RichText::new("正在等待数据库返回结果")
+                .size(11.0)
+                .color(tokens.text.muted),
+        );
+    }
+    ui.allocate_rect(rect, egui::Sense::hover());
+}
+
+fn render_grid_empty_state(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    icon_table: bool,
+    tokens: &Tokens,
+) {
+    let available = ui.available_rect_before_wrap();
+    let rect = egui::Rect::from_min_size(
+        available.min,
+        egui::vec2(available.width(), available.height().max(160.0)),
+    );
+    let inner = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 10.0, rect.top() + 8.0),
+        egui::pos2(rect.right() - 10.0, rect.bottom() - 10.0),
+    );
+    if inner.width() > 1.0 && inner.height() > 1.0 {
+        ui.painter().rect_filled(
+            inner,
+            8.0,
+            mix_color(tokens.surface.canvas, tokens.surface.overlay, 0.45),
+        );
+        ui.painter().rect_stroke(
+            inner,
+            8.0,
+            egui::Stroke::new(1.0, tokens.border.strong),
+            egui::StrokeKind::Inside,
+        );
+        let clip = ui.clip_rect().intersect(inner);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+        );
+        child.set_clip_rect(clip);
+        child.add_space((inner.height() * 0.32).max(20.0));
+        if icon_table {
+            let (icon_rect, _) = child
+                .allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+            draw_table_icon(child.painter(), icon_rect, tokens.text.muted);
+            child.add_space(6.0);
+        }
+        child.label(
+            egui::RichText::new(title)
+                .strong()
+                .size(12.0)
+                .color(tokens.text.muted),
+        );
+        if !subtitle.is_empty() {
+            child.add_space(4.0);
+            child.label(
+                egui::RichText::new(subtitle)
+                    .size(11.0)
+                    .color(tokens.text.muted),
+            );
+        }
+    }
+    ui.allocate_rect(rect, egui::Sense::hover());
+}
+
 fn render_result_body(
     ui: &mut egui::Ui,
     tab: &mut QueryTab,
@@ -17082,80 +17345,242 @@ fn render_result_body(
     export: &mut Option<ResultExportDraft>,
     activated_cell: &mut Option<(String, DbValue)>,
     sort_request: &mut Option<(usize, String, bool)>,
+    mode: ResultBodyMode,
+    results_pane_height: &mut f32,
+    current_results_height: f32,
 ) {
     if tab.job.is_some() {
-        let height = ui.available_height().max(200.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), height),
-            egui::Layout::top_down(egui::Align::Center),
-            |ui| {
-                ui.add_space((height * 0.28).max(24.0));
-                ui.spinner();
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("执行中…")
-                        .strong()
-                        .size(13.0)
-                        .color(tokens.text.default),
-                );
-                ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new("正在等待数据库返回结果")
-                        .size(11.0)
-                        .color(tokens.text.muted),
-                );
-            },
+        render_result_running(ui, tokens);
+        return;
+    }
+
+    let script = is_script_tab(tab);
+    if !script && let Some(error) = &tab.error {
+        render_result_error(ui, error, tokens);
+    }
+
+    if mode == ResultBodyMode::Responses {
+        render_response_body(ui, tab, tokens);
+        return;
+    }
+
+    if mode == ResultBodyMode::All {
+        render_generic_results(
+            ui,
+            tab,
+            tokens,
+            export,
+            activated_cell,
+            sort_request,
         );
         return;
     }
 
-    if let Some(error) = &tab.error {
-        render_result_error(ui, error, tokens);
+    if !script {
+        if tab.results.is_empty() {
+            if tab.error.is_none() {
+                render_grid_empty_state(
+                    ui,
+                    "还没有结果",
+                    "连接 SQLite 后执行查询，结果会显示在这里。",
+                    true,
+                    tokens,
+                );
+            }
+            return;
+        }
+        let result_index = 0;
+        if tab.results.len() == 1 && !tab.results[result_index].has_columns() {
+            let grid = &tab.results[result_index];
+            let subtitle = format!(
+                "{} 行受影响 · {} ms",
+                grid.affected_rows().unwrap_or(0),
+                grid.elapsed_ms()
+            );
+            render_grid_empty_state(ui, "执行成功", &subtitle, true, tokens);
+            return;
+        }
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top: 8,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                let height = (ui.available_height() - 2.0).max(180.0);
+                let grid = &mut tab.results[result_index];
+                grid.show_sized(ui, height);
+                if let Some((column, value)) = grid.take_activated_cell() {
+                    *activated_cell = Some((column, value));
+                }
+                if let Some((column, shift)) = grid.take_sort_request() {
+                    *sort_request = Some((result_index, column, shift));
+                }
+            });
+        return;
     }
 
-    if tab.results.is_empty() {
+    let indices = result_set_indices(&tab.results);
+    if indices.is_empty() && tab.failed_statement.is_none() {
         if tab.error.is_none() {
-            let height = ui.available_height().max(160.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), height),
-                egui::Layout::top_down(egui::Align::Center),
-                |ui| {
-                    ui.add_space((height * 0.32).max(20.0));
-                    ui.label(
-                        egui::RichText::new("执行查询后显示结果")
-                            .size(12.0)
-                            .color(tokens.text.muted),
-                    );
-                },
-            );
+            render_grid_empty_state(ui, "没有返回结果集", "", true, tokens);
         }
         return;
     }
 
+    let tab_id = tab.id;
+    let result_count = indices.len();
+    egui::ScrollArea::vertical()
+        .id_salt(("results-scroll", tab_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 10,
+                    bottom: 10,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    for (display_index, result_index) in indices.iter().copied().enumerate() {
+                        if display_index > 0 {
+                            ui.add_space(10.0);
+                        }
+                        let _ = ui.push_id(("result-block", tab_id, result_index), |ui| {
+                            let rows = tab.results[result_index].row_count();
+                            let statement =
+                                tab.results[result_index].statement().to_string();
+                            let meta = tab.results[result_index].meta_text();
+                            let title = tab.title.clone();
+                            let kind = tab.kind;
+                            let prev = if display_index > 0 {
+                                let prev_index = indices[display_index - 1];
+                                Some((
+                                    prev_index,
+                                    script_grid_height(
+                                        tab.results[prev_index].row_count(),
+                                    ),
+                                ))
+                            } else {
+                                None
+                            };
+                            script_card_frame(ui, tokens, false, |ui| {
+                                render_script_resizer(
+                                    ui,
+                                    tab,
+                                    result_index,
+                                    prev,
+                                    ScriptResizeEdge::Top,
+                                    tokens,
+                                    results_pane_height,
+                                    current_results_height,
+                                );
+                                script_card_head_frame(ui, tokens, |ui| {
+                                    render_script_card_header(
+                                        ui,
+                                        &format!("结果 {}", display_index + 1),
+                                        "成功",
+                                        tokens.status.success,
+                                        &meta,
+                                        &statement,
+                                        tokens,
+                                        |ui| {
+                                            result_export_menu(
+                                                ui,
+                                                &mut tab.results[result_index],
+                                                display_index,
+                                                result_count,
+                                                kind,
+                                                &title,
+                                                export,
+                                            );
+                                        },
+                                    );
+                                });
+                                render_card_divider(ui, tokens);
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        left: 10,
+                                        right: 10,
+                                        top: 8,
+                                        bottom: 10,
+                                    })
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let height =
+                                            script_card_height(tab, result_index, rows);
+                                        let grid = &mut tab.results[result_index];
+                                        grid.show_sized(ui, height);
+                                        if let Some((column, value)) =
+                                            grid.take_activated_cell()
+                                        {
+                                            *activated_cell = Some((column, value));
+                                        }
+                                        if let Some((column, shift)) =
+                                            grid.take_sort_request()
+                                        {
+                                            *sort_request =
+                                                Some((result_index, column, shift));
+                                        }
+                                    });
+                                render_script_resizer(
+                                    ui,
+                                    tab,
+                                    result_index,
+                                    None,
+                                    ScriptResizeEdge::Bottom,
+                                    tokens,
+                                    results_pane_height,
+                                    current_results_height,
+                                );
+                            });
+                        });
+                    }
+                    if let Some(failure) = tab.failed_statement.clone() {
+                        if result_count > 0 {
+                            ui.add_space(10.0);
+                        }
+                        let _ = ui.push_id(("result-failure", tab_id), |ui| {
+                            render_failed_script_card(
+                                ui,
+                                &format!("结果 {}", result_count + 1),
+                                &failure,
+                                tokens,
+                            );
+                        });
+                    }
+                    render_script_stopped_note(ui, tab, tokens);
+                });
+        });
+}
+
+fn render_generic_results(
+    ui: &mut egui::Ui,
+    tab: &mut QueryTab,
+    tokens: &Tokens,
+    export: &mut Option<ResultExportDraft>,
+    activated_cell: &mut Option<(String, DbValue)>,
+    sort_request: &mut Option<(usize, String, bool)>,
+) {
+    if tab.results.is_empty() {
+        if tab.error.is_none() {
+            render_grid_empty_state(
+                ui,
+                "还没有结果",
+                "连接 SQLite 后执行查询，结果会显示在这里。",
+                true,
+                tokens,
+            );
+        }
+        return;
+    }
     if tab.results.len() == 1 {
         let has_columns = tab.results[0].has_columns();
-        let summary = tab.results[0].summary().to_string();
         if !has_columns {
-            let height = ui.available_height().max(160.0);
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), height),
-                egui::Layout::top_down(egui::Align::Center),
-                |ui| {
-                    ui.add_space((height * 0.3).max(20.0));
-                    ui.label(
-                        egui::RichText::new("执行成功")
-                            .strong()
-                            .size(13.0)
-                            .color(tokens.text.default),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(&summary)
-                            .size(11.0)
-                            .color(tokens.text.muted),
-                    );
-                },
-            );
+            let summary = tab.results[0].summary().to_string();
+            render_grid_empty_state(ui, "执行成功", &summary, true, tokens);
             return;
         }
         egui::Frame::new()
@@ -17178,8 +17603,8 @@ fn render_result_body(
             });
         return;
     }
-
     let tab_id = tab.id;
+    let result_count = tab.results.len();
     egui::ScrollArea::vertical()
         .id_salt(("results-scroll", tab_id))
         .auto_shrink([false, false])
@@ -17187,85 +17612,433 @@ fn render_result_body(
             for result_index in 0..tab.results.len() {
                 let _ = ui.push_id(("result-block", tab_id, result_index), |ui| {
                     let statement = tab.results[result_index].statement().to_string();
-                    let summary = tab.results[result_index].summary().to_string();
-                    let has_columns = tab.results[result_index].has_columns();
+                    let meta = tab.results[result_index].meta_text();
                     let rows = tab.results[result_index].row_count();
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(
-                            egui::RichText::new(format!("结果 {}", result_index + 1))
-                                .strong()
-                                .color(tokens.text.default),
-                        );
-                        compact_badge(ui, "成功", tokens.status.success, tokens);
-                        ui.label(
-                            egui::RichText::new(&summary)
-                                .size(11.0)
-                                .color(tokens.text.muted),
-                        );
-                        if !statement.is_empty() {
-                            ui.label(
-                                egui::RichText::new(sql_preview(&statement, 110))
-                                    .monospace()
-                                    .size(11.0)
-                                    .color(tokens.text.muted),
-                            )
-                            .on_hover_text(&statement);
-                        }
-                        if has_columns {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
+                    script_card_frame(ui, tokens, false, |ui| {
+                        script_card_head_frame(ui, tokens, |ui| {
+                            render_script_card_header(
+                                ui,
+                                &format!("结果 {}", result_index + 1),
+                                "成功",
+                                tokens.status.success,
+                                &meta,
+                                &statement,
+                                tokens,
                                 |ui| {
-                                    let count = tab.results.len();
                                     let title = tab.title.clone();
                                     let kind = tab.kind;
-                                    let grid = &mut tab.results[result_index];
                                     result_export_menu(
                                         ui,
-                                        grid,
+                                        &mut tab.results[result_index],
                                         result_index,
-                                        count,
+                                        result_count,
                                         kind,
                                         &title,
                                         export,
                                     );
                                 },
                             );
+                        });
+                        render_card_divider(ui, tokens);
+                        if tab.results[result_index].has_columns() {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin {
+                                    left: 10,
+                                    right: 10,
+                                    top: 8,
+                                    bottom: 10,
+                                })
+                                .show(ui, |ui| {
+                                    let height = script_grid_height(rows);
+                                    let grid = &mut tab.results[result_index];
+                                    grid.show_sized(ui, height);
+                                    if let Some((column, value)) =
+                                        grid.take_activated_cell()
+                                    {
+                                        *activated_cell = Some((column, value));
+                                    }
+                                    if let Some((column, shift)) =
+                                        grid.take_sort_request()
+                                    {
+                                        *sort_request =
+                                            Some((result_index, column, shift));
+                                    }
+                                });
                         }
                     });
-                    if has_columns {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin {
-                                left: 10,
-                                right: 10,
-                                top: 4,
-                                bottom: 8,
-                            })
-                            .show(ui, |ui| {
-                                let height = result_block_height(rows);
-                                let grid = &mut tab.results[result_index];
-                                grid.show_sized(ui, height);
-                                if let Some((column, value)) = grid.take_activated_cell() {
-                                    *activated_cell = Some((column, value));
-                                }
-                                if let Some((column, shift)) = grid.take_sort_request() {
-                                    *sort_request = Some((result_index, column, shift));
-                                }
-                            });
-                    } else {
-                        egui::Frame::new()
-                            .inner_margin(egui::Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(&summary)
-                                        .size(12.0)
-                                        .color(tokens.text.muted),
-                                );
-                            });
-                    }
-                    ui.add_space(8.0);
+                    ui.add_space(10.0);
                 });
             }
+        });
+}
+
+fn script_card_frame(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    failed: bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::new()
+        .fill(tokens.surface.overlay)
+        .stroke(egui::Stroke::new(
+            1.0,
+            if failed {
+                tokens.status.danger
+            } else {
+                tokens.border.default
+            },
+        ))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn script_card_head_frame(
+    ui: &mut egui::Ui,
+    tokens: &Tokens,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::new()
+        .fill(mix_color(
+            tokens.surface.overlay,
+            tokens.surface.canvas,
+            0.45,
+        ))
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            ui.set_min_height(22.0);
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn render_card_divider(ui: &mut egui::Ui, tokens: &Tokens) {
+    let (line, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), 1.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().rect_filled(line, 0.0, tokens.border.default);
+}
+
+fn render_script_card_header(
+    ui: &mut egui::Ui,
+    title: &str,
+    status_text: &str,
+    status_color: egui::Color32,
+    meta: &str,
+    statement: &str,
+    tokens: &Tokens,
+    right_extra: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 8.0;
+        ui.label(
+            egui::RichText::new(title)
+                .strong()
+                .size(12.0)
+                .color(tokens.text.default),
+        );
+        compact_badge(ui, status_text, status_color, tokens);
+        if !meta.is_empty() {
+            ui.label(
+                egui::RichText::new(meta)
+                    .size(12.0)
+                    .color(tokens.text.muted),
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            right_extra(ui);
+            if !statement.is_empty() {
+                let preview = sql_preview(statement, 180);
+                let response = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(preview)
+                            .monospace()
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    )
+                    .truncate()
+                    .sense(egui::Sense::click()),
+                );
+                let _ = response.on_hover_text(statement);
+            }
+        });
+    });
+}
+
+fn render_script_resizer(
+    ui: &mut egui::Ui,
+    tab: &mut QueryTab,
+    result_index: usize,
+    prev: Option<(usize, f32)>,
+    edge: ScriptResizeEdge,
+    tokens: &Tokens,
+    results_pane_height: &mut f32,
+    current_results_height: f32,
+) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(width, 9.0),
+        egui::Sense::click_and_drag(),
+    );
+    let active = response.hovered() || response.dragged();
+    if active {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeRow);
+    }
+    let handle = egui::Rect::from_center_size(rect.center(), egui::vec2(42.0, 3.0));
+    ui.painter().rect_filled(
+        handle,
+        1.5,
+        if active {
+            tokens.accent.default
+        } else {
+            tokens.border.strong
+        },
+    );
+
+    if response.drag_started()
+        && edge == ScriptResizeEdge::Top
+        && result_index == 0
+        && prev.is_none()
+    {
+        tab.result_top_baseline = Some(*results_pane_height);
+    }
+
+    if response.dragged() {
+        let delta = ui.input(|input| input.pointer.delta().y);
+        if delta != 0.0 {
+            let rows = tab
+                .results
+                .get(result_index)
+                .map(ResultGrid::row_count)
+                .unwrap_or(0);
+            let current_auto = script_grid_height(rows);
+            match (edge, prev) {
+                (ScriptResizeEdge::Top, Some((prev_index, prev_auto))) => {
+                    let h_cur = tab
+                        .result_heights
+                        .get(&result_index)
+                        .copied()
+                        .unwrap_or(current_auto);
+                    let h_prev = tab
+                        .result_heights
+                        .get(&prev_index)
+                        .copied()
+                        .unwrap_or(prev_auto);
+                    let new_cur = (h_cur - delta)
+                        .clamp(MIN_SCRIPT_RESULT_HEIGHT, MAX_SCRIPT_RESULT_HEIGHT);
+                    let applied = new_cur - h_cur;
+                    let new_prev = (h_prev - applied)
+                        .clamp(MIN_SCRIPT_RESULT_HEIGHT, MAX_SCRIPT_RESULT_HEIGHT);
+                    let applied_prev = h_prev - new_prev;
+                    let final_cur = (h_cur + applied_prev)
+                        .clamp(MIN_SCRIPT_RESULT_HEIGHT, MAX_SCRIPT_RESULT_HEIGHT);
+                    tab.result_heights.insert(prev_index, new_prev);
+                    tab.result_heights.insert(result_index, final_cur);
+                }
+                (ScriptResizeEdge::Top, None) => {
+                    let h_cur = tab
+                        .result_heights
+                        .get(&result_index)
+                        .copied()
+                        .unwrap_or(current_auto);
+                    let new_cur = (h_cur - delta)
+                        .clamp(MIN_SCRIPT_RESULT_HEIGHT, MAX_SCRIPT_RESULT_HEIGHT);
+                    let applied = new_cur - h_cur;
+                    if applied != 0.0 {
+                        tab.result_heights.insert(result_index, new_cur);
+                        let base = if *results_pane_height > 0.0 {
+                            *results_pane_height
+                        } else {
+                            current_results_height
+                        };
+                        *results_pane_height = (base + applied).max(1.0);
+                    }
+                }
+                (ScriptResizeEdge::Bottom, _) => {
+                    let h_cur = tab
+                        .result_heights
+                        .get(&result_index)
+                        .copied()
+                        .unwrap_or(current_auto);
+                    let new_cur = (h_cur + delta)
+                        .clamp(MIN_SCRIPT_RESULT_HEIGHT, MAX_SCRIPT_RESULT_HEIGHT);
+                    if (new_cur - h_cur).abs() > f32::EPSILON {
+                        tab.result_heights.insert(result_index, new_cur);
+                    }
+                }
+            }
+        }
+    }
+
+    if response.double_clicked() {
+        match edge {
+            ScriptResizeEdge::Top => {
+                if let Some((prev_index, _)) = prev {
+                    tab.result_heights.remove(&result_index);
+                    tab.result_heights.remove(&prev_index);
+                } else {
+                    tab.result_heights.remove(&result_index);
+                    if result_index == 0
+                        && let Some(baseline) = tab.result_top_baseline.take()
+                    {
+                        *results_pane_height = baseline;
+                    }
+                }
+            }
+            ScriptResizeEdge::Bottom => {
+                tab.result_heights.remove(&result_index);
+            }
+        }
+    }
+}
+
+fn render_script_stopped_note(ui: &mut egui::Ui, tab: &QueryTab, tokens: &Tokens) {
+    let failed = usize::from(tab.failed_statement.is_some());
+    let executed = tab.results.len() + failed;
+    let total = tab.statement_total.max(executed);
+    if executed < total {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(
+                egui::RichText::new(format!(
+                    "已在第 {executed} 条后停止，后续 {} 条未执行。",
+                    total - executed
+                ))
+                .size(12.0)
+                .color(tokens.text.muted),
+            );
+        });
+    }
+}
+
+fn render_failed_script_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    failure: &QueryFailure,
+    tokens: &Tokens,
+) {
+    let (status, color) = if failure.timed_out {
+        ("超时", tokens.status.warning)
+    } else if failure.cancelled {
+        ("已取消", tokens.status.warning)
+    } else {
+        ("失败", tokens.status.danger)
+    };
+    script_card_frame(ui, tokens, true, |ui| {
+        script_card_head_frame(ui, tokens, |ui| {
+            render_script_card_header(
+                ui,
+                title,
+                status,
+                color,
+                "",
+                &failure.sql,
+                tokens,
+                |_| {},
+            );
+        });
+        render_card_divider(ui, tokens);
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top: 7,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&failure.message)
+                            .size(12.0)
+                            .color(mix_color(
+                                tokens.status.danger,
+                                tokens.text.strong,
+                                0.35,
+                            )),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            });
+    });
+}
+
+fn render_response_body(ui: &mut egui::Ui, tab: &mut QueryTab, tokens: &Tokens) {
+    let indices = response_indices(&tab.results);
+    let has_failure = tab.failed_statement.is_some();
+    if indices.is_empty() && !has_failure {
+        if tab.error.is_none() {
+            render_grid_empty_state(ui, "没有执行响应", "", false, tokens);
+        }
+        return;
+    }
+
+    let tab_id = tab.id;
+    egui::ScrollArea::vertical()
+        .id_salt(("responses-scroll", tab_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 10,
+                    bottom: 10,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    let mut shown = 0usize;
+                    for result_index in indices {
+                        if shown > 0 {
+                            ui.add_space(10.0);
+                        }
+                        let statement = tab.results[result_index].statement().to_string();
+                        let meta = tab.results[result_index].meta_text();
+                        let _ = ui.push_id(("response-block", tab_id, result_index), |ui| {
+                            script_card_frame(ui, tokens, false, |ui| {
+                                script_card_head_frame(ui, tokens, |ui| {
+                                    render_script_card_header(
+                                        ui,
+                                        &format!("响应 {}", shown + 1),
+                                        "成功",
+                                        tokens.status.success,
+                                        &meta,
+                                        &statement,
+                                        tokens,
+                                        |_| {},
+                                    );
+                                });
+                                render_card_divider(ui, tokens);
+                            });
+                        });
+                        shown += 1;
+                    }
+                    if let Some(failure) = tab.failed_statement.clone() {
+                        if shown > 0 {
+                            ui.add_space(10.0);
+                        }
+                        let _ = ui.push_id(("response-failure", tab_id), |ui| {
+                            render_failed_script_card(
+                                ui,
+                                &format!("响应 {}", shown + 1),
+                                &failure,
+                                tokens,
+                            );
+                        });
+                    }
+                    render_script_stopped_note(ui, tab, tokens);
+                });
         });
 }
 
@@ -18111,9 +18884,10 @@ impl eframe::App for DbCraftApp {
         if !settings_modal
             && shortcut_pressed(ui.ctx(), &self.settings.shortcuts.toggle_results)
             && let Some(index) = self.active_tab
-            && self.tabs.get(index).is_some_and(|tab| tab.table.is_none())
+            && let Some(tab) = self.tabs.get_mut(index)
+            && tab.table.is_none()
         {
-            self.hidden_results = !self.hidden_results;
+            tab.results_hidden = !tab.results_hidden;
         }
 
         let mut open_sql_dialog = false;
@@ -18345,7 +19119,11 @@ impl eframe::App for DbCraftApp {
                     let _ = ui.allocate_rect(area, egui::Sense::hover());
                     return;
                 }
-                if self.hidden_results {
+                let results_hidden = self
+                    .active_tab
+                    .and_then(|index| self.tabs.get(index))
+                    .is_some_and(|tab| tab.results_hidden);
+                if results_hidden {
                     self.show_active_editor(ui);
                     let _ = ui.allocate_rect(area, egui::Sense::hover());
                     return;
@@ -18424,6 +19202,7 @@ impl eframe::App for DbCraftApp {
                     self.show_active_editor(&mut editor_ui);
                 }
                 {
+                    self.results_pane_current_height = results_height;
                     ui.painter()
                         .rect_filled(results_rect, 0.0, tokens.surface.canvas);
                     let clip = ui.clip_rect().intersect(results_rect);
@@ -18564,7 +19343,9 @@ impl eframe::App for DbCraftApp {
             self.auto_plan_done = true;
             if let Some(index) = self.active_tab {
                 self.build_plan(index);
-                self.show_plan = true;
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.result_pane = ResultPane::Plan;
+                }
             }
         }
         if !self.auto_export_sql_done
@@ -20380,6 +21161,7 @@ fn preview_code_state(
     ui: &mut egui::Ui,
     area: egui::Rect,
     sql: &str,
+    dialect: Dialect,
     tokens: &Tokens,
     editor_tokens: &EditorTokens,
 ) {
@@ -20413,7 +21195,7 @@ fn preview_code_state(
     let mut font = egui::TextStyle::Monospace.resolve(child.style());
     font.size = 12.0;
     let wrap_width = (inner.width() - 18.0).max(120.0);
-    let job = sql_preview_job(&preview_text, font, editor_tokens, wrap_width, None);
+    let job = sql_preview_job(&preview_text, dialect, font, editor_tokens, wrap_width, None);
     let max_height = child.available_height().max(60.0);
     egui::ScrollArea::vertical()
         .id_salt("object-search-preview-code")
@@ -20610,27 +21392,9 @@ fn object_match_rank(item: &ObjectMatch, needle: &str, ignore_case: bool) -> u8 
     }
 }
 
-fn is_sql_keyword(word: &str) -> bool {
-    const KEYWORDS: &[&str] = &[
-        "ADD", "AFTER", "ALL", "ALTER", "AND", "AS", "ASC", "BEGIN", "BETWEEN", "BY", "CALL",
-        "CASCADE", "CASE", "CHECK", "COLLATE", "COLUMN", "COMMIT", "CONSTRAINT", "CREATE",
-        "CROSS", "DECLARE", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DROP", "ELSE", "END",
-        "EXEC", "EXECUTE", "EXISTS", "FOREIGN", "FROM", "FULL", "FUNCTION", "GO", "GROUP",
-        "HAVING", "IF", "IN", "INDEX", "INNER", "INSERT", "INTO", "IS", "JOIN", "KEY",
-        "LANGUAGE", "LEFT", "LIKE", "LIMIT", "NOT", "NULL", "OFFSET", "ON", "OR", "ORDER",
-        "OUTER", "OUTPUT", "PRIMARY", "PROCEDURE", "REFERENCES", "RETURN", "RETURNS", "RIGHT",
-        "ROLLBACK", "SELECT", "SET", "TABLE", "THEN", "TOP", "TRANSACTION", "TRIGGER", "UNION",
-        "UNIQUE", "UPDATE", "USE", "VALUES", "VIEW", "WHEN", "WHERE", "WHILE", "WITH",
-        "BIT", "INT", "INTEGER", "BIGINT", "SMALLINT", "TINYINT", "DECIMAL", "NUMERIC",
-        "FLOAT", "REAL", "DATE", "DATETIME", "TIME", "TIMESTAMP", "VARCHAR", "NVARCHAR",
-        "CHAR", "NCHAR", "TEXT", "VARBINARY", "BINARY", "BOOLEAN", "BOOL", "JSON", "XML",
-    ];
-    let upper = word.to_ascii_uppercase();
-    KEYWORDS.contains(&upper.as_str())
-}
-
-fn sql_preview_job(
+pub(crate) fn sql_preview_job(
     text: &str,
+    dialect: Dialect,
     font: egui::FontId,
     editor_tokens: &EditorTokens,
     wrap_width: f32,
@@ -20638,116 +21402,16 @@ fn sql_preview_job(
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width.max(80.0);
-    let format = |kind: Kind, italics: bool| egui::TextFormat {
-        font_id: font.clone(),
-        color: editor_tokens.kind(kind),
-        line_height: Some(20.0),
-        italics,
-        ..Default::default()
-    };
     let highlight = highlight.map(str::trim).filter(|value| !value.is_empty());
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        let start = index;
-        let rest = &text[index..];
-        let ch = rest.chars().next().unwrap();
-        let (kind, italics) = if rest.starts_with("--") {
-            index = text[index..]
-                .find('\n')
-                .map(|offset| index + offset)
-                .unwrap_or(bytes.len());
-            (Kind::Comment, true)
-        } else if rest.starts_with("/*") {
-            index = text[index + 2..]
-                .find("*/")
-                .map(|offset| index + 2 + offset + 2)
-                .unwrap_or(bytes.len());
-            (Kind::Comment, true)
-        } else if ch == '\'' || ch == '"' {
-            let quote = ch;
-            index += ch.len_utf8();
-            while index < bytes.len() {
-                let current = text[index..].chars().next().unwrap();
-                index += current.len_utf8();
-                if current == quote {
-                    if index < bytes.len() && text[index..].starts_with(quote) {
-                        index += quote.len_utf8();
-                    } else {
-                        break;
-                    }
-                } else if current == '\\' && quote == '\'' && index < bytes.len() {
-                    let escaped = text[index..].chars().next().unwrap();
-                    index += escaped.len_utf8();
-                }
-            }
-            (Kind::String, false)
-        } else if ch.is_alphabetic() || ch == '_' || ch == '@' || ch == '#' {
-            index += ch.len_utf8();
-            while index < bytes.len() {
-                let current = text[index..].chars().next().unwrap();
-                if current.is_alphanumeric()
-                    || current == '_'
-                    || current == '$'
-                    || current == '@'
-                    || current == '#'
-                {
-                    index += current.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let word = &text[start..index];
-            let mut look = index;
-            while look < bytes.len() && text[look..].starts_with(' ') {
-                look += 1;
-            }
-            let is_call = look < bytes.len() && text[look..].starts_with('(');
-            if is_sql_keyword(word) {
-                (Kind::Keyword, false)
-            } else if is_call {
-                (Kind::Function, false)
-            } else {
-                (Kind::Plain, false)
-            }
-        } else if ch.is_ascii_digit() {
-            index += ch.len_utf8();
-            while index < bytes.len() {
-                let current = text[index..].chars().next().unwrap();
-                if current.is_ascii_alphanumeric() || current == '.' || current == '_' {
-                    index += current.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            (Kind::Number, false)
-        } else if "()[],;.".contains(ch) {
-            index += ch.len_utf8();
-            (Kind::Punctuation, false)
-        } else if "+-*/%=<>!|&^~:".contains(ch) {
-            index += ch.len_utf8();
-            (Kind::Operator, false)
-        } else if ch.is_whitespace() {
-            index += ch.len_utf8();
-            while index < bytes.len() {
-                let current = text[index..].chars().next().unwrap();
-                if current.is_whitespace() {
-                    index += current.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            (Kind::Plain, false)
-        } else {
-            index += ch.len_utf8();
-            (Kind::Plain, false)
+    for token in dbcraft_sql::highlight_sql(text, dialect) {
+        let format = egui::TextFormat {
+            font_id: font.clone(),
+            color: editor_tokens.kind(egui_kind(token.kind)),
+            line_height: Some(20.0),
+            italics: token.kind == HighlightKind::Comment,
+            ..Default::default()
         };
-        append_highlighted(
-            &mut job,
-            &text[start..index],
-            &format(kind, italics),
-            highlight,
-        );
+        append_highlighted(&mut job, &text[token.bytes], &format, highlight);
     }
     job
 }
@@ -21170,11 +21834,23 @@ fn sort_from_env() -> Vec<SortSpec> {
         .collect()
 }
 
-fn result_block_height(rows: usize) -> f32 {
-    (rows as f32 * 28.0 + 56.0).clamp(180.0, 460.0)
-}
-
 fn sql_preview(sql: &str, max_chars: usize) -> String {
+    // Statements after a separator inherit the previous line's trailing
+    // comment as leading comment-only lines; hide them in compact previews.
+    let mut start = 0usize;
+    for line in sql.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("--") || trimmed.starts_with('#') {
+            start += line.len();
+            continue;
+        }
+        break;
+    }
+    let sql = if sql[start..].trim().is_empty() {
+        sql
+    } else {
+        &sql[start..]
+    };
     let collapsed = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut preview = collapsed.chars().take(max_chars).collect::<String>();
     if collapsed.chars().count() > max_chars {
@@ -24569,6 +25245,46 @@ FROM n;
 #[cfg(test)]
 mod app_tests {
     use super::*;
+
+    #[test]
+    fn separates_statement_responses_from_result_sets() {
+        let response = || {
+            let mut grid = ResultGrid::default();
+            grid.set_result(&dbcraft_core::QueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: Some(0),
+                elapsed: std::time::Duration::ZERO,
+                truncated: false,
+            });
+            grid.set_statement("SET @min_total = 1000".into());
+            grid
+        };
+        let mut result = ResultGrid::default();
+        result.set_result(&dbcraft_core::QueryResult {
+            columns: vec![dbcraft_core::QueryColumn {
+                name: "@min_total".into(),
+                declared_type: None,
+            }],
+            rows: vec![vec![DbValue::Integer(1000)]],
+            affected_rows: None,
+            elapsed: std::time::Duration::ZERO,
+            truncated: false,
+        });
+        result.set_statement("select @min_total".into());
+
+        let results = vec![response(), response(), result];
+        assert_eq!(result_set_indices(&results), vec![2]);
+        assert_eq!(response_indices(&results), vec![0, 1, 2]);
+        assert_eq!(results[0].summary(), "影响 0 行");
+        assert_eq!(results[2].summary(), "1 列 / 1 行");
+        assert_eq!(results[0].meta_text(), "0 行受影响 · 0 ms");
+        assert_eq!(results[2].meta_text(), "1 行 · 0 ms");
+        assert_eq!(
+            sql_preview("-- 阈值\nSET @run_date = CURDATE()", 110),
+            "SET @run_date = CURDATE()"
+        );
+    }
 
     #[test]
     fn snippet_search_matches_prefix_name_group_sql_and_dialect() {

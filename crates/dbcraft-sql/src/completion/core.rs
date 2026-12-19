@@ -12,6 +12,135 @@ use super::{
     SnippetScope, TableReference, VirtualTable,
 };
 
+/// Unified cursor position expectation derived from the clause state machine.
+/// New candidate sources should branch on this slot instead of adding more
+/// scattered clause-string checks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompletionSlot {
+    Expression,
+    Relation,
+    ColumnName,
+    ObjectName,
+    DataType,
+    KeywordOnly,
+    Procedure,
+    Database,
+    Schema,
+    #[default]
+    Unknown,
+}
+
+/// Central `clause -> CompletionSlot` map. Covers expression and relation
+/// slots first; specialized slots preserve the existing clause-specific
+/// behavior without spreading clause string checks through the engine.
+pub fn completion_slot_for_clause(clause: &str) -> CompletionSlot {
+    if matches!(clause, "exec" | "execute" | "call") {
+        return CompletionSlot::Procedure;
+    }
+    if matches!(
+        clause,
+        "use"
+            | "mssql-database-name"
+            | "mysql-drop-database-name"
+            | "drop-database-name"
+            | "alter-database-name"
+    ) {
+        return CompletionSlot::Database;
+    }
+    if matches!(
+        clause,
+        "mssql-schema-name"
+            | "mysql-schema-name"
+            | "drop-schema-name"
+            | "alter-schema-name"
+    ) {
+        return CompletionSlot::Schema;
+    }
+    if matches!(
+        clause,
+        "mssql-data-type" | "mssql-declare-type" | "mysql-data-type"
+    ) {
+        return CompletionSlot::DataType;
+    }
+    if matches!(
+        clause,
+        "mssql-create-index-columns"
+            | "mssql-create-index-include-columns"
+            | "mssql-insert-columns"
+            | "mssql-bulk-columns"
+            | "mssql-column-name"
+            | "mssql-drop-column-name"
+            | "mssql-constraint-columns"
+            | "mssql-referenced-columns"
+            | "mssql-merge-insert-columns"
+            | "mssql-computed-expression"
+            | "mysql-create-index-columns"
+            | "mysql-index-columns"
+            | "mysql-index-column-tail"
+            | "mysql-referenced-columns"
+            | "mysql-load-columns"
+            | "mysql-load-set-columns"
+            | "mysql-table-def-columns"
+            | "mysql-alter-table-column-name"
+            | "mysql-alter-column-name"
+            | "mysql-change-old-column"
+            | "mysql-modify-column-name"
+            | "mysql-partition-columns"
+            | "mysql-alter-order-columns"
+            | "mysql-insert-columns"
+            | "mysql-update-set-columns"
+            | "mysql-assignment-columns"
+            | "mysql-insert-assignment-columns"
+            | "mysql-join-using-columns"
+            | "mysql-describe-column"
+            | "mysql-table-order-columns"
+            | "mysql-dml-order-columns"
+            | "mysql-values-columns"
+            | "mysql-grant-columns"
+            | "mysql-handler-where"
+            | "mysql-window-spec-columns"
+            | "mysql-json-table-columns"
+            | "mysql-partition-expression"
+            | "mysql-window-order-tail"
+    ) {
+        return CompletionSlot::ColumnName;
+    }
+    let kinds = relation_kinds_for_clause(clause);
+    if kinds
+        .iter()
+        .any(|kind| matches!(kind, CompletionKind::Table | CompletionKind::View))
+    {
+        return CompletionSlot::Relation;
+    }
+    if matches!(
+        clause,
+        "select"
+            | "where"
+            | "on"
+            | "set"
+            | "order by"
+            | "group by"
+            | "having"
+            | "returning"
+            | "values"
+            | "mssql-expression"
+            | "mysql-expression"
+            | "mysql-expression-columns"
+    ) || super::mysql::is_mysql_column_clause(clause)
+    {
+        return CompletionSlot::Expression;
+    }
+    if is_keyword_only_clause(clause)
+        || matches!(clause, "mssql-no-suggest" | "mysql-no-suggest")
+    {
+        return CompletionSlot::KeywordOnly;
+    }
+    if clause.ends_with("-name") || clause.ends_with("-object-name") {
+        return CompletionSlot::ObjectName;
+    }
+    CompletionSlot::Unknown
+}
+
 pub fn relation_kinds_for_clause(clause: &str) -> Vec<CompletionKind> {
     if clause == "exec" || clause == "execute" || clause == "call" {
         vec![CompletionKind::Procedure]
@@ -170,7 +299,7 @@ pub fn completion_expectation(context: &CompletionContext) -> CompletionExpectat
 /// Default presentation priority (smaller comes first).
 pub fn completion_kind_priority(kind: CompletionKind) -> i32 {
     match kind {
-        CompletionKind::Snippet | CompletionKind::Column => 0,
+        CompletionKind::Snippet | CompletionKind::Column | CompletionKind::Variable => 0,
         CompletionKind::Index => 1,
         CompletionKind::Alias => 1,
         CompletionKind::Table => 2,
@@ -185,6 +314,7 @@ pub fn completion_kind_priority(kind: CompletionKind) -> i32 {
 
 fn kind_score(kind: CompletionKind) -> i64 {
     match kind {
+        CompletionKind::Variable => 125,
         CompletionKind::Column => 120,
         CompletionKind::Index => 115,
         CompletionKind::Alias => 110,
@@ -208,6 +338,7 @@ pub fn completion_kind_label(kind: CompletionKind) -> &'static str {
         CompletionKind::View => "视图",
         CompletionKind::Procedure => "存储过程",
         CompletionKind::Column => "列",
+        CompletionKind::Variable => "变量",
         CompletionKind::Index => "索引",
         CompletionKind::Alias => "别名",
         CompletionKind::Schema => "Schema",
@@ -3376,7 +3507,7 @@ fn prev_non_space(text: &str, index: usize) -> Option<(usize, char)> {
 }
 
 static INSERT_COLUMN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(?:^|[;\n])\s*(?:insert|replace)\s+(?:(?:low_priority|delayed|high_priority|ignore)\s+)*(?:into\s+)?([`"\[\]A-Za-z0-9_$#.]+)\s*(?:partition\s*\([^)]*\)\s*)?$"#)
+    Regex::new(r#"(?i)(?:^|[;\n])\s*(?:insert|replace)\s+(?:(?:low_priority|delayed|high_priority|ignore)\s+)*(?:into\s+)?([`"\[\]A-Za-z0-9_$#@.]+)\s*(?:partition\s*\([^)]*\)\s*)?$"#)
         .expect("insert column regex")
 });
 
@@ -3718,6 +3849,12 @@ pub fn extract_completion_context(
             }
         }
     }
+    let mut slot = completion_slot_for_clause(&clause);
+    if insert_table.is_some() {
+        slot = CompletionSlot::ColumnName;
+    } else if !qualifier.is_empty() && slot == CompletionSlot::Expression {
+        slot = CompletionSlot::ColumnName;
+    }
     CompletionContext {
         prefix,
         start,
@@ -3729,6 +3866,7 @@ pub fn extract_completion_context(
         statement_start: scan.statement_start,
         tables,
         clause,
+        slot,
         wildcard: star.is_some(),
         in_literal,
         depth: scan.depth,
@@ -3969,6 +4107,9 @@ fn context_score(candidate: &CompletionCandidate, info: Option<&RankContextInfo>
             if expectation.join_on && candidate.primary_key {
                 score += 40;
             }
+        }
+        CompletionKind::Variable => {
+            score += if expectation.columns { 40 } else { -20 };
         }
         CompletionKind::Alias => {
             score += if expectation.columns { 40 } else { -10 };
@@ -4555,7 +4696,10 @@ pub fn should_open_completion_on_input(
     let Some(typed) = typed else {
         return false;
     };
-    if !(typed.is_ascii_alphanumeric() || matches!(typed, '_' | '$') || typed as u32 >= 0x80) {
+    if !(typed.is_ascii_alphanumeric()
+        || matches!(typed, '_' | '$' | '@' | '#')
+        || typed as u32 >= 0x80)
+    {
         return false;
     }
     !context.needle.is_empty()

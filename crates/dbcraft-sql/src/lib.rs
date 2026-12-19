@@ -1,5 +1,6 @@
 pub mod completion;
 pub mod dialect;
+pub mod highlight;
 pub mod mask;
 pub mod placeholders;
 pub mod safety;
@@ -9,6 +10,9 @@ pub mod tsql;
 
 pub use completion::*;
 pub use dialect::Dialect;
+pub use highlight::{
+    HighlightKind, HighlightState, HighlightToken, highlight_line, highlight_sql,
+};
 pub use mask::mask_sql;
 pub use placeholders::{mssql_placeholders, rewrite_placeholders};
 pub use snippet_template::{SnippetTemplate, expand_snippet_template};

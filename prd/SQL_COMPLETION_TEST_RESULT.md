@@ -1,6 +1,6 @@
 # SQL 补全测试计划执行结果
 
-- 生成时间：2026-12-18 15:32:53
+- 生成时间：2026-12-18 16:09:55
 - 测试计划：`prd/SQL_COMPLETION_TEST_PLAN.md`
 - 生成脚本：`scripts/sql_completion_audit.py`
 - 执行方式：逐条执行计划 §1/§2 回归用例 + 以 `SQL_AUDIT_LOG` 审计模式运行 MySQL/MSSQL sweep 测试（含 `--ignored` 缺口测试），逐断言记录通过/失败。
@@ -145,133 +145,133 @@
 
 | 测试函数 | 类型 | 输入 SQL | 期望 |
 | --- | --- | --- | --- |
-| `mariadb_third_audit_known_gaps` | absent | `SELECT SETVAL(` | `ABS | COUNT` |
-| `mariadb_second_audit_known_gaps` | has | `INSERT INTO users (id) SELECT id FROM users ` | `RETURNING` |
-| `mariadb_syntax_audit_gaps` | has | `CREATE OR REPLACE ` | `TABLE | PROCEDURE | FUNCTION | TRIGGER | VIEW` |
-| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) ` | `KEY_BLOCK_SIZE | COMPRESSION | DATA DIRECTORY | INDEX DIRECTORY | ENCRYPTION | STATS_AUTO_RECALC | STATS_PERSISTENT | STATS_SAMPLE_PAGES | AVG_ROW_LENGTH | MAX_ROWS | MIN_ROWS | PACK_KEYS | DELAY_KEY_WRITE | CHECKSUM | INSERT_METHOD | UNION | TABLESPACE | ENGINE_ATTRIBUTE | SECONDARY_ENGINE_ATTRIBUTE` |
 | `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users WHERE ` | `where` |
-| `mysql_known_syntax_gaps` | has | `SELECT * FROM users USE INDEX FOR ORDER BY (idx_users_email), ` | `USE | IGNORE | FORCE` |
-| `mariadb_third_audit_known_gaps` | has | `ALTER SEQUENCE seq1 ` | `RESTART | INCREMENT | MINVALUE | MAXVALUE | CACHE` |
 | `mysql_third_audit_known_gaps` | clause | `SELECT id INTO @a ` | `mysql-from` |
-| `mariadb_syntax_audit_gaps` | has | `REPLACE INTO users (id) VALUES (1) ` | `RETURNING` |
-| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) COMPRESSION = ` | `'ZLIB' | 'LZ4' | 'NONE'` |
-| `mysql_known_syntax_gaps` | absent | `SELECT * FROM users USE INDEX FOR ORDER BY (idx_users_email), ` | `orders` |
-| `mariadb_third_audit_known_gaps` | has | `SHOW CREATE ` | `SEQUENCE` |
-| `mariadb_third_audit_known_gaps` | absent | `DROP SEQUENCE IF EXISTS ` | `TABLE | VIEW` |
-| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
+| `mariadb_third_audit_known_gaps` | absent | `SELECT SETVAL(` | `ABS | COUNT` |
+| `mysql_known_syntax_gaps` | has | `SELECT * FROM users USE INDEX FOR ORDER BY (idx_users_email), ` | `USE | IGNORE | FORCE` |
+| `mariadb_second_audit_known_gaps` | has | `INSERT INTO users (id) SELECT id FROM users ` | `RETURNING` |
 | `mysql_third_audit_known_gaps` | has | `SELECT id INTO @a ` | `FROM` |
-| `mariadb_syntax_audit_gaps` | has | `REPLACE INTO users SET id = 1 ` | `RETURNING` |
-| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) DELAY_KEY_WRITE = ` | `0 | 1` |
-| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users WHERE ` | `where` |
-| `mysql_third_audit_known_gaps` | clause | `SELECT id INTO @a FROM users WHERE ` | `where` |
-| `mariadb_syntax_audit_gaps` | has | `DELETE FROM users WHERE id = 1 ` | `RETURNING` |
-| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) STATS_SAMPLE_PAGES = ` | `DEFAULT | 0 | 1` |
-| `mysql_known_syntax_gaps` | has | `INSERT INTO users VALUES (1, 'a') AS new ON DUPLICATE KEY UPDATE name = new.` | `id | name | email` |
-| `mariadb_syntax_audit_gaps` | has | `CREATE SEQUENCE seq1 ` | `AS | START | INCREMENT | MINVALUE | MAXVALUE | CYCLE | CACHE` |
-| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) PARTITION BY HASH (id) SUBPARTITION BY HASH (id) SUBPARTITIONS 2 (PARTITION p0 ` | `VALUES | ENGINE | COMMENT` |
-| `mysql_known_syntax_gaps` | has | `CREATE DEFINER = CURRENT_USER PROCEDURE p () ` | `COMMENT | LANGUAGE | DETERMINISTIC | BEGIN | SELECT` |
+| `mariadb_syntax_audit_gaps` | has | `CREATE OR REPLACE ` | `TABLE | PROCEDURE | FUNCTION | TRIGGER | VIEW` |
+| `mariadb_third_audit_known_gaps` | has | `ALTER SEQUENCE seq1 ` | `RESTART | INCREMENT | MINVALUE | MAXVALUE | CACHE` |
+| `mysql_known_syntax_gaps` | absent | `SELECT * FROM users USE INDEX FOR ORDER BY (idx_users_email), ` | `orders` |
 | `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
+| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) ` | `KEY_BLOCK_SIZE | COMPRESSION | DATA DIRECTORY | INDEX DIRECTORY | ENCRYPTION | STATS_AUTO_RECALC | STATS_PERSISTENT | STATS_SAMPLE_PAGES | AVG_ROW_LENGTH | MAX_ROWS | MIN_ROWS | PACK_KEYS | DELAY_KEY_WRITE | CHECKSUM | INSERT_METHOD | UNION | TABLESPACE | ENGINE_ATTRIBUTE | SECONDARY_ENGINE_ATTRIBUTE` |
+| `mysql_third_audit_known_gaps` | clause | `SELECT id INTO @a FROM users WHERE ` | `where` |
+| `mariadb_syntax_audit_gaps` | has | `REPLACE INTO users (id) VALUES (1) ` | `RETURNING` |
+| `mariadb_third_audit_known_gaps` | has | `SHOW CREATE ` | `SEQUENCE` |
+| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users WHERE ` | `where` |
+| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) COMPRESSION = ` | `'ZLIB' | 'LZ4' | 'NONE'` |
+| `mariadb_syntax_audit_gaps` | has | `REPLACE INTO users SET id = 1 ` | `RETURNING` |
+| `mariadb_third_audit_known_gaps` | absent | `DROP SEQUENCE IF EXISTS ` | `TABLE | VIEW` |
+| `mysql_known_syntax_gaps` | has | `INSERT INTO users VALUES (1, 'a') AS new ON DUPLICATE KEY UPDATE name = new.` | `id | name | email` |
+| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) DELAY_KEY_WRITE = ` | `0 | 1` |
 | `mysql_third_audit_known_gaps` | has | `SELECT id INTO @a FROM users WHERE ` | `id | email` |
+| `mariadb_syntax_audit_gaps` | has | `DELETE FROM users WHERE id = 1 ` | `RETURNING` |
+| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
+| `mysql_known_syntax_gaps` | has | `CREATE DEFINER = CURRENT_USER PROCEDURE p () ` | `COMMENT | LANGUAGE | DETERMINISTIC | BEGIN | SELECT` |
+| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) STATS_SAMPLE_PAGES = ` | `DEFAULT | 0 | 1` |
+| `mysql_third_audit_known_gaps` | clause | `CREATE EVENT ev ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY DO ` | `mysql-event-do-start` |
+| `mariadb_syntax_audit_gaps` | has | `CREATE SEQUENCE seq1 ` | `AS | START | INCREMENT | MINVALUE | MAXVALUE | CYCLE | CACHE` |
+| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users GROUP BY ` | `group by` |
+| `mysql_known_syntax_gaps` | clause | `CREATE PROCEDURE p() BEGIN IF v THEN SELECT * FROM users WHERE ` | `where` |
+| `mysql_audit_known_gaps` | has | `CREATE TABLE users (id INT) PARTITION BY HASH (id) SUBPARTITION BY HASH (id) SUBPARTITIONS 2 (PARTITION p0 ` | `VALUES | ENGINE | COMMENT` |
+| `mysql_third_audit_known_gaps` | has | `CREATE EVENT ev ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY DO ` | `SELECT | BEGIN` |
 | `mariadb_syntax_audit_gaps` | has | `CREATE OR REPLACE SEQUENCE seq1 ` | `AS | START | INCREMENT | MINVALUE | MAXVALUE | CYCLE | CACHE` |
 | `mysql_audit_known_gaps` | has | `GRANT SELECT (id, ` | `name | email` |
-| `mysql_known_syntax_gaps` | clause | `CREATE PROCEDURE p() BEGIN IF v THEN SELECT * FROM users WHERE ` | `where` |
-| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users GROUP BY ` | `group by` |
-| `mysql_third_audit_known_gaps` | clause | `CREATE EVENT ev ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY DO ` | `mysql-event-do-start` |
-| `mariadb_syntax_audit_gaps` | has | `CREATE SEQUENCE seq1 AS ` | `INT | BIGINT` |
-| `mysql_audit_known_gaps` | has | `IMPORT TABLE users ` | `FROM` |
-| `mysql_third_audit_known_gaps` | has | `CREATE EVENT ev ON SCHEDULE AT CURRENT_TIMESTAMP + INTERVAL 1 DAY DO ` | `SELECT | BEGIN` |
-| `mariadb_syntax_audit_gaps` | has | `CREATE SEQUENCE seq1 NO ` | `MINVALUE | MAXVALUE | CYCLE | CACHE` |
-| `mysql_audit_known_gaps` | has | `CLONE ` | `LOCAL | INSTANCE` |
-| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users GROUP BY ` | `DISTINCT | INTO | HIGH_PRIORITY` |
-| `mysql_known_syntax_gaps` | has | `CREATE PROCEDURE p() BEGIN CASE x WHEN 1 THEN SELECT * FROM users WHERE ` | `id | name | email` |
 | `mysql_third_audit_known_gaps` | has | `CREATE SPATIAL REFERENCE SYSTEM 9999 ` | `NAME | DEFINITION` |
+| `mariadb_syntax_audit_gaps` | has | `CREATE SEQUENCE seq1 AS ` | `INT | BIGINT` |
+| `mariadb_syntax_audit_gaps` | has | `CREATE SEQUENCE seq1 NO ` | `MINVALUE | MAXVALUE | CYCLE | CACHE` |
 | `mariadb_syntax_audit_gaps` | has | `CREATE SEQUENCE seq1 START WITH 1 ` | `INCREMENT | MINVALUE | MAXVALUE | CYCLE | CACHE` |
-| `mysql_audit_known_gaps` | has | `SHOW BINLOG EVENTS ` | `IN | FROM | LIMIT` |
-| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users GROUP BY ` | `group by` |
-| `mysql_known_syntax_gaps` | has | `UPDATE LOW_PRIORITY IGNORE users SET ` | `id | name | email` |
+| `mysql_known_syntax_gaps` | has | `CREATE PROCEDURE p() BEGIN CASE x WHEN 1 THEN SELECT * FROM users WHERE ` | `id | name | email` |
+| `mysql_audit_known_gaps` | has | `IMPORT TABLE users ` | `FROM` |
 | `mysql_third_audit_known_gaps` | has | `ALTER TABLE users DROP name ` | `ADD | DROP` |
 | `mariadb_syntax_audit_gaps` | has | `CREATE SEQUENCE seq1 INCREMENT BY 1 ` | `START | MINVALUE | MAXVALUE | CYCLE | CACHE` |
-| `mysql_audit_known_gaps` | has | `SHOW RELAYLOG EVENTS ` | `IN | FROM | LIMIT` |
-| `mysql_known_syntax_gaps` | has | `SELECT COUNT(DISTINCT ` | `id | name | email` |
+| `mysql_known_syntax_gaps` | has | `UPDATE LOW_PRIORITY IGNORE users SET ` | `id | name | email` |
+| `mysql_audit_known_gaps` | has | `CLONE ` | `LOCAL | INSTANCE` |
 | `mysql_third_audit_known_gaps` | absent | `ALTER TABLE users DROP name ` | `id | email` |
-| `mariadb_syntax_audit_gaps` | absent | `SELECT NEXT VALUE FOR ` | `ABS | COUNT` |
 | `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users GROUP BY ` | `DISTINCT | INTO | HIGH_PRIORITY` |
-| `mysql_audit_known_gaps` | has | `SELECT * FROM users WHERE id IN (` | `SELECT` |
-| `mysql_known_syntax_gaps` | clause | `SET @x = 1; SELECT * FROM users WHERE ` | `where` |
+| `mariadb_syntax_audit_gaps` | absent | `SELECT NEXT VALUE FOR ` | `ABS | COUNT` |
+| `mysql_known_syntax_gaps` | has | `SELECT COUNT(DISTINCT ` | `id | name | email` |
+| `mysql_audit_known_gaps` | has | `SHOW BINLOG EVENTS ` | `IN | FROM | LIMIT` |
 | `mysql_third_audit_known_gaps` | has | `ALTER TABLE users COMMENT = 'x' ` | `ADD | DROP` |
 | `mariadb_syntax_audit_gaps` | absent | `SELECT PREVIOUS VALUE FOR ` | `ABS | COUNT` |
-| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users ORDER BY ` | `order by` |
-| `mysql_audit_known_gaps` | has | `SELECT * FROM users WHERE id = ANY (` | `SELECT` |
-| `mysql_known_syntax_gaps` | clause | `` SELECT * FROM `app`.`users` WHERE  `` | `where` |
+| `mysql_known_syntax_gaps` | clause | `SET @x = 1; SELECT * FROM users WHERE ` | `where` |
+| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users GROUP BY ` | `group by` |
+| `mysql_audit_known_gaps` | has | `SHOW RELAYLOG EVENTS ` | `IN | FROM | LIMIT` |
 | `mysql_third_audit_known_gaps` | absent | `ALTER TABLE users ALTER COLUMN name SET DEFAULT 'x' ` | `addtime | ABS` |
 | `mariadb_syntax_audit_gaps` | has | `CREATE PROCEDURE p(IN id INT ` | `DEFAULT` |
-| `mysql_audit_known_gaps` | has | `SELECT (SELECT ` | `SELECT` |
-| `mysql_known_syntax_gaps` | has | `CREATE PROCEDURE p() BEGIN WHILE x DO END ` | `WHILE` |
+| `mysql_known_syntax_gaps` | clause | `` SELECT * FROM `app`.`users` WHERE  `` | `where` |
+| `mysql_audit_known_gaps` | has | `SELECT * FROM users WHERE id IN (` | `SELECT` |
 | `mysql_third_audit_known_gaps` | has | `ALTER TABLE users CONVERT TO CHARACTER SET utf8mb4 ` | `COLLATE | ADD` |
-| `mysql_audit_known_gaps` | has | `SELECT * FROM users GROUP BY id WITH ROLLUP ` | `HAVING` |
-| `mysql_known_syntax_gaps` | absent | `CREATE PROCEDURE p() BEGIN WHILE x DO END ` | `DO` |
-| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users ORDER BY ` | `DISTINCT | INTO | HIGH_PRIORITY` |
-| `mariadb_syntax_audit_gaps` | has | `CREATE PROCEDURE p(IN id INT DEFAULT ` | `NOW | CONCAT` |
+| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users GROUP BY ` | `DISTINCT | INTO | HIGH_PRIORITY` |
+| `mysql_known_syntax_gaps` | has | `CREATE PROCEDURE p() BEGIN WHILE x DO END ` | `WHILE` |
+| `mysql_audit_known_gaps` | has | `SELECT * FROM users WHERE id = ANY (` | `SELECT` |
 | `mysql_third_audit_known_gaps` | has | `ALTER TABLE users ADD (age INT, b INT) ` | `ADD | DROP` |
-| `mysql_audit_known_gaps` | has | `SELECT * FROM users WINDOW w AS (ORDER BY id ` | `ASC | DESC | ROWS | RANGE` |
-| `mysql_audit_known_gaps` | has | `SELECT ROW_NUMBER() OVER (ORDER BY id ` | `ASC | DESC | ROWS | RANGE` |
-| `mariadb_syntax_audit_gaps` | has | `CREATE PROCEDURE p() BEGIN FOR i IN 1..10 DO SELECT 1; END ` | `FOR` |
-| `mysql_third_audit_known_gaps` | absent | `LOAD DATA INFILE 'x' INTO TABLE users IGNORE 1 LINES ` | `REPLACE | IGNORE | INTO | LINES` |
+| `mariadb_syntax_audit_gaps` | has | `CREATE PROCEDURE p(IN id INT DEFAULT ` | `NOW | CONCAT` |
 | `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users ORDER BY ` | `order by` |
-| `mariadb_syntax_audit_gaps` | has | `CREATE PROCEDURE p() BEGIN FOR i IN 1..10 DO SELECT 1; END FOR ` | `SELECT | SET | FOR` |
+| `mysql_known_syntax_gaps` | absent | `CREATE PROCEDURE p() BEGIN WHILE x DO END ` | `DO` |
+| `mysql_audit_known_gaps` | has | `SELECT (SELECT ` | `SELECT` |
+| `mysql_third_audit_known_gaps` | absent | `LOAD DATA INFILE 'x' INTO TABLE users IGNORE 1 LINES ` | `REPLACE | IGNORE | INTO | LINES` |
+| `mariadb_syntax_audit_gaps` | has | `CREATE PROCEDURE p() BEGIN FOR i IN 1..10 DO SELECT 1; END ` | `FOR` |
+| `mysql_audit_known_gaps` | has | `SELECT * FROM users GROUP BY id WITH ROLLUP ` | `HAVING` |
 | `mysql_third_audit_known_gaps` | has | `LOAD DATA INFILE 'x' INTO TABLE users IGNORE 1 LINES ` | `SET` |
+| `mariadb_syntax_audit_gaps` | has | `CREATE PROCEDURE p() BEGIN FOR i IN 1..10 DO SELECT 1; END FOR ` | `SELECT | SET | FOR` |
+| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users ORDER BY ` | `DISTINCT | INTO | HIGH_PRIORITY` |
+| `mysql_audit_known_gaps` | has | `SELECT * FROM users WINDOW w AS (ORDER BY id ` | `ASC | DESC | ROWS | RANGE` |
+| `mysql_third_audit_known_gaps` | has | `CREATE TABLE users (id INT) PARTITION BY RANGE (id) SUBPARTITION BY HASH (id) SUBPARTITIONS 2 (PARTITION p0 VALUES LESS THAN (10) (SUBPARTITION s0 ` | `ENGINE | COMMENT | TABLESPACE` |
 | `mariadb_syntax_audit_gaps` | has | `BEGIN NOT ATOMIC ` | `SELECT | SET | BEGIN` |
+| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users ORDER BY ` | `order by` |
+| `mysql_audit_known_gaps` | has | `SELECT ROW_NUMBER() OVER (ORDER BY id ` | `ASC | DESC | ROWS | RANGE` |
+| `mysql_third_audit_known_gaps` | has | `CREATE PROCEDURE p() BEGIN INSERT INTO users (` | `id | name | email` |
+| `mariadb_syntax_audit_gaps` | absent | `BEGIN NOT ATOMIC SELECT 1; END ` | `IF | CASE | LOOP | REPEAT | WHILE` |
+| `mariadb_syntax_audit_gaps` | has | `CREATE TABLE users (id INT) WITH SYSTEM ` | `VERSIONING` |
+| `mysql_third_audit_known_gaps` | absent | `CREATE PROCEDURE p() BEGIN INSERT INTO users (` | `orders | v_users` |
 | `mysql_audit_known_gaps` | has | `UPDATE LOW_PRIORITY users SET ` | `id | name | email` |
 | `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users ORDER BY ` | `DISTINCT | INTO | HIGH_PRIORITY` |
-| `mariadb_syntax_audit_gaps` | absent | `BEGIN NOT ATOMIC SELECT 1; END ` | `IF | CASE | LOOP | REPEAT | WHILE` |
-| `mysql_third_audit_known_gaps` | has | `CREATE TABLE users (id INT) PARTITION BY RANGE (id) SUBPARTITION BY HASH (id) SUBPARTITIONS 2 (PARTITION p0 VALUES LESS THAN (10) (SUBPARTITION s0 ` | `ENGINE | COMMENT | TABLESPACE` |
-| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users HAVING ` | `having` |
-| `mariadb_syntax_audit_gaps` | has | `CREATE TABLE users (id INT) WITH SYSTEM ` | `VERSIONING` |
-| `mysql_audit_known_gaps` | has | `UPDATE IGNORE users SET ` | `id | name | email` |
-| `mysql_third_audit_known_gaps` | has | `CREATE PROCEDURE p() BEGIN INSERT INTO users (` | `id | name | email` |
 | `mariadb_syntax_audit_gaps` | absent | `CREATE TABLE users (id INT) WITH SYSTEM VERSIONING ` | `AS` |
-| `mysql_audit_known_gaps` | has | `LOAD XML INFILE 'x' INTO TABLE users ROWS IDENTIFIED BY '<x>' ` | `( | SET` |
-| `mysql_third_audit_known_gaps` | absent | `CREATE PROCEDURE p() BEGIN INSERT INTO users (` | `orders | v_users` |
-| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users HAVING ` | `DISTINCT | INTO | HIGH_PRIORITY` |
-| `mariadb_syntax_audit_gaps` | has | `ALTER TABLE users ALTER INDEX idx_users_email ` | `VISIBLE | INVISIBLE | IGNORED` |
 | `mysql_third_audit_known_gaps` | clause | `CREATE PROCEDURE p() BEGIN SELECT 1; ` | `mysql-program-statement` |
-| `mysql_audit_known_gaps` | absent | `LOAD XML INFILE 'x' INTO TABLE users ROWS IDENTIFIED BY '<x>' ` | `REPLACE | IGNORE | INTO | FIELDS` |
-| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users HAVING ` | `having` |
-| `mariadb_syntax_audit_gaps` | has | `ALTER TABLE users ALTER INDEX idx_users_email NOT ` | `IGNORED` |
 | `mysql_third_audit_known_gaps` | has | `CREATE PROCEDURE p() BEGIN SELECT 1; ` | `SELECT | SET | DECLARE` |
-| `mysql_audit_known_gaps` | absent | `ALTER TABLE users DISCARD TABLESPACE ` | `ADD | DROP | MODIFY` |
+| `mysql_audit_known_gaps` | has | `UPDATE IGNORE users SET ` | `id | name | email` |
+| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users HAVING ` | `having` |
+| `mariadb_syntax_audit_gaps` | has | `ALTER TABLE users ALTER INDEX idx_users_email ` | `VISIBLE | INVISIBLE | IGNORED` |
+| `mariadb_syntax_audit_gaps` | has | `ALTER TABLE users ALTER INDEX idx_users_email NOT ` | `IGNORED` |
 | `mysql_third_audit_known_gaps` | absent | `CREATE PROCEDURE p() BEGIN SELECT 1; ` | `ABS | ADDDATE` |
-| `mysql_audit_known_gaps` | absent | `ALTER TABLE users IMPORT TABLESPACE ` | `ADD | DROP | MODIFY` |
-| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users HAVING ` | `DISTINCT | INTO | HIGH_PRIORITY` |
-| `mysql_audit_known_gaps` | absent | `ALTER TABLE users SECONDARY_LOAD ` | `ADD | DROP | MODIFY` |
-| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users # c WHERE ` | `where` |
 | `mysql_third_audit_known_gaps` | clause | `CREATE PROCEDURE p() BEGIN IF x THEN SELECT 1; END IF; ` | `mysql-program-statement` |
-| `mysql_third_audit_known_gaps` | has | `CREATE PROCEDURE p() BEGIN IF x THEN SELECT 1; END IF; ` | `SELECT | SET | DECLARE` |
-| `mysql_audit_known_gaps` | absent | `ALTER TABLE users SECONDARY_UNLOAD ` | `ADD | DROP | MODIFY` |
+| `mysql_audit_known_gaps` | has | `LOAD XML INFILE 'x' INTO TABLE users ROWS IDENTIFIED BY '<x>' ` | `( | SET` |
 | `mariadb_syntax_audit_gaps` | has | `ANALYZE FORMAT = JSON SELECT * FROM users WHERE ` | `id | email` |
-| `mysql_third_audit_known_gaps` | absent | `CREATE PROCEDURE p() BEGIN IF x THEN SELECT 1; END IF; ` | `ABS | ADDDATE` |
-| `mysql_audit_known_gaps` | has | `SHOW FULL COLUMNS FROM users ` | `FROM | IN | LIKE | WHERE` |
-| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users # c WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
+| `mysql_third_audit_known_gaps` | has | `CREATE PROCEDURE p() BEGIN IF x THEN SELECT 1; END IF; ` | `SELECT | SET | DECLARE` |
+| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users HAVING ` | `DISTINCT | INTO | HIGH_PRIORITY` |
+| `mysql_audit_known_gaps` | absent | `LOAD XML INFILE 'x' INTO TABLE users ROWS IDENTIFIED BY '<x>' ` | `REPLACE | IGNORE | INTO | FIELDS` |
 | `mariadb_syntax_audit_gaps` | has | `ANALYZE FORMAT=JSON ` | `SELECT` |
+| `mysql_audit_known_gaps` | absent | `ALTER TABLE users DISCARD TABLESPACE ` | `ADD | DROP | MODIFY` |
+| `mysql_audit_known_gaps` | absent | `ALTER TABLE users IMPORT TABLESPACE ` | `ADD | DROP | MODIFY` |
+| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users HAVING ` | `having` |
+| `mysql_third_audit_known_gaps` | absent | `CREATE PROCEDURE p() BEGIN IF x THEN SELECT 1; END IF; ` | `ABS | ADDDATE` |
+| `mysql_audit_known_gaps` | absent | `ALTER TABLE users SECONDARY_LOAD ` | `ADD | DROP | MODIFY` |
 | `mysql_third_audit_known_gaps` | absent | `SELECT 1; ` | `ABS | ADDDATE` |
+| `mysql_third_audit_known_gaps` | has | `SELECT 1; ` | `SELECT | SET` |
+| `mysql_third_audit_known_gaps` | absent | `SET @x = 1; ` | `ABS | ADDDATE` |
+| `mysql_audit_known_gaps` | absent | `ALTER TABLE users SECONDARY_UNLOAD ` | `ADD | DROP | MODIFY` |
+| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users HAVING ` | `DISTINCT | INTO | HIGH_PRIORITY` |
+| `mysql_third_audit_known_gaps` | has | `SET @x = 1; ` | `SELECT | SET` |
+| `mysql_audit_known_gaps` | has | `SHOW FULL COLUMNS FROM users ` | `FROM | IN | LIKE | WHERE` |
+| `mysql_second_audit_known_gaps` | clause | `SELECT * FROM users # c WHERE ` | `where` |
+| `mysql_third_audit_known_gaps` | has | `SELECT * FROM (VALUES ROW(1, 2)) AS t (a, b) WHERE t.` | `a | b` |
+| `mysql_second_audit_known_gaps` | absent | `SELECT * FROM users # c WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
 | `mysql_audit_known_gaps` | has | `STOP REPLICA ` | `IO_THREAD | SQL_THREAD` |
 | `mysql_second_audit_known_gaps` | clause | `WITH cte (id, name) AS (SELECT id, name FROM users) SELECT * FROM cte WHERE ` | `where` |
-| `mysql_third_audit_known_gaps` | has | `SELECT 1; ` | `SELECT | SET` |
 | `mysql_audit_known_gaps` | has | `CREATE EVENT ev ON SCHEDULE EVERY 1 DAY ENABLE ` | `COMMENT | DO` |
-| `mysql_third_audit_known_gaps` | absent | `SET @x = 1; ` | `ABS | ADDDATE` |
 | `mysql_audit_known_gaps` | has | `CREATE EVENT ev ON SCHEDULE EVERY 1 DAY DISABLE ` | `COMMENT | DO` |
-| `mysql_third_audit_known_gaps` | has | `SET @x = 1; ` | `SELECT | SET` |
-| `mysql_second_audit_known_gaps` | absent | `WITH cte (id, name) AS (SELECT id, name FROM users) SELECT * FROM cte WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
 | `mysql_audit_known_gaps` | has | `ALTER EVENT ev ENABLE ` | `COMMENT | DO` |
-| `mysql_second_audit_known_gaps` | clause | `CREATE TABLE users AS SELECT * FROM users WHERE ` | `where` |
-| `mysql_third_audit_known_gaps` | has | `SELECT * FROM (VALUES ROW(1, 2)) AS t (a, b) WHERE t.` | `a | b` |
+| `mysql_second_audit_known_gaps` | absent | `WITH cte (id, name) AS (SELECT id, name FROM users) SELECT * FROM cte WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
 | `mysql_audit_known_gaps` | has | `CREATE PROCEDURE p() BEGIN LOOP SELECT 1; END LOOP ` | `SELECT | SET` |
+| `mysql_second_audit_known_gaps` | clause | `CREATE TABLE users AS SELECT * FROM users WHERE ` | `where` |
 | `mysql_audit_known_gaps` | has | `CREATE PROCEDURE p() BEGIN WHILE x DO SELECT 1; END WHILE ` | `SELECT | SET` |
-| `mysql_second_audit_known_gaps` | absent | `CREATE TABLE users AS SELECT * FROM users WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
 | `mysql_audit_known_gaps` | has | `CREATE PROCEDURE p() BEGIN REPEAT SELECT 1; UNTIL x END REPEAT ` | `SELECT | SET` |
-| `mysql_second_audit_known_gaps` | clause | `CREATE VIEW v AS SELECT * FROM users WHERE ` | `where` |
 | `mysql_audit_known_gaps` | clause | `SELECT * FROM (users JOIN orders ON users.id = orders.user_id) WHERE ` | `where` |
 | `mysql_audit_known_gaps` | clause | `SELECT * FROM { OJ users LEFT OUTER JOIN orders ON users.id = orders.user_id } WHERE ` | `where` |
+| `mysql_second_audit_known_gaps` | absent | `CREATE TABLE users AS SELECT * FROM users WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
+| `mysql_second_audit_known_gaps` | clause | `CREATE VIEW v AS SELECT * FROM users WHERE ` | `where` |
 | `mysql_second_audit_known_gaps` | absent | `CREATE VIEW v AS SELECT * FROM users WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
 | `mysql_second_audit_known_gaps` | clause | `CREATE DEFINER = 'u'@'h' VIEW v AS SELECT * FROM users WHERE ` | `where` |
 | `mysql_second_audit_known_gaps` | absent | `CREATE DEFINER = 'u'@'h' VIEW v AS SELECT * FROM users WHERE ` | `DISTINCT | INTO | HIGH_PRIORITY` |
@@ -302,170 +302,170 @@
 | `mysql_second_audit_known_gaps` | has | `ALTER TABLE users CHARACTER SET ` | `utf8mb4 | latin1` |
 | `mysql_second_audit_known_gaps` | has | `GRANT SELECT ON FUNCTION app.` | `fn_total` |
 | `mysql_second_audit_known_gaps` | absent | `GRANT SELECT ON FUNCTION app.` | `orders | users | v_users` |
+| `mssql_second_audit_known_gaps` | has | `SELECT * FROM dbo.users OPTION (EXPAND ` | `VIEWS` |
 | `mssql_known_syntax_gaps` | absent | `SELECT * FROM dbo.users FOR XML PATH ('row'), ROOT ('root'), ELEMENTS XSINIL ` | `dbo.orders` |
 | `mssql_third_audit_known_gaps` | has | `INSERT INTO dbo.users (id, name) ` | `VALUES | SELECT | DEFAULT | OUTPUT | EXEC` |
 | `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users WINDOW w AS (` | `PARTITION BY | ORDER BY` |
-| `mssql_second_audit_known_gaps` | has | `SELECT * FROM dbo.users OPTION (EXPAND ` | `VIEWS` |
+| `mssql_second_audit_known_gaps` | has | `SELECT * FROM dbo.users OPTION (FORCE ` | `ORDER` |
 | `mssql_known_syntax_gaps` | absent | `SELECT * FROM dbo.users FOR JSON PATH, WITHOUT_ARRAY_WRAPPER ` | `dbo.orders` |
 | `mssql_third_audit_known_gaps` | absent | `INSERT INTO dbo.users (id, name) ` | `dbo.orders` |
-| `mssql_second_audit_known_gaps` | has | `SELECT * FROM dbo.users OPTION (FORCE ` | `ORDER` |
-| `mssql_known_syntax_gaps` | has | `SELECT * FROM dbo.users GROUP BY id WITH ROLLUP ` | `HAVING | ORDER BY` |
 | `mssql_second_audit_known_gaps` | has | `SELECT * FROM dbo.users OPTION (KEEP ` | `PLAN` |
+| `mssql_known_syntax_gaps` | has | `SELECT * FROM dbo.users GROUP BY id WITH ROLLUP ` | `HAVING | ORDER BY` |
 | `mssql_third_audit_known_gaps` | has | `DELETE TOP (10) dbo.users ` | `WHERE | OUTPUT` |
 | `mssql_second_audit_known_gaps` | has | `SELECT * FROM dbo.users OPTION (KEEPFIXED ` | `PLAN` |
-| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users WINDOW w AS (PARTITION BY ` | `id | email | name` |
-| `mssql_known_syntax_gaps` | has | `SELECT TOP (10) WITH TIES ` | `email | id | name` |
 | `mssql_third_audit_known_gaps` | absent | `DELETE TOP (10) dbo.users ` | `dbo.orders` |
+| `mssql_known_syntax_gaps` | has | `SELECT TOP (10) WITH TIES ` | `email | id | name` |
 | `mssql_second_audit_known_gaps` | has | `SELECT * FROM dbo.users OPTION (ROBUST ` | `PLAN` |
-| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users UNPIVOT (val FOR col IN (` | `id | name | email` |
 | `mssql_second_audit_known_gaps` | clause | `WITH cte AS (` | `mssql-select-start` |
-| `mssql_known_syntax_gaps` | has | `SELECT CASE WHEN ` | `email | id | name` |
+| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users WINDOW w AS (PARTITION BY ` | `id | email | name` |
 | `mssql_third_audit_known_gaps` | has | `DELETE TOP (10) dbo.users WHERE ` | `id | email | name` |
-| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users FOR SYSTEM_TIME AS OF '2020-01-01' ` | `WHERE | JOIN | ORDER BY` |
+| `mssql_known_syntax_gaps` | has | `SELECT CASE WHEN ` | `email | id | name` |
 | `mssql_second_audit_known_gaps` | clause | `WITH cte (a, b) AS (` | `mssql-select-start` |
+| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users UNPIVOT (val FOR col IN (` | `id | name | email` |
 | `mssql_second_audit_known_gaps` | has | `WITH cte AS (SELECT id FROM dbo.users) ` | `SELECT | INSERT | UPDATE | DELETE` |
-| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users FOR SYSTEM_TIME BETWEEN '2020-01-01' AND '2021-01-01' ` | `WHERE | JOIN` |
-| `mssql_second_audit_known_gaps` | absent | `WITH cte AS (SELECT id FROM dbo.users) ` | `dbo.orders | dbo.v_users` |
 | `mssql_third_audit_known_gaps` | absent | `DELETE TOP (10) dbo.users WHERE ` | `dbo.orders` |
-| `mssql_audit_known_gaps` | has | `SELECT * FROM OPENJSON(@json) AS j WHERE j.` | `key | value | type` |
+| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users FOR SYSTEM_TIME AS OF '2020-01-01' ` | `WHERE | JOIN | ORDER BY` |
+| `mssql_second_audit_known_gaps` | absent | `WITH cte AS (SELECT id FROM dbo.users) ` | `dbo.orders | dbo.v_users` |
+| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users FOR SYSTEM_TIME BETWEEN '2020-01-01' AND '2021-01-01' ` | `WHERE | JOIN` |
 | `mssql_second_audit_known_gaps` | has | `CREATE FUNCTION dbo.f () RETURNS INT WITH RETURNS NULL ON ` | `NULL` |
-| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users TABLESAMPLE (10 PERCENT) ` | `WHERE | JOIN` |
 | `mssql_third_audit_known_gaps` | has | `CREATE STATISTICS st ON dbo.users (id) WHERE ` | `id | email | name` |
-| `mssql_known_syntax_gaps` | has | `INSERT TOP (10) INTO dbo.users (` | `id | name | email` |
-| `mssql_audit_known_gaps` | has | `SELECT * INTO #tmp ` | `FROM` |
 | `mssql_second_audit_known_gaps` | has | `CREATE FUNCTION dbo.f () RETURNS INT WITH CALLED ON ` | `NULL` |
-| `mssql_known_syntax_gaps` | has | `INSERT INTO dbo.users (id) OUTPUT INSERTED.id, DELETED.id ` | `VALUES | SELECT` |
-| `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT NOT FOR ` | `REPLICATION` |
+| `mssql_audit_known_gaps` | has | `SELECT * FROM OPENJSON(@json) AS j WHERE j.` | `key | value | type` |
+| `mssql_known_syntax_gaps` | has | `INSERT TOP (10) INTO dbo.users (` | `id | name | email` |
 | `mssql_second_audit_known_gaps` | has | `CREATE FUNCTION dbo.f () RETURNS TABLE AS RETURN (` | `SELECT` |
+| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users TABLESAMPLE (10 PERCENT) ` | `WHERE | JOIN` |
 | `mssql_third_audit_known_gaps` | absent | `CREATE STATISTICS st ON dbo.users (id) WHERE ` | `ALTER | DATABASE` |
-| `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, PRIMARY KEY (id) ` | `WITH | ON` |
+| `mssql_known_syntax_gaps` | has | `INSERT INTO dbo.users (id) OUTPUT INSERTED.id, DELETED.id ` | `VALUES | SELECT` |
 | `mssql_second_audit_known_gaps` | absent | `CREATE FUNCTION dbo.f () RETURNS TABLE AS RETURN (` | `dbo.orders` |
-| `mssql_known_syntax_gaps` | has | `UPDATE dbo.users WITH (UPDLOCK) SET ` | `email | id | name` |
-| `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, INDEX ix (id) ` | `WITH | ON` |
+| `mssql_audit_known_gaps` | has | `SELECT * INTO #tmp ` | `FROM` |
+| `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT NOT FOR ` | `REPLICATION` |
 | `mssql_third_audit_known_gaps` | has | `CREATE TRIGGER trg ON dbo.users AFTER UPDATE AS IF UPDATE(` | `id | name | email` |
+| `mssql_known_syntax_gaps` | has | `UPDATE dbo.users WITH (UPDLOCK) SET ` | `email | id | name` |
 | `mssql_second_audit_known_gaps` | has | `CREATE FUNCTION dbo.f () RETURNS INT AS BEGIN RETURN ` | `ABS | GETDATE` |
-| `mssql_audit_known_gaps` | has | `ALTER TABLE dbo.users ADD PERIOD FOR ` | `SYSTEM_TIME` |
-| `mssql_known_syntax_gaps` | has | `DELETE FROM dbo.users WITH (ROWLOCK) WHERE ` | `email | id | name` |
+| `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, PRIMARY KEY (id) ` | `WITH | ON` |
 | `mssql_third_audit_known_gaps` | absent | `CREATE TRIGGER trg ON dbo.users AFTER UPDATE AS IF UPDATE(` | `dbo.orders | dbo.users` |
-| `mssql_audit_known_gaps` | has | `ALTER TABLE dbo.users DROP COLUMN name WITH (ONLINE = ` | `ON | OFF` |
-| `mssql_known_syntax_gaps` | has | `MERGE INTO users t USING orders s ON t.id = s.id WHEN MATCHED THEN DELETE ` | `WHEN | OUTPUT` |
+| `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, INDEX ix (id) ` | `WITH | ON` |
+| `mssql_known_syntax_gaps` | has | `DELETE FROM dbo.users WITH (ROWLOCK) WHERE ` | `email | id | name` |
 | `mssql_second_audit_known_gaps` | has | `ALTER TABLE dbo.users ADD c AS ` | `id | ABS | GETDATE` |
-| `mssql_audit_known_gaps` | has | `ALTER TABLE dbo.users SWITCH PARTITION 1 TO dbo.orders PARTITION 1 ` | `WITH` |
-| `mssql_known_syntax_gaps` | has | `MERGE INTO users t USING orders s ON t.id = s.id OUTPUT $action, ` | `INSERTED.* | DELETED.*` |
-| `mssql_audit_known_gaps` | has | `INSERT INTO dbo.users WITH (TABLOCK) ` | `( | VALUES | SELECT` |
+| `mssql_audit_known_gaps` | has | `ALTER TABLE dbo.users ADD PERIOD FOR ` | `SYSTEM_TIME` |
+| `mssql_known_syntax_gaps` | has | `MERGE INTO users t USING orders s ON t.id = s.id WHEN MATCHED THEN DELETE ` | `WHEN | OUTPUT` |
 | `mssql_third_audit_known_gaps` | has | `CREATE TRIGGER trg ON dbo.users AFTER INSERT AS SELECT * FROM inserted WHERE ` | `id | name | email` |
+| `mssql_audit_known_gaps` | has | `ALTER TABLE dbo.users DROP COLUMN name WITH (ONLINE = ` | `ON | OFF` |
+| `mssql_known_syntax_gaps` | has | `MERGE INTO users t USING orders s ON t.id = s.id OUTPUT $action, ` | `INSERTED.* | DELETED.*` |
+| `mssql_audit_known_gaps` | has | `ALTER TABLE dbo.users SWITCH PARTITION 1 TO dbo.orders PARTITION 1 ` | `WITH` |
 | `mssql_known_syntax_gaps` | has | `ALTER TABLE dbo.users ADD PERIOD FOR ` | `SYSTEM_TIME` |
-| `mssql_known_syntax_gaps` | has | `ALTER TABLE dbo.users ALTER COLUMN name NVARCHAR(100) MASKED WITH (` | `FUNCTION` |
-| `mssql_known_syntax_gaps` | has | `DECLARE @a INT = 1, @b ` | `INT | NVARCHAR` |
-| `mssql_second_audit_known_gaps` | has | `UPDATE STATISTICS dbo.users (` | `PK_users | IX_users_email | ALL` |
 | `mssql_third_audit_known_gaps` | has | `CREATE TRIGGER trg ON dbo.users AFTER DELETE AS SELECT * FROM deleted WHERE ` | `id | name | email` |
+| `mssql_audit_known_gaps` | has | `INSERT INTO dbo.users WITH (TABLOCK) ` | `( | VALUES | SELECT` |
+| `mssql_known_syntax_gaps` | has | `ALTER TABLE dbo.users ALTER COLUMN name NVARCHAR(100) MASKED WITH (` | `FUNCTION` |
+| `mssql_third_audit_known_gaps` | absent | `ALTER DATABASE app SET READ_ONLY ` | `COLLATE | AUTHORIZATION | FROM` |
+| `mssql_second_audit_known_gaps` | has | `UPDATE STATISTICS dbo.users (` | `PK_users | IX_users_email | ALL` |
+| `mssql_known_syntax_gaps` | has | `DECLARE @a INT = 1, @b ` | `INT | NVARCHAR` |
+| `mssql_third_audit_known_gaps` | has | `ALTER DATABASE app SET SINGLE_USER WITH ` | `ROLLBACK | NO_WAIT` |
 | `mssql_audit_known_gaps` | has | `INSERT INTO dbo.users WITH (TABLOCK) (` | `id | name | email` |
 | `mssql_known_syntax_gaps` | has | `CREATE ASSEMBLY a FROM 'x' WITH (` | `PERMISSION_SET` |
-| `mssql_third_audit_known_gaps` | absent | `ALTER DATABASE app SET READ_ONLY ` | `COLLATE | AUTHORIZATION | FROM` |
+| `mssql_third_audit_known_gaps` | has | `CREATE TABLE dbo.users (id INT) ON [PRIMARY] ` | `TEXTIMAGE_ON | FILESTREAM_ON` |
 | `mssql_known_syntax_gaps` | absent | `CREATE ASSEMBLY a FROM 'x' WITH (` | `NOLOCK` |
-| `mssql_third_audit_known_gaps` | has | `ALTER DATABASE app SET SINGLE_USER WITH ` | `ROLLBACK | NO_WAIT` |
+| `mssql_third_audit_known_gaps` | has | `CREATE TABLE dbo.users (id INT) TEXTIMAGE_ON [PRIMARY] ` | `FILESTREAM_ON` |
 | `mssql_audit_known_gaps` | has | `INSERT BULK dbo.users (` | `id | name | email` |
 | `mssql_known_syntax_gaps` | absent | `CREATE PARTITION FUNCTION pf (INT) AS RANGE RIGHT FOR VALUES (1, ` | `SELECT | INSERT | UPDATE | DELETE` |
-| `mssql_third_audit_known_gaps` | has | `CREATE TABLE dbo.users (id INT) ON [PRIMARY] ` | `TEXTIMAGE_ON | FILESTREAM_ON` |
-| `mssql_audit_known_gaps` | has | `MERGE INTO users t USING orders s ON t.id = s.id ` | `WHEN | OUTPUT | OPTION` |
-| `mssql_third_audit_known_gaps` | has | `CREATE TABLE dbo.users (id INT) TEXTIMAGE_ON [PRIMARY] ` | `FILESTREAM_ON` |
-| `mssql_audit_known_gaps` | has | `MERGE INTO users t USING orders s ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = 'x' ` | `WHEN | OUTPUT | OPTION` |
-| `mssql_second_audit_known_gaps` | has | `CREATE XML INDEX xi ON dbo.users (name) USING XML INDEX ` | `PK_users | IX_users_email` |
 | `mssql_third_audit_known_gaps` | has | `CREATE INDEX ix ON dbo.users (id) ON [PRIMARY] ` | `FILESTREAM_ON` |
-| `mssql_known_syntax_gaps` | has | `BEGIN CATCH SELECT * FROM dbo.users WHERE ` | `email | id | name` |
-| `mssql_audit_known_gaps` | empty | `EXEC (N'SELECT 1') ` | `empty` |
-| `mssql_second_audit_known_gaps` | has | `ALTER INDEX ix ON dbo.users REORGANIZE PARTITION = ` | `ALL` |
-| `mssql_known_syntax_gaps` | clause | `BEGIN CATCH SELECT * FROM dbo.users WHERE ` | `where` |
+| `mssql_audit_known_gaps` | has | `MERGE INTO users t USING orders s ON t.id = s.id ` | `WHEN | OUTPUT | OPTION` |
 | `mssql_third_audit_known_gaps` | has | `SELECT ROW_NUMBER() OVER (ORDER BY id ` | `ROWS | RANGE` |
-| `mssql_audit_known_gaps` | has | `EXEC dbo.sp_test WITH RESULT SETS (` | `(` |
-| `mssql_second_audit_known_gaps` | has | `CREATE PARTITION SCHEME ps AS PARTITION ` | `pf` |
-| `mssql_known_syntax_gaps` | has | `DROP PROCEDURE IF ` | `EXISTS` |
+| `mssql_second_audit_known_gaps` | has | `CREATE XML INDEX xi ON dbo.users (name) USING XML INDEX ` | `PK_users | IX_users_email` |
+| `mssql_audit_known_gaps` | has | `MERGE INTO users t USING orders s ON t.id = s.id WHEN MATCHED THEN UPDATE SET name = 'x' ` | `WHEN | OUTPUT | OPTION` |
+| `mssql_known_syntax_gaps` | has | `BEGIN CATCH SELECT * FROM dbo.users WHERE ` | `email | id | name` |
 | `mssql_third_audit_known_gaps` | has | `SELECT * FROM dbo.users WINDOW w AS (ORDER BY id ` | `ROWS | RANGE` |
-| `mssql_audit_known_gaps` | has | `GRANT SELECT ON SCHEMA::dbo TO role1 WITH GRANT OPTION ` | `AS` |
-| `mssql_second_audit_known_gaps` | has | `CREATE PARTITION SCHEME ps AS PARTITION pf TO ` | `(` |
-| `mssql_known_syntax_gaps` | has | `DROP TYPE IF ` | `EXISTS` |
+| `mssql_second_audit_known_gaps` | has | `ALTER INDEX ix ON dbo.users REORGANIZE PARTITION = ` | `ALL` |
+| `mssql_audit_known_gaps` | empty | `EXEC (N'SELECT 1') ` | `empty` |
+| `mssql_known_syntax_gaps` | clause | `BEGIN CATCH SELECT * FROM dbo.users WHERE ` | `where` |
 | `mssql_third_audit_known_gaps` | absent | `SELECT 1; ` | `ABS | SYSDATETIME` |
+| `mssql_second_audit_known_gaps` | has | `CREATE PARTITION SCHEME ps AS PARTITION ` | `pf` |
+| `mssql_audit_known_gaps` | has | `EXEC dbo.sp_test WITH RESULT SETS (` | `(` |
+| `mssql_known_syntax_gaps` | has | `DROP PROCEDURE IF ` | `EXISTS` |
+| `mssql_third_audit_known_gaps` | absent | `USE app; ` | `ABS | SYSDATETIME` |
+| `mssql_second_audit_known_gaps` | has | `CREATE PARTITION SCHEME ps AS PARTITION pf TO ` | `(` |
+| `mssql_audit_known_gaps` | has | `GRANT SELECT ON SCHEMA::dbo TO role1 WITH GRANT OPTION ` | `AS` |
+| `mssql_known_syntax_gaps` | has | `DROP TYPE IF ` | `EXISTS` |
+| `mssql_third_audit_known_gaps` | absent | `SET NOCOUNT ON; ` | `ABS | SYSDATETIME` |
 | `mssql_second_audit_known_gaps` | has | `CREATE PARTITION SCHEME ps AS PARTITION pf TO (PRIMARY ` | `DEFAULT | PRIMARY` |
 | `mssql_known_syntax_gaps` | has | `DROP SYNONYM IF ` | `EXISTS` |
-| `mssql_third_audit_known_gaps` | absent | `USE app; ` | `ABS | SYSDATETIME` |
+| `mssql_third_audit_known_gaps` | absent | `CREATE PROCEDURE dbo.p AS BEGIN SELECT 1; ` | `ABS | SYSDATETIME` |
 | `mssql_audit_known_gaps` | has | `DECLARE @a INT = 1, @b INT = ` | `GETDATE | ABS` |
 | `mssql_second_audit_known_gaps` | not_empty | `GRANT SELECT ON TYPE::` | `not empty` |
-| `mssql_audit_known_gaps` | has | `CREATE LOGIN l1 FROM WINDOWS WITH ` | `DEFAULT_DATABASE | DEFAULT_LANGUAGE` |
 | `mssql_known_syntax_gaps` | has | `DROP SEQUENCE IF ` | `EXISTS` |
-| `mssql_third_audit_known_gaps` | absent | `SET NOCOUNT ON; ` | `ABS | SYSDATETIME` |
-| `mssql_audit_known_gaps` | absent | `CREATE OR ALTER ` | `TABLE | INDEX | DATABASE | USER | ROLE | LOGIN | SEQUENCE` |
-| `mssql_known_syntax_gaps` | has | `DROP SCHEMA IF ` | `EXISTS` |
-| `mssql_third_audit_known_gaps` | absent | `CREATE PROCEDURE dbo.p AS BEGIN SELECT 1; ` | `ABS | SYSDATETIME` |
-| `mssql_second_audit_known_gaps` | has | `DECLARE @a INT = ` | `ABS | GETDATE` |
-| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users UNPIVOT (val FOR col IN (id, name)) ` | `WHERE | JOIN | ORDER BY` |
-| `mssql_known_syntax_gaps` | has | `DROP USER IF ` | `EXISTS` |
 | `mssql_third_audit_known_gaps` | has | `SELECT * FROM (VALUES (1, 'a')) AS t (id, name) ` | `WHERE | JOIN` |
-| `mssql_second_audit_known_gaps` | has | `DECLARE @a INT, ` | `@b` |
-| `mssql_audit_known_gaps` | absent | `SELECT * FROM dbo.users UNPIVOT (val FOR col IN (id, name)) ` | `dbo.orders` |
-| `mssql_known_syntax_gaps` | has | `DROP ROLE IF ` | `EXISTS` |
+| `mssql_audit_known_gaps` | has | `CREATE LOGIN l1 FROM WINDOWS WITH ` | `DEFAULT_DATABASE | DEFAULT_LANGUAGE` |
+| `mssql_known_syntax_gaps` | has | `DROP SCHEMA IF ` | `EXISTS` |
 | `mssql_third_audit_known_gaps` | absent | `DROP INDEX dbo.users.ix ` | `IF | PK_users` |
+| `mssql_second_audit_known_gaps` | has | `DECLARE @a INT = ` | `ABS | GETDATE` |
+| `mssql_audit_known_gaps` | absent | `CREATE OR ALTER ` | `TABLE | INDEX | DATABASE | USER | ROLE | LOGIN | SEQUENCE` |
+| `mssql_known_syntax_gaps` | has | `DROP USER IF ` | `EXISTS` |
+| `mssql_second_audit_known_gaps` | has | `DECLARE @a INT, ` | `@b` |
+| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users UNPIVOT (val FOR col IN (id, name)) ` | `WHERE | JOIN | ORDER BY` |
+| `mssql_known_syntax_gaps` | has | `DROP ROLE IF ` | `EXISTS` |
+| `mssql_audit_known_gaps` | absent | `SELECT * FROM dbo.users UNPIVOT (val FOR col IN (id, name)) ` | `dbo.orders` |
 | `mssql_known_syntax_gaps` | has | `DROP LOGIN IF ` | `EXISTS` |
-| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users UNPIVOT (val FOR col IN (id, name)) AS pvt WHERE pvt.` | `val | col` |
 | `mssql_second_audit_known_gaps` | has | `DECLARE @a INT = 1, @b INT = ` | `ABS | GETDATE` |
+| `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users UNPIVOT (val FOR col IN (id, name)) AS pvt WHERE pvt.` | `val | col` |
 | `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users PIVOT (SUM(id) FOR name IN ([a])) AS pvt WHERE pvt.` | `a` |
 | `mssql_second_audit_known_gaps` | has | `DECLARE @t ` | `TABLE | CURSOR` |
-| `mssql_second_audit_known_gaps` | clause | `IF 1 = 1 BEGIN ` | `mssql-statement-start` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR XML AUTO, ROOT ('x') ` | `dbo.orders` |
-| `mssql_second_audit_known_gaps` | clause | `WHILE 1 = 1 BEGIN ` | `mssql-statement-start` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR XML RAW, ELEMENTS XSINIL, ` | `dbo.orders` |
-| `mssql_second_audit_known_gaps` | has | `BEGIN TRY SELECT 1; END TRY ` | `BEGIN | CATCH` |
+| `mssql_second_audit_known_gaps` | clause | `IF 1 = 1 BEGIN ` | `mssql-statement-start` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR JSON PATH, ROOT ('root') ` | `dbo.orders` |
-| `mssql_second_audit_known_gaps` | has | `END TRY ` | `BEGIN | CATCH` |
+| `mssql_second_audit_known_gaps` | clause | `WHILE 1 = 1 BEGIN ` | `mssql-statement-start` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR JSON PATH, ROOT (` | `dbo.orders` |
-| `mssql_second_audit_known_gaps` | absent | `IF 1 = 1 BEGIN SELECT 1; END ` | `ABS | AVG | GETDATE` |
+| `mssql_second_audit_known_gaps` | has | `BEGIN TRY SELECT 1; END TRY ` | `BEGIN | CATCH` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR JSON PATH, INCLUDE_NULL_VALUES ` | `dbo.orders` |
-| `mssql_second_audit_known_gaps` | has | `DELETE dbo.users ` | `WHERE | OUTPUT | WITH` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR JSON PATH, WITHOUT_ARRAY_WRAPPER, INCLUDE_NULL_VALUES ` | `dbo.orders` |
-| `mssql_second_audit_known_gaps` | absent | `DELETE dbo.users ` | `ADD | ALTER | DROP` |
 | `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users FOR XML RAW, ELEMENTS XSINIL, ` | `ROOT | BINARY BASE64 | TYPE` |
-| `mssql_second_audit_known_gaps` | absent | `INSERT INTO dbo.users (id) VALUES (1) ` | `ADD | ALTER` |
 | `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users FOR SYSTEM_TIME ALL ` | `WHERE | JOIN` |
-| `mssql_second_audit_known_gaps` | absent | `INSERT INTO dbo.users (id) VALUES (1), (2) ` | `ADD | ALTER` |
+| `mssql_second_audit_known_gaps` | has | `END TRY ` | `BEGIN | CATCH` |
 | `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users FOR SYSTEM_TIME FROM '2020-01-01' TO '2021-01-01' ` | `WHERE | JOIN` |
-| `mssql_second_audit_known_gaps` | empty | `INSERT INTO dbo.users DEFAULT VALUES ` | `empty` |
-| `mssql_second_audit_known_gaps` | empty | `INSERT INTO dbo.users (id) EXEC dbo.sp_test ` | `empty` |
+| `mssql_second_audit_known_gaps` | absent | `IF 1 = 1 BEGIN SELECT 1; END ` | `ABS | AVG | GETDATE` |
 | `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users FOR SYSTEM_TIME CONTAINED IN ('2020-01-01', '2021-01-01') ` | `WHERE | JOIN` |
-| `mssql_second_audit_known_gaps` | has | `SELECT * FROM dbo.users GROUP BY id ` | `HAVING | ORDER BY | OPTION` |
+| `mssql_second_audit_known_gaps` | has | `DELETE dbo.users ` | `WHERE | OUTPUT | WITH` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM dbo.users INTO #tmp ` | `dbo.orders` |
+| `mssql_second_audit_known_gaps` | absent | `DELETE dbo.users ` | `ADD | ALTER | DROP` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM OPENJSON(@json) WITH (` | `dbo.users | dbo.orders` |
-| `mssql_second_audit_known_gaps` | has | `ALTER TABLE dbo.users REBUILD PARTITION = ` | `ALL` |
+| `mssql_second_audit_known_gaps` | absent | `INSERT INTO dbo.users (id) VALUES (1) ` | `ADD | ALTER` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM OPENROWSET(` | `dbo.users | dbo.orders` |
-| `mssql_second_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, UNIQUE CLUSTERED (id) ` | `WITH | ON` |
+| `mssql_second_audit_known_gaps` | absent | `INSERT INTO dbo.users (id) VALUES (1), (2) ` | `ADD | ALTER` |
 | `mssql_audit_known_gaps` | absent | `SELECT * FROM OPENQUERY(` | `dbo.users | dbo.orders` |
-| `mssql_second_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, INDEX ix CLUSTERED (id) ` | `WITH | ON` |
+| `mssql_second_audit_known_gaps` | empty | `INSERT INTO dbo.users DEFAULT VALUES ` | `empty` |
 | `mssql_audit_known_gaps` | has | `SELECT * FROM OPENJSON(@json) AS j WHERE j.` | `key | value | type` |
-| `mssql_second_audit_known_gaps` | has | `SELECT @@` | `ROWCOUNT | IDENTITY | TRANCOUNT | ERROR | VERSION` |
+| `mssql_second_audit_known_gaps` | empty | `INSERT INTO dbo.users (id) EXEC dbo.sp_test ` | `empty` |
 | `mssql_audit_known_gaps` | has | `SELECT * FROM dbo.users GROUP BY id WITH CUBE ` | `HAVING | ORDER BY` |
-| `mssql_second_audit_known_gaps` | has | `EXEC dbo.sp_test @a = ` | `ABS | GETDATE` |
-| `mssql_second_audit_known_gaps` | has | `CREATE SCHEMA s AUTHORIZATION ` | `dbo` |
-| `mssql_second_audit_known_gaps` | has | `CREATE USER u1 FOR LOGIN ` | `sa` |
+| `mssql_second_audit_known_gaps` | has | `SELECT * FROM dbo.users GROUP BY id ` | `HAVING | ORDER BY | OPTION` |
+| `mssql_second_audit_known_gaps` | has | `ALTER TABLE dbo.users REBUILD PARTITION = ` | `ALL` |
+| `mssql_second_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, UNIQUE CLUSTERED (id) ` | `WITH | ON` |
 | `mssql_audit_known_gaps` | has | `SELECT TOP (10) PERCENT WITH TIES ` | `email | id | name` |
-| `mssql_second_audit_known_gaps` | has | `DROP USER IF EXISTS ` | `u1` |
+| `mssql_second_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, INDEX ix CLUSTERED (id) ` | `WITH | ON` |
 | `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, UNIQUE (id) ` | `WITH | ON` |
-| `mssql_second_audit_known_gaps` | has | `DROP ROLE IF EXISTS ` | `r1` |
+| `mssql_second_audit_known_gaps` | has | `SELECT @@` | `ROWCOUNT | IDENTITY | TRANCOUNT | ERROR | VERSION` |
 | `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, PRIMARY KEY (id) WITH (ONLINE = ON) ` | `ON` |
-| `mssql_second_audit_known_gaps` | has | `DROP LOGIN IF EXISTS ` | `l1` |
 | `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT, FOREIGN KEY (id) REFERENCES dbo.users (id) ` | `ON` |
-| `mssql_second_audit_known_gaps` | has | `DROP TYPE IF EXISTS ` | `dbo.t` |
+| `mssql_second_audit_known_gaps` | has | `EXEC dbo.sp_test @a = ` | `ABS | GETDATE` |
 | `mssql_audit_known_gaps` | has | `ALTER TABLE dbo.users ADD PRIMARY KEY CLUSTERED (id) ` | `WITH | ON` |
-| `mssql_second_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR XML RAW (` | `dbo.orders` |
+| `mssql_second_audit_known_gaps` | has | `CREATE SCHEMA s AUTHORIZATION ` | `dbo` |
 | `mssql_audit_known_gaps` | has | `ALTER TABLE dbo.users ADD CONSTRAINT pk PRIMARY KEY CLUSTERED (id) ` | `WITH | ON` |
-| `mssql_second_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR XML PATH ('row') ROOT (` | `dbo.orders` |
+| `mssql_second_audit_known_gaps` | has | `CREATE USER u1 FOR LOGIN ` | `sa` |
 | `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT IDENTITY(1,1) NOT FOR ` | `REPLICATION` |
-| `mssql_second_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR XML PATH ('row') ELEMENTS ` | `dbo.orders` |
+| `mssql_second_audit_known_gaps` | has | `DROP USER IF EXISTS ` | `u1` |
 | `mssql_audit_known_gaps` | has | `CREATE TABLE dbo.t (id INT ENCRYPTED WITH (ENCRYPTION_TYPE = ` | `DETERMINISTIC | RANDOMIZED` |
-| `mssql_second_audit_known_gaps` | has | `ALTER TABLE dbo.users DROP COLUMN name ` | `WITH` |
+| `mssql_second_audit_known_gaps` | has | `DROP ROLE IF EXISTS ` | `r1` |
 | `mssql_audit_known_gaps` | absent | `INSERT INTO dbo.users (id) OUTPUT INSERTED.id INTO @t ` | `dbo.orders | dbo.users` |
+| `mssql_second_audit_known_gaps` | has | `DROP LOGIN IF EXISTS ` | `l1` |
 | `mssql_audit_known_gaps` | absent | `INSERT INTO dbo.users (id) OUTPUT INSERTED.id INTO @t (` | `dbo.orders | dbo.users` |
+| `mssql_second_audit_known_gaps` | has | `DROP TYPE IF EXISTS ` | `dbo.t` |
 | `mssql_audit_known_gaps` | has | `INSERT INTO dbo.users (id) VALUES (1), ` | `(` |
+| `mssql_second_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR XML RAW (` | `dbo.orders` |
 | `mssql_audit_known_gaps` | has | `CREATE LOGIN l1 FROM WINDOWS ` | `WITH` |
+| `mssql_second_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR XML PATH ('row') ROOT (` | `dbo.orders` |
 | `mssql_audit_known_gaps` | has | `CREATE LOGIN l WITH PASSWORD = 'x' ` | `MUST_CHANGE | CHECK_POLICY` |
+| `mssql_second_audit_known_gaps` | absent | `SELECT * FROM dbo.users FOR XML PATH ('row') ELEMENTS ` | `dbo.orders` |
 | `mssql_audit_known_gaps` | has | `CREATE LOGIN l WITH CHECK_POLICY = ` | `ON | OFF` |
+| `mssql_second_audit_known_gaps` | has | `ALTER TABLE dbo.users DROP COLUMN name ` | `WITH` |
 | `mssql_audit_known_gaps` | has | `CREATE LOGIN l WITH CHECK_EXPIRATION = ` | `ON | OFF` |
 | `mssql_audit_known_gaps` | has | `CREATE LOGIN l WITH DEFAULT_DATABASE = ` | `app` |
 | `mssql_audit_known_gaps` | has | `CREATE VIEW dbo.v WITH SCHEMABINDING, ENCRYPTION, ` | `AS` |

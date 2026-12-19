@@ -81,12 +81,12 @@ impl MssqlSession {
             .map_err(|_| DbError::Other("MSSQL connection lock poisoned".into()))
     }
 
-    fn run_query(
+    fn run_query_sets(
         &self,
         sql: &str,
         params: &[DbValue],
         max_rows: usize,
-    ) -> Result<QueryResult, DbError> {
+    ) -> Result<Vec<QueryResult>, DbError> {
         let mut client = self.lock()?;
         let started = Instant::now();
         let bound: Vec<SqlParam> = params.iter().cloned().map(SqlParam).collect();
@@ -107,12 +107,29 @@ impl MssqlSession {
                 }
             })
             .map_err(mssql_error)?;
-        let mut result = self
+        let mut results = self
             .runtime
-            .block_on(collect_query(stream, max_rows))
+            .block_on(collect_query_sets(stream, max_rows))
             .map_err(mssql_error)?;
-        result.elapsed = started.elapsed();
-        Ok(result)
+        if results.is_empty() {
+            results.push(QueryResult::empty());
+        }
+        // Match the reference UI: the whole batch time is attributed to the
+        // first result set, later sets show 0 ms.
+        if let Some(first) = results.first_mut() {
+            first.elapsed = started.elapsed();
+        }
+        Ok(results)
+    }
+
+    fn run_query(
+        &self,
+        sql: &str,
+        params: &[DbValue],
+        max_rows: usize,
+    ) -> Result<QueryResult, DbError> {
+        let mut results = self.run_query_sets(sql, params, max_rows)?;
+        Ok(results.remove(0))
     }
 
     fn run_execute(&self, sql: &str, params: &[DbValue]) -> Result<QueryResult, DbError> {
@@ -196,6 +213,18 @@ impl Session for MssqlSession {
             self.run_query(sql, &[], max_rows)
         } else {
             self.run_execute(sql, &[])
+        }
+    }
+
+    fn execute_result_sets(
+        &self,
+        sql: &str,
+        max_rows: usize,
+    ) -> Result<Vec<QueryResult>, DbError> {
+        if needs_simple_batch(sql) || returns_rows(sql) {
+            self.run_query_sets(sql, &[], max_rows)
+        } else {
+            self.run_execute(sql, &[]).map(|result| vec![result])
         }
     }
 
@@ -353,50 +382,46 @@ async fn connect_client(config: &MssqlConfig) -> Result<MssqlClient, DbError> {
         .map_err(mssql_error)
 }
 
-async fn collect_query(
+async fn collect_query_sets(
     mut stream: QueryStream<'_>,
     max_rows: usize,
-) -> Result<QueryResult, tiberius::error::Error> {
-    let mut columns = Vec::new();
-    let mut rows = Vec::new();
-    let mut truncated = false;
-    let mut first_result: Option<usize> = None;
+) -> Result<Vec<QueryResult>, tiberius::error::Error> {
+    let mut results: Vec<QueryResult> = Vec::new();
 
     while let Some(item) = stream.next().await {
         match item? {
             QueryItem::Metadata(metadata) => {
-                if first_result.is_none() {
-                    first_result = Some(metadata.result_index());
-                    columns = metadata
-                        .columns()
-                        .iter()
-                        .map(|column| QueryColumn {
-                            name: column.name().to_string(),
-                            declared_type: Some(column_type_name(column.column_type())),
-                        })
-                        .collect();
+                let index = metadata.result_index();
+                if results.len() <= index {
+                    results.resize_with(index + 1, QueryResult::empty);
                 }
+                results[index].columns = metadata
+                    .columns()
+                    .iter()
+                    .map(|column| QueryColumn {
+                        name: column.name().to_string(),
+                        declared_type: Some(column_type_name(column.column_type())),
+                    })
+                    .collect();
             }
             QueryItem::Row(row) => {
-                if Some(row.result_index()) != first_result {
+                let index = row.result_index();
+                if results.len() <= index {
+                    results.resize_with(index + 1, QueryResult::empty);
+                }
+                let result = &mut results[index];
+                if result.rows.len() >= max_rows {
+                    result.truncated = true;
                     continue;
                 }
-                if rows.len() >= max_rows {
-                    truncated = true;
-                    continue;
-                }
-                rows.push(row.into_iter().map(column_data_to_value).collect());
+                result
+                    .rows
+                    .push(row.into_iter().map(column_data_to_value).collect());
             }
         }
     }
 
-    Ok(QueryResult {
-        columns,
-        rows,
-        affected_rows: None,
-        elapsed: std::time::Duration::ZERO,
-        truncated,
-    })
+    Ok(results)
 }
 
 struct SqlParam(DbValue);
