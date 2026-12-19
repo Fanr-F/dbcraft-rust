@@ -295,6 +295,9 @@ pub struct CompletionContext {
     pub depth: usize,
     pub insert_column_list: bool,
     pub insert_table: Option<TableReference>,
+    /// MSSQL DML trigger target table while the cursor is inside the trigger
+    /// body (kept across `;`-separated statements in the same batch).
+    pub trigger_target: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

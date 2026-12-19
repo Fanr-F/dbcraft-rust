@@ -12,8 +12,8 @@ use super::{CompletionCandidate, CompletionKind};
 mod states;
 
 pub(crate) use states::{
-    index_target_table, mssql_clause, mssql_merge_update_complete, mssql_system_time_complete,
-    opens_on_comma,
+    active_trigger_target, index_target_table, mssql_clause, mssql_merge_update_complete,
+    mssql_system_time_complete, opens_on_comma,
     opens_on_equals, opens_on_open_paren, bulk_target_table, insert_target_table,
     opens_on_space, referenced_table, statistics_target_table, table_definition_columns,
     trigger_target_table, update_statistics_target_table,
@@ -1275,6 +1275,26 @@ const SEQUENCE_TYPE_FOLLOWUP: &[&str] = &["WITH", "NO", "CYCLE", "CACHE"];
 // Candidate lookup
 // ---------------------------------------------------------------------------
 
+/// DML trigger pseudo tables available in `FROM` / `JOIN` inside a trigger
+/// body. Both tables exist for INSERT, UPDATE and DELETE triggers.
+pub(crate) fn trigger_pseudo_table_candidates() -> Vec<CompletionCandidate> {
+    const PSEUDO_TABLES: &[(&str, &str)] = &[
+        ("inserted", "触发器伪表：插入/更新后的新行"),
+        ("deleted", "触发器伪表：删除/更新前的旧行"),
+    ];
+    PSEUDO_TABLES
+        .iter()
+        .enumerate()
+        .map(|(index, (label, detail))| {
+            let mut item = CompletionCandidate::new(*label, CompletionKind::Table);
+            item.detail = Some((*detail).to_string());
+            item.priority = Some(completion_kind_priority(CompletionKind::Table));
+            item.boost = 90 - index as i32 * 5;
+            item
+        })
+        .collect()
+}
+
 /// Fixed candidates for MSSQL-specific clause ids. `None` means the clause is
 /// handled by the generic object/column paths in `core`/`engine`.
 pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>> {
@@ -1784,46 +1804,54 @@ pub(crate) fn mssql_candidates(clause: &str) -> Option<Vec<CompletionCandidate>>
         "mssql-create-order-tw" => keyword_entries(CREATE_MODIFIER_TAIL_ORDER),
         "mssql-transaction-keywords" => keyword_entries(TRANSACTION_KEYWORDS),
         "mssql-begin-keywords" => keyword_entries(BEGIN_KEYWORDS),
-        "mssql-statement-start" => keyword_entries(&[
-            "SELECT",
-            "INSERT",
-            "UPDATE",
-            "DELETE",
-            "MERGE",
-            "SET",
-            "DECLARE",
-            "IF",
-            "WHILE",
-            "BEGIN",
-            "RETURN",
-            "EXEC",
-            "EXECUTE",
-            "PRINT",
-            "RAISERROR",
-            "THROW",
-            "WAITFOR",
-            "TRUNCATE",
-            "WITH",
-            "CREATE",
-            "ALTER",
-            "DROP",
-            "GRANT",
-            "DENY",
-            "REVOKE",
-            "COMMIT",
-            "ROLLBACK",
-            "SAVE",
-            "DBCC",
-            "BACKUP",
-            "RESTORE",
-            "OPEN",
-            "FETCH",
-            "CLOSE",
-            "DEALLOCATE",
-            "BREAK",
-            "CONTINUE",
-            "GOTO",
-        ]),
+        "mssql-statement-start" => {
+            let mut items = keyword_entries(&[
+                "SELECT",
+                "INSERT",
+                "UPDATE",
+                "DELETE",
+                "MERGE",
+                "SET",
+                "DECLARE",
+                "IF",
+                "WHILE",
+                "BEGIN",
+                "RETURN",
+                "EXEC",
+                "EXECUTE",
+                "PRINT",
+                "RAISERROR",
+                "THROW",
+                "WAITFOR",
+                "TRUNCATE",
+                "WITH",
+                "CREATE",
+                "ALTER",
+                "DROP",
+                "GRANT",
+                "DENY",
+                "REVOKE",
+                "COMMIT",
+                "ROLLBACK",
+                "SAVE",
+                "DBCC",
+                "BACKUP",
+                "RESTORE",
+                "OPEN",
+                "FETCH",
+                "CLOSE",
+                "DEALLOCATE",
+                "BREAK",
+                "CONTINUE",
+                "GOTO",
+            ]);
+            let mut go = CompletionCandidate::new("GO", CompletionKind::Keyword);
+            go.detail = Some("批处理分隔符：单独一行提交前面的批处理".to_string());
+            go.priority = Some(completion_kind_priority(CompletionKind::Keyword));
+            go.boost = 500 - items.len() as i32 * 3;
+            items.push(go);
+            items
+        }
         "mssql-declare-cursor-options" => keyword_entries(&[
             "LOCAL",
             "GLOBAL",

@@ -1246,6 +1246,15 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         load_foreign_key_references(provider, profile, env, context)
     };
     let resolve_table = |reference: &TableReference| -> Option<String> {
+        if dialect == Dialect::MsSql
+            && matches!(
+                reference.table.to_ascii_lowercase().as_str(),
+                "inserted" | "deleted"
+            )
+            && let Some(target) = context.trigger_target.as_deref()
+        {
+            return Some(target.to_string());
+        }
         profile.resolve_table(reference, &dialect_env(env))
     };
 
@@ -1788,8 +1797,11 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         }
     }
     if dialect == Dialect::MsSql && context.clause == "mssql-column-name" {
-        if let Some(raw) = super::mssql::trigger_target_table(&context.statement) {
-            return load_columns(&raw.replace(' ', ""));
+        let target = context.trigger_target.clone().or_else(|| {
+            super::mssql::trigger_target_table(&context.statement).map(|raw| raw.replace(' ', ""))
+        });
+        if let Some(raw) = target {
+            return load_columns(&raw);
         }
     }
     if context.clause == "mssql-update-statistics-index" {
@@ -2018,6 +2030,13 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
             .last()
             .map(|part| part.to_lowercase())
             .unwrap_or_default();
+        if dialect == Dialect::MsSql
+            && parts.len() == 1
+            && matches!(last.as_str(), "inserted" | "deleted")
+            && let Some(target) = context.trigger_target.as_deref()
+        {
+            return load_columns(target);
+        }
         if profile.family() == DialectFamily::MySql && matches!(last.as_str(), "new" | "old") {
             if let Some(raw) = super::mysql::mysql_trigger_target_table(&context.statement) {
                 return load_columns(&raw.replace(' ', ""));
@@ -2227,16 +2246,7 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
         let mut seen_tables = HashSet::new();
         let mut tables: Vec<String> = Vec::new();
         for reference in &context.tables {
-            let mut resolved = resolve_table(reference);
-            if dialect == Dialect::MsSql
-                && matches!(
-                    reference.table.to_ascii_lowercase().as_str(),
-                    "inserted" | "deleted"
-                )
-                && let Some(target) = super::mssql::trigger_target_table(&context.statement)
-            {
-                resolved = Some(target);
-            }
+            let resolved = resolve_table(reference);
             if let Some(name) = resolved
                 && !name.is_empty()
                 && seen_tables.insert(name.to_lowercase())
@@ -2445,6 +2455,12 @@ pub fn complete_with_provider<P: CompletionMetadataProvider + ?Sized>(
             profile,
             lower_case,
         )));
+        if dialect == Dialect::MsSql
+            && context.trigger_target.is_some()
+            && matches!(context.clause.as_str(), "from" | "join")
+        {
+            items.extend(super::mssql::trigger_pseudo_table_candidates());
+        }
         if context.clause == "join" && !context.tables.is_empty() {
             let loaded_references = load_foreign_keys_refs();
             if !loaded_references.is_empty() {

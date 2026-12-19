@@ -2482,6 +2482,14 @@ fn is_go_line(trimmed: &str) -> bool {
         && parts.all(|part| !part.is_empty() && part.chars().all(|character| character.is_ascii_digit()))
 }
 
+/// True when the text typed on the current line is a partial `GO` batch
+/// separator (`G` / `GO`) on its own line, even if the previous statement was
+/// not terminated with `;`.
+fn mssql_go_prefix_line(raw_before: &str) -> bool {
+    let line = raw_before.rsplit('\n').next().unwrap_or("").trim();
+    line.eq_ignore_ascii_case("G") || line.eq_ignore_ascii_case("GO")
+}
+
 fn leading_word_upper(trimmed: &str) -> Option<String> {
     let end = trimmed
         .char_indices()
@@ -3313,6 +3321,8 @@ fn ddl_clause(text: &str, dialect: Option<Dialect>) -> Option<String> {
                 DdlObjectKind::Trigger => {
                     if rest.is_empty() {
                         Some("alter-trigger-name".into())
+                    } else if has_statement_start(&rest) {
+                        None
                     } else {
                         Some("create-trigger-tail".into())
                     }
@@ -3759,6 +3769,8 @@ pub fn extract_completion_context(
         "dbcc".to_string()
     } else if dbcc_with_context {
         "dbcc-with".to_string()
+    } else if dialect == Some(Dialect::MsSql) && mssql_go_prefix_line(raw_before) {
+        "mssql-statement-start".to_string()
     } else {
         // Do not let the identifier currently being typed look like a clause
         // keyword: in `SELECT * FROM ex|` the fragment `ex` is the needle, and
@@ -3855,6 +3867,11 @@ pub fn extract_completion_context(
     } else if !qualifier.is_empty() && slot == CompletionSlot::Expression {
         slot = CompletionSlot::ColumnName;
     }
+    let trigger_target = if dialect == Some(Dialect::MsSql) {
+        super::mssql::active_trigger_target(text.get(..safe_cursor).unwrap_or(""))
+    } else {
+        None
+    };
     CompletionContext {
         prefix,
         start,
@@ -3872,6 +3889,7 @@ pub fn extract_completion_context(
         depth: scan.depth,
         insert_column_list: insert_table.is_some(),
         insert_table,
+        trigger_target,
     }
 }
 

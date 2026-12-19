@@ -194,6 +194,7 @@ fn mssql_object_keywords_follow_doc() {
         "MARK",
         "UNCOMMITTED",
         "REPEATABLE",
+        "GO",
     ] {
         assert!(
             keyword_completions(Some(Dialect::MsSql), Some("16.0")).contains(&keyword.to_string()),
@@ -2000,6 +2001,72 @@ fn mssql_security_cursor_and_admin_syntax_follow_prd() {
     assert_empty("DBCC CHECKDB (");
     assert_empty("CHECKPOINT ");
     assert_empty("RAISERROR (");
+}
+
+#[test]
+fn mssql_go_and_trigger_pseudo_tables_complete() {
+    // GO is a client batch separator and should be suggested as a keyword.
+    assert_has("go", &["GO"]);
+    assert_has("g", &["GO"]);
+    assert_has("SELECT 1;\n", &["GO"]);
+    assert_has("SELECT 1;\ngo", &["GO"]);
+    assert_has("USE app\ng", &["GO"]);
+    let go = engine()
+        .complete("SELECT 1;\n", "SELECT 1;\n".len())
+        .into_iter()
+        .find(|item| item.label == "GO")
+        .expect("GO candidate");
+    assert!(go.detail.contains("批处理"), "{:?}", go.detail);
+
+    // DML trigger bodies expose inserted/deleted pseudo tables in FROM/JOIN.
+    for sql in [
+        "CREATE TRIGGER trg ON dbo.users AFTER INSERT AS SELECT * FROM ",
+        "CREATE TRIGGER trg ON dbo.users AFTER UPDATE AS BEGIN SET NOCOUNT ON; SELECT * FROM ",
+        "ALTER TRIGGER trg ON dbo.users AFTER DELETE AS SELECT * FROM ",
+        "CREATE TRIGGER trg ON dbo.users WITH EXECUTE AS OWNER AFTER INSERT AS SELECT * FROM ",
+        "CREATE OR ALTER TRIGGER [dbo].[trg] ON [dbo].[users] AFTER INSERT AS SELECT * FROM ",
+    ] {
+        assert_has(sql, &["inserted", "deleted"]);
+    }
+    assert_has(
+        "CREATE TRIGGER trg ON dbo.users AFTER INSERT AS SELECT * FROM ins",
+        &["inserted"],
+    );
+    assert_has(
+        "CREATE TRIGGER trg ON dbo.users AFTER INSERT AS SELECT * FROM deleted JOIN ",
+        &["inserted", "deleted"],
+    );
+    assert_has(
+        "CREATE TRIGGER trg ON dbo.users AFTER INSERT AS SELECT * FROM inserted, ",
+        &["deleted"],
+    );
+    assert_has(
+        "CREATE TRIGGER trg ON dbo.users AFTER INSERT AS SELECT inserted.",
+        &["id", "name", "email"],
+    );
+
+    // Columns through the pseudo tables and their aliases resolve to the
+    // trigger target across semicolon-separated trigger statements.
+    for sql in [
+        "CREATE TRIGGER trg ON dbo.users AFTER INSERT AS SELECT * FROM inserted WHERE ",
+        "CREATE TRIGGER trg ON dbo.users AFTER INSERT AS BEGIN SET NOCOUNT ON; SELECT * FROM inserted WHERE ",
+        "CREATE TRIGGER trg ON dbo.users AFTER DELETE AS SELECT * FROM deleted WHERE deleted.",
+        "CREATE TRIGGER trg ON dbo.users AFTER INSERT AS SELECT * FROM inserted AS i WHERE i.",
+        "CREATE TRIGGER trg ON dbo.users AFTER UPDATE AS SELECT * FROM inserted i WHERE i.",
+    ] {
+        assert_has(sql, &["id", "name", "email"]);
+    }
+
+    // Pseudo tables are only available inside DML trigger bodies.
+    assert_absent(
+        "CREATE TRIGGER trg ON dbo.users AFTER INSERT AS SELECT 1;\nGO\nSELECT * FROM ",
+        &["inserted", "deleted"],
+    );
+    assert_absent(
+        "CREATE TRIGGER trg ON DATABASE FOR LOGON AS SELECT * FROM ",
+        &["inserted", "deleted"],
+    );
+    assert_absent("SELECT * FROM ", &["inserted", "deleted"]);
 }
 
 #[test]

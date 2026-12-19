@@ -6,6 +6,7 @@ use crate::mask::mask_chars;
 /// * `;` separates statements, except inside strings, quoted identifiers and
 ///   comments.
 /// * SQL Server `GO` lines separate batches and are not part of a statement.
+///   `GO <count>` repeats the preceding batch `<count>` times, as in SSMS.
 /// * MySQL/MariaDB `DELIMITER` lines change the separator and are dropped.
 pub fn split_statements(sql: &str, dialect: Dialect) -> Vec<String> {
     let chars: Vec<char> = sql.chars().collect();
@@ -39,6 +40,7 @@ fn split_chars(chars: &[char], dialect: Dialect) -> Vec<(usize, usize)> {
     let masked = mask_chars(chars, dialect);
     let mut statements = Vec::new();
     let mut delimiter: Vec<char> = vec![';'];
+    let mut batch_start = 0usize;
     let mut start = 0usize;
     let mut i = 0usize;
 
@@ -64,8 +66,12 @@ fn split_chars(chars: &[char], dialect: Dialect) -> Vec<(usize, usize)> {
                 continue;
             }
 
-            if dialect.supports_go_batches() && is_go_line(trimmed) {
+            if dialect.supports_go_batches()
+                && let Some(repeat) = go_batch_repeat(trimmed)
+            {
                 push_segment(chars, start, i, &mut statements);
+                repeat_batch(&mut statements, batch_start, repeat);
+                batch_start = statements.len();
                 i = skip_newline(chars, line_end);
                 start = i;
                 continue;
@@ -160,12 +166,43 @@ fn delimiter_command(line: &str) -> Option<&str> {
     Some(rest.trim())
 }
 
-fn is_go_line(line: &str) -> bool {
+/// Parses a `GO [count]` batch separator line and returns the repetition
+/// count. Returns `None` when the line is not a batch separator.
+fn go_batch_repeat(line: &str) -> Option<usize> {
     let mut parts = line.split_whitespace();
-    let Some(first) = parts.next() else {
-        return false;
+    let first = parts.next()?;
+    if !first.eq_ignore_ascii_case("GO") {
+        return None;
+    }
+    let Some(count) = parts.next() else {
+        return Some(1);
     };
-    first.eq_ignore_ascii_case("GO") && parts.all(|part| part.chars().all(|c| c.is_ascii_digit()))
+    if parts.next().is_some()
+        || count.is_empty()
+        || !count.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    count.parse::<usize>().ok()
+}
+
+/// Repeats the statements of the current batch `repeat` times, mirroring
+/// `GO <count>`. The batch's statements are already present once.
+fn repeat_batch(statements: &mut Vec<(usize, usize)>, batch_start: usize, repeat: usize) {
+    if repeat == 1 {
+        return;
+    }
+    if repeat == 0 {
+        statements.truncate(batch_start);
+        return;
+    }
+    let batch: Vec<(usize, usize)> = statements[batch_start..].to_vec();
+    if batch.is_empty() {
+        return;
+    }
+    for _ in 1..repeat {
+        statements.extend_from_slice(&batch);
+    }
 }
 
 #[cfg(test)]
@@ -185,10 +222,40 @@ mod tests {
     fn splits_mssql_go_batches() {
         let sql = "SELECT 1\nGO\nSELECT 2;\nGO 3\nSELECT 3";
         let parts = split_statements(sql, Dialect::MsSql);
-        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert_eq!(parts.len(), 5, "{parts:?}");
         assert_eq!(parts[0].trim(), "SELECT 1");
         assert_eq!(parts[1].trim(), "SELECT 2");
-        assert_eq!(parts[2].trim(), "SELECT 3");
+        assert_eq!(parts[2].trim(), "SELECT 2");
+        assert_eq!(parts[3].trim(), "SELECT 2");
+        assert_eq!(parts[4].trim(), "SELECT 3");
+    }
+
+    #[test]
+    fn repeats_mssql_go_batch_count() {
+        let sql = "SELECT * FROM [dbo].ccc\ngo 10";
+        let parts = split_statements(sql, Dialect::MsSql);
+        assert_eq!(parts.len(), 10, "{parts:?}");
+        assert!(parts.iter().all(|part| part == "SELECT * FROM [dbo].ccc"));
+
+        // `GO 0` never executes the batch; invalid counts are not separators.
+        let sql = "SELECT 1; SELECT 2;\nGO 3\nSELECT 3";
+        assert_eq!(
+            split_statements(sql, Dialect::MsSql),
+            vec![
+                "SELECT 1", "SELECT 2", "SELECT 1", "SELECT 2", "SELECT 1", "SELECT 2", "SELECT 3"
+            ]
+        );
+
+        assert!(split_statements("SELECT 1\nGO 0", Dialect::MsSql).is_empty());
+        assert_eq!(
+            split_statements("SELECT 1\nGO 2 3", Dialect::MsSql),
+            vec!["SELECT 1\nGO 2 3"]
+        );
+        // The repeat syntax only applies to dialects with GO batches.
+        assert_eq!(
+            split_statements("SELECT 1\nGO 3", Dialect::Sqlite),
+            vec!["SELECT 1\nGO 3"]
+        );
     }
 
     #[test]

@@ -1600,15 +1600,15 @@ fn trigger_tail_clause(
         }
     }
     let events = &tail[i..];
+    if let Some(as_pos) = top_level_word_position(events, "AS") {
+        return trigger_body_clause(&events[as_pos + 1..]);
+    }
     if events.is_empty() || matches!(events.last(), Some(Tok::Comma)) {
         return Some(if ddl_trigger {
             "mssql-trigger-ddl-events"
         } else {
             "mssql-trigger-events"
         });
-    }
-    if let Some(as_pos) = top_level_word_position(events, "AS") {
-        return trigger_body_clause(&events[as_pos + 1..]);
     }
     let last = last_word(events).unwrap_or("");
     if last == "NOT" {
@@ -4410,6 +4410,188 @@ pub(crate) fn index_target_table(statement: &str) -> Option<String> {
             .filter(|character| !character.is_whitespace())
             .collect(),
     )
+}
+
+/// True when `token` is the word `expected` (case-insensitive).
+fn tsql_word_eq(token: &crate::tsql::Token, expected: &str) -> bool {
+    token.kind == crate::tsql::TokenKind::Word && token.text.eq_ignore_ascii_case(expected)
+}
+
+fn tsql_name_token(token: &crate::tsql::Token) -> bool {
+    matches!(
+        token.kind,
+        crate::tsql::TokenKind::Word
+            | crate::tsql::TokenKind::QuotedIdentifier
+            | crate::tsql::TokenKind::TempTable
+    )
+}
+
+fn tsql_go_batch_line(before: &str, token: &crate::tsql::Token) -> bool {
+    if !tsql_word_eq(token, "GO") {
+        return false;
+    }
+    let line_start = before[..token.start]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let line_end = before[token.end..]
+        .find('\n')
+        .map(|index| token.end + index)
+        .unwrap_or(before.len());
+    let line = before[line_start..line_end].trim();
+    let line = line.split("--").next().unwrap_or(line).trim();
+    let mut parts = line.split_whitespace();
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    first.eq_ignore_ascii_case("GO")
+        && parts.all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn skip_tsql_qualified_name(tokens: &[crate::tsql::Token], mut index: usize) -> Option<usize> {
+    if !tokens.get(index).is_some_and(tsql_name_token) {
+        return None;
+    }
+    index += 1;
+    while tokens
+        .get(index)
+        .is_some_and(|token| token.kind == crate::tsql::TokenKind::Dot)
+    {
+        if tokens.get(index + 1).is_some_and(tsql_name_token) {
+            index += 2;
+        } else {
+            break;
+        }
+    }
+    Some(index)
+}
+
+fn parse_tsql_qualified_name(
+    tokens: &[crate::tsql::Token],
+    mut index: usize,
+) -> Option<(String, usize)> {
+    if !tokens.get(index).is_some_and(tsql_name_token) {
+        return None;
+    }
+    let mut parts = vec![tokens[index].text.clone()];
+    index += 1;
+    while tokens
+        .get(index)
+        .is_some_and(|token| token.kind == crate::tsql::TokenKind::Dot)
+    {
+        if let Some(next) = tokens.get(index + 1).filter(|token| tsql_name_token(token)) {
+            parts.push(next.text.clone());
+            index += 2;
+        } else {
+            break;
+        }
+    }
+    Some((parts.join("."), index))
+}
+
+/// Active DML trigger target table when `before` (text before the cursor)
+/// ends inside a trigger body. The trigger header persists across
+/// `;`-separated statements in the same batch and resets at `GO`.
+pub(crate) fn active_trigger_target(before: &str) -> Option<String> {
+    if before.len() < 7
+        || !before
+            .as_bytes()
+            .windows(7)
+            .any(|window| window.eq_ignore_ascii_case(b"trigger"))
+    {
+        return None;
+    }
+    let tokens = crate::tsql::lex_tsql(before);
+    let mut active = None;
+    let mut index = 0usize;
+    while index < tokens.len() {
+        let token = &tokens[index];
+        if tsql_go_batch_line(before, token) {
+            active = None;
+            index += 1;
+            continue;
+        }
+        let trigger_header = if tsql_word_eq(token, "CREATE") {
+            let mut next = index + 1;
+            if tokens.get(next).is_some_and(|token| tsql_word_eq(token, "OR")) {
+                if tokens
+                    .get(next + 1)
+                    .is_some_and(|token| tsql_word_eq(token, "ALTER"))
+                {
+                    next += 2;
+                } else {
+                    next = usize::MAX;
+                }
+            }
+            if next != usize::MAX
+                && tokens
+                    .get(next)
+                    .is_some_and(|token| tsql_word_eq(token, "TRIGGER"))
+            {
+                Some(next + 1)
+            } else {
+                None
+            }
+        } else if tsql_word_eq(token, "ALTER") {
+            tokens
+                .get(index + 1)
+                .is_some_and(|token| tsql_word_eq(token, "TRIGGER"))
+                .then_some(index + 2)
+        } else {
+            None
+        };
+        let Some(header_start) = trigger_header else {
+            index += 1;
+            continue;
+        };
+        let Some(after_name) = skip_tsql_qualified_name(&tokens, header_start) else {
+            index += 1;
+            continue;
+        };
+        if !tokens
+            .get(after_name)
+            .is_some_and(|token| tsql_word_eq(token, "ON"))
+        {
+            index = after_name.max(index + 1);
+            continue;
+        }
+        let target_start = after_name + 1;
+        if tokens.get(target_start).is_some_and(|token| {
+            tsql_word_eq(token, "DATABASE") || tsql_word_eq(token, "ALL")
+        }) {
+            active = None;
+            index = target_start + 1;
+            continue;
+        }
+        let Some((target, after_target)) = parse_tsql_qualified_name(&tokens, target_start) else {
+            active = None;
+            index = target_start.max(index + 1);
+            continue;
+        };
+        // Find the body-opening `AS`, skipping `WITH ... EXECUTE AS ...`.
+        let mut cursor = after_target;
+        let mut body_as = None;
+        while cursor < tokens.len() {
+            if tsql_word_eq(&tokens[cursor], "AS")
+                && !(cursor > 0 && tsql_word_eq(&tokens[cursor - 1], "EXECUTE"))
+            {
+                body_as = Some(cursor);
+                break;
+            }
+            if tsql_go_batch_line(before, &tokens[cursor]) {
+                break;
+            }
+            cursor += 1;
+        }
+        if let Some(as_index) = body_as {
+            active = Some(target);
+            index = as_index + 1;
+            continue;
+        }
+        // Trigger header is still incomplete at the cursor.
+        index = cursor.max(index + 1);
+    }
+    active
 }
 
 /// Target table for `CREATE [OR ALTER] TRIGGER trg ON <table>`.
