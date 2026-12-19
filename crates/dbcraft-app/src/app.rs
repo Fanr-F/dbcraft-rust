@@ -206,10 +206,12 @@ pub struct DbCraftApp {
     results_pane_height: f32,
     results_pane_current_height: f32,
     show_history: bool,
+    history_window_pos: Option<egui::Pos2>,
     confirm_clear_history: bool,
     confirm_clear_history_connection: Option<u64>,
     history_notice: String,
     show_object_search: bool,
+    object_search_window_pos: Option<egui::Pos2>,
     object_search: String,
     object_search_selected: usize,
     focus_object_search: bool,
@@ -220,11 +222,10 @@ pub struct DbCraftApp {
     object_search_scope: ObjectSearchScope,
     object_search_database: Option<String>,
     object_search_ignore_case: bool,
-    object_search_include_system: bool,
     object_search_limit: usize,
     search_definitions: bool,
+    object_search_applied: Option<ObjectSearchApplied>,
     definition_search_job: Option<DefinitionSearchJob>,
-    definition_search_due: Option<(String, Instant)>,
     definition_matches: Vec<ObjectMatch>,
     connection_search: String,
     ddl_view: Option<DdlView>,
@@ -1533,6 +1534,19 @@ enum ObjectSearchScope {
     AllDatabases,
 }
 
+#[derive(Clone, Debug)]
+struct ObjectSearchApplied {
+    connection_id: u64,
+    context_key: String,
+    query: String,
+    scope: ObjectSearchScope,
+    database: Option<String>,
+    ignore_case: bool,
+    search_definitions: bool,
+    limit: usize,
+    kinds: [bool; 5],
+}
+
 struct DefinitionSearchJob {
     receiver: std::sync::mpsc::Receiver<Vec<ObjectMatch>>,
     context: String,
@@ -1612,10 +1626,12 @@ impl DbCraftApp {
             results_pane_height: 0.0,
             results_pane_current_height: 0.0,
             show_history: std::env::var_os("DBCRAFT_SHOW_HISTORY").is_some(),
+            history_window_pos: None,
             confirm_clear_history: false,
             confirm_clear_history_connection: None,
             history_notice: String::new(),
             show_object_search: std::env::var_os("DBCRAFT_SHOW_SEARCH").is_some(),
+            object_search_window_pos: None,
             object_search: std::env::var("DBCRAFT_SEARCH").unwrap_or_default(),
             object_search_selected: 0,
             focus_object_search: false,
@@ -1626,11 +1642,10 @@ impl DbCraftApp {
             object_search_scope: ObjectSearchScope::SingleDatabase,
             object_search_database: None,
             object_search_ignore_case: true,
-            object_search_include_system: false,
             object_search_limit: 200,
             search_definitions: true,
+            object_search_applied: None,
             definition_search_job: None,
-            definition_search_due: None,
             definition_matches: Vec::new(),
             connection_search: String::new(),
             ddl_view: None,
@@ -5638,11 +5653,11 @@ impl DbCraftApp {
         let dialect = self.tabs[index].dialect;
         let mut warnings = Vec::new();
         for statement in split_statements(&sql, dialect) {
-            warnings.extend(
-                check_statement(&statement, dialect)
-                    .into_iter()
-                    .map(|issue| issue.message),
-            );
+            for issue in check_statement(&statement, dialect) {
+                if !warnings.contains(&issue.message) {
+                    warnings.push(issue.message);
+                }
+            }
         }
 
         if warnings.is_empty() {
@@ -10910,24 +10925,37 @@ impl DbCraftApp {
             || !database_filter.trim().is_empty()
             || time_range != HistoryTimeRange::All;
 
-        egui::Modal::new(egui::Id::unique("history-modal"))
-            .frame(
-                egui::Frame::new()
-                    .fill(tokens.surface.overlay)
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        mix_color(tokens.border.default, tokens.border.strong, 0.45),
-                    ))
-                    .corner_radius(14.0)
-                    .inner_margin(egui::Margin::same(0)),
-            )
+        let default_size = egui::vec2(1080.0, 680.0);
+        let pos = *self
+            .history_window_pos
+            .get_or_insert_with(|| floating_window_default_pos(ctx, default_size));
+        let mut drag_delta = egui::Vec2::ZERO;
+
+        let window_response = egui::Window::new("查询历史")
+            .id(egui::Id::unique("history-window"))
+            .title_bar(false)
+            .movable(true)
+            .resizable(true)
+            .collapsible(false)
+            .order(egui::Order::Middle)
+            .default_size(default_size)
+            .min_size([820.0, 560.0])
+            .current_pos(pos)
+            .frame(modal_frame(&tokens))
             .show(ctx, |ui| {
-                ui.set_width(1080.0);
-                if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+                floating_window_block_body_drag(ui, "history-window");
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.set_width(ui.available_width());
+                if !egui::Popup::is_any_open(ctx)
+                    && ctx.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    })
+                {
                     open = false;
                 }
 
-                egui::Frame::new()
+                let mut close_rect = None;
+                let header_response = egui::Frame::new()
                     .inner_margin(egui::Margin {
                         left: 18,
                         right: 18,
@@ -10960,11 +10988,16 @@ impl DbCraftApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Min),
                                 |ui| {
-                                    if toolbar_icon_button(ui, "关闭", false, |p, rect, color| {
-                                        Icon::Close.paint(p, rect, color);
-                                    })
-                                    .clicked()
-                                    {
+                                    let close_response = toolbar_icon_button(
+                                        ui,
+                                        "关闭",
+                                        false,
+                                        |p, rect, color| {
+                                            Icon::Close.paint(p, rect, color);
+                                        },
+                                    );
+                                    close_rect = Some(close_response.rect);
+                                    if close_response.clicked() {
                                         open = false;
                                     }
                                 },
@@ -10977,6 +11010,14 @@ impl DbCraftApp {
                 );
                 ui.painter()
                     .rect_filled(header_line, 0.0, tokens.border.default);
+                drag_delta = floating_window_header_drag(
+                    ui,
+                    &ModalHeaderMetrics {
+                        rect: header_response.response.rect.union(header_line),
+                        close_rect,
+                    },
+                    egui::Id::unique("history-window-header-drag"),
+                );
 
                 egui::Frame::new()
                     .inner_margin(egui::Margin {
@@ -11260,7 +11301,8 @@ impl DbCraftApp {
                             );
                         }
 
-                        let split_height = 420.0;
+                        let footer_height = 1.0 + 20.0 + ui.spacing().interact_size.y;
+                        let split_height = (ui.available_height() - footer_height).max(200.0);
                         let mut current_selected = selected_id
                             .and_then(|id| entries.iter().find(|entry| entry.id == id))
                             .or_else(|| entries.first())
@@ -11835,6 +11877,15 @@ impl DbCraftApp {
                         });
                     });
             });
+
+        if let Some(response) = window_response {
+            finish_floating_window(
+                ctx,
+                &mut self.history_window_pos,
+                response.response.rect,
+                drag_delta,
+            );
+        }
 
         self.show_history = open;
         self.history_search = search;
@@ -13065,28 +13116,66 @@ impl DbCraftApp {
             return;
         }
         let Some(connection) = self.object_search_profile() else {
-            let mut empty_open = self.show_object_search;
             let tokens = Tokens::of(ctx);
-            let global_style = ctx.global_style();
-            let window_frame = egui::Frame::window(&global_style)
-                .fill(tokens.surface.canvas)
-                .inner_margin(egui::Margin::same(0));
-            reference_window("对象搜索")
-                .open(&mut empty_open)
-                .default_size([520.0, 180.0])
-                .resizable(false)
+            let default_size = egui::vec2(520.0, 132.0);
+            let pos = *self
+                .object_search_window_pos
+                .get_or_insert_with(|| floating_window_default_pos(ctx, default_size));
+            let mut open = self.show_object_search;
+            let mut drag_delta = egui::Vec2::ZERO;
+            let window_response = egui::Window::new("对象搜索")
+                .id(egui::Id::unique("object-search-empty-window"))
+                .title_bar(false)
+                .movable(true)
+                .resizable(true)
                 .collapsible(false)
-                .frame(window_frame)
+                .order(egui::Order::Middle)
+                .default_size(default_size)
+                .min_size([420.0, 120.0])
+                .current_pos(pos)
+                .frame(modal_frame(&tokens))
                 .show(ctx, |ui| {
-                    ui.add_space(18.0);
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new("请先打开一个数据库连接")
-                                .color(tokens.text.default),
-                        );
+                    floating_window_block_body_drag(ui, "object-search-empty-window");
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_width(ui.available_width());
+                    if !egui::Popup::is_any_open(ctx)
+                        && ctx.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                        })
+                    {
+                        open = false;
+                    }
+                    let mut close_header = false;
+                    let header =
+                        modal_header_with_metrics(ui, "对象搜索", "", &tokens, &mut close_header);
+                    if close_header {
+                        open = false;
+                    }
+                    drag_delta = floating_window_header_drag(
+                        ui,
+                        &header,
+                        egui::Id::unique("object-search-empty-window-header-drag"),
+                    );
+                    modal_body(ui, |ui| {
+                        ui.set_min_height(ui.available_height());
+                        ui.add_space(18.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("请先打开一个数据库连接")
+                                    .color(tokens.text.default),
+                            );
+                        });
                     });
                 });
-            self.show_object_search = empty_open;
+            if let Some(response) = window_response {
+                finish_floating_window(
+                    ctx,
+                    &mut self.object_search_window_pos,
+                    response.response.rect,
+                    drag_delta,
+                );
+            }
+            self.show_object_search = open;
             return;
         };
         let metadata = self.metadata.get(&connection.id).cloned().unwrap_or_default();
@@ -13101,176 +13190,183 @@ impl DbCraftApp {
             metadata.current_database.as_deref(),
         );
         let mut ignore_case = self.object_search_ignore_case;
-        let mut include_system = self.object_search_include_system;
         let mut limit = self.object_search_limit;
-        let mut context_changed = false;
-        let mut include_system_changed = false;
 
         let mut open = self.show_object_search;
         let mut query = self.object_search.clone();
         let mut action: Option<SearchAction> = None;
         let mut copy_text: Option<String> = None;
-        let mut force_search = false;
-        let mut definitions_changed = false;
+        let mut submit_search = false;
         let mut preview_target = self.object_search_preview_target.clone();
         let mut kinds = self.object_search_kinds;
         let mut collapsed = self.object_search_collapsed;
-        let query_trim = query.trim().to_string();
         let mut search_definitions = self.search_definitions;
-        let context_key = object_search_context_key(
-            &connection,
-            scope,
-            effective_database.as_deref(),
-            &query_trim,
-            ignore_case,
-            include_system,
-        );
-        self.poll_definition_search(&context_key);
-        if search_definitions {
-            self.schedule_definition_search(&context_key);
-        } else {
-            self.definition_matches.clear();
-            self.definition_search_due = None;
+
+        let applied = self
+            .object_search_applied
+            .clone()
+            .filter(|applied| applied.connection_id == connection.id);
+        if let Some(applied) = &applied {
+            self.poll_definition_search(&applied.context_key);
         }
-        let defining = self
-            .definition_search_job
+        let has_applied = applied.is_some();
+        let active_query = applied
             .as_ref()
-            .is_some_and(|job| job.context == context_key);
+            .map(|applied| applied.query.as_str())
+            .unwrap_or("");
+        let applied_limit = applied.as_ref().map_or(limit, |applied| applied.limit);
+        let active_scope = applied.as_ref().map_or(scope, |applied| applied.scope);
+        let active_database = applied
+            .as_ref()
+            .and_then(|applied| applied.database.as_deref());
+        let defining = applied.as_ref().is_some_and(|applied| {
+            applied.search_definitions
+                && self
+                    .definition_search_job
+                    .as_ref()
+                    .is_some_and(|job| job.context == applied.context_key)
+        });
 
         let mut matches = Vec::new();
-        for table in &metadata.tables {
-            let table_ref = TableRef {
-                database: table.database.clone(),
-                schema: table.schema.clone(),
-                name: table.name.clone(),
-            };
-            let label = table_ref.label();
-            let detail = format!("表 · {} 列", table.columns.len());
-            push_object_match_with(
-                &mut matches,
-                &connection,
-                &query_trim,
-                ignore_case,
-                label,
-                detail,
-                SearchTarget::Table(table_ref),
-            );
-        }
-        for view in &metadata.views {
-            let table_ref = TableRef {
-                database: view.database.clone(),
-                schema: view.schema.clone(),
-                name: view.name.clone(),
-            };
-            let label = table_ref.label();
-            let detail = format!("视图 · {} 列", view.columns.len());
-            push_object_match_with(
-                &mut matches,
-                &connection,
-                &query_trim,
-                ignore_case,
-                label,
-                detail,
-                SearchTarget::View(table_ref),
-            );
-        }
-        for routine in &metadata.routines {
-            let routine_ref = RoutineRef {
-                database: routine.database.clone(),
-                schema: routine.schema.clone(),
-                name: routine.name.clone(),
-                kind: routine.kind,
-            };
-            let label = routine_ref.label();
-            let detail = routine.kind.label().to_string();
-            push_object_match_with(
-                &mut matches,
-                &connection,
-                &query_trim,
-                ignore_case,
-                label,
-                detail,
-                SearchTarget::Routine(routine_ref),
-            );
-        }
-        for table in metadata.tables.iter().chain(metadata.views.iter()) {
-            let table_ref = TableRef {
-                database: table.database.clone(),
-                schema: table.schema.clone(),
-                name: table.name.clone(),
-            };
-            for trigger in &table.triggers {
-                let label = format!("{}.{}", table_ref.label(), trigger.name);
-                let detail = format!("触发器 · {} {}", trigger.timing, trigger.events);
+        if let Some(applied) = applied.as_ref() {
+            for table in &metadata.tables {
+                let table_ref = TableRef {
+                    database: table.database.clone(),
+                    schema: table.schema.clone(),
+                    name: table.name.clone(),
+                };
+                let label = table_ref.label();
+                let detail = format!("表 · {} 列", table.columns.len());
                 push_object_match_with(
                     &mut matches,
                     &connection,
-                    &query_trim,
-                    ignore_case,
+                    &applied.query,
+                    applied.ignore_case,
                     label,
                     detail,
-                    SearchTarget::Trigger(table_ref.clone(), trigger.name.clone()),
+                    SearchTarget::Table(table_ref),
                 );
             }
+            for view in &metadata.views {
+                let table_ref = TableRef {
+                    database: view.database.clone(),
+                    schema: view.schema.clone(),
+                    name: view.name.clone(),
+                };
+                let label = table_ref.label();
+                let detail = format!("视图 · {} 列", view.columns.len());
+                push_object_match_with(
+                    &mut matches,
+                    &connection,
+                    &applied.query,
+                    applied.ignore_case,
+                    label,
+                    detail,
+                    SearchTarget::View(table_ref),
+                );
+            }
+            for routine in &metadata.routines {
+                let routine_ref = RoutineRef {
+                    database: routine.database.clone(),
+                    schema: routine.schema.clone(),
+                    name: routine.name.clone(),
+                    kind: routine.kind,
+                };
+                let label = routine_ref.label();
+                let detail = routine.kind.label().to_string();
+                push_object_match_with(
+                    &mut matches,
+                    &connection,
+                    &applied.query,
+                    applied.ignore_case,
+                    label,
+                    detail,
+                    SearchTarget::Routine(routine_ref),
+                );
+            }
+            for table in metadata.tables.iter().chain(metadata.views.iter()) {
+                let table_ref = TableRef {
+                    database: table.database.clone(),
+                    schema: table.schema.clone(),
+                    name: table.name.clone(),
+                };
+                for trigger in &table.triggers {
+                    let label = format!("{}.{}", table_ref.label(), trigger.name);
+                    let detail = format!("触发器 · {} {}", trigger.timing, trigger.events);
+                    push_object_match_with(
+                        &mut matches,
+                        &connection,
+                        &applied.query,
+                        applied.ignore_case,
+                        label,
+                        detail,
+                        SearchTarget::Trigger(table_ref.clone(), trigger.name.clone()),
+                    );
+                }
+            }
+            if applied.search_definitions {
+                for definition in self.definition_matches.iter().cloned() {
+                    if definition.connection_id != connection.id {
+                        continue;
+                    }
+                    let key = search_target_key(definition.connection_id, &definition.target);
+                    if let Some(existing) = matches
+                        .iter_mut()
+                        .find(|item| search_target_key(item.connection_id, &item.target) == key)
+                    {
+                        existing.definition_matched = true;
+                    } else {
+                        matches.push(definition);
+                    }
+                }
+            }
+            matches.retain(|item| {
+                if item.connection_id != connection.id {
+                    return false;
+                }
+                if !applied.kinds[ObjectSearchKind::of(item).index()] {
+                    return false;
+                }
+                if object_match_is_system(item, connection.kind) {
+                    return false;
+                }
+                match applied.scope {
+                    ObjectSearchScope::SingleDatabase => applied
+                        .database
+                        .as_deref()
+                        .is_some_and(|database| {
+                            object_match_database_name(item, connection.kind) == database
+                        }),
+                    ObjectSearchScope::AllDatabases => true,
+                }
+            });
+            matches.sort_by(|left, right| {
+                ObjectSearchKind::of(left)
+                    .index()
+                    .cmp(&ObjectSearchKind::of(right).index())
+                    .then_with(|| {
+                        object_match_rank(left, &applied.query, applied.ignore_case)
+                            .cmp(&object_match_rank(right, &applied.query, applied.ignore_case))
+                    })
+                    .then_with(|| {
+                        object_match_database_name(left, connection.kind)
+                            .to_lowercase()
+                            .cmp(
+                                &object_match_database_name(right, connection.kind).to_lowercase(),
+                            )
+                    })
+                    .then_with(|| {
+                        object_match_schema(left)
+                            .unwrap_or("")
+                            .to_lowercase()
+                            .cmp(&object_match_schema(right).unwrap_or("").to_lowercase())
+                    })
+                    .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
+            });
         }
-        if search_definitions {
-            for definition in self.definition_matches.iter().cloned() {
-                if definition.connection_id != connection.id {
-                    continue;
-                }
-                let key = search_target_key(definition.connection_id, &definition.target);
-                if let Some(existing) = matches
-                    .iter_mut()
-                    .find(|item| search_target_key(item.connection_id, &item.target) == key)
-                {
-                    existing.definition_matched = true;
-                } else {
-                    matches.push(definition);
-                }
-            }
-        }
-        matches.retain(|item| {
-            if item.connection_id != connection.id {
-                return false;
-            }
-            if !kinds[ObjectSearchKind::of(item).index()] {
-                return false;
-            }
-            match scope {
-                ObjectSearchScope::SingleDatabase => effective_database.as_deref().is_some_and(
-                    |database| {
-                        object_match_database_name(item, connection.kind) == database
-                    },
-                ),
-                ObjectSearchScope::AllDatabases => {
-                    include_system || !object_match_is_system(item, connection.kind)
-                }
-            }
-        });
-        matches.sort_by(|left, right| {
-            ObjectSearchKind::of(left)
-                .index()
-                .cmp(&ObjectSearchKind::of(right).index())
-                .then_with(|| {
-                    object_match_rank(left, &query_trim, ignore_case)
-                        .cmp(&object_match_rank(right, &query_trim, ignore_case))
-                })
-                .then_with(|| {
-                    object_match_database_name(left, connection.kind)
-                        .to_lowercase()
-                        .cmp(&object_match_database_name(right, connection.kind).to_lowercase())
-                })
-                .then_with(|| {
-                    object_match_schema(left)
-                        .unwrap_or("")
-                        .to_lowercase()
-                        .cmp(&object_match_schema(right).unwrap_or("").to_lowercase())
-                })
-                .then_with(|| left.label.to_lowercase().cmp(&right.label.to_lowercase()))
-        });
         let total_matches = matches.len();
-        let truncated = total_matches > limit;
-        matches.truncate(limit);
+        let truncated = total_matches > applied_limit;
+        matches.truncate(applied_limit);
 
         let search_id = egui::Id::unique("object-search-input");
         if self.focus_object_search {
@@ -13304,7 +13400,7 @@ impl DbCraftApp {
         }
         if preview_target.is_none()
             && !input_focused
-            && !query.trim().is_empty()
+            && !active_query.is_empty()
             && let Some(item) = matches.get(selected)
         {
             preview_target = Some(object_search_item_key(item));
@@ -13328,34 +13424,61 @@ impl DbCraftApp {
         } else {
             "单库连接".to_string()
         };
+        let default_size = egui::vec2(1120.0, 720.0);
+        let pos = *self
+            .object_search_window_pos
+            .get_or_insert_with(|| floating_window_default_pos(ctx, default_size));
         let previews = &self.object_search_previews;
         let editor_tokens = EditorTokens::of(ctx);
-        let global_style = ctx.global_style();
-        let window_frame = egui::Frame::window(&global_style)
-            .fill(tokens.surface.canvas)
-            .inner_margin(egui::Margin::same(0));
+        let mut drag_delta = egui::Vec2::ZERO;
 
-        reference_window("对象搜索")
-            .open(&mut open)
-            .default_size([1120.0, 720.0])
-            .min_size([820.0, 520.0])
+        let window_response = egui::Window::new("对象搜索")
+            .id(egui::Id::unique("object-search-window"))
+            .title_bar(false)
+            .movable(true)
             .resizable(true)
             .collapsible(false)
-            .frame(window_frame)
+            .order(egui::Order::Middle)
+            .default_size(default_size)
+            .min_size([820.0, 520.0])
+            .current_pos(pos)
+            .frame(modal_frame(&tokens))
             .show(ctx, |ui| {
+                floating_window_block_body_drag(ui, "object-search-window");
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                ui.style_mut().visuals.extreme_bg_color = tokens.surface.overlay;
-                ui.style_mut().visuals.widgets.inactive.bg_stroke =
-                    egui::Stroke::new(1.0, tokens.border.strong);
-                ui.style_mut().visuals.widgets.hovered.bg_stroke =
-                    egui::Stroke::new(1.0, tokens.accent.default);
-                ui.style_mut().visuals.widgets.active.bg_stroke =
-                    egui::Stroke::new(1.0, tokens.accent.default);
+                ui.set_width(ui.available_width());
+                if !egui::Popup::is_any_open(ctx)
+                    && ctx.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                    })
+                {
+                    open = false;
+                }
+                let mut close_header = false;
+                let header =
+                    modal_header_with_metrics(ui, "对象搜索", "", &tokens, &mut close_header);
+                if close_header {
+                    open = false;
+                }
+                drag_delta = floating_window_header_drag(
+                    ui,
+                    &header,
+                    egui::Id::unique("object-search-window-header-drag"),
+                );
+                modal_body(ui, |ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    ui.style_mut().visuals.extreme_bg_color = tokens.surface.overlay;
+                    ui.style_mut().visuals.widgets.inactive.bg_stroke =
+                        egui::Stroke::new(1.0, tokens.border.strong);
+                    ui.style_mut().visuals.widgets.hovered.bg_stroke =
+                        egui::Stroke::new(1.0, tokens.accent.default);
+                    ui.style_mut().visuals.widgets.active.bg_stroke =
+                        egui::Stroke::new(1.0, tokens.accent.default);
 
-                egui::Frame::new()
-                    .fill(tokens.surface.panel)
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .show(ui, |ui| {
+                    egui::Frame::new()
+                        .fill(tokens.surface.panel)
+                        .inner_margin(egui::Margin::symmetric(12, 10))
+                        .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.spacing_mut().item_spacing.y = 8.0;
 
@@ -13415,7 +13538,6 @@ impl DbCraftApp {
                                     selected_database = None;
                                     effective_database = None;
                                 }
-                                context_changed = true;
                             }
                             if scope == ObjectSearchScope::SingleDatabase {
                                 ui.label(
@@ -13450,32 +13572,14 @@ impl DbCraftApp {
                                 if let Some(database) = chosen_database {
                                     selected_database = Some(database.clone());
                                     effective_database = Some(database);
-                                    context_changed = true;
                                 }
                             }
-                            if ui
-                                .checkbox(
-                                    &mut ignore_case,
-                                    egui::RichText::new("忽略大小写")
-                                        .size(11.0)
-                                        .color(tokens.text.muted),
-                                )
-                                .changed()
-                            {
-                                context_changed = true;
-                            }
-                            if ui
-                                .checkbox(
-                                    &mut include_system,
-                                    egui::RichText::new("包含系统对象")
-                                        .size(11.0)
-                                        .color(tokens.text.muted),
-                                )
-                                .changed()
-                            {
-                                context_changed = true;
-                                include_system_changed = true;
-                            }
+                            ui.checkbox(
+                                &mut ignore_case,
+                                egui::RichText::new("忽略大小写")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
                         });
 
                         ui.horizontal(|ui| {
@@ -13503,7 +13607,7 @@ impl DbCraftApp {
                             )
                             .clicked()
                             {
-                                force_search = true;
+                                submit_search = true;
                             }
                         });
 
@@ -13545,7 +13649,6 @@ impl DbCraftApp {
                                 });
                             if match_defs != search_definitions {
                                 search_definitions = match_defs;
-                                definitions_changed = true;
                             }
                             ui.add_space(4.0);
                             ui.label(
@@ -13605,9 +13708,11 @@ impl DbCraftApp {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
-                                        let heading = if query.trim().is_empty() {
+                                        let heading = if !has_applied {
+                                            "尚未搜索".to_string()
+                                        } else if active_query.trim().is_empty() {
                                             "搜索结果".to_string()
-                                        } else if search_definitions && defining {
+                                        } else if defining {
                                             "正在搜索定义…".to_string()
                                         } else if matches.is_empty() {
                                             "没有结果".to_string()
@@ -13642,7 +13747,7 @@ impl DbCraftApp {
                                         ui.set_width(ui.available_width());
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "结果已达到上限 {limit} 条，请补充关键字或缩小范围。"
+                                                "结果已达到上限 {applied_limit} 条，请补充关键字或缩小范围。"
                                             ))
                                             .size(11.0)
                                             .color(tokens.status.warning),
@@ -13664,15 +13769,22 @@ impl DbCraftApp {
                                     ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                                     let row_width = ui.available_width().max(120.0);
                                     ui.set_width(row_width);
-                                    if query.trim().is_empty() {
+                                    if !has_applied {
+                                        search_empty_state(
+                                            ui,
+                                            "点击「搜索」开始查找对象。",
+                                            "输入对象名、表名、字段名或 SQL 片段后点击搜索。",
+                                            &tokens,
+                                        );
+                                    } else if active_query.trim().is_empty() {
                                         search_empty_state(
                                             ui,
                                             "按名称或定义搜索当前连接中的数据库对象。",
                                             "定义搜索可以按表名、字段名或业务关键字定位存储过程、函数、视图和触发器。",
                                             &tokens,
                                         );
-                                    } else if scope == ObjectSearchScope::SingleDatabase
-                                        && effective_database.is_none()
+                                    } else if active_scope == ObjectSearchScope::SingleDatabase
+                                        && active_database.is_none()
                                     {
                                         search_empty_state(
                                             ui,
@@ -13681,7 +13793,7 @@ impl DbCraftApp {
                                             &tokens,
                                         );
                                     } else if matches.is_empty() {
-                                        if search_definitions && defining {
+                                        if defining {
                                             ui.add_space(36.0);
                                             ui.vertical_centered(|ui| {
                                                 ui.spinner();
@@ -14252,14 +14364,30 @@ impl DbCraftApp {
                             ui.painter()
                                 .rect_filled(preview_line, 0.0, tokens.border.default);
                             let area = ui.available_rect_before_wrap();
-                            if matches!(item.target, SearchTarget::Table(_)) {
-                                preview_empty_state(
-                                    ui,
-                                    area,
-                                    "表没有 SQL 定义。",
-                                    "可查看数据，或在对象树/编辑器中查看表结构。",
-                                    &tokens,
-                                );
+                            if let SearchTarget::Table(table_ref) = &item.target {
+                                if !is_preview_target {
+                                    preview_empty_state(
+                                        ui,
+                                        area,
+                                        "选择一个结果查看表结构。",
+                                        "单击结果预览表结构，双击或 Enter 查看数据。",
+                                        &tokens,
+                                    );
+                                } else if let Some(table) = metadata.find_table(
+                                    table_ref.database.as_deref(),
+                                    table_ref.schema.as_deref(),
+                                    &table_ref.name,
+                                ) {
+                                    preview_table_structure_state(ui, area, table, &tokens);
+                                } else {
+                                    preview_empty_state(
+                                        ui,
+                                        area,
+                                        "未找到表结构。",
+                                        "请刷新元数据后重试。",
+                                        &tokens,
+                                    );
+                                }
                             } else if !is_preview_target {
                                 preview_empty_state(
                                     ui,
@@ -14293,22 +14421,23 @@ impl DbCraftApp {
                         },
                     );
                 });
+                });
             });
+
+        if let Some(response) = window_response {
+            finish_floating_window(
+                ctx,
+                &mut self.object_search_window_pos,
+                response.response.rect,
+                drag_delta,
+            );
+        }
 
         if let Some(text) = copy_text {
             ctx.copy_text(text);
         }
         self.show_object_search = open;
-        if !open {
-            self.object_search_connection_id = None;
-        }
-        self.object_search = query;
-        if context_changed {
-            selected = 0;
-            preview_target = None;
-            self.definition_search_due = None;
-            self.definition_matches.clear();
-        }
+        self.object_search = query.clone();
         self.object_search_selected = selected;
         self.object_search_kinds = kinds;
         self.object_search_collapsed = collapsed;
@@ -14316,26 +14445,42 @@ impl DbCraftApp {
         self.object_search_scope = scope;
         self.object_search_database = selected_database;
         self.object_search_ignore_case = ignore_case;
-        self.object_search_include_system = include_system;
         self.object_search_limit = limit;
         self.search_definitions = search_definitions;
-        if definitions_changed {
-            self.definition_search_due = None;
-            self.definition_matches.clear();
-        }
-        if include_system_changed {
-            let include = include_system || self.settings.show_system_objects;
-            self.refresh_metadata_with_system(connection.id, include);
-        }
-        if force_search {
+        if submit_search {
+            let submitted_query = query.trim().to_string();
+            let context_key = object_search_context_key(
+                &connection,
+                scope,
+                effective_database.as_deref(),
+                &submitted_query,
+                ignore_case,
+            );
+            let should_search_definitions =
+                search_definitions && submitted_query.chars().count() >= 2;
+            self.object_search_applied = Some(ObjectSearchApplied {
+                connection_id: connection.id,
+                context_key: context_key.clone(),
+                query: submitted_query,
+                scope,
+                database: effective_database.clone(),
+                ignore_case,
+                search_definitions,
+                limit,
+                kinds,
+            });
             self.object_search_previews.clear();
-            if search_definitions {
-                self.definition_search_job = None;
-                self.definition_matches.clear();
-                if let Some(key) = self.object_search_context_key() {
-                    self.definition_search_due = Some((key, Instant::now()));
-                }
+            self.definition_search_job = None;
+            self.definition_matches.clear();
+            self.object_search_selected = 0;
+            self.object_search_preview_target = None;
+            if should_search_definitions {
+                self.start_definition_search(&context_key);
             }
+        }
+        if !open {
+            self.object_search_connection_id = None;
+            self.reset_object_search_results();
         }
         if action.is_none()
             && activate
@@ -14415,7 +14560,17 @@ impl DbCraftApp {
         if performed {
             self.show_object_search = false;
             self.object_search_connection_id = None;
+            self.reset_object_search_results();
         }
+    }
+
+    fn reset_object_search_results(&mut self) {
+        self.object_search_applied = None;
+        self.definition_search_job = None;
+        self.definition_matches.clear();
+        self.object_search_previews.clear();
+        self.object_search_preview_target = None;
+        self.object_search_selected = 0;
     }
 
     fn object_search_definition(&mut self, item: &ObjectMatch) -> Result<String, String> {
@@ -14483,26 +14638,6 @@ impl DbCraftApp {
             .or_else(|| self.connections.list().first().cloned())
     }
 
-    fn object_search_context_key(&self) -> Option<String> {
-        let profile = self.object_search_profile()?;
-        let metadata = self.metadata.get(&profile.id).cloned().unwrap_or_default();
-        let visible = object_search_visible_databases(&profile, &metadata);
-        let effective = object_search_effective_database(
-            self.object_search_scope,
-            self.object_search_database.as_deref(),
-            &visible,
-            metadata.current_database.as_deref(),
-        );
-        Some(object_search_context_key(
-            &profile,
-            self.object_search_scope,
-            effective.as_deref(),
-            self.object_search.trim(),
-            self.object_search_ignore_case,
-            self.object_search_include_system,
-        ))
-    }
-
     fn poll_definition_search(&mut self, context: &str) {
         let Some(job) = &self.definition_search_job else {
             return;
@@ -14522,58 +14657,25 @@ impl DbCraftApp {
         }
     }
 
-    fn schedule_definition_search(&mut self, context: &str) {
-        if self.object_search.trim().chars().count() < 2 {
-            self.definition_matches.clear();
-            self.definition_search_due = None;
-            return;
-        }
-        if self.definition_search_job.is_some() {
-            return;
-        }
-        let now = Instant::now();
-        match &self.definition_search_due {
-            Some((due_context, at)) if due_context == context => {
-                if now >= *at {
-                    self.definition_search_due = None;
-                    self.start_definition_search(context);
-                }
-            }
-            Some(_) => {
-                self.definition_matches.clear();
-                self.definition_search_due =
-                    Some((context.to_string(), now + Duration::from_millis(350)));
-            }
-            None => {
-                self.definition_search_due =
-                    Some((context.to_string(), now + Duration::from_millis(350)));
-            }
-        }
-    }
-
     fn start_definition_search(&mut self, context: &str) {
-        let Some(profile) = self.object_search_profile() else {
+        let Some(applied) = self.object_search_applied.clone() else {
+            return;
+        };
+        let Some(profile) = self.connections.get(applied.connection_id).cloned() else {
             return;
         };
         let metadata = self.metadata.get(&profile.id).cloned().unwrap_or_default();
         let visible = object_search_visible_databases(&profile, &metadata);
         let effective = object_search_effective_database(
-            self.object_search_scope,
-            self.object_search_database.as_deref(),
+            applied.scope,
+            applied.database.as_deref(),
             &visible,
             metadata.current_database.as_deref(),
         );
-        let databases: Vec<String> = match self.object_search_scope {
+        let databases: Vec<String> = match applied.scope {
             ObjectSearchScope::SingleDatabase => effective.into_iter().collect(),
             ObjectSearchScope::AllDatabases => {
-                let mut list: Vec<String> = visible
-                    .iter()
-                    .filter(|database| {
-                        self.object_search_include_system
-                            || !is_system_database(profile.kind, database)
-                    })
-                    .cloned()
-                    .collect();
+                let mut list = visible;
                 if let Some(current) = metadata.current_database.as_ref()
                     && let Some(position) = list.iter().position(|database| database == current)
                 {
@@ -14588,8 +14690,8 @@ impl DbCraftApp {
             self.definition_matches.clear();
             return;
         }
-        let needle = self.object_search.trim().to_string();
-        let ignore_case = self.object_search_ignore_case;
+        let needle = applied.query;
+        let ignore_case = applied.ignore_case;
         let config = self.server_configs.get(&profile.id).cloned();
         let targets = vec![(profile.clone(), config, databases)];
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -19002,6 +19104,11 @@ impl<'a> ReferenceWindow<'a> {
     }
 }
 
+struct ModalHeaderMetrics {
+    rect: egui::Rect,
+    close_rect: Option<egui::Rect>,
+}
+
 fn modal_header(
     ui: &mut egui::Ui,
     title: &str,
@@ -19009,8 +19116,19 @@ fn modal_header(
     tokens: &Tokens,
     close: &mut bool,
 ) {
+    let _ = modal_header_with_metrics(ui, title, subtitle, tokens, close);
+}
+
+fn modal_header_with_metrics(
+    ui: &mut egui::Ui,
+    title: &str,
+    subtitle: &str,
+    tokens: &Tokens,
+    close: &mut bool,
+) -> ModalHeaderMetrics {
     let faint = faint_color(ui.visuals().dark_mode);
-    egui::Frame::new()
+    let mut close_rect = None;
+    let header_response = egui::Frame::new()
         .inner_margin(egui::Margin {
             left: 18,
             right: 18,
@@ -19038,11 +19156,12 @@ fn modal_header(
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                    if toolbar_icon_button(ui, "关闭", false, |p, rect, color| {
-                        Icon::Close.paint(p, rect, color);
-                    })
-                    .clicked()
-                    {
+                    let close_response =
+                        toolbar_icon_button(ui, "关闭", false, |p, rect, color| {
+                            Icon::Close.paint(p, rect, color);
+                        });
+                    close_rect = Some(close_response.rect);
+                    if close_response.clicked() {
                         *close = true;
                     }
                 });
@@ -19053,6 +19172,73 @@ fn modal_header(
         egui::Sense::hover(),
     );
     ui.painter().rect_filled(line, 0.0, tokens.border.default);
+    ModalHeaderMetrics {
+        rect: header_response.response.rect.union(line),
+        close_rect,
+    }
+}
+
+fn floating_window_default_pos(ctx: &egui::Context, default_size: egui::Vec2) -> egui::Pos2 {
+    let rect = ctx.content_rect();
+    let size = egui::vec2(
+        default_size.x.min((rect.width() - 24.0).max(320.0)),
+        default_size.y.min((rect.height() - 24.0).max(200.0)),
+    );
+    rect.center() - size * 0.5
+}
+
+fn floating_window_block_body_drag(ui: &mut egui::Ui, id_salt: &'static str) {
+    let _ = ui.interact(
+        ui.max_rect(),
+        egui::Id::unique(("floating-window-body-blocker", id_salt)),
+        egui::Sense::drag(),
+    );
+}
+
+fn floating_window_header_drag(
+    ui: &mut egui::Ui,
+    header: &ModalHeaderMetrics,
+    id: egui::Id,
+) -> egui::Vec2 {
+    let mut drag_rect = header.rect;
+    if let Some(close_rect) = header.close_rect {
+        drag_rect.max.x = (close_rect.left() - 4.0).max(drag_rect.left());
+    }
+    if drag_rect.width() <= 0.0 || drag_rect.height() <= 0.0 {
+        return egui::Vec2::ZERO;
+    }
+    let response = ui
+        .interact(drag_rect, id, egui::Sense::drag())
+        .on_hover_cursor(egui::CursorIcon::Grab);
+    if response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        response.drag_delta()
+    } else {
+        egui::Vec2::ZERO
+    }
+}
+
+fn finish_floating_window(
+    ctx: &egui::Context,
+    stored_pos: &mut Option<egui::Pos2>,
+    rect: egui::Rect,
+    drag_delta: egui::Vec2,
+) {
+    let content = ctx.content_rect();
+    let mut pos = (*stored_pos).unwrap_or(rect.min);
+    if drag_delta != egui::Vec2::ZERO {
+        let desired = pos + drag_delta;
+        let max_x = (content.right() - rect.width()).max(content.left());
+        let max_y = (content.bottom() - rect.height()).max(content.top());
+        pos = egui::pos2(
+            desired.x.clamp(content.left(), max_x),
+            desired.y.clamp(content.top(), max_y),
+        );
+        ctx.request_repaint();
+    } else {
+        pos = rect.min;
+    }
+    *stored_pos = Some(pos);
 }
 
 fn modal_footer(
@@ -21673,6 +21859,9 @@ fn search_button(
         font,
         text_color,
     );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, enabled, label)
+    });
     if enabled {
         response.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -21776,6 +21965,320 @@ fn preview_code_state(
         });
 }
 
+fn preview_table_structure_state(
+    ui: &mut egui::Ui,
+    area: egui::Rect,
+    table: &TableMeta,
+    tokens: &Tokens,
+) {
+    ui.painter().rect_filled(area, 0.0, tokens.surface.overlay);
+    let inner = area.shrink2(egui::vec2(14.0, 12.0));
+    if inner.width() <= 40.0 || inner.height() <= 20.0 {
+        return;
+    }
+    let clip = ui.clip_rect().intersect(area);
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_clip_rect(clip);
+    child.set_width(inner.width());
+    egui::ScrollArea::vertical()
+        .id_salt("object-search-preview-table-structure")
+        .max_height(inner.height())
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    egui::RichText::new("表结构")
+                        .strong()
+                        .size(12.0)
+                        .color(tokens.text.default),
+                );
+                ui.label(
+                    egui::RichText::new(format!("{} 列", table.columns.len()))
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
+                if let Some(comment) = table
+                    .comment
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|comment| !comment.is_empty())
+                {
+                    ui.label(
+                        egui::RichText::new(comment)
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(format!("列 ({})", table.columns.len()))
+                    .strong()
+                    .size(11.0)
+                    .color(tokens.text.default),
+            );
+            if table.columns.is_empty() {
+                ui.label(
+                    egui::RichText::new("未读取到列信息")
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
+            }
+            for column in &table.columns {
+                let mut tags = Vec::new();
+                if column.primary_key {
+                    tags.push("PK");
+                }
+                if column.auto_increment {
+                    tags.push("AUTO");
+                }
+                if column.not_null {
+                    tags.push("NOT NULL");
+                }
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.label(
+                        egui::RichText::new(&column.name)
+                            .monospace()
+                            .size(11.5)
+                            .strong()
+                            .color(tokens.text.default),
+                    );
+                    ui.label(
+                        egui::RichText::new(&column.data_type)
+                            .monospace()
+                            .size(11.0)
+                            .color(tokens.accent.default),
+                    );
+                    if !tags.is_empty() {
+                        ui.label(
+                            egui::RichText::new(tags.join(" · "))
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                        );
+                    }
+                    if let Some(default) = column
+                        .default_value
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|default| !default.is_empty())
+                    {
+                        ui.label(
+                            egui::RichText::new(format!("DEFAULT {default}"))
+                                .monospace()
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                        );
+                    }
+                    if let Some(computed) = column
+                        .computed
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|computed| !computed.is_empty())
+                    {
+                        let persisted = if column.persisted { " PERSISTED" } else { "" };
+                        ui.label(
+                            egui::RichText::new(format!("AS {computed}{persisted}"))
+                                .monospace()
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                        );
+                    }
+                    if let Some(collation) = column
+                        .collation
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|collation| !collation.is_empty())
+                    {
+                        ui.label(
+                            egui::RichText::new(format!("COLLATE {collation}"))
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                        );
+                    }
+                    if let Some(comment) = column
+                        .comment
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|comment| !comment.is_empty())
+                    {
+                        ui.label(
+                            egui::RichText::new(comment)
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                        );
+                    }
+                });
+            }
+
+            if !table.indexes.is_empty() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("索引 ({})", table.indexes.len()))
+                        .strong()
+                        .size(11.0)
+                        .color(tokens.text.default),
+                );
+                for index in &table.indexes {
+                    let tag = if index.primary {
+                        "PK"
+                    } else if index.unique {
+                        "UNIQUE"
+                    } else {
+                        "INDEX"
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(&index.name)
+                                .monospace()
+                                .size(11.0)
+                                .color(tokens.text.default),
+                        );
+                        ui.label(
+                            egui::RichText::new(tag)
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                        );
+                        ui.label(
+                            egui::RichText::new(index.columns.join(", "))
+                                .monospace()
+                                .size(10.5)
+                                .color(tokens.text.muted),
+                        );
+                        if !index.included.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "INCLUDE ({})",
+                                    index.included.join(", ")
+                                ))
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                            );
+                        }
+                        if let Some(filter) = index
+                            .filter
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|filter| !filter.is_empty())
+                        {
+                            ui.label(
+                                egui::RichText::new(format!("WHERE {filter}"))
+                                    .monospace()
+                                    .size(10.0)
+                                    .color(tokens.text.muted),
+                            );
+                        }
+                    });
+                }
+            }
+
+            if !table.foreign_keys.is_empty() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("外键 ({})", table.foreign_keys.len()))
+                        .strong()
+                        .size(11.0)
+                        .color(tokens.text.default),
+                );
+                for fk in &table.foreign_keys {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(&fk.name)
+                                .monospace()
+                                .size(11.0)
+                                .color(tokens.text.default),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "({}) → {}({}) ON DELETE {} ON UPDATE {}",
+                                fk.columns.join(", "),
+                                fk.referenced_table,
+                                fk.referenced_columns.join(", "),
+                                fk.on_delete,
+                                fk.on_update
+                            ))
+                            .size(10.0)
+                            .color(tokens.text.muted),
+                        );
+                    });
+                }
+            }
+
+            if !table.check_constraints.is_empty() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("CHECK 约束 ({})", table.check_constraints.len()))
+                        .strong()
+                        .size(11.0)
+                        .color(tokens.text.default),
+                );
+                for check in &table.check_constraints {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(&check.name)
+                                .monospace()
+                                .size(11.0)
+                                .color(tokens.text.default),
+                        );
+                        ui.label(
+                            egui::RichText::new(&check.expression)
+                                .monospace()
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                        );
+                    });
+                }
+            }
+
+            if !table.triggers.is_empty() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!("触发器 ({})", table.triggers.len()))
+                        .strong()
+                        .size(11.0)
+                        .color(tokens.text.default),
+                );
+                for trigger in &table.triggers {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(
+                            egui::RichText::new(&trigger.name)
+                                .monospace()
+                                .size(11.0)
+                                .color(tokens.text.default),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("{} {}", trigger.timing, trigger.events))
+                                .size(10.0)
+                                .color(tokens.text.muted),
+                        );
+                        if trigger.disabled {
+                            ui.label(
+                                egui::RichText::new("禁用")
+                                    .size(10.0)
+                                    .color(tokens.status.warning),
+                            );
+                        }
+                    });
+                }
+            }
+        });
+}
+
 fn preview_error_state(
     ui: &mut egui::Ui,
     area: egui::Rect,
@@ -21825,6 +22328,7 @@ fn object_search_visible_databases(
             databases.push(database);
         }
     }
+    databases.retain(|database| !is_system_database(connection.kind, database));
     databases
 }
 
@@ -21856,16 +22360,14 @@ fn object_search_context_key(
     database: Option<&str>,
     query: &str,
     ignore_case: bool,
-    include_system: bool,
 ) -> String {
     format!(
-        "{}|{:?}|{}|{}|{}|{}",
+        "{}|{:?}|{}|{}|{}",
         connection.id,
         scope,
         database.unwrap_or(""),
         query,
-        ignore_case,
-        include_system
+        ignore_case
     )
 }
 
@@ -26232,6 +26734,343 @@ mod app_tests {
         (app, ctx, data_dir)
     }
 
+    fn history_window_frame(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| app.show_history_window(ui.ctx()));
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn history_window_is_draggable_and_resizable() {
+        let (mut app, ctx, data_dir) = test_app();
+        app.show_history = true;
+        let mut time = 0.0;
+        let window_id = egui::Id::unique("history-window");
+        for _ in 0..3 {
+            let _ = history_window_frame(&ctx, &mut app, vec![], &mut time);
+        }
+        let rect = ctx
+            .memory(|memory| memory.area_rect(window_id))
+            .expect("history window must be visible");
+        let before_pos = app.history_window_pos.expect("history window position");
+        let start = egui::pos2(rect.left() + 160.0, rect.top() + 28.0);
+        let end = start + egui::vec2(90.0, 50.0);
+        let _ = history_window_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(start)],
+            &mut time,
+        );
+        let _ = history_window_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut time,
+        );
+        for step in 1..=6 {
+            let t = step as f32 / 6.0;
+            let pos = start + (end - start) * t;
+            let _ = history_window_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(pos)],
+                &mut time,
+            );
+        }
+        let _ = history_window_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut time,
+        );
+        for _ in 0..3 {
+            let _ = history_window_frame(&ctx, &mut app, vec![], &mut time);
+        }
+        let moved_pos = app.history_window_pos.expect("history window position");
+        assert!(
+            (moved_pos - before_pos - egui::vec2(90.0, 50.0)).length() < 2.0,
+            "header drag must move the window: before={before_pos:?}, after={moved_pos:?}"
+        );
+        let rect = ctx
+            .memory(|memory| memory.area_rect(window_id))
+            .expect("history window must remain visible");
+        assert!((rect.left() - moved_pos.x).abs() < 2.0);
+        assert!((rect.top() - moved_pos.y).abs() < 2.0);
+
+        let before_size = rect.size();
+        let corner = rect.right_bottom() - egui::vec2(4.0, 4.0);
+        let corner_end = corner + egui::vec2(80.0, 60.0);
+        let _ = history_window_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(corner)],
+            &mut time,
+        );
+        let _ = history_window_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: corner,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut time,
+        );
+        for step in 1..=6 {
+            let t = step as f32 / 6.0;
+            let pos = corner + (corner_end - corner) * t;
+            let _ = history_window_frame(
+                &ctx,
+                &mut app,
+                vec![egui::Event::PointerMoved(pos)],
+                &mut time,
+            );
+        }
+        let _ = history_window_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: corner_end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut time,
+        );
+        for _ in 0..3 {
+            let _ = history_window_frame(&ctx, &mut app, vec![], &mut time);
+        }
+        let resized = ctx
+            .memory(|memory| memory.area_rect(window_id))
+            .expect("history window must remain visible");
+        assert!(
+            resized.width() >= before_size.x + 75.0,
+            "bottom-right corner drag must widen the window: before={before_size:?}, after={:?}",
+            resized.size()
+        );
+        assert!(
+            resized.height() >= before_size.y + 55.0,
+            "bottom-right corner drag must grow the window: before={before_size:?}, after={:?}",
+            resized.size()
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    fn object_search_window_frame(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| app.show_object_search_window(ui.ctx()));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn click_object_search_button(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        time: &mut f64,
+        label: &str,
+    ) {
+        let _ = object_search_window_frame(ctx, app, vec![], time);
+        let output = object_search_window_frame(ctx, app, vec![], time);
+        let rect = accesskit_rect(&output, label)
+            .unwrap_or_else(|| panic!("object search button {label} not found"));
+        let pos = rect.center();
+        let _ = object_search_window_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerMoved(pos)],
+            time,
+        );
+        let _ = object_search_window_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+        let _ = object_search_window_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+    }
+
+    #[test]
+    fn object_search_runs_only_on_search_button_and_skips_system_objects() {
+        let (mut app, ctx, data_dir) = test_app();
+        app.show_object_search = true;
+        app.focus_object_search = false;
+        app.object_search = "user".into();
+        app.search_definitions = true;
+        let mut time = 0.0;
+        for _ in 0..4 {
+            let _ = object_search_window_frame(&ctx, &mut app, vec![], &mut time);
+        }
+        assert!(
+            app.object_search_applied.is_none(),
+            "typing/rendering must not execute a search before the button is clicked"
+        );
+        assert!(
+            app.definition_search_job.is_none(),
+            "definition search must not run before the button is clicked"
+        );
+
+        click_object_search_button(&ctx, &mut app, &mut time, "搜索");
+        let applied = app
+            .object_search_applied
+            .as_ref()
+            .expect("clicking search must apply the query");
+        assert_eq!(applied.query, "user");
+        assert_eq!(applied.connection_id, app.object_search_profile().unwrap().id);
+        assert!(app.definition_search_job.is_some());
+
+        app.object_search = "orders".into();
+        let _ = object_search_window_frame(&ctx, &mut app, vec![], &mut time);
+        let applied = app.object_search_applied.as_ref().unwrap();
+        assert_eq!(
+            applied.query, "user",
+            "draft edits must not replace the applied search until Search is clicked"
+        );
+
+        let sqlite = profile(1, "local", None);
+        let mut sqlite_meta = Metadata::default();
+        sqlite_meta.databases = vec![
+            "main".into(),
+            "temp".into(),
+            "sqlite_temp_master".into(),
+        ];
+        assert_eq!(
+            object_search_visible_databases(&sqlite, &sqlite_meta),
+            vec!["main".to_string()]
+        );
+        let mysql = ConnectionProfile {
+            kind: ConnectionKind::Mysql,
+            ..profile(2, "mysql", None)
+        };
+        let mut mysql_meta = Metadata::default();
+        mysql_meta.databases = vec![
+            "fanr".into(),
+            "mysql".into(),
+            "information_schema".into(),
+            "performance_schema".into(),
+            "sys".into(),
+        ];
+        assert_eq!(
+            object_search_visible_databases(&mysql, &mysql_meta),
+            vec!["fanr".to_string()]
+        );
+        let mssql = ConnectionProfile {
+            kind: ConnectionKind::Mssql,
+            ..profile(3, "mssql", None)
+        };
+        let mut mssql_meta = Metadata::default();
+        mssql_meta.databases = vec![
+            "master".into(),
+            "fanr".into(),
+            "msdb".into(),
+            "tempdb".into(),
+            "model".into(),
+        ];
+        assert_eq!(
+            object_search_visible_databases(&mssql, &mssql_meta),
+            vec!["fanr".to_string()]
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn object_search_close_button_closes_window() {
+        let (mut app, ctx, data_dir) = test_app();
+        app.show_object_search = true;
+        app.focus_object_search = false;
+        let mut time = 0.0;
+        for _ in 0..3 {
+            let _ = object_search_window_frame(&ctx, &mut app, vec![], &mut time);
+        }
+        click_object_search_button(&ctx, &mut app, &mut time, "关闭");
+        let _ = object_search_window_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            !app.show_object_search,
+            "clicking the close button must close the object search window"
+        );
+
+        app.show_object_search = true;
+        app.active_tab = None;
+        app.object_search_connection_id = None;
+        while let Some(id) = app.connections.list().first().map(|profile| profile.id) {
+            app.connections.remove(id);
+        }
+        assert!(app.object_search_profile().is_none());
+        for _ in 0..3 {
+            let _ = object_search_window_frame(&ctx, &mut app, vec![], &mut time);
+        }
+        click_object_search_button(&ctx, &mut app, &mut time, "关闭");
+        let _ = object_search_window_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            !app.show_object_search,
+            "clicking the close button must close the empty-state object search window"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
     fn export_modal_frame(
         ctx: &egui::Context,
         app: &mut DbCraftApp,
@@ -26251,6 +27090,64 @@ mod app_tests {
         let mut output = ctx.run_ui(raw, |ui| app.show_result_export_dialog(ui.ctx()));
         output.textures_delta.clear();
         output
+    }
+
+    fn output_texts(output: &egui::FullOutput) -> Vec<String> {
+        fn visit(shape: &egui::Shape, texts: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => texts.push(text.galley.text().to_string()),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, texts);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            visit(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    #[test]
+    fn object_search_shows_table_structure_for_selected_table() {
+        let (mut app, ctx, data_dir) = test_app();
+        app.show_object_search = true;
+        app.focus_object_search = false;
+        app.object_search = "users".into();
+        app.search_definitions = false;
+        app.object_search_kinds[ObjectSearchKind::Table.index()] = true;
+        app.object_search_scope = ObjectSearchScope::SingleDatabase;
+        app.object_search_database = None;
+        let mut time = 0.0;
+        click_object_search_button(&ctx, &mut app, &mut time, "搜索");
+        let mut output = None;
+        for _ in 0..4 {
+            output = Some(object_search_window_frame(&ctx, &mut app, vec![], &mut time));
+        }
+        let texts = output_texts(output.as_ref().unwrap());
+        assert!(
+            texts.iter().any(|text| text == "表结构"),
+            "selected table must render its structure in the preview pane: {texts:?}"
+        );
+        for column in ["id", "name", "email", "status", "created_at"] {
+            assert!(
+                texts.iter().any(|text| text == column),
+                "table structure preview is missing column {column}: {texts:?}"
+            );
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("表没有 SQL 定义")),
+            "table preview must not show the old no-definition placeholder: {texts:?}"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     fn accesskit_rect(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {

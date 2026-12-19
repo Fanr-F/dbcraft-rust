@@ -939,6 +939,7 @@ impl DbCraftApp {
                     .and_then(|index| self.tabs.get(index))
                     .map(|tab| tab.connection_id);
                 self.object_search = query;
+                self.reset_object_search_results();
                 self.show_object_search = true;
                 self.focus_object_search = true;
             }
@@ -957,6 +958,7 @@ impl DbCraftApp {
                     ObjectSearchScope::AllDatabases
                 };
                 self.object_search_database = database;
+                self.reset_object_search_results();
                 self.show_object_search = true;
                 self.focus_object_search = true;
             }
@@ -964,6 +966,7 @@ impl DbCraftApp {
                 self.object_search_connection_id = Some(id);
                 self.object_search_scope = ObjectSearchScope::SingleDatabase;
                 self.object_search_database = Some(database);
+                self.reset_object_search_results();
                 self.show_object_search = true;
                 self.focus_object_search = true;
             }
