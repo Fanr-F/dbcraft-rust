@@ -12857,12 +12857,18 @@ impl DbCraftApp {
         let mut selected = self.object_search_selected.min(matches.len().saturating_sub(1));
         let mut activate = false;
         let input_focused = ctx.memory(|memory| memory.has_focus(search_id));
+        if input_focused {
+            let enter =
+                ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            if enter {
+                submit_search = true;
+            }
+        }
         if input_focused && !matches.is_empty() {
-            let (down, up, enter) = ctx.input_mut(|input| {
+            let (down, up) = ctx.input_mut(|input| {
                 (
                     input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                     input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
                 )
             });
             if down || up {
@@ -12877,7 +12883,6 @@ impl DbCraftApp {
                 };
                 preview_target = Some(object_search_item_key(&matches[selected]));
             }
-            activate = enter;
         }
         if preview_target.is_none()
             && !input_focused
@@ -13072,7 +13077,7 @@ impl DbCraftApp {
                                 egui::TextEdit::singleline(&mut query)
                                     .id(search_id)
                                     .hint_text(
-                                        "输入对象名、表名、字段名或 SQL 片段（至少 2 个字符）",
+                                        "输入对象名、表名、字段名或 SQL 片段（至少 2 个字符，回车搜索）",
                                     )
                                     .desired_width(edit_width)
                                     .margin(egui::Margin::symmetric(10, 5))
@@ -13253,8 +13258,8 @@ impl DbCraftApp {
                                     if !has_applied {
                                         search_empty_state(
                                             ui,
-                                            "点击「搜索」开始查找对象。",
-                                            "输入对象名、表名、字段名或 SQL 片段后点击搜索。",
+                                            "输入关键字后按 Enter 或点击「搜索」。",
+                                            "输入对象名、表名、字段名或 SQL 片段后按 Enter 或点击搜索。",
                                             &tokens,
                                         );
                                     } else if active_query.trim().is_empty() {
@@ -13572,7 +13577,7 @@ impl DbCraftApp {
                                     ui,
                                     ui.available_rect_before_wrap(),
                                     "选择一个结果查看定义。",
-                                    "单击结果预览定义，双击或 Enter 打开定义。",
+                                    "单击结果预览定义，双击打开定义。",
                                     &tokens,
                                 );
                                 return;
@@ -13851,7 +13856,7 @@ impl DbCraftApp {
                                         ui,
                                         area,
                                         "选择一个结果查看表结构。",
-                                        "单击结果预览表结构，双击或 Enter 查看数据。",
+                                        "单击结果预览表结构，双击查看数据。",
                                         &tokens,
                                     );
                                 } else if let Some(table) = metadata.find_table(
@@ -13874,7 +13879,7 @@ impl DbCraftApp {
                                     ui,
                                     area,
                                     "选择一个结果查看定义。",
-                                    "单击结果预览定义，双击或 Enter 打开定义。",
+                                    "单击结果预览定义，双击打开定义。",
                                     &tokens,
                                 );
                             } else {
@@ -26377,6 +26382,73 @@ mod app_tests {
         assert_eq!(
             object_search_visible_databases(&mssql, &mssql_meta),
             vec!["fanr".to_string()]
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn object_search_enter_submits_search_without_closing_window() {
+        let (mut app, ctx, data_dir) = test_app();
+        app.show_object_search = true;
+        app.focus_object_search = false;
+        app.object_search = "users".into();
+        app.search_definitions = false;
+        app.object_search_kinds[ObjectSearchKind::Table.index()] = true;
+        app.object_search_scope = ObjectSearchScope::SingleDatabase;
+        app.object_search_database = None;
+        let mut time = 0.0;
+        for _ in 0..3 {
+            let _ = object_search_window_frame(&ctx, &mut app, vec![], &mut time);
+        }
+        let press_enter = |ctx: &egui::Context,
+                           app: &mut DbCraftApp,
+                           time: &mut f64| {
+            app.focus_object_search = true;
+            let _ = object_search_window_frame(ctx, app, vec![], time);
+            let _ = object_search_window_frame(
+                ctx,
+                app,
+                vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                time,
+            );
+        };
+
+        press_enter(&ctx, &mut app, &mut time);
+        assert!(
+            app.show_object_search,
+            "pressing Enter to search must keep the object search window open"
+        );
+        assert_eq!(
+            app.object_search_applied
+                .as_ref()
+                .expect("pressing Enter must apply the search")
+                .query,
+            "users"
+        );
+
+        // With existing results displayed, editing the query and pressing Enter
+        // must submit the new search instead of activating the selected result.
+        app.object_search = "user".into();
+        press_enter(&ctx, &mut app, &mut time);
+        assert!(
+            app.show_object_search,
+            "Enter must not activate a result and close the window"
+        );
+        assert_eq!(
+            app.object_search_applied
+                .as_ref()
+                .expect("Enter must apply the edited query")
+                .query,
+            "user"
         );
 
         drop(app);
