@@ -1,8 +1,31 @@
 use std::collections::{HashMap, HashSet};
 
 use dbcraft_core::DbValue;
-use egui_snarl::ui::{PinInfo, SnarlStyle, SnarlViewer, SnarlWidget};
+use egui::emath::TSTransform;
+use egui::{
+    Align2, Color32, FontFamily, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, Vec2, pos2,
+    vec2,
+};
+use egui_pop_core::theme::Tokens;
+use egui_snarl::ui::{
+    BackgroundPattern, PinWireInfo, SnarlPin, SnarlStyle, SnarlViewer, SnarlWidget, WireStyle,
+};
 use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
+
+const GRAPH_NODE_WIDTH: f32 = 272.0;
+const GRAPH_CARD_WIDTH: f32 = 252.0;
+const GRAPH_BODY_HEIGHT: f32 = 46.0;
+const GRAPH_NODE_HEIGHT: f32 = 84.0;
+const GRAPH_GAP_X: f32 = 68.0;
+const GRAPH_GAP_Y: f32 = 16.0;
+const GRAPH_PAD: f32 = 28.0;
+const GRAPH_VIEW_HEIGHT: f32 = 360.0;
+
+const SVG_NODE_WIDTH: f32 = 224.0;
+const SVG_NODE_HEIGHT: f32 = 76.0;
+const SVG_GAP_X: f32 = 56.0;
+const SVG_GAP_Y: f32 = 18.0;
+const SVG_PAD: f32 = 24.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PlanMode {
@@ -11,6 +34,43 @@ pub enum PlanMode {
     Tree,
     Raw,
     Table,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CostMode {
+    Subtree,
+    Operator,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GraphMetrics {
+    node_width: f32,
+    node_height: f32,
+    gap_x: f32,
+    gap_y: f32,
+    pad: f32,
+}
+
+const GRAPH_METRICS: GraphMetrics = GraphMetrics {
+    node_width: GRAPH_NODE_WIDTH,
+    node_height: GRAPH_NODE_HEIGHT,
+    gap_x: GRAPH_GAP_X,
+    gap_y: GRAPH_GAP_Y,
+    pad: GRAPH_PAD,
+};
+
+const SVG_METRICS: GraphMetrics = GraphMetrics {
+    node_width: SVG_NODE_WIDTH,
+    node_height: SVG_NODE_HEIGHT,
+    gap_x: SVG_GAP_X,
+    gap_y: SVG_GAP_Y,
+    pad: SVG_PAD,
+};
+
+#[derive(Clone, Copy, Debug)]
+struct GraphSlot {
+    pos: Pos2,
+    depth: usize,
 }
 
 /// One top-level statement parsed from a SQL Server Showplan XML batch.
@@ -23,11 +83,20 @@ pub struct MssqlStatementPlan {
 struct PlanNode {
     id: i64,
     detail: String,
-    cost: Option<f64>,
-    share: Option<f64>,
+    operation: String,
+    logical_operation: Option<String>,
+    object: Option<String>,
+    rows: Option<f64>,
+    cost_percent: Option<f64>,
+    parallel: bool,
+    warnings: Vec<String>,
+    depth: usize,
+    layout_pos: Pos2,
+    has_children: bool,
+    collapsed: bool,
+    selected: bool,
     matched: bool,
     dimmed: bool,
-    selected: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +104,100 @@ struct PlanDef {
     id: i64,
     parent: i64,
     detail: String,
+    operation: String,
+    logical_operation: Option<String>,
+    object: Option<String>,
+    estimated_rows: Option<f64>,
+    actual_rows: Option<f64>,
+    actual_time_ms: Option<f64>,
     cost: Option<f64>,
+    cost_percent: Option<f64>,
+    parallel: bool,
+    warnings: Vec<String>,
+    depth: usize,
+    child_count: usize,
+}
+
+#[derive(Debug, Default)]
+struct DetailAnalysis {
+    operation: String,
+    logical_operation: Option<String>,
+    object: Option<String>,
+    estimated_rows: Option<f64>,
+    actual_rows: Option<f64>,
+    actual_time_ms: Option<f64>,
+    cost: Option<f64>,
+    parallel: bool,
+}
+
+impl PlanDef {
+    fn new(id: i64, parent: i64, detail: String) -> Self {
+        let mut def = Self {
+            id,
+            parent,
+            detail,
+            operation: String::new(),
+            logical_operation: None,
+            object: None,
+            estimated_rows: None,
+            actual_rows: None,
+            actual_time_ms: None,
+            cost: None,
+            cost_percent: None,
+            parallel: false,
+            warnings: Vec::new(),
+            depth: 0,
+            child_count: 0,
+        };
+        def.refresh_analysis();
+        def
+    }
+
+    fn refresh_analysis(&mut self) {
+        let analysis = analyze_detail(&self.detail);
+        self.operation = analysis.operation;
+        self.logical_operation = analysis.logical_operation;
+        self.object = analysis.object;
+        self.estimated_rows = analysis.estimated_rows;
+        self.actual_rows = analysis.actual_rows;
+        self.actual_time_ms = analysis.actual_time_ms;
+        self.cost = analysis.cost;
+        self.parallel = analysis.parallel;
+    }
+
+    fn effective_rows(&self) -> Option<f64> {
+        self.actual_rows.or(self.estimated_rows)
+    }
+
+    fn matches_query(&self, needle: &str) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        self.detail.to_lowercase().contains(needle)
+            || self
+                .warnings
+                .iter()
+                .any(|warning| warning.to_lowercase().contains(needle))
+    }
+}
+
+/// Structured data for the node-detail side panel.
+#[derive(Clone, Debug)]
+pub struct PlanNodeDetail {
+    pub id: i64,
+    pub operation: String,
+    pub logical_operation: Option<String>,
+    pub object: Option<String>,
+    pub rows: Option<f64>,
+    pub estimated_rows: Option<f64>,
+    pub actual_rows: Option<f64>,
+    pub cost: Option<f64>,
+    pub cost_percent: Option<f64>,
+    pub actual_time_ms: Option<f64>,
+    pub parallel: bool,
+    pub warnings: Vec<String>,
+    pub fields: Vec<(String, String)>,
+    pub raw_detail: String,
 }
 
 /// One entry from a SQL Server Showplan `<MissingIndexes>` section.
@@ -123,31 +285,25 @@ impl MissingIndex {
     pub fn impact(&self) -> Option<f64> {
         self.impact
     }
+
+    /// Column groups shown under each missing-index suggestion.
+    pub fn column_groups_text(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.equality.is_empty() {
+            parts.push(format!("EQUALITY: {}", self.equality.join(", ")));
+        }
+        if !self.inequality.is_empty() {
+            parts.push(format!("INEQUALITY: {}", self.inequality.join(", ")));
+        }
+        if !self.include.is_empty() {
+            parts.push(format!("INCLUDE: {}", self.include.join(", ")));
+        }
+        parts.join(" · ")
+    }
 }
 
 fn mssql_quote(identifier: &str) -> String {
     format!("[{}]", identifier.replace(']', "]]"))
-}
-
-impl PlanDef {
-    fn new(id: i64, parent: i64, detail: String) -> Self {
-        let cost = parse_cost(&detail);
-        Self {
-            id,
-            parent,
-            detail,
-            cost,
-        }
-    }
-}
-
-struct LayoutCtx<'a> {
-    by_parent: &'a HashMap<i64, Vec<PlanDef>>,
-    next_leaf: usize,
-    count: usize,
-    visited: HashSet<i64>,
-    id_map: HashMap<i64, NodeId>,
-    total_cost: Option<f64>,
 }
 
 pub struct PlanView {
@@ -168,9 +324,17 @@ pub struct PlanView {
     /// Plan-level attributes collected from Showplan (DOP, memory grant,
     /// compile / query time, wait stats).
     info: Vec<String>,
-    /// Hides nodes whose cost is below this threshold in tree / table views
-    /// and dims them in the graph.
+    /// Ordered summary chips shown under the plan toolbar.
+    summary: Vec<(String, String)>,
+    parallel: bool,
+    degree_of_parallelism: Option<u32>,
+    warnings_count: usize,
+    /// Hides nodes whose cost percentage is below this threshold in tree /
+    /// table views and dims them in the graph.
     min_cost: f64,
+    collapsed_nodes: HashSet<i64>,
+    tree_collapsed: HashSet<i64>,
+    needs_fit: bool,
     /// Default extension when saving the raw plan text.
     raw_extension: &'static str,
 }
@@ -237,7 +401,7 @@ impl PlanView {
             .map(|def| format!("{} {}", def.id, def.detail))
             .collect::<Vec<_>>()
             .join("\n");
-        Self::from_defs(defs, raw)
+        Self::from_defs(defs, raw, CostMode::Subtree)
     }
 
     /// Builds a view from MySQL's `EXPLAIN FORMAT=JSON` output.
@@ -257,7 +421,16 @@ impl PlanView {
             mysql_query_block_detail(query_block),
         ));
         collect_mysql_children(query_block, root, &mut defs, &mut next_id);
-        let mut view = Self::from_defs(defs, text.to_string());
+        let mut view = Self::from_defs(defs, text.to_string(), CostMode::Subtree);
+        let mut summary = Vec::new();
+        if let Some(cost) = query_block
+            .pointer("/cost_info/query_cost")
+            .and_then(|value| value.as_str())
+        {
+            summary.push(("查询代价".to_string(), cost.to_string()));
+        }
+        summary.extend(view.summary);
+        view.summary = summary;
         view.raw_extension = "json";
         Ok(view)
     }
@@ -292,7 +465,11 @@ impl PlanView {
         if defs.is_empty() {
             return Err("EXPLAIN ANALYZE 没有返回计划节点".into());
         }
-        Ok(Self::from_defs(defs, text.to_string()))
+        let mut view = Self::from_defs(defs, text.to_string(), CostMode::Subtree);
+        let mut summary = vec![("计划类型".to_string(), "EXPLAIN ANALYZE".to_string())];
+        summary.extend(view.summary);
+        view.summary = summary;
+        Ok(view)
     }
 
     /// Builds a view from SQL Server's `SET SHOWPLAN_XML ON` output.
@@ -302,7 +479,7 @@ impl PlanView {
     /// `RunTimeCountersPerThread` children, whose counters are appended to the
     /// owning node.
     pub fn from_mssql_showplan_xml(xml: &str) -> Result<Self, String> {
-        let mut defs = Vec::new();
+        let mut defs: Vec<PlanDef> = Vec::new();
         let mut stack: Vec<i64> = Vec::new();
         let mut next_id = 1;
         let mut info = Vec::new();
@@ -313,6 +490,21 @@ impl PlanView {
         let mut seek_expressions: Vec<String> = Vec::new();
         let mut output_target: Option<i64> = None;
         let mut output_columns: Vec<String> = Vec::new();
+        let mut warning_target: Option<i64> = None;
+        let mut statement_type: Option<String> = None;
+        let mut statement_cost: Option<String> = None;
+        let mut statement_rows: Option<String> = None;
+        let mut stored_proc_name: Option<String> = None;
+        let mut degree_of_parallelism: Option<u32> = None;
+        let mut non_parallel_reason: Option<String> = None;
+        let mut memory_granted: Option<String> = None;
+        let mut memory_used: Option<String> = None;
+        let mut elapsed_time: Option<String> = None;
+        let mut cpu_time: Option<String> = None;
+        let mut waits: Vec<String> = Vec::new();
+        let mut stmt_depth = 0usize;
+        let mut top_stmt_count = 0usize;
+        let mut has_nested_stmt = false;
         let mut pos = 0;
         while let Some(offset) = xml[pos..].find('<') {
             let start = pos + offset;
@@ -323,12 +515,84 @@ impl PlanView {
             let tag = &xml[start + 1..end];
             let name = xml_tag_name(tag);
             let closing = tag.starts_with('/');
-            if !closing && name == "QueryPlan" {
+            if name == "StmtSimple" {
+                if closing {
+                    stmt_depth = stmt_depth.saturating_sub(1);
+                } else {
+                    let self_closing = tag.trim_end().ends_with('/');
+                    if stmt_depth == 0 {
+                        top_stmt_count += 1;
+                        if statement_type.is_none() {
+                            statement_type = xml_attr(tag, "StatementType");
+                        }
+                        if statement_cost.is_none() {
+                            statement_cost = xml_attr(tag, "StatementSubTreeCost");
+                        }
+                        if statement_rows.is_none() {
+                            statement_rows = xml_attr(tag, "StatementEstRows");
+                        }
+                    } else {
+                        has_nested_stmt = true;
+                    }
+                    if !self_closing {
+                        stmt_depth += 1;
+                    }
+                }
+            } else if !closing && name == "StoredProc" {
+                if stored_proc_name.is_none() {
+                    stored_proc_name = xml_attr(tag, "ProcName")
+                        .map(|value| unquote_mssql(&value))
+                        .filter(|value| !value.is_empty());
+                }
+            } else if name == "Warnings" {
+                let self_closing = tag.trim_end().ends_with('/');
+                if !closing
+                    && let Some(id) = stack.last().copied()
+                    && let Some(def) = defs.iter_mut().find(|def| def.id == id)
+                {
+                    for attribute in [
+                        "NoJoinPredicate",
+                        "ColumnsWithNoStatistics",
+                        "SpillToTempDb",
+                        "PlanAffectingConvert",
+                        "UnmatchedIndexes",
+                        "Wait",
+                    ] {
+                        if xml_attr(tag, attribute)
+                            .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"))
+                            && let Some(label) = mssql_warning_label(attribute)
+                        {
+                            push_plan_warning(def, label);
+                        }
+                    }
+                }
+                warning_target = if closing || self_closing {
+                    None
+                } else {
+                    stack.last().copied()
+                };
+            } else if let Some(id) = warning_target
+                && !closing
+                && let Some(label) = mssql_warning_label(name)
+            {
+                if let Some(def) = defs.iter_mut().find(|def| def.id == id) {
+                    push_plan_warning(def, label);
+                }
+            } else if !closing && name == "QueryPlan" {
                 if let Some(dop) = xml_attr(tag, "DegreeOfParallelism") {
                     info.push(format!("DOP: {dop}"));
+                    if let Ok(value) = dop.parse::<u32>()
+                        && value > 1
+                    {
+                        degree_of_parallelism =
+                            Some(degree_of_parallelism.unwrap_or(0).max(value));
+                    }
                 }
                 if let Some(reason) = xml_attr(tag, "NonParallelPlanReason") {
                     info.push(format!("non-parallel: {reason}"));
+                    if non_parallel_reason.is_none() {
+                        non_parallel_reason = Some(reason);
+                    }
                 }
                 let mut compile = Vec::new();
                 if let Some(time) = xml_attr(tag, "CompileTime") {
@@ -344,6 +608,12 @@ impl PlanView {
                     info.push(compile.join(" · "));
                 }
             } else if !closing && name == "MemoryGrantInfo" {
+                if let Some(granted) = xml_attr(tag, "GrantedMemory") {
+                    memory_granted.get_or_insert(granted);
+                }
+                if let Some(used) = xml_attr(tag, "MaxUsedMemory") {
+                    memory_used.get_or_insert(used);
+                }
                 let mut parts = Vec::new();
                 for (attribute, label) in [
                     ("GrantedMemory", "granted"),
@@ -359,6 +629,12 @@ impl PlanView {
                     info.push(format!("memory: {}", parts.join(" · ")));
                 }
             } else if !closing && name == "QueryTimeStats" {
+                if let Some(elapsed) = xml_attr(tag, "ElapsedTime") {
+                    elapsed_time.get_or_insert(elapsed);
+                }
+                if let Some(cpu) = xml_attr(tag, "CpuTime") {
+                    cpu_time.get_or_insert(cpu);
+                }
                 let mut parts = Vec::new();
                 if let Some(cpu) = xml_attr(tag, "CpuTime") {
                     parts.push(format!("cpu {cpu} ms"));
@@ -373,14 +649,20 @@ impl PlanView {
                 && name == "Wait"
                 && let Some(wait_type) = xml_attr(tag, "WaitType")
             {
+                let ms = xml_attr(tag, "WaitTimeMs");
+                let count = xml_attr(tag, "WaitCount");
                 let mut line = format!("wait: {wait_type}");
-                if let Some(ms) = xml_attr(tag, "WaitTimeMs") {
+                let mut summary = wait_type.clone();
+                if let Some(ms) = &ms {
                     line.push_str(&format!(" {ms} ms"));
+                    summary.push_str(&format!(" {ms} ms"));
                 }
-                if let Some(count) = xml_attr(tag, "WaitCount") {
+                if let Some(count) = &count {
                     line.push_str(&format!(" ×{count}"));
+                    summary.push_str(&format!(" ×{count}"));
                 }
                 info.push(line);
+                waits.push(summary);
             } else if name == "RelOp" {
                 if closing {
                     stack.pop();
@@ -558,10 +840,95 @@ impl PlanView {
         if defs.is_empty() {
             return Err("Showplan XML 中没有 RelOp 节点".into());
         }
-        let mut view = Self::from_defs(defs, xml.to_string());
+        if top_stmt_count == 1
+            && !has_nested_stmt
+            && let Some(operation) = statement_type
+                .as_deref()
+                .and_then(mssql_statement_root_operation)
+        {
+            let root_id = next_id;
+            let mut root_detail = operation;
+            let mut root_stats = Vec::new();
+            if let Some(rows) = &statement_rows {
+                root_stats.push(format!("rows: {rows}"));
+            }
+            if let Some(cost) = &statement_cost {
+                root_stats.push(format!("cost: {cost}"));
+            }
+            if !root_stats.is_empty() {
+                root_detail.push('\n');
+                root_detail.push_str(&root_stats.join(" · "));
+            }
+            let root = PlanDef::new(root_id, 0, root_detail);
+            for def in &mut defs {
+                if def.parent == 0 {
+                    def.parent = root_id;
+                }
+            }
+            defs.insert(0, root);
+        }
+        let mut view = Self::from_defs(defs, xml.to_string(), CostMode::Operator);
         view.missing_indexes = parse_missing_indexes(xml);
         view.info = info;
         view.raw_extension = "sqlplan";
+        view.degree_of_parallelism = degree_of_parallelism;
+        let parallel_nodes = view.defs.iter().filter(|def| def.parallel).count();
+        view.parallel = parallel_nodes > 0 || degree_of_parallelism.is_some_and(|dop| dop > 1);
+        let mut summary = Vec::new();
+        if let Some(value) = statement_type {
+            summary.push(("语句类型".to_string(), value));
+        }
+        if let Some(value) = stored_proc_name {
+            summary.push(("存储过程".to_string(), value));
+        }
+        if let Some(value) = statement_cost {
+            summary.push(("总代价".to_string(), value));
+        }
+        if let Some(value) = statement_rows {
+            summary.push(("估算行数".to_string(), value));
+        }
+        if view.warnings_count > 0 {
+            summary.push(("警告".to_string(), view.warnings_count.to_string()));
+        }
+        if let Some(value) = elapsed_time {
+            summary.push(("执行耗时".to_string(), format!("{value} ms")));
+        }
+        if let Some(value) = cpu_time {
+            summary.push(("执行 CPU".to_string(), format!("{value} ms")));
+        }
+        if let Some(value) = memory_granted {
+            summary.push(("内存授予".to_string(), format_kb_value(&value)));
+        }
+        if let Some(value) = memory_used {
+            summary.push(("内存峰值".to_string(), format_kb_value(&value)));
+        }
+        if !waits.is_empty() {
+            summary.push(("等待".to_string(), format_waits(&waits)));
+        }
+        summary.push((
+            "并行计划".to_string(),
+            if view.parallel { "是" } else { "否" }.to_string(),
+        ));
+        if let Some(dop) = view.degree_of_parallelism {
+            summary.push(("并行度".to_string(), dop.to_string()));
+        }
+        if parallel_nodes > 0 {
+            summary.push(("并行节点".to_string(), parallel_nodes.to_string()));
+        }
+        if !view.parallel
+            && let Some(reason) = non_parallel_reason
+        {
+            summary.push(("未并行原因".to_string(), reason));
+        }
+        if !view.missing_indexes.is_empty() {
+            summary.push(("缺失索引".to_string(), view.missing_indexes.len().to_string()));
+        }
+        if view.roots.len() == 1 {
+            summary.push(("节点数".to_string(), view.node_count.to_string()));
+        } else {
+            summary.push(("计划数".to_string(), view.roots.len().to_string()));
+        }
+        view.summary = summary;
         Ok(view)
     }
 
@@ -588,8 +955,10 @@ impl PlanView {
             .collect()
     }
 
-    fn from_defs(defs: Vec<PlanDef>, raw: String) -> Self {
-        let mut by_parent: HashMap<i64, Vec<PlanDef>> = HashMap::new();
+    fn from_defs(mut defs: Vec<PlanDef>, raw: String, cost_mode: CostMode) -> Self {
+        for def in &mut defs {
+            def.refresh_analysis();
+        }
         let mut children: HashMap<i64, Vec<i64>> = HashMap::new();
         let ids: HashSet<i64> = defs.iter().map(|def| def.id).collect();
         let total_cost = defs
@@ -603,31 +972,49 @@ impl PlanView {
             if def.parent == 0 || !ids.contains(&def.parent) {
                 roots.push(def.id);
             } else {
-                by_parent.entry(def.parent).or_default().push(def.clone());
                 children.entry(def.parent).or_default().push(def.id);
             }
         }
-
-        let mut snarl = Snarl::new();
-        let viewer = PlanViewer;
-        let mut layout = LayoutCtx {
-            by_parent: &by_parent,
-            next_leaf: 0,
-            count: 0,
-            visited: HashSet::new(),
-            id_map: HashMap::new(),
-            total_cost,
-        };
-        for root in &roots {
-            if let Some(def) = defs.iter().find(|def| def.id == *root) {
-                insert_subtree(&mut snarl, def, 0, &mut layout);
+        let mut depths: HashMap<i64, usize> = HashMap::new();
+        let mut pending: Vec<(i64, usize)> = roots.iter().map(|id| (*id, 0)).collect();
+        while let Some((id, depth)) = pending.pop() {
+            if depths.contains_key(&id) {
+                continue;
+            }
+            depths.insert(id, depth);
+            if let Some(kids) = children.get(&id) {
+                for kid in kids.iter().rev() {
+                    pending.push((*kid, depth + 1));
+                }
             }
         }
+        for def in &mut defs {
+            def.depth = depths.get(&def.id).copied().unwrap_or(0);
+            def.child_count = children.get(&def.id).map_or(0, Vec::len);
+        }
+        assign_cost_percent(&mut defs, &roots, &children, cost_mode);
+        let collapsed_nodes: HashSet<i64> = if defs.len() > 1000 {
+            defs.iter()
+                .filter(|def| def.depth >= 3 && def.child_count > 0)
+                .map(|def| def.id)
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let snarl = build_snarl(&defs, &roots, &children, &collapsed_nodes, None);
+        let warnings_count = defs.iter().map(|def| def.warnings.len()).sum();
+        let parallel = defs.iter().any(|def| def.parallel);
+        let node_count = defs.len();
+        let summary = if roots.len() > 1 {
+            vec![("计划数".to_string(), roots.len().to_string())]
+        } else {
+            vec![("节点数".to_string(), node_count.to_string())]
+        };
 
         Self {
             snarl,
-            viewer,
-            node_count: layout.count,
+            viewer: PlanViewer::default(),
+            node_count,
             mode: PlanMode::Graph,
             search: String::new(),
             raw,
@@ -640,7 +1027,14 @@ impl PlanView {
             missing_indexes: Vec::new(),
             comparison: None,
             info: Vec::new(),
+            summary,
+            parallel,
+            degree_of_parallelism: None,
+            warnings_count,
             min_cost: 0.0,
+            collapsed_nodes,
+            tree_collapsed: HashSet::new(),
+            needs_fit: true,
             raw_extension: "txt",
         }
     }
@@ -710,6 +1104,90 @@ impl PlanView {
         &self.missing_indexes
     }
 
+    pub fn summary_items(&self) -> &[(String, String)] {
+        &self.summary
+    }
+
+    pub fn parallel(&self) -> bool {
+        self.parallel
+    }
+
+    pub fn degree_of_parallelism(&self) -> Option<u32> {
+        self.degree_of_parallelism
+    }
+
+    pub fn warnings_count(&self) -> usize {
+        self.warnings_count
+    }
+
+    pub fn search_match_count(&self, query: &str) -> usize {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return 0;
+        }
+        self.defs
+            .iter()
+            .filter(|def| def.matches_query(&needle))
+            .count()
+    }
+
+    pub fn selected_node_id(&self) -> Option<i64> {
+        self.selected
+    }
+
+    pub fn selected_node_detail(&self) -> Option<PlanNodeDetail> {
+        let selected = self.selected?;
+        let def = self.defs.iter().find(|def| def.id == selected)?;
+        Some(build_node_detail(def))
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected = None;
+        for node in self.snarl.nodes_mut() {
+            node.selected = false;
+        }
+    }
+
+    pub fn select_node(&mut self, id: i64) {
+        self.selected = Some(id);
+        for node in self.snarl.nodes_mut() {
+            node.selected = node.id == id;
+        }
+    }
+
+    pub fn select_node_by_operation(&mut self, operation: &str) -> bool {
+        if let Some(id) = self
+            .defs
+            .iter()
+            .find(|def| def.operation == operation)
+            .map(|def| def.id)
+        {
+            self.select_node(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_graph_node_collapse(&mut self, id: i64) {
+        if !self.collapsed_nodes.remove(&id) {
+            self.collapsed_nodes.insert(id);
+        }
+        self.rebuild_graph();
+        self.needs_fit = true;
+    }
+
+    fn rebuild_graph(&mut self) {
+        self.snarl = build_snarl(
+            &self.defs,
+            &self.roots,
+            &self.children,
+            &self.collapsed_nodes,
+            self.selected,
+        );
+        self.apply_search();
+    }
+
     /// Renders one plan block body using the shared plan-view state without
     /// its own view toolbar (the plan pane owns the global toolbar).
     pub fn show_block(
@@ -736,7 +1214,6 @@ impl PlanView {
         }
         ui.separator();
         self.show_body(ui);
-        self.show_selected_detail(ui);
     }
 
     fn save_raw_plan(&mut self) {
@@ -773,9 +1250,9 @@ impl PlanView {
         if self.info.is_empty() {
             return;
         }
-        egui::CollapsingHeader::new("计划属性 / 等待")
+        egui::CollapsingHeader::new("计划属性 / 编译信息 / 等待")
             .id_salt("plan-info")
-            .default_open(true)
+            .default_open(false)
             .show(ui, |ui| {
                 for line in &self.info {
                     ui.add(
@@ -791,44 +1268,95 @@ impl PlanView {
     pub fn show_missing_indexes(
         ui: &mut egui::Ui,
         indexes: &[MissingIndex],
-    ) -> Option<String> {
+        notice: &mut Option<String>,
+    ) {
         if indexes.is_empty() {
-            return None;
+            return;
         }
+        let tokens = Tokens::of(ui.ctx());
         let mut copy: Option<String> = None;
         egui::CollapsingHeader::new(format!("缺失索引建议 ({})", indexes.len()))
             .id_salt("plan-missing-indexes")
             .default_open(true)
             .show(ui, |ui| {
-                ui.weak("来自优化器对当前语句的估算，仅供参考；创建前请确认索引名称与列顺序。");
-                for index in indexes {
-                    ui.horizontal(|ui| {
-                        ui.strong(index.table_label());
-                        if let Some(impact) = index.impact() {
-                            ui.weak(format!("预计提升 {impact:.1}%"));
-                        }
-                        let sql = index.create_sql();
-                        if sql.is_empty() {
-                            ui.weak("仅有 INCLUDE 列，无法单独建索引");
-                        } else {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("复制").clicked() {
-                                        copy = Some(sql.clone());
-                                    }
-                                },
-                            );
-                        }
-                    });
-                    let sql = index.create_sql();
-                    if !sql.is_empty() {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(sql).monospace().size(12.0))
-                                .wrap()
-                                .selectable(true),
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "来自 SQL Server MissingIndexes，请在测试环境评估后再执行",
+                        )
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                    );
+                    if let Some(text) = notice.as_deref() {
+                        ui.label(
+                            egui::RichText::new(text)
+                                .size(11.0)
+                                .color(tokens.status.success),
                         );
                     }
+                });
+                for index in indexes {
+                    egui::Frame::new()
+                        .fill(tokens.surface.panel)
+                        .stroke(egui::Stroke::new(1.0, tokens.border.default))
+                        .corner_radius(6)
+                        .inner_margin(egui::Margin::symmetric(8, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(index.table_label())
+                                        .monospace()
+                                        .strong()
+                                        .size(12.0)
+                                        .color(tokens.text.default),
+                                );
+                                if let Some(impact) = index.impact() {
+                                    pill_badge(
+                                        ui,
+                                        &format!("影响 {impact:.1}%"),
+                                        tokens.status.warning,
+                                        &tokens,
+                                    );
+                                }
+                                let sql = index.create_sql();
+                                if sql.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new("仅有 INCLUDE 列，无法单独建索引")
+                                            .size(11.0)
+                                            .color(tokens.text.muted),
+                                    );
+                                } else if ui.small_button("复制 SQL").clicked() {
+                                    copy = Some(sql.clone());
+                                }
+                            });
+                            let groups = index.column_groups_text();
+                            if !groups.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(groups)
+                                        .size(10.5)
+                                        .color(tokens.text.muted),
+                                );
+                            }
+                            let sql = index.create_sql();
+                            if !sql.is_empty() {
+                                egui::Frame::new()
+                                    .fill(tokens.surface.sunken)
+                                    .corner_radius(4)
+                                    .inner_margin(egui::Margin::symmetric(6, 4))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(sql)
+                                                    .monospace()
+                                                    .size(11.5)
+                                                    .color(tokens.text.default),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                    });
+                            }
+                        });
                     ui.add_space(4.0);
                 }
                 if indexes.len() > 1 && ui.small_button("复制全部建议").clicked() {
@@ -842,20 +1370,92 @@ impl PlanView {
                     );
                 }
             });
-        copy.map(|sql| {
+        if let Some(sql) = copy {
             ui.ctx().copy_text(sql);
-            "已复制缺失索引建议".to_string()
-        })
+            *notice = Some("已复制缺失索引建议".into());
+            ui.ctx().request_repaint();
+        }
     }
 
     fn show_body(&mut self, ui: &mut egui::Ui) {
         match self.mode {
             PlanMode::Graph => {
-                ui.weak("滚轮缩放 / 拖拽空白平移；点击节点查看完整属性");
+                let tokens = Tokens::of(ui.ctx());
+                ui.label(
+                    egui::RichText::new(
+                        "Ctrl + 滚轮缩放 / 拖拽空白平移；双击空白适配视图；点击节点查看完整属性",
+                    )
+                    .size(11.0)
+                    .color(tokens.text.muted),
+                );
+                self.viewer.tokens = (*tokens).clone();
+                let width = ui.available_width().max(240.0);
+                let viewport = Rect::from_min_size(
+                    ui.cursor().min,
+                    vec2(width, GRAPH_VIEW_HEIGHT),
+                );
+                self.viewer.viewport = viewport;
+                if self.needs_fit {
+                    if let Some(bounds) = graph_bounds(&self.snarl) {
+                        self.viewer.fit = Some(fit_graph_transform(bounds, viewport));
+                    }
+                    self.needs_fit = false;
+                }
+                let mut style = SnarlStyle::new();
+                style.collapsible = Some(false);
+                style.pin_size = Some(0.0);
+                style.header_drag_space = Some(Vec2::ZERO);
+                style.bg_frame = Some(
+                    Frame::new()
+                        .fill(tokens.surface.canvas)
+                        .stroke(Stroke::new(1.0, tokens.border.default))
+                        .corner_radius(8),
+                );
+                style.bg_pattern = Some(BackgroundPattern::grid(vec2(22.0, 22.0), 0.0));
+                style.bg_pattern_stroke = Some(Stroke::new(
+                    1.0,
+                    mix_color(tokens.surface.canvas, tokens.border.default, 0.35),
+                ));
+                style.wire_width = Some(1.5);
+                style.wire_style = Some(WireStyle::Bezier3);
+                style.wire_frame_size = Some(32.0);
+                style.min_scale = Some(0.25);
+                style.max_scale = Some(2.0);
+                style.select_fill = Some(Color32::TRANSPARENT);
+                style.select_stoke = Some(Stroke::NONE);
+                style.centering = Some(true);
+                // Snarl's Scene treats plain wheel input as panning, which
+                // fights the outer plan-list scroll area. Hide the scroll delta
+                // from Snarl while it draws; Ctrl+wheel uses egui's separate
+                // zoom delta and still zooms the graph. Restore afterwards so
+                // the enclosing ScrollArea handles normal wheel scrolling.
+                let saved_scroll_delta = ui.ctx().input(|input| input.smooth_scroll_delta);
+                if saved_scroll_delta != Vec2::ZERO {
+                    ui.ctx()
+                        .input_mut(|input| input.smooth_scroll_delta = Vec2::ZERO);
+                }
                 SnarlWidget::new()
                     .id_salt("explain-plan-graph")
-                    .style(SnarlStyle::new())
+                    .style(style)
+                    .min_size(vec2(width, GRAPH_VIEW_HEIGHT))
+                    .max_size(vec2(f32::INFINITY, GRAPH_VIEW_HEIGHT))
                     .show(&mut self.snarl, &mut self.viewer, ui);
+                if saved_scroll_delta != Vec2::ZERO {
+                    ui.ctx()
+                        .input_mut(|input| input.smooth_scroll_delta = saved_scroll_delta);
+                }
+                if let Some(id) = self.viewer.toggle_collapse.take() {
+                    self.toggle_graph_node_collapse(id);
+                } else {
+                    // Keep the tidy layout fixed even if a node frame drag was
+                    // started: snap any moved node back to its layout slot.
+                    let ids: Vec<NodeId> = self.snarl.node_ids().map(|(id, _)| id).collect();
+                    for id in ids {
+                        if let Some(info) = self.snarl.get_node_info_mut(id) {
+                            info.pos = info.value.layout_pos;
+                        }
+                    }
+                }
                 self.selected = self
                     .snarl
                     .nodes()
@@ -863,205 +1463,257 @@ impl PlanView {
                     .map(|node| node.id);
             }
             PlanMode::Tree => {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for root in self.roots.clone() {
-                            self.show_tree_node(ui, root);
-                        }
-                    });
+                let tokens = Tokens::of(ui.ctx());
+                let tokens = tokens.as_ref();
+                for root in self.roots.clone() {
+                    self.show_tree_node(ui, root, 0, tokens);
+                }
             }
             PlanMode::Raw => {
-                let mut raw = self.raw.clone();
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                egui::ScrollArea::both()
+                    .id_salt("plan-raw-scroll")
+                    .max_height(320.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.add(
-                            egui::TextEdit::multiline(&mut raw)
-                                .code_editor()
-                                .desired_rows(24)
-                                .desired_width(f32::INFINITY)
-                                .interactive(false),
+                            egui::Label::new(
+                                egui::RichText::new(&self.raw).monospace().size(11.5),
+                            )
+                            .wrap()
+                            .selectable(true),
                         );
                     });
             }
             PlanMode::Table => {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                let tokens = Tokens::of(ui.ctx());
+                let tokens = tokens.as_ref();
+                let mut new_selected = self.selected;
+                egui::Grid::new("plan-node-table")
+                    .striped(true)
+                    .num_columns(5)
+                    .spacing([14.0, 4.0])
                     .show(ui, |ui| {
-                        egui::Grid::new("plan-node-table")
-                            .striped(true)
-                            .num_columns(5)
-                            .show(ui, |ui| {
-                                ui.strong("节点");
-                                ui.strong("父");
-                                ui.strong("代价");
-                                ui.strong("占比");
-                                ui.strong("详情");
-                                ui.end_row();
-                                for def in &self.defs {
-                                    if !self.def_matches(def) {
-                                        continue;
-                                    }
-                                    let label = ui.selectable_label(
-                                        self.selected == Some(def.id),
-                                        plan_title(&def.detail, 56),
-                                    );
-                                    if label.clicked() {
-                                        self.selected = Some(def.id);
-                                    }
-                                    ui.label(def.parent.to_string());
-                                    ui.label(
-                                        def.cost
-                                            .map(|cost| format!("{cost:.4}"))
-                                            .unwrap_or_else(|| "-".into()),
-                                    );
-                                    ui.label(
-                                        self.share(def.cost)
-                                            .map(|share| format!("{share:.1}%"))
-                                            .unwrap_or_else(|| "-".into()),
-                                    );
-                                    ui.label(one_line(&def.detail)).on_hover_text(&def.detail);
-                                    ui.end_row();
-                                }
-                            });
+                        ui.strong("节点");
+                        ui.strong("父");
+                        ui.strong("代价");
+                        ui.strong("占比");
+                        ui.strong("详情");
+                        ui.end_row();
+                        for def in &self.defs {
+                            if !self.def_matches(def) {
+                                continue;
+                            }
+                            let title = match &def.logical_operation {
+                                Some(logical) => format!("{} · {logical}", def.operation),
+                                None => def.operation.clone(),
+                            };
+                            let selected = self.selected == Some(def.id);
+                            let label = ui.selectable_label(
+                                selected,
+                                egui::RichText::new(truncate_chars(&title, 48))
+                                    .size(12.0)
+                                    .color(if selected {
+                                        tokens.accent.hover
+                                    } else {
+                                        tokens.text.default
+                                    }),
+                            );
+                            if label.clicked() {
+                                new_selected = Some(def.id);
+                            }
+                            ui.label(def.parent.to_string());
+                            ui.label(
+                                def.cost
+                                    .map(|cost| format!("{cost:.4}"))
+                                    .unwrap_or_else(|| "-".into()),
+                            );
+                            ui.label(
+                                def.cost_percent
+                                    .map(|share| format!("{share:.1}%"))
+                                    .unwrap_or_else(|| "-".into()),
+                            );
+                            let detail = def
+                                .object
+                                .clone()
+                                .unwrap_or_else(|| one_line(&def.detail));
+                            ui.label(one_line(&detail)).on_hover_text(&def.detail);
+                            ui.end_row();
+                        }
                     });
+                self.selected = new_selected;
             }
         }
     }
 
-    fn show_selected_detail(&self, ui: &mut egui::Ui) {
-        if let Some(selected) = self.selected
-            && let Some(def) = self.defs.iter().find(|def| def.id == selected)
-        {
-            ui.separator();
-            ui.strong(format!("节点 {} 属性", def.id));
-            ui.add(
-                egui::Label::new(egui::RichText::new(&def.detail).monospace().size(12.0))
-                    .wrap()
-                    .selectable(true),
-            );
-            if let Some(cost) = def.cost {
-                ui.weak(match self.share(Some(cost)) {
-                    Some(share) => format!("代价 {cost:.4} · 占总代价 {share:.1}%"),
-                    None => format!("代价 {cost:.4}"),
-                });
-            }
-        }
-    }
-
-    /// Renders the plan tree as a standalone SVG document (dark background,
-    /// one box per node, curved connectors).
+    /// Renders the plan as a standalone left-to-right SVG document using the
+    /// reference dark palette, card layout, arrows and edge row labels.
     pub fn to_svg(&self) -> String {
-        const NODE_WIDTH: f32 = 240.0;
-        const NODE_HEIGHT: f32 = 58.0;
-
-        let mut positions: HashMap<i64, (f32, f32)> = HashMap::new();
-        let mut cursor_x = 20.0 + NODE_WIDTH / 2.0;
-        let mut max_bottom = NODE_HEIGHT + 20.0;
-        let mut visited = HashSet::new();
-        for root in &self.roots {
-            place_svg_node(
-                *root,
-                0,
-                &self.children,
-                &mut positions,
-                &mut cursor_x,
-                &mut max_bottom,
-                &mut visited,
-            );
+        let slots = layout_graph_slots_with(
+            &self.defs,
+            &self.roots,
+            &self.children,
+            &HashSet::new(),
+            SVG_METRICS,
+        );
+        if slots.is_empty() {
+            return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"320\" height=\"120\"></svg>\n"
+                .to_string();
         }
-        let width = (cursor_x + NODE_WIDTH / 2.0).max(320.0);
-        let height = max_bottom + 24.0;
+        let mut max_x = 0.0f32;
+        let mut max_y = 0.0f32;
+        for slot in slots.values() {
+            max_x = max_x.max(slot.pos.x + SVG_NODE_WIDTH);
+            max_y = max_y.max(slot.pos.y + SVG_NODE_HEIGHT);
+        }
+        let width = (max_x + SVG_PAD).max(320.0);
+        let height = (max_y + SVG_PAD).max(120.0);
+        let by_id: HashMap<i64, &PlanDef> = self.defs.iter().map(|def| (def.id, def)).collect();
+        let max_rows = self
+            .defs
+            .iter()
+            .filter(|def| slots.contains_key(&def.id))
+            .filter_map(PlanDef::effective_rows)
+            .fold(0.0f64, f64::max);
 
         let mut svg = String::new();
+        svg.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
         svg.push_str(&format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\">\n"
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\">\n"
         ));
-        svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#1e1e1e\"/>\n");
-        svg.push_str("<g font-family=\"Microsoft YaHei, Segoe UI, Arial, sans-serif\">\n");
+        let summary = self
+            .summary
+            .iter()
+            .map(|(label, value)| format!("{label} {value}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        svg.push_str(&format!(
+            "<title>{}</title>\n",
+            xml_escape(if summary.is_empty() {
+                "DBCraft 执行计划"
+            } else {
+                &summary
+            })
+        ));
+        svg.push_str("<defs><marker id=\"plan-arrow\" viewBox=\"0 0 10 10\" refX=\"10\" refY=\"5\" markerWidth=\"8\" markerHeight=\"8\" markerUnits=\"userSpaceOnUse\" orient=\"auto-start-reverse\"><path d=\"M 0 0 L 10 5 L 0 10 z\" fill=\"#475569\"/></marker></defs>\n");
+        svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#0b1120\"/>\n");
+        svg.push_str("<g font-family=\"Cascadia Code, JetBrains Mono, Consolas, Microsoft YaHei, monospace\">\n");
 
-        for (parent, children) in &self.children {
-            let Some(&(parent_left, parent_top)) = positions.get(parent) else {
+        for def in &self.defs {
+            let Some(parent) = slots.get(&def.id) else {
                 continue;
             };
-            let px = parent_left + NODE_WIDTH / 2.0;
-            let py = parent_top + NODE_HEIGHT;
-            for child in children {
-                let Some(&(child_left, child_top)) = positions.get(child) else {
+            let Some(children) = self.children.get(&def.id) else {
+                continue;
+            };
+            for child_id in children {
+                let Some(child) = slots.get(child_id) else {
                     continue;
                 };
-                let cx = child_left + NODE_WIDTH / 2.0;
+                let start_x = child.pos.x;
+                let start_y = child.pos.y + SVG_NODE_HEIGHT / 2.0;
+                let end_x = parent.pos.x + SVG_NODE_WIDTH;
+                let end_y = parent.pos.y + SVG_NODE_HEIGHT / 2.0;
+                let bend = ((start_x - end_x) / 2.0).max(24.0);
+                let rows = by_id.get(child_id).and_then(|def| def.effective_rows());
+                let stroke_width = svg_edge_width(rows, max_rows);
                 svg.push_str(&format!(
-                    "<path d=\"M {px:.1} {py:.1} C {px:.1} {:.1}, {cx:.1} {:.1}, {cx:.1} {child_top:.1}\" fill=\"none\" stroke=\"#6b7280\" stroke-width=\"1.5\"/>\n",
-                    py + 22.0,
-                    child_top - 22.0
+                    "<path d=\"M {start_x:.1} {start_y:.1} C {:.1} {start_y:.1}, {:.1} {end_y:.1}, {end_x:.1} {end_y:.1}\" fill=\"none\" stroke=\"#475569\" stroke-width=\"{stroke_width:.2}\" stroke-linecap=\"round\" marker-end=\"url(#plan-arrow)\" />\n",
+                    start_x - bend,
+                    end_x + bend
                 ));
+                if let Some(rows) = rows {
+                    svg.push_str(&format!(
+                        "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"middle\" fill=\"#94a3b8\" font-size=\"9\">{}</text>\n",
+                        (start_x + end_x) / 2.0,
+                        (start_y + end_y) / 2.0 - 6.0,
+                        xml_escape(&format_row_count(rows))
+                    ));
+                }
             }
         }
 
         for def in &self.defs {
-            let Some(&(left, top)) = positions.get(&def.id) else {
+            let Some(slot) = slots.get(&def.id) else {
                 continue;
             };
-            let title = truncate_chars(&format!("{} · {}", def.id, plan_title(&def.detail, 60)), 34);
-            let mut stats = def
-                .detail
-                .lines()
-                .skip(1)
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .collect::<Vec<_>>()
-                .join(" · ");
-            if let Some(cost) = def.cost {
-                if !stats.is_empty() {
-                    stats.push_str(" · ");
-                }
-                stats.push_str(&format!("{cost:.4}"));
-                if let Some(share) = self.share(Some(cost)) {
-                    stats.push_str(&format!(" ({share:.1}%)"));
-                }
-            }
-            let stats = truncate_chars(&stats, 40);
+            let x = slot.pos.x;
+            let y = slot.pos.y;
+            let border = if def.warnings.is_empty() {
+                "#334155"
+            } else {
+                "#fbbf24"
+            };
             svg.push_str(&format!(
-                "<rect x=\"{left:.1}\" y=\"{top:.1}\" width=\"{NODE_WIDTH:.0}\" height=\"{NODE_HEIGHT:.0}\" rx=\"6\" fill=\"#2b2d31\" stroke=\"#5b6472\"/>\n"
+                "<g><rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{SVG_NODE_WIDTH:.0}\" height=\"{SVG_NODE_HEIGHT:.0}\" rx=\"8\" fill=\"#0f172a\" stroke=\"{border}\" stroke-width=\"1\"/>\n"
             ));
+            let operation = truncate_chars(&def.operation, 26);
             svg.push_str(&format!(
-                "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#e5e7eb\" font-size=\"12\" font-weight=\"600\">{}</text>\n",
-                left + 12.0,
-                top + 23.0,
-                xml_escape(&title)
+                "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#e2e8f0\" font-size=\"12\" font-weight=\"600\">{}</text>\n",
+                x + 10.0,
+                y + 21.0,
+                xml_escape(&operation)
             ));
-            if !stats.is_empty() {
+            let object = def
+                .object
+                .clone()
+                .or_else(|| def.logical_operation.clone())
+                .unwrap_or_default();
+            if !object.is_empty() {
                 svg.push_str(&format!(
-                    "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#9ca3af\" font-size=\"11\">{}</text>\n",
-                    left + 12.0,
-                    top + 43.0,
-                    xml_escape(&stats)
+                    "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#94a3b8\" font-size=\"10\">{}</text>\n",
+                    x + 10.0,
+                    y + 40.0,
+                    xml_escape(&truncate_chars(&object, 34))
                 ));
             }
+            let mut meta = Vec::new();
+            if let Some(percent) = def.cost_percent {
+                meta.push(format!("{:.0}%", percent.round()));
+            }
+            if let Some(rows) = def.effective_rows() {
+                meta.push(format!("{} 行", format_row_count(rows)));
+            }
+            if def.parallel {
+                meta.push("并行".to_string());
+            }
+            if !meta.is_empty() {
+                svg.push_str(&format!(
+                    "<text x=\"{:.1}\" y=\"{:.1}\" fill=\"#38bdf8\" font-size=\"10\">{}</text>\n",
+                    x + 10.0,
+                    y + 60.0,
+                    xml_escape(&meta.join(" · "))
+                ));
+            }
+            svg.push_str("</g>\n");
         }
         svg.push_str("</g>\n</svg>\n");
         svg
     }
 
-    fn share(&self, cost: Option<f64>) -> Option<f64> {
-        let total = self.total_cost?;
-        let cost = cost?;
-        (total > 0.0).then(|| cost / total * 100.0)
-    }
-
     fn apply_search(&mut self) {
-        let needle = self.search.to_lowercase();
+        let needle = self.search.trim().to_lowercase();
+        let active = !needle.is_empty();
         let threshold = self.min_cost;
         for node in self.snarl.nodes_mut() {
-            node.matched = !needle.is_empty() && node.detail.to_lowercase().contains(&needle);
-            node.dimmed = threshold > 0.0
-                && node.cost.is_none_or(|cost| cost < threshold);
+            let matched = active
+                && (node.detail.to_lowercase().contains(&needle)
+                    || node
+                        .warnings
+                        .iter()
+                        .any(|warning| warning.to_lowercase().contains(&needle)));
+            let low_cost = threshold > 0.0 && node.cost_percent.unwrap_or(0.0) < threshold;
+            node.matched = matched;
+            node.dimmed = !node.selected && ((active && !matched) || low_cost);
         }
     }
 
-    fn show_tree_node(&mut self, ui: &mut egui::Ui, id: i64) {
+    fn show_tree_node(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: i64,
+        depth: usize,
+        tokens: &Tokens,
+    ) {
         if !self.tree_visible(id) {
             return;
         }
@@ -1069,38 +1721,154 @@ impl PlanView {
             return;
         };
         let children = self.children.get(&id).cloned().unwrap_or_default();
-        if children.is_empty() {
-            let label = ui.selectable_label(
-                self.selected == Some(id),
-                format!("{} · {}", def.id, plan_title(&def.detail, 90)),
-            );
-            if label.clicked() {
-                self.selected = Some(id);
+        let collapsed = self.tree_collapsed.contains(&id);
+        let selected = self.selected == Some(id);
+        let matched = !self.search.trim().is_empty() && self.def_matches(&def);
+        let has_warning = !def.warnings.is_empty();
+        let row_fill = if selected {
+            mix_color(tokens.surface.canvas, tokens.accent.default, 0.14)
+        } else if matched {
+            mix_color(tokens.surface.canvas, tokens.accent.default, 0.08)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke_color = if selected {
+            tokens.accent.default
+        } else if matched {
+            mix_color(tokens.border.default, tokens.accent.default, 0.6)
+        } else if has_warning {
+            mix_color(tokens.border.default, tokens.status.warning, 0.35)
+        } else {
+            Color32::TRANSPARENT
+        };
+        let mut toggle = false;
+        let mut title_clicked = false;
+        let inner = Frame::new()
+            .fill(row_fill)
+            .stroke(Stroke::new(if selected { 1.0 } else { 0.8 }, stroke_color))
+            .corner_radius(5)
+            .inner_margin(egui::Margin::symmetric(6, 3))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add_space(depth as f32 * 16.0);
+                    if children.is_empty() {
+                        ui.add_space(18.0);
+                    } else {
+                        let arrow = if collapsed { "▸" } else { "▾" };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(arrow)
+                                        .size(11.0)
+                                        .color(tokens.text.muted),
+                                )
+                                .frame(false)
+                                .small(),
+                            )
+                            .clicked()
+                        {
+                            toggle = true;
+                        }
+                    }
+                    let title = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(truncate_chars(&def.operation, 46))
+                                .strong()
+                                .size(12.0)
+                                .color(tokens.text.default),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    if title.clicked() {
+                        title_clicked = true;
+                    }
+                    title.on_hover_text(&def.detail);
+                    if def.parallel {
+                        pill_badge(ui, "并行", tokens.status.info, tokens);
+                    }
+                    if let Some(logical) = &def.logical_operation {
+                        ui.label(
+                            egui::RichText::new(truncate_chars(logical, 24))
+                                .size(11.0)
+                                .color(tokens.text.muted),
+                        );
+                    }
+                    if let Some(object) = &def.object {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(truncate_chars(object, 32))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            )
+                            .sense(Sense::click()),
+                        )
+                        .on_hover_text(object);
+                    }
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            if has_warning {
+                                ui.label(
+                                    egui::RichText::new("!")
+                                        .strong()
+                                        .size(11.0)
+                                        .color(tokens.status.warning),
+                                )
+                                .on_hover_text(def.warnings.join("、"));
+                            }
+                            if let Some(rows) = def.effective_rows() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} 行",
+                                        format_row_count(rows)
+                                    ))
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                                );
+                            }
+                            if let Some(percent) = def.cost_percent {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{:.0}%",
+                                        percent.round()
+                                    ))
+                                    .strong()
+                                    .size(11.0)
+                                    .color(tokens.accent.default),
+                                );
+                            }
+                        },
+                    );
+                });
+            });
+        let row_response = ui.interact(
+            inner.response.rect,
+            ui.scope_id().with(("plan-tree-row", id)),
+            Sense::click(),
+        );
+        if toggle {
+            if !self.tree_collapsed.remove(&id) {
+                self.tree_collapsed.insert(id);
             }
-            if !self.search.is_empty() && self.def_matches(&def) {
-                ui.weak("  搜索命中");
-            }
-            return;
         }
-        let response = egui::CollapsingHeader::new(format!(
-            "{} · {}",
-            def.id,
-            plan_title(&def.detail, 90)
-        ))
-        .id_salt(("plan-tree", id))
-        .default_open(true)
-        .show(ui, |ui| {
-            for child in children {
-                self.show_tree_node(ui, child);
-            }
-        });
-        if response.header_response.clicked() {
+        if title_clicked || (row_response.clicked() && !toggle) {
             self.selected = Some(id);
+        }
+        if !children.is_empty() && !collapsed {
+            for child in children {
+                self.show_tree_node(ui, child, depth + 1, tokens);
+            }
         }
     }
 
     fn tree_visible(&self, id: i64) -> bool {
-        if self.search.is_empty() && self.min_cost <= 0.0 {
+        if self.selected == Some(id) {
+            return true;
+        }
+        if self.search.trim().is_empty() && self.min_cost <= 0.0 {
             return true;
         }
         self.def_matches_id(id)
@@ -1111,10 +1879,11 @@ impl PlanView {
     }
 
     fn def_matches(&self, def: &PlanDef) -> bool {
-        let search_ok = self.search.is_empty()
-            || def.detail.to_lowercase().contains(&self.search.to_lowercase());
+        let needle = self.search.trim().to_lowercase();
+        let search_ok = needle.is_empty() || def.matches_query(&needle);
         let cost_ok = self.min_cost <= 0.0
-            || def.cost.is_some_and(|cost| cost >= self.min_cost);
+            || def.cost_percent.unwrap_or(0.0) >= self.min_cost
+            || self.selected == Some(def.id);
         search_ok && cost_ok
     }
 
@@ -1150,51 +1919,719 @@ fn xml_escape(text: &str) -> String {
     escaped
 }
 
-#[allow(clippy::too_many_arguments)]
-fn place_svg_node(
-    id: i64,
-    depth: usize,
-    children: &HashMap<i64, Vec<i64>>,
-    positions: &mut HashMap<i64, (f32, f32)>,
-    cursor_x: &mut f32,
-    max_bottom: &mut f32,
-    visited: &mut HashSet<i64>,
-) -> f32 {
-    const NODE_WIDTH: f32 = 240.0;
-    const NODE_HEIGHT: f32 = 58.0;
-    const COLUMN_GAP: f32 = 36.0;
-    const LEVEL_GAP: f32 = 46.0;
-    if !visited.insert(id) {
-        return positions
-            .get(&id)
-            .map(|(left, _)| left + NODE_WIDTH / 2.0)
-            .unwrap_or(*cursor_x);
+fn mssql_statement_root_operation(statement_type: &str) -> Option<String> {
+    let trimmed = statement_type.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    let mut centers = Vec::new();
-    if let Some(kids) = children.get(&id) {
-        for kid in kids {
-            centers.push(place_svg_node(
-                *kid,
-                depth + 1,
-                children,
-                positions,
-                cursor_x,
-                max_bottom,
-                visited,
-            ));
+    let upper = trimmed.to_ascii_uppercase();
+    // EXEC / stored-procedure batches already contain their internal statements;
+    // keep those as one plan block without an extra wrapper root.
+    if upper.starts_with("EXEC") {
+        return None;
+    }
+    Some(upper)
+}
+
+fn mssql_warning_label(name: &str) -> Option<&'static str> {
+    match name {
+        "NoJoinPredicate" => Some("无连接谓词"),
+        "ColumnsWithNoStatistics" => Some("统计信息缺失"),
+        "SpillToTempDb" => Some("溢出到 tempdb"),
+        "PlanAffectingConvert" => Some("隐式转换影响计划"),
+        "UnmatchedIndexes" => Some("索引未匹配"),
+        "Wait" => Some("等待"),
+        _ => None,
+    }
+}
+
+fn push_plan_warning(def: &mut PlanDef, label: &str) {
+    if !def.warnings.iter().any(|warning| warning == label) {
+        def.warnings.push(label.to_string());
+    }
+}
+
+fn format_kb_value(value: &str) -> String {
+    let Ok(kb) = value.trim().parse::<f64>() else {
+        return format!("{value} KB");
+    };
+    if kb >= 1024.0 * 1024.0 {
+        format!("{:.1} GB", kb / 1024.0 / 1024.0)
+    } else if kb >= 1024.0 {
+        format!("{:.1} MB", kb / 1024.0)
+    } else {
+        format!("{kb:.0} KB")
+    }
+}
+
+fn format_waits(waits: &[String]) -> String {
+    let shown = waits.iter().take(3).cloned().collect::<Vec<_>>().join("，");
+    if waits.len() > 3 {
+        format!("{shown} 等 {} 项", waits.len())
+    } else {
+        shown
+    }
+}
+
+pub fn format_row_count(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    if value >= 1_000_000.0 {
+        return format!("{:.1}M", value / 1_000_000.0);
+    }
+    if value >= 10_000.0 {
+        return format!("{:.1}K", value / 1000.0);
+    }
+    format_with_commas(value.round().max(0.0) as u64)
+}
+
+fn format_with_commas(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, character) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(character);
+    }
+    out
+}
+
+fn mix_color(base: Color32, overlay: Color32, amount: f32) -> Color32 {
+    let mix = |a: u8, b: u8| -> u8 {
+        (a as f32 + (b as f32 - a as f32) * amount.clamp(0.0, 1.0)).round() as u8
+    };
+    Color32::from_rgb(
+        mix(base.r(), overlay.r()),
+        mix(base.g(), overlay.g()),
+        mix(base.b(), overlay.b()),
+    )
+}
+
+fn pill_badge(ui: &mut egui::Ui, text: &str, color: Color32, _tokens: &Tokens) -> egui::Response {
+    let font = FontId::new(9.5, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_string(), font, color);
+    let width = (galley.size().x + 10.0).max(18.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 16.0), Sense::hover());
+    ui.painter().rect_filled(
+        rect,
+        8.0,
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34),
+    );
+    ui.painter().galley(
+        pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
+    response
+}
+
+fn operation_chip(operation: &str) -> &'static str {
+    let op = operation.to_ascii_lowercase();
+    let op = op.trim();
+    if op == "select" {
+        "SQL"
+    } else if op.contains("scan") {
+        "SCAN"
+    } else if op.contains("seek") || op.contains("lookup") {
+        "SEEK"
+    } else if op.contains("loop")
+        || op.contains("join")
+        || op.contains("merge")
+        || op.contains("hash match")
+    {
+        "JOIN"
+    } else if op.contains("sort") {
+        "SORT"
+    } else if op.contains("aggregate") || op.contains("group") {
+        "AGG"
+    } else if op.contains("parallel") || op.contains("exchange") {
+        "PAR"
+    } else if op.contains("spool") {
+        "SPOOL"
+    } else if op.contains("insert")
+        || op.contains("update")
+        || op.contains("delete")
+        || op.contains("merge")
+    {
+        "DML"
+    } else {
+        "OP"
+    }
+}
+
+fn chip_color(code: &str, tokens: &Tokens) -> Color32 {
+    match code {
+        "SCAN" => tokens.status.success,
+        "SEEK" => tokens.accent.default,
+        "JOIN" => tokens.status.warning,
+        "SORT" | "AGG" => tokens.status.info,
+        "PAR" | "SPOOL" => tokens.text.muted,
+        "SQL" => tokens.accent.default,
+        "DML" => tokens.status.danger,
+        _ => tokens.text.muted,
+    }
+}
+
+fn layout_fit_galley(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut limit = chars.len();
+    loop {
+        let mut candidate: String = chars.iter().take(limit).collect();
+        if limit < chars.len() {
+            candidate.push('…');
+        }
+        let galley = painter.layout_no_wrap(candidate, font.clone(), color);
+        if galley.size().x <= max_width || limit == 0 {
+            return galley;
+        }
+        limit -= 1;
+    }
+}
+
+fn strip_metric_suffix(line: &str) -> &str {
+    let trimmed = line.trim();
+    if let Some(position) = trimmed.find(" (cost=") {
+        trimmed[..position].trim()
+    } else {
+        trimmed
+    }
+}
+
+fn value_after<'a>(text: &'a str, marker: &str) -> Option<&'a str> {
+    let position = text.find(marker)?;
+    Some(&text[position + marker.len()..])
+}
+
+fn leading_number(text: &str) -> Option<f64> {
+    let trimmed = text.trim_start();
+    let number: String = trimmed
+        .chars()
+        .take_while(|character| {
+            character.is_ascii_digit() || matches!(character, '.' | '-' | '+' | 'e' | 'E')
+        })
+        .collect();
+    if number.is_empty() {
+        None
+    } else {
+        number.parse().ok()
+    }
+}
+
+fn analyze_detail(detail: &str) -> DetailAnalysis {
+    let lines: Vec<&str> = detail
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let first_line = lines.first().copied().unwrap_or("");
+    let mut analysis = DetailAnalysis {
+        operation: strip_metric_suffix(first_line).to_string(),
+        cost: parse_cost(detail),
+        ..Default::default()
+    };
+    let table_object = analysis
+        .operation
+        .strip_prefix("table ")
+        .map(|rest| rest.trim().to_string());
+    if let Some(object) = table_object {
+        analysis.operation = "Table".to_string();
+        analysis.object = Some(object);
+    }
+    for line in &lines {
+        if let Some(rest) = line.strip_prefix("logical: ") {
+            analysis.logical_operation = Some(rest.trim().to_string());
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("object: ") {
+            let object = rest.trim();
+            analysis.object = Some(object.replacen(" · index: ", ".", 1));
+            continue;
+        }
+        if line.contains("cost=")
+            || line.contains("actual time=")
+            || line.contains("actual rows: ")
+        {
+            let estimated_part = line.split("(actual").next().unwrap_or(line);
+            if analysis.estimated_rows.is_none()
+                && let Some(value) = value_after(estimated_part, "rows=")
+            {
+                analysis.estimated_rows = leading_number(value);
+            }
+            if analysis.cost.is_none()
+                && let Some(value) = value_after(estimated_part, "cost=")
+            {
+                analysis.cost = leading_number(value);
+            }
+            if let Some(position) = line.find("actual time=") {
+                let rest = &line[position + "actual time=".len()..];
+                let group = rest.split(')').next().unwrap_or(rest);
+                let token = group.split_whitespace().next().unwrap_or("");
+                let last = token.rsplit("..").next().unwrap_or(token);
+                analysis.actual_time_ms = leading_number(last);
+                if let Some(value) = value_after(rest, "rows=") {
+                    analysis.actual_rows = leading_number(value).or(analysis.actual_rows);
+                }
+            }
+        }
+        for token in line.split(" · ") {
+            let token = token.trim();
+            if let Some(value) = token.strip_prefix("rows: ") {
+                analysis.estimated_rows = leading_number(value).or(analysis.estimated_rows);
+            } else if let Some(value) = token.strip_prefix("cost: ") {
+                if analysis.cost.is_none() {
+                    analysis.cost = leading_number(value);
+                }
+            } else if let Some(value) = token.strip_prefix("actual rows: ") {
+                if let Some(rows) = leading_number(value) {
+                    analysis.actual_rows = Some(analysis.actual_rows.unwrap_or(0.0) + rows);
+                }
+            } else if let Some(value) = token.strip_prefix("actual time: ") {
+                if let Some(ms) = leading_number(value) {
+                    analysis.actual_time_ms =
+                        Some(analysis.actual_time_ms.map_or(ms, |old| old.max(ms)));
+                }
+            } else if token == "parallel" {
+                analysis.parallel = true;
+            }
         }
     }
-    let center = if centers.is_empty() {
-        let center = *cursor_x;
-        *cursor_x += NODE_WIDTH + COLUMN_GAP;
-        center
-    } else {
-        (centers[0] + centers[centers.len() - 1]) / 2.0
+    if analysis.parallel
+        || analysis
+            .operation
+            .to_ascii_lowercase()
+            .contains("parallelism")
+    {
+        analysis.parallel = true;
+    }
+    if analysis.object.is_none() {
+        let lower = analysis.operation.to_ascii_lowercase();
+        if let Some(position) = lower.find(" on ") {
+            let candidate = analysis.operation[position + 4..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|character| character == '(' || character == ')');
+            if !candidate.is_empty() {
+                analysis.object = Some(candidate.to_string());
+            }
+        }
+    }
+    analysis
+}
+
+fn build_node_detail(def: &PlanDef) -> PlanNodeDetail {
+    PlanNodeDetail {
+        id: def.id,
+        operation: def.operation.clone(),
+        logical_operation: def.logical_operation.clone(),
+        object: def.object.clone(),
+        rows: def.effective_rows(),
+        estimated_rows: def.estimated_rows,
+        actual_rows: def.actual_rows,
+        cost: def.cost,
+        cost_percent: def.cost_percent,
+        actual_time_ms: def.actual_time_ms,
+        parallel: def.parallel,
+        warnings: def.warnings.clone(),
+        fields: build_detail_fields(def),
+        raw_detail: def.detail.clone(),
+    }
+}
+
+fn push_detail_field(fields: &mut Vec<(String, String)>, label: &str, value: impl Into<String>) {
+    let value = value.into();
+    if value.trim().is_empty() {
+        return;
+    }
+    if fields
+        .iter()
+        .any(|(existing_label, existing_value)| existing_label == label && existing_value == &value)
+    {
+        return;
+    }
+    fields.push((label.to_string(), value));
+}
+
+fn parse_inline_metric_fields(line: &str, fields: &mut Vec<(String, String)>) {
+    if !line.contains("cost=") && !line.contains("actual time=") {
+        return;
+    }
+    let estimated_part = line.split("(actual").next().unwrap_or(line);
+    if let Some(value) = value_after(estimated_part, "cost=").and_then(leading_number) {
+        push_detail_field(fields, "估算代价", format!("{value}"));
+    }
+    if let Some(value) = value_after(estimated_part, "rows=").and_then(leading_number) {
+        push_detail_field(fields, "估算行数", format_row_count(value));
+    }
+    if let Some(position) = line.find("actual time=") {
+        let rest = &line[position + "actual time=".len()..];
+        let group = rest.split(')').next().unwrap_or(rest);
+        let token = group.split_whitespace().next().unwrap_or("");
+        let last = token.rsplit("..").next().unwrap_or(token);
+        if let Some(value) = leading_number(last) {
+            push_detail_field(fields, "实际耗时", format!("{value} ms"));
+        }
+        if let Some(value) = value_after(rest, "rows=").and_then(leading_number) {
+            push_detail_field(fields, "实际行数", format_row_count(value));
+        }
+        if let Some(value) = value_after(rest, "loops=").and_then(leading_number) {
+            push_detail_field(fields, "实际执行次数", format_row_count(value));
+        }
+    }
+}
+
+fn build_detail_fields(def: &PlanDef) -> Vec<(String, String)> {
+    let mut fields = Vec::new();
+    for (index, raw_line) in def.detail.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if index == 0 {
+            parse_inline_metric_fields(line, &mut fields);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("logical: ") {
+            push_detail_field(&mut fields, "逻辑操作", rest);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("object: ") {
+            push_detail_field(&mut fields, "对象", rest);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("predicate: ") {
+            push_detail_field(&mut fields, "谓词", rest);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("seek: ") {
+            push_detail_field(&mut fields, "Seek 条件", rest);
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("output: ") {
+            push_detail_field(&mut fields, "输出列", rest);
+            continue;
+        }
+        let mut consumed = false;
+        for token in line.split(" · ") {
+            let token = token.trim();
+            if let Some(value) = token.strip_prefix("rows: ") {
+                push_detail_field(&mut fields, "估算行数", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("cost: ") {
+                push_detail_field(&mut fields, "估算代价", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("est cpu: ") {
+                push_detail_field(&mut fields, "估算 CPU", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("est io: ") {
+                push_detail_field(&mut fields, "估算 I/O", value);
+                consumed = true;
+            } else if token == "parallel" {
+                push_detail_field(&mut fields, "并行执行", "是");
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("actual rows: ") {
+                push_detail_field(&mut fields, "实际行数", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("rows read: ") {
+                push_detail_field(&mut fields, "实际读取行数", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("actual time: ") {
+                push_detail_field(&mut fields, "实际耗时", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("cpu: ") {
+                push_detail_field(&mut fields, "实际 CPU", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("executions: ") {
+                push_detail_field(&mut fields, "实际执行次数", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("logical reads: ") {
+                push_detail_field(&mut fields, "实际逻辑读", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("physical reads: ") {
+                push_detail_field(&mut fields, "实际物理读", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("filtered: ") {
+                push_detail_field(&mut fields, "过滤比例", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("access: ") {
+                push_detail_field(&mut fields, "访问类型", value);
+                consumed = true;
+            } else if let Some(value) = token.strip_prefix("key: ") {
+                push_detail_field(&mut fields, "索引", value);
+                consumed = true;
+            }
+        }
+        if !consumed {
+            if let Some((label, value)) = line.split_once(": ") {
+                push_detail_field(&mut fields, label, value);
+            } else {
+                push_detail_field(&mut fields, "说明", line);
+            }
+        }
+    }
+    fields
+}
+
+fn layout_graph_slots(
+    defs: &[PlanDef],
+    roots: &[i64],
+    children: &HashMap<i64, Vec<i64>>,
+    collapsed: &HashSet<i64>,
+) -> HashMap<i64, GraphSlot> {
+    layout_graph_slots_with(defs, roots, children, collapsed, GRAPH_METRICS)
+}
+
+fn layout_graph_slots_with(
+    defs: &[PlanDef],
+    roots: &[i64],
+    children: &HashMap<i64, Vec<i64>>,
+    collapsed: &HashSet<i64>,
+    metrics: GraphMetrics,
+) -> HashMap<i64, GraphSlot> {
+    struct Work {
+        id: i64,
+        depth: usize,
+        height: f32,
+        children: Vec<Work>,
+    }
+
+    fn build(
+        id: i64,
+        depth: usize,
+        by_id: &HashMap<i64, &PlanDef>,
+        children: &HashMap<i64, Vec<i64>>,
+        collapsed: &HashSet<i64>,
+        visited: &mut HashSet<i64>,
+        metrics: GraphMetrics,
+    ) -> Option<Work> {
+        if !by_id.contains_key(&id) || !visited.insert(id) {
+            return None;
+        }
+        let mut kids = Vec::new();
+        if !collapsed.contains(&id) {
+            if let Some(list) = children.get(&id) {
+                for child in list {
+                    if let Some(work) = build(
+                        *child,
+                        depth + 1,
+                        by_id,
+                        children,
+                        collapsed,
+                        visited,
+                        metrics,
+                    ) {
+                        kids.push(work);
+                    }
+                }
+            }
+        }
+        let children_height = kids.iter().map(|kid| kid.height).sum::<f32>()
+            + if kids.len() > 1 {
+                (kids.len() - 1) as f32 * metrics.gap_y
+            } else {
+                0.0
+            };
+        Some(Work {
+            id,
+            depth,
+            height: metrics.node_height.max(children_height),
+            children: kids,
+        })
+    }
+
+    fn place(
+        work: &Work,
+        top: f32,
+        slots: &mut HashMap<i64, GraphSlot>,
+        metrics: GraphMetrics,
+    ) {
+        let x = metrics.pad + work.depth as f32 * (metrics.node_width + metrics.gap_x);
+        let y = top + (work.height - metrics.node_height) / 2.0;
+        slots.insert(
+            work.id,
+            GraphSlot {
+                pos: pos2(x, y),
+                depth: work.depth,
+            },
+        );
+        let mut cursor = top;
+        for child in &work.children {
+            place(child, cursor, slots, metrics);
+            cursor += child.height + metrics.gap_y;
+        }
+    }
+
+    let by_id: HashMap<i64, &PlanDef> = defs.iter().map(|def| (def.id, def)).collect();
+    let mut visited = HashSet::new();
+    let mut slots = HashMap::new();
+    let mut cursor = metrics.pad;
+    for root in roots {
+        if let Some(work) = build(
+            *root,
+            0,
+            &by_id,
+            children,
+            collapsed,
+            &mut visited,
+            metrics,
+        ) {
+            place(&work, cursor, &mut slots, metrics);
+            cursor += work.height + metrics.gap_y;
+        }
+    }
+    slots
+}
+
+fn assign_cost_percent(
+    defs: &mut [PlanDef],
+    roots: &[i64],
+    children: &HashMap<i64, Vec<i64>>,
+    cost_mode: CostMode,
+) {
+    let costs: HashMap<i64, Option<f64>> = defs.iter().map(|def| (def.id, def.cost)).collect();
+    let mut percents: HashMap<i64, f64> = HashMap::new();
+    for root in roots {
+        let Some(root_cost) = costs.get(root).copied().flatten() else {
+            continue;
+        };
+        if root_cost <= 0.0 {
+            continue;
+        }
+        let mut stack = vec![*root];
+        let mut visited = HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            if let Some(cost) = costs.get(&id).copied().flatten() {
+                let own_cost = match cost_mode {
+                    CostMode::Subtree => cost,
+                    CostMode::Operator => {
+                        let child_sum: f64 = children
+                            .get(&id)
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|child| costs.get(child).copied().flatten())
+                            .sum();
+                        (cost - child_sum).max(0.0)
+                    }
+                };
+                percents.insert(id, ((own_cost / root_cost) * 100.0).clamp(0.0, 100.0));
+            }
+            if let Some(kids) = children.get(&id) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+    }
+    for def in defs {
+        def.cost_percent = percents.get(&def.id).copied();
+    }
+}
+
+fn build_snarl(
+    defs: &[PlanDef],
+    roots: &[i64],
+    children: &HashMap<i64, Vec<i64>>,
+    collapsed: &HashSet<i64>,
+    selected: Option<i64>,
+) -> Snarl<PlanNode> {
+    let slots = layout_graph_slots(defs, roots, children, collapsed);
+    let mut snarl = Snarl::new();
+    let mut node_ids: HashMap<i64, NodeId> = HashMap::new();
+    for def in defs {
+        let Some(slot) = slots.get(&def.id) else {
+            continue;
+        };
+        let node = PlanNode {
+            id: def.id,
+            detail: def.detail.clone(),
+            operation: def.operation.clone(),
+            logical_operation: def.logical_operation.clone(),
+            object: def.object.clone(),
+            rows: def.effective_rows(),
+            cost_percent: def.cost_percent,
+            parallel: def.parallel,
+            warnings: def.warnings.clone(),
+            depth: slot.depth,
+            layout_pos: slot.pos,
+            has_children: def.child_count > 0,
+            collapsed: collapsed.contains(&def.id),
+            selected: selected == Some(def.id),
+            matched: false,
+            dimmed: false,
+        };
+        let node_id = snarl.insert_node(slot.pos, node);
+        node_ids.insert(def.id, node_id);
+    }
+    for (parent, kids) in children {
+        let Some(parent_id) = node_ids.get(parent).copied() else {
+            continue;
+        };
+        for child in kids {
+            let Some(child_id) = node_ids.get(child).copied() else {
+                continue;
+            };
+            let _ = snarl.connect(
+                OutPinId {
+                    node: parent_id,
+                    output: 0,
+                },
+                InPinId {
+                    node: child_id,
+                    input: 0,
+                },
+            );
+        }
+    }
+    snarl
+}
+
+fn graph_bounds(snarl: &Snarl<PlanNode>) -> Option<Rect> {
+    let mut bounds = Rect::NOTHING;
+    for (pos, _) in snarl.nodes_pos() {
+        bounds = bounds.union(Rect::from_min_size(
+            pos,
+            vec2(GRAPH_NODE_WIDTH, GRAPH_NODE_HEIGHT),
+        ));
+    }
+    bounds.is_finite().then_some(bounds)
+}
+
+fn fit_graph_transform(bounds: Rect, viewport: Rect) -> TSTransform {
+    let padding = 16.0;
+    let available_width = (viewport.width() - padding * 2.0).max(1.0);
+    let available_height = (viewport.height() - padding * 2.0).max(1.0);
+    let scale = (available_width / bounds.width().max(1.0))
+        .min(available_height / bounds.height().max(1.0))
+        .clamp(0.25, 1.0);
+    let translation =
+        viewport.center().to_vec2() - bounds.center().to_vec2() * scale;
+    TSTransform::new(translation, scale)
+}
+
+fn svg_edge_width(rows: Option<f64>, max_rows: f64) -> f64 {
+    let Some(rows) = rows.filter(|rows| *rows > 0.0) else {
+        return 1.25;
     };
-    let top = 20.0 + depth as f32 * (NODE_HEIGHT + LEVEL_GAP);
-    positions.insert(id, (center - NODE_WIDTH / 2.0, top));
-    *max_bottom = max_bottom.max(top + NODE_HEIGHT);
-    center
+    if max_rows <= 0.0 {
+        return 1.25;
+    }
+    let relative = (rows + 1.0).ln() / (max_rows + 1.0).ln();
+    let absolute = ((max_rows + 1.0).ln() / 1_000_000.0_f64.ln()).min(1.0);
+    1.25 + 2.75 * relative * absolute
 }
 
 fn show_comparison_section(ui: &mut egui::Ui, comparison: &PlanComparison) {
@@ -1293,7 +2730,7 @@ fn parse_cost(detail: &str) -> Option<f64> {
 }
 
 fn mysql_query_block_detail(query_block: &serde_json::Value) -> String {
-    let mut detail = "query_block".to_string();
+    let mut detail = "Query Block".to_string();
     if let Some(select_id) = query_block
         .get("select_id")
         .and_then(|value| value.as_u64())
@@ -1309,18 +2746,42 @@ fn mysql_query_block_detail(query_block: &serde_json::Value) -> String {
     detail
 }
 
-fn mysql_table_detail(table: &serde_json::Value) -> String {
-    let mut title = "table".to_string();
-    if let Some(name) = table.get("table_name").and_then(|value| value.as_str()) {
-        title.push(' ');
-        title.push_str(name);
+fn mysql_access_label(access: &str) -> &'static str {
+    match access {
+        "ALL" => "Table Scan",
+        "index" => "Index Scan",
+        "range" => "Index Range Scan",
+        "ref" => "Index Lookup",
+        "eq_ref" => "Unique Lookup",
+        "const" => "Constant",
+        "system" => "System",
+        "fulltext" => "Full Text",
+        "ref_or_null" => "Index Lookup",
+        "index_merge" => "Index Merge",
+        "unique_subquery" => "Unique Subquery",
+        "index_subquery" => "Index Subquery",
+        _ => "Table",
     }
-    let mut access = Vec::new();
-    if let Some(value) = table.get("access_type").and_then(|value| value.as_str()) {
-        access.push(format!("access: {value}"));
+}
+
+fn mysql_table_detail(table: &serde_json::Value) -> String {
+    let access_type = table
+        .get("access_type")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let mut lines = vec![mysql_access_label(access_type).to_string()];
+    if let Some(name) = table.get("table_name").and_then(|value| value.as_str()) {
+        lines.push(format!("object: {name}"));
+    }
+    let mut extra = Vec::new();
+    if !access_type.is_empty() {
+        extra.push(format!("access: {access_type}"));
     }
     if let Some(value) = table.get("key").and_then(|value| value.as_str()) {
-        access.push(format!("key: {value}"));
+        extra.push(format!("key: {value}"));
+    }
+    if !extra.is_empty() {
+        lines.push(extra.join(" · "));
     }
     let mut stats = Vec::new();
     if let Some(value) = table
@@ -1338,11 +2799,10 @@ fn mysql_table_detail(table: &serde_json::Value) -> String {
     if let Some(value) = table.get("filtered").and_then(|value| value.as_str()) {
         stats.push(format!("filtered: {value}%"));
     }
-    [title, access.join(" · "), stats.join(" · ")]
-        .into_iter()
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n")
+    if !stats.is_empty() {
+        lines.push(stats.join(" · "));
+    }
+    lines.join("\n")
 }
 
 fn collect_mysql_children(
@@ -1688,74 +3148,53 @@ fn parse_missing_indexes(xml: &str) -> Vec<MissingIndex> {
     result
 }
 
-fn insert_subtree(
-    snarl: &mut Snarl<PlanNode>,
-    def: &PlanDef,
-    depth: usize,
-    layout: &mut LayoutCtx<'_>,
-) -> Option<f32> {
-    if !layout.visited.insert(def.id) {
-        return None;
-    }
-
-    let children: Vec<PlanDef> = layout.by_parent.get(&def.id).cloned().unwrap_or_default();
-    let mut child_centers = Vec::new();
-    for child in &children {
-        if let Some(center) = insert_subtree(snarl, child, depth + 1, layout) {
-            child_centers.push(center);
-        }
-    }
-
-    let center_y = 30.0 + depth as f32 * 155.0;
-    let center_x = if child_centers.is_empty() {
-        let x = 160.0 + layout.next_leaf as f32 * 320.0;
-        layout.next_leaf += 1;
-        x
-    } else {
-        (child_centers[0] + child_centers[child_centers.len() - 1]) / 2.0
-    };
-
-    let share = layout
-        .total_cost
-        .filter(|total| *total > 0.0)
-        .and_then(|total| def.cost.map(|cost| cost / total * 100.0));
-    let node = PlanNode {
-        id: def.id,
-        detail: def.detail.clone(),
-        cost: def.cost,
-        share,
-        matched: false,
-        dimmed: false,
-        selected: false,
-    };
-    let id = snarl.insert_node(egui::pos2(center_x - 140.0, center_y), node);
-    layout.id_map.insert(def.id, id);
-    layout.count += 1;
-
-    for child in &children {
-        if let Some(child_id) = layout.id_map.get(&child.id) {
-            snarl.connect(
-                OutPinId {
-                    node: id,
-                    output: 0,
-                },
-                InPinId {
-                    node: *child_id,
-                    input: 0,
-                },
-            );
-        }
-    }
-
-    Some(center_x)
+struct PlanPin {
+    color: Color32,
 }
 
-#[derive(Default)]
-struct PlanViewer;
+impl SnarlPin for PlanPin {
+    fn pin_rect(&self, x: f32, y0: f32, y1: f32, _size: f32) -> Rect {
+        let y = f32::midpoint(y0, y1);
+        Rect::from_center_size(pos2(x, y), Vec2::ZERO)
+    }
+
+    fn draw(
+        self,
+        _snarl_style: &SnarlStyle,
+        _style: &egui::Style,
+        _rect: Rect,
+        _painter: &egui::Painter,
+    ) -> PinWireInfo {
+        PinWireInfo {
+            color: self.color,
+            style: WireStyle::Bezier3,
+        }
+    }
+}
+
+struct PlanViewer {
+    tokens: Tokens,
+    toggle_collapse: Option<i64>,
+    fit: Option<TSTransform>,
+    viewport: Rect,
+    last_viewport: Option<Rect>,
+}
+
+impl Default for PlanViewer {
+    fn default() -> Self {
+        Self {
+            tokens: Tokens::default(),
+            toggle_collapse: None,
+            fit: None,
+            viewport: Rect::NOTHING,
+            last_viewport: None,
+        }
+    }
+}
 
 impl SnarlViewer<PlanNode> for PlanViewer {
     fn title(&mut self, node: &PlanNode) -> String {
-        plan_title(&node.detail, 48)
+        node.operation.clone()
     }
 
     fn inputs(&mut self, _node: &PlanNode) -> usize {
@@ -1772,8 +3211,10 @@ impl SnarlViewer<PlanNode> for PlanViewer {
         _pin: &InPin,
         _ui: &mut egui::Ui,
         _snarl: &mut Snarl<PlanNode>,
-    ) -> PinInfo {
-        PinInfo::circle().with_fill(egui::Color32::from_rgb(90, 150, 220))
+    ) -> PlanPin {
+        PlanPin {
+            color: self.tokens.border.strong,
+        }
     }
 
     #[allow(refining_impl_trait)]
@@ -1782,23 +3223,271 @@ impl SnarlViewer<PlanNode> for PlanViewer {
         _pin: &OutPin,
         _ui: &mut egui::Ui,
         _snarl: &mut Snarl<PlanNode>,
-    ) -> PinInfo {
-        PinInfo::circle().with_fill(egui::Color32::from_rgb(120, 190, 140))
+    ) -> PlanPin {
+        PlanPin {
+            color: self.tokens.border.strong,
+        }
     }
 
-    fn node_layout(
+    fn node_frame(
         &mut self,
-        _default: egui_snarl::ui::NodeLayout,
+        _default: Frame,
+        node: NodeId,
+        _inputs: &[InPin],
+        _outputs: &[OutPin],
+        snarl: &Snarl<PlanNode>,
+    ) -> Frame {
+        let data = &snarl[node];
+        let tokens = &self.tokens;
+        let base_border = if data.selected || data.matched {
+            tokens.accent.default
+        } else if !data.warnings.is_empty() {
+            tokens.status.warning
+        } else if data.parallel {
+            mix_color(tokens.border.default, tokens.accent.default, 0.55)
+        } else {
+            tokens.border.default
+        };
+        let width = if data.selected {
+            2.0
+        } else if data.matched || !data.warnings.is_empty() || data.parallel {
+            1.4
+        } else {
+            1.0
+        };
+        let dimmed = data.dimmed && !data.selected;
+        let stroke_color = if dimmed {
+            mix_color(base_border, tokens.surface.canvas, 0.55)
+        } else {
+            base_border
+        };
+        let fill = if dimmed {
+            mix_color(tokens.surface.raised, tokens.surface.canvas, 0.55)
+        } else {
+            tokens.surface.raised
+        };
+        Frame::new()
+            .fill(fill)
+            .stroke(Stroke::new(width, stroke_color))
+            .corner_radius(8)
+            .inner_margin(Margin::same(0))
+    }
+
+    fn header_frame(
+        &mut self,
+        _default: Frame,
         _node: NodeId,
         _inputs: &[InPin],
         _outputs: &[OutPin],
         _snarl: &Snarl<PlanNode>,
-    ) -> egui_snarl::ui::NodeLayout {
-        egui_snarl::ui::NodeLayout::sandwich()
+    ) -> Frame {
+        Frame::new()
+            .fill(Color32::TRANSPARENT)
+            .inner_margin(Margin {
+                left: 10,
+                right: 10,
+                top: 6,
+                bottom: 3,
+            })
     }
 
     fn has_body(&mut self, _node: &PlanNode) -> bool {
         true
+    }
+
+    fn show_header(
+        &mut self,
+        node_id: NodeId,
+        _inputs: &[InPin],
+        _outputs: &[OutPin],
+        ui: &mut egui::Ui,
+        snarl: &mut Snarl<PlanNode>,
+    ) {
+        let node = snarl[node_id].clone();
+        let tokens = self.tokens.clone();
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(GRAPH_CARD_WIDTH, 18.0),
+            Sense::click(),
+        );
+        let hover_text = if node.warnings.is_empty() {
+            node.detail.clone()
+        } else {
+            format!("{}\n{}", node.detail, node.warnings.join("、"))
+        };
+        let response = response.on_hover_text(hover_text);
+        let painter = ui.painter().clone();
+        if node.parallel {
+            let stripe_color = if node.dimmed && !node.selected {
+                mix_color(tokens.accent.default, tokens.surface.raised, 0.55)
+            } else {
+                tokens.accent.default
+            };
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left() - 10.0, rect.top()),
+                    pos2(rect.left() - 7.0, rect.bottom() + 5.0),
+                ),
+                2.0,
+                stripe_color,
+            );
+        }
+        let mut x = rect.left();
+
+        let code = operation_chip(&node.operation);
+        let color = chip_color(code, &tokens);
+        let chip_rect = Rect::from_min_size(pos2(x, rect.center().y - 8.0), vec2(34.0, 16.0));
+        painter.rect_filled(
+            chip_rect,
+            4.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34),
+        );
+        let chip_galley = painter.layout_no_wrap(
+            code.to_string(),
+            FontId::new(9.0, FontFamily::Proportional),
+            color,
+        );
+        painter.galley(
+            pos2(
+                chip_rect.center().x - chip_galley.size().x / 2.0,
+                chip_rect.center().y - chip_galley.size().y / 2.0,
+            ),
+            chip_galley,
+            color,
+        );
+        x += 34.0 + 6.0;
+
+        let badge_font = FontId::new(9.5, FontFamily::Proportional);
+        let parallel = node.parallel.then(|| {
+            painter.layout_no_wrap("并行".to_string(), badge_font.clone(), tokens.status.info)
+        });
+        let warning = (!node.warnings.is_empty()).then(|| {
+            painter.layout_no_wrap("!".to_string(), badge_font, tokens.status.warning)
+        });
+        let badge_width = |galley: &std::sync::Arc<egui::Galley>| (galley.size().x + 10.0).max(18.0);
+        let collapse_width = if node.has_children { 18.0 } else { 0.0 };
+        let badges_width = parallel.as_ref().map_or(0.0, |galley| badge_width(galley) + 5.0)
+            + warning.as_ref().map_or(0.0, |galley| badge_width(galley) + 5.0);
+        let max_title_width = (rect.right() - x - collapse_width - badges_width - 2.0).max(12.0);
+        let title_color = if node.dimmed && !node.selected {
+            mix_color(tokens.text.strong, tokens.surface.raised, 0.55)
+        } else {
+            tokens.text.strong
+        };
+        let title_galley = layout_fit_galley(
+            &painter,
+            &node.operation,
+            FontId::new(12.0, FontFamily::Proportional),
+            title_color,
+            max_title_width,
+        );
+        let title_width = title_galley.size().x;
+        painter.galley(
+            pos2(x, rect.center().y - title_galley.size().y / 2.0),
+            title_galley,
+            title_color,
+        );
+        x += title_width + 5.0;
+
+        if let Some(galley) = parallel {
+            let width = badge_width(&galley);
+            let badge_rect = Rect::from_min_size(
+                pos2(x, rect.center().y - 8.0),
+                vec2(width, 16.0),
+            );
+            let color = tokens.status.info;
+            painter.rect_filled(
+                badge_rect,
+                8.0,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34),
+            );
+            painter.galley(
+                pos2(
+                    badge_rect.center().x - galley.size().x / 2.0,
+                    badge_rect.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                color,
+            );
+            x += width + 5.0;
+        }
+        if let Some(galley) = warning {
+            let width = badge_width(&galley);
+            let badge_rect = Rect::from_min_size(
+                pos2(x, rect.center().y - 8.0),
+                vec2(width, 16.0),
+            );
+            let color = tokens.status.warning;
+            painter.rect_filled(
+                badge_rect,
+                8.0,
+                Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 34),
+            );
+            painter.galley(
+                pos2(
+                    badge_rect.center().x - galley.size().x / 2.0,
+                    badge_rect.center().y - galley.size().y / 2.0,
+                ),
+                galley,
+                color,
+            );
+            let _ = x;
+        }
+
+        let mut toggle = false;
+        if node.has_children {
+            let button_rect = Rect::from_min_size(
+                pos2(rect.right() - 16.0, rect.center().y - 8.0),
+                vec2(16.0, 16.0),
+            );
+            let button_response = ui
+                .interact(
+                    button_rect,
+                    ui.scope_id().with(("plan-node-collapse", node.id)),
+                    Sense::click(),
+                )
+                .on_hover_text(if node.collapsed {
+                    "展开子树"
+                } else {
+                    "折叠子树"
+                });
+            let fill = if button_response.hovered() {
+                tokens.surface.hover
+            } else {
+                tokens.surface.panel
+            };
+            painter.rect_filled(button_rect, 4.0, fill);
+            painter.rect_stroke(
+                button_rect,
+                4.0,
+                Stroke::new(1.0, tokens.border.default),
+                egui::StrokeKind::Inside,
+            );
+            let label = if node.collapsed { "+" } else { "−" };
+            let glyph = painter.layout_no_wrap(
+                label.to_string(),
+                FontId::new(11.0, FontFamily::Proportional),
+                tokens.text.muted,
+            );
+            painter.galley(
+                pos2(
+                    button_rect.center().x - glyph.size().x / 2.0,
+                    button_rect.center().y - glyph.size().y / 2.0,
+                ),
+                glyph,
+                tokens.text.muted,
+            );
+            if button_response.clicked() {
+                toggle = true;
+            }
+        }
+        if toggle {
+            self.toggle_collapse = Some(node.id);
+        } else if response.clicked() {
+            for node in snarl.nodes_mut() {
+                node.selected = false;
+            }
+            snarl[node_id].selected = true;
+        }
     }
 
     fn show_body(
@@ -1809,31 +3498,75 @@ impl SnarlViewer<PlanNode> for PlanViewer {
         ui: &mut egui::Ui,
         snarl: &mut Snarl<PlanNode>,
     ) {
-        let (detail, share, matched, dimmed, selected) = {
-            let node = &snarl[node_id];
-            (
-                node.detail.clone(),
-                node.share,
-                node.matched,
-                node.dimmed,
-                node.selected,
-            )
+        let node = snarl[node_id].clone();
+        let tokens = self.tokens.clone();
+        let (rect, response) = ui.allocate_exact_size(
+            vec2(GRAPH_CARD_WIDTH, GRAPH_BODY_HEIGHT),
+            Sense::click(),
+        );
+        let response = response.on_hover_text(&node.detail);
+        let dim = node.dimmed && !node.selected;
+        let blend = |color: Color32| -> Color32 {
+            if dim {
+                mix_color(color, tokens.surface.raised, 0.55)
+            } else {
+                color
+            }
         };
-        ui.set_min_width(250.0);
-        let detail = match share {
-            Some(share) => format!("{detail}\n占比: {share:.1}%"),
-            None => detail,
-        };
-        let mut text = egui::RichText::new(&detail).size(12.0);
-        if matched {
-            text = text.color(egui::Color32::from_rgb(120, 200, 255));
-        } else if dimmed {
-            text = text.weak();
+        let painter = ui.painter();
+        let content_left = rect.left() - 2.0;
+        let content_right = rect.right() - 2.0;
+        if node.parallel {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(rect.left() - 12.0, rect.top()),
+                    pos2(rect.left() - 9.0, rect.max.y),
+                ),
+                2.0,
+                blend(tokens.accent.default),
+            );
         }
-        if selected {
-            text = text.strong();
+        let object = node
+            .object
+            .clone()
+            .or_else(|| node.logical_operation.clone())
+            .unwrap_or_else(|| "—".to_string());
+        painter.text(
+            pos2(content_left, rect.top() + 5.0),
+            Align2::LEFT_TOP,
+            truncate_chars(&object, 36),
+            FontId::new(10.5, FontFamily::Monospace),
+            blend(tokens.text.muted),
+        );
+        let meta_y = rect.top() + 27.0;
+        let mut x = content_left;
+        if let Some(percent) = node.cost_percent {
+            let text = format!("{:.0}%", percent.round());
+            let color = blend(tokens.accent.default);
+            let galley = painter.layout_no_wrap(text, FontId::new(11.0, FontFamily::Proportional), color);
+            let width = galley.size().x;
+            painter.galley(pos2(x, meta_y), galley, color);
+            x += width + 10.0;
         }
-        let response = ui.add(egui::Label::new(text).selectable(false).sense(egui::Sense::click()));
+        if let Some(rows) = node.rows {
+            let text = format!("{} 行", format_row_count(rows));
+            let color = blend(tokens.text.muted);
+            let galley =
+                painter.layout_no_wrap(text, FontId::new(10.5, FontFamily::Proportional), color);
+            let width = galley.size().x;
+            painter.galley(pos2(x, meta_y), galley, color);
+            x += width + 10.0;
+        }
+        let _ = x;
+        let depth_text = format!("L{}", node.depth);
+        let depth_color = blend(tokens.text.muted);
+        let depth_galley = painter.layout_no_wrap(
+            depth_text,
+            FontId::new(10.0, FontFamily::Monospace),
+            depth_color,
+        );
+        let depth_x = content_right - depth_galley.size().x;
+        painter.galley(pos2(depth_x, meta_y), depth_galley, depth_color);
         if response.clicked() {
             for node in snarl.nodes_mut() {
                 node.selected = false;
@@ -1841,6 +3574,29 @@ impl SnarlViewer<PlanNode> for PlanViewer {
             snarl[node_id].selected = true;
         }
     }
+
+    fn current_transform(&mut self, to_global: &mut TSTransform, _snarl: &mut Snarl<PlanNode>) {
+        if let Some(fit) = self.fit.take() {
+            *to_global = fit;
+        } else if let Some(previous) = self.last_viewport {
+            // Snarl stores an absolute screen-space transform. When the outer
+            // plan list scrolls, move the graph layer with its viewport so the
+            // diagram stays anchored inside its block.
+            let delta = self.viewport.min - previous.min;
+            if delta != Vec2::ZERO {
+                to_global.translation += delta;
+            }
+        }
+        self.last_viewport = Some(self.viewport);
+    }
+
+    fn connect(&mut self, _from: &OutPin, _to: &InPin, _snarl: &mut Snarl<PlanNode>) {}
+
+    fn disconnect(&mut self, _from: &OutPin, _to: &InPin, _snarl: &mut Snarl<PlanNode>) {}
+
+    fn drop_outputs(&mut self, _pin: &OutPin, _snarl: &mut Snarl<PlanNode>) {}
+
+    fn drop_inputs(&mut self, _pin: &InPin, _snarl: &mut Snarl<PlanNode>) {}
 }
 
 #[cfg(test)]
@@ -1882,6 +3638,10 @@ mod tests {
         assert_eq!(
             index.create_sql(),
             "CREATE NONCLUSTERED INDEX [IX_dbo_orders_user_id_state_created_at] ON [fanr].[dbo].[orders] ([user_id], [state], [created_at]) INCLUDE ([total]);"
+        );
+        assert_eq!(
+            index.column_groups_text(),
+            "EQUALITY: user_id, state · INEQUALITY: created_at · INCLUDE: total"
         );
     }
 
@@ -1946,10 +3706,11 @@ mod tests {
         let svg = view.to_svg();
         assert!(svg.starts_with("<?xml version=\"1.0\""));
         assert!(svg.contains("</svg>"));
-        assert!(svg.contains("1 · SCAN users"));
+        assert!(svg.contains("SCAN users"));
         assert!(svg.contains("SEARCH &lt;orders&gt; &amp; &quot;x&quot;"));
         assert!(svg.contains("<path d=\"M "));
-        assert!(svg.contains("1.2500"));
+        assert!(svg.contains("marker-end=\"url(#plan-arrow)\""));
+        assert!(svg.contains("100%"));
         assert_eq!(svg.matches("<rect x=").count(), 2);
     }
 
@@ -2045,7 +3806,8 @@ mod tests {
             ],
         ];
         let mut view = PlanView::from_rows(&rows);
-        view.min_cost = 0.5;
+        // Thresholds are percentages: root 100%, child ~3.3%.
+        view.min_cost = 5.0;
         view.apply_search();
         assert!(view.def_matches(&view.defs[0]));
         assert!(!view.def_matches(&view.defs[1]));
@@ -2169,6 +3931,18 @@ mod tests {
         assert_eq!(view.node_count, 3);
         assert_eq!(view.snarl.wires().count(), 2);
         assert_eq!(view.total_cost, Some(1.2));
+        assert!(
+            view.summary_items()
+                .iter()
+                .any(|(label, value)| label == "查询代价" && value == "1.20")
+        );
+        let scan = view
+            .defs
+            .iter()
+            .find(|def| def.operation == "Table Scan")
+            .expect("ALL access type becomes Table Scan");
+        assert_eq!(scan.object.as_deref(), Some("users"));
+        assert_eq!(scan.estimated_rows, Some(2.0));
     }
 
     #[test]
@@ -2418,5 +4192,548 @@ mod tests {
         assert_eq!(first.missing_indexes()[0].table_label(), "db.dbo.orders");
         assert_eq!(second.missing_indexes().len(), 1);
         assert_eq!(second.missing_indexes()[0].table_label(), "db.dbo.users");
+    }
+
+    fn rich_mssql_plan_xml() -> &'static str {
+        r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementType="SELECT" StatementSubTreeCost="0.02" StatementEstRows="10">
+            <QueryPlan DegreeOfParallelism="4" CompileTime="7" CompileCPU="5" CompileMemory="128">
+              <MemoryGrantInfo SerialRequiredMemory="512" SerialDesiredMemory="1024"
+                               GrantedMemory="2048" MaxUsedMemory="1024" />
+              <QueryTimeStats CpuTime="3" ElapsedTime="8" />
+              <MissingIndexes><MissingIndexGroup Impact="83.2">
+                <MissingIndex Database="[fanr]" Schema="[dbo]" Table="[orders]">
+                  <ColumnGroup Usage="EQUALITY"><Column Name="[user_id]" /></ColumnGroup>
+                  <ColumnGroup Usage="INCLUDE"><Column Name="[total]" /></ColumnGroup>
+                </MissingIndex>
+              </MissingIndexGroup></MissingIndexes>
+              <RelOp NodeId="0" PhysicalOp="Nested Loops" LogicalOp="Inner Join"
+                     EstimateRows="5" EstimatedTotalSubtreeCost="0.02" Parallel="1">
+                <RelOp NodeId="1" PhysicalOp="Clustered Index Seek" LogicalOp="Index Seek"
+                       EstimateRows="2" EstimatedTotalSubtreeCost="0.01"
+                       EstimateCPU="0.001" EstimateIO="0.002">
+                  <IndexScan>
+                    <Object Database="[fanr]" Schema="[dbo]" Table="[users]" Index="[PK_users]" />
+                  </IndexScan>
+                  <Warnings><PlanAffectingConvert ConvertIssue="Cardinality Estimate" /></Warnings>
+                  <RunTimeInformation>
+                    <RunTimeCountersPerThread Thread="0" ActualRows="5" ActualRowsRead="6"
+                                              ActualElapsedms="4" ActualCPUms="2" ActualExecutions="1"
+                                              ActualLogicalReads="12" ActualPhysicalReads="3" />
+                  </RunTimeInformation>
+                </RelOp>
+              </RelOp>
+              <WaitStats>
+                <Wait WaitType="SOS_SCHEDULER_YIELD" WaitTimeMs="12" WaitCount="3" />
+              </WaitStats>
+            </QueryPlan>
+          </StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#
+    }
+
+    #[test]
+    fn mssql_cost_percent_uses_operator_own_cost() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Nested Loops" LogicalOp="Inner Join"
+                   EstimateRows="1" EstimatedTotalSubtreeCost="1.0">
+              <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                     EstimateRows="1" EstimatedTotalSubtreeCost="0.5" />
+              <RelOp NodeId="2" PhysicalOp="Clustered Index Seek" LogicalOp="Clustered Index Seek"
+                     EstimateRows="1" EstimatedTotalSubtreeCost="0.3" />
+            </RelOp>
+          </QueryPlan></StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        let percent = |operation: &str| {
+            view.defs
+                .iter()
+                .find(|def| def.operation == operation)
+                .and_then(|def| def.cost_percent)
+                .unwrap()
+        };
+        assert!((percent("Nested Loops") - 20.0).abs() < 1e-6);
+        assert!((percent("Clustered Index Scan") - 50.0).abs() < 1e-6);
+        assert!((percent("Clustered Index Seek") - 30.0).abs() < 1e-6);
+
+        let json = r#"{
+            "query_block": {
+                "select_id": 1,
+                "cost_info": { "query_cost": "2.0" },
+                "table": {
+                    "table_name": "users",
+                    "access_type": "ALL",
+                    "rows_examined_per_scan": 4,
+                    "cost_info": { "read_cost": "0.5" }
+                }
+            }
+        }"#;
+        let mysql = PlanView::from_mysql_json(json).unwrap();
+        let table = mysql
+            .defs
+            .iter()
+            .find(|def| def.object.as_deref() == Some("users"))
+            .unwrap();
+        assert!((table.cost_percent.unwrap() - 25.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cost_threshold_filters_by_percent_not_absolute_cost() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Nested Loops" LogicalOp="Inner Join"
+                   EstimateRows="1" EstimatedTotalSubtreeCost="1.0">
+              <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                     EstimateRows="1" EstimatedTotalSubtreeCost="0.5" />
+              <RelOp NodeId="2" PhysicalOp="Clustered Index Seek" LogicalOp="Clustered Index Seek"
+                     EstimateRows="1" EstimatedTotalSubtreeCost="0.05" />
+            </RelOp>
+          </QueryPlan></StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let mut view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        let root_id = view
+            .defs
+            .iter()
+            .find(|def| def.operation == "Nested Loops")
+            .unwrap()
+            .id;
+        let scan_id = view
+            .defs
+            .iter()
+            .find(|def| def.operation == "Clustered Index Scan")
+            .unwrap()
+            .id;
+        let seek_id = view
+            .defs
+            .iter()
+            .find(|def| def.operation == "Clustered Index Seek")
+            .unwrap()
+            .id;
+        // Root own cost 45%, scan 50%, seek 5%.
+        view.min_cost = 25.0;
+        view.apply_search();
+        assert!(view.tree_visible(root_id));
+        assert!(view.tree_visible(scan_id));
+        assert!(!view.tree_visible(seek_id));
+        let node_dimmed = |view: &PlanView, id: i64| {
+            view.snarl
+                .nodes()
+                .find(|node| node.id == id)
+                .is_some_and(|node| node.dimmed)
+        };
+        assert!(!node_dimmed(&view, root_id));
+        assert!(!node_dimmed(&view, scan_id));
+        assert!(node_dimmed(&view, seek_id));
+
+        view.select_node(seek_id);
+        view.apply_search();
+        assert!(view.tree_visible(seek_id));
+        assert!(!node_dimmed(&view, seek_id));
+    }
+
+    #[test]
+    fn extracts_structured_node_fields_and_detail_panel() {
+        let mut view = PlanView::from_mssql_showplan_xml(rich_mssql_plan_xml()).unwrap();
+        let root = view
+            .defs
+            .iter()
+            .find(|def| def.operation == "Nested Loops")
+            .unwrap();
+        assert_eq!(root.logical_operation.as_deref(), Some("Inner Join"));
+        assert_eq!(root.estimated_rows, Some(5.0));
+        assert!(root.parallel);
+        assert!((root.cost_percent.unwrap() - 50.0).abs() < 1e-6);
+
+        let child = view
+            .defs
+            .iter()
+            .find(|def| def.operation == "Clustered Index Seek")
+            .unwrap();
+        assert_eq!(child.logical_operation.as_deref(), Some("Index Seek"));
+        assert_eq!(child.object.as_deref(), Some("dbo.users.PK_users"));
+        assert_eq!(child.estimated_rows, Some(2.0));
+        assert_eq!(child.actual_rows, Some(5.0));
+        assert_eq!(child.effective_rows(), Some(5.0));
+        assert_eq!(child.actual_time_ms, Some(4.0));
+        assert_eq!(child.warnings, vec!["隐式转换影响计划".to_string()]);
+        assert_eq!(view.warnings_count(), 1);
+
+        view.select_node(child.id);
+        let detail = view.selected_node_detail().unwrap();
+        assert_eq!(detail.operation, "Clustered Index Seek");
+        assert_eq!(detail.logical_operation.as_deref(), Some("Index Seek"));
+        assert_eq!(detail.object.as_deref(), Some("dbo.users.PK_users"));
+        assert_eq!(detail.estimated_rows, Some(2.0));
+        assert_eq!(detail.actual_rows, Some(5.0));
+        assert_eq!(detail.rows, Some(5.0));
+        assert_eq!(detail.actual_time_ms, Some(4.0));
+        assert!(!detail.parallel);
+        assert_eq!(detail.warnings, vec!["隐式转换影响计划".to_string()]);
+        assert!(detail.raw_detail.contains("actual rows: 5"));
+        let field = |label: &str| {
+            detail
+                .fields
+                .iter()
+                .find(|(field_label, _)| field_label == label)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(field("逻辑操作"), Some("Index Seek"));
+        assert_eq!(field("对象"), Some("dbo.users · index: PK_users"));
+        assert_eq!(field("估算行数"), Some("2"));
+        assert_eq!(field("估算代价"), Some("0.01"));
+        assert_eq!(field("估算 CPU"), Some("0.001"));
+        assert_eq!(field("估算 I/O"), Some("0.002"));
+        assert_eq!(field("实际行数"), Some("5"));
+        assert_eq!(field("实际读取行数"), Some("6"));
+        assert_eq!(field("实际耗时"), Some("4 ms"));
+        assert_eq!(field("实际 CPU"), Some("2 ms"));
+        assert_eq!(field("实际执行次数"), Some("1"));
+        assert_eq!(field("实际逻辑读"), Some("12"));
+        assert_eq!(field("实际物理读"), Some("3"));
+
+        view.clear_selection();
+        assert!(view.selected_node_detail().is_none());
+    }
+
+    #[test]
+    fn mssql_plan_summary_includes_statement_parallel_memory_waits_and_indexes() {
+        let view = PlanView::from_mssql_showplan_xml(rich_mssql_plan_xml()).unwrap();
+        assert!(view.parallel());
+        assert_eq!(view.degree_of_parallelism(), Some(4));
+        assert_eq!(view.warnings_count(), 1);
+        let value = |label: &str| {
+            view.summary_items()
+                .iter()
+                .find(|(item_label, _)| item_label == label)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(value("语句类型"), Some("SELECT"));
+        assert_eq!(value("总代价"), Some("0.02"));
+        assert_eq!(value("估算行数"), Some("10"));
+        assert_eq!(value("警告"), Some("1"));
+        assert_eq!(value("执行耗时"), Some("8 ms"));
+        assert_eq!(value("执行 CPU"), Some("3 ms"));
+        assert_eq!(value("内存授予"), Some("2.0 MB"));
+        assert_eq!(value("内存峰值"), Some("1.0 MB"));
+        assert!(
+            value("等待")
+                .is_some_and(|wait| wait.contains("SOS_SCHEDULER_YIELD 12 ms ×3"))
+        );
+        assert_eq!(value("并行计划"), Some("是"));
+        assert_eq!(value("并行度"), Some("4"));
+        assert_eq!(value("并行节点"), Some("1"));
+        assert_eq!(value("缺失索引"), Some("1"));
+        assert_eq!(value("节点数"), Some("3"));
+        assert_eq!(
+            view.missing_indexes()[0].column_groups_text(),
+            "EQUALITY: user_id · INCLUDE: total"
+        );
+    }
+
+    #[test]
+    fn graph_layout_places_root_left_of_children_and_centers_parent() {
+        let rows = vec![
+            vec![
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN users".into()),
+            ],
+            vec![
+                DbValue::Integer(2),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Text("SEARCH orders".into()),
+            ],
+            vec![
+                DbValue::Integer(3),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Text("SEARCH items".into()),
+            ],
+        ];
+        let view = PlanView::from_rows(&rows);
+        let slots = layout_graph_slots(
+            &view.defs,
+            &view.roots,
+            &view.children,
+            &HashSet::new(),
+        );
+        let root = slots[&1];
+        let first = slots[&2];
+        let second = slots[&3];
+        assert!(root.pos.x < first.pos.x);
+        assert!(root.pos.x < second.pos.x);
+        assert!((first.pos.x - second.pos.x).abs() < 0.01);
+        assert!(first.pos.y < second.pos.y);
+        assert!(
+            (second.pos.y - first.pos.y) >= GRAPH_NODE_HEIGHT + GRAPH_GAP_Y - 0.01
+        );
+        assert!(root.pos.y > first.pos.y && root.pos.y < second.pos.y);
+        let child_center_y = (first.pos.y + second.pos.y) / 2.0;
+        assert!((root.pos.y - child_center_y).abs() < 0.01);
+
+        let collapsed: HashSet<i64> = [1].into_iter().collect();
+        let slots = layout_graph_slots(&view.defs, &view.roots, &view.children, &collapsed);
+        assert!(slots.contains_key(&1));
+        assert!(!slots.contains_key(&2));
+        assert!(!slots.contains_key(&3));
+    }
+
+    #[test]
+    fn graph_auto_collapses_deep_nodes_for_large_plans() {
+        let mut rows = vec![
+            vec![
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN root".into()),
+            ],
+            vec![
+                DbValue::Integer(2),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN depth1".into()),
+            ],
+            vec![
+                DbValue::Integer(3),
+                DbValue::Integer(2),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN depth2".into()),
+            ],
+            vec![
+                DbValue::Integer(4),
+                DbValue::Integer(3),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN depth3".into()),
+            ],
+            vec![
+                DbValue::Integer(5),
+                DbValue::Integer(4),
+                DbValue::Integer(0),
+                DbValue::Text("SCAN depth4".into()),
+            ],
+        ];
+        for index in 0..1001 {
+            rows.push(vec![
+                DbValue::Integer(10 + index),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Text(format!("SCAN leaf {index}")),
+            ]);
+        }
+        let mut view = PlanView::from_rows(&rows);
+        assert!(view.node_count() > 1000);
+        assert!(view.collapsed_nodes.contains(&4));
+        assert!(!view.collapsed_nodes.contains(&3));
+        assert!(!view.collapsed_nodes.contains(&5));
+        assert!(!view.collapsed_nodes.contains(&1));
+        let slots = layout_graph_slots(
+            &view.defs,
+            &view.roots,
+            &view.children,
+            &view.collapsed_nodes,
+        );
+        assert!(slots.contains_key(&4));
+        assert!(!slots.contains_key(&5));
+
+        view.toggle_graph_node_collapse(4);
+        assert!(!view.collapsed_nodes.contains(&4));
+        let slots = layout_graph_slots(
+            &view.defs,
+            &view.roots,
+            &view.children,
+            &view.collapsed_nodes,
+        );
+        assert!(slots.contains_key(&5));
+    }
+
+    #[test]
+    fn search_match_count_counts_matches_across_details() {
+        let mut view = PlanView::from_mssql_showplan_xml(rich_mssql_plan_xml()).unwrap();
+        assert_eq!(view.search_match_count(""), 0);
+        assert_eq!(view.search_match_count("   "), 0);
+        assert_eq!(view.search_match_count("NESTED"), 1);
+        assert_eq!(view.search_match_count("USERS"), 1);
+        assert_eq!(view.search_match_count("隐式转换"), 1);
+        assert_eq!(view.search_match_count("no-such-node"), 0);
+
+        view.search = "NESTED".into();
+        view.apply_search();
+        let root = view
+            .snarl
+            .nodes()
+            .find(|node| node.operation == "Nested Loops")
+            .unwrap();
+        assert!(root.matched);
+        assert!(!root.dimmed);
+        let child = view
+            .snarl
+            .nodes()
+            .find(|node| node.operation == "Clustered Index Seek")
+            .unwrap();
+        assert!(!child.matched);
+        assert!(child.dimmed);
+    }
+
+    #[test]
+    fn exports_left_to_right_svg_with_arrows_rows_and_warning_border() {
+        let view = PlanView::from_mssql_showplan_xml(rich_mssql_plan_xml()).unwrap();
+        let svg = view.to_svg();
+        assert!(svg.contains("<marker id=\"plan-arrow\""));
+        assert!(svg.contains("marker-end=\"url(#plan-arrow)\""));
+        assert!(svg.contains("stroke=\"#fbbf24\""));
+        assert!(svg.contains("SELECT"));
+        assert!(svg.contains("Nested Loops"));
+        assert!(svg.contains("Clustered Index Seek"));
+        assert!(svg.contains("dbo.users.PK_users"));
+        assert!(svg.contains("50%"));
+        assert!(svg.contains(">5</text>"));
+        let root_at = svg.find("<g><rect x=\"24.0\"").unwrap();
+        let joined_at = svg.find("<g><rect x=\"304.0\"").unwrap();
+        let leaf_at = svg.find("<g><rect x=\"584.0\"").unwrap();
+        assert!(root_at < joined_at, "SELECT root must be placed left of its child");
+        assert!(joined_at < leaf_at, "nested loops must be left of its leaf");
+
+        let single = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementType="SELECT" StatementSubTreeCost="0.01" StatementEstRows="1">
+            <QueryPlan>
+              <RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                     EstimateRows="1" EstimatedTotalSubtreeCost="0.01" />
+            </QueryPlan>
+          </StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let single_view = PlanView::from_mssql_showplan_xml(single).unwrap();
+        let svg = single_view.to_svg();
+        let select_at = svg.find(">SELECT</text>").expect("SELECT root title");
+        let scan_at = svg.find(">Clustered Index Scan</text>").unwrap();
+        assert!(select_at < scan_at);
+        assert!(svg.contains(">0% · 1 行</text>"));
+    }
+
+    #[test]
+    fn sums_mssql_actual_rows_across_parallel_threads() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements><StmtSimple><QueryPlan>
+          <RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                 EstimateRows="10" EstimatedTotalSubtreeCost="0.02" Parallel="1">
+            <RunTimeInformation>
+              <RunTimeCountersPerThread Thread="0" ActualRows="3" ActualElapsedms="2" ActualExecutions="1" />
+              <RunTimeCountersPerThread Thread="1" ActualRows="4" ActualElapsedms="5" ActualExecutions="1" />
+            </RunTimeInformation>
+          </RelOp>
+        </QueryPlan></StmtSimple></Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        let def = &view.defs[0];
+        assert_eq!(def.actual_rows, Some(7.0));
+        assert_eq!(def.actual_time_ms, Some(5.0));
+        assert_eq!(def.effective_rows(), Some(7.0));
+    }
+
+    #[test]
+    fn adds_select_statement_root_for_mssql_select() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementType="SELECT" StatementSubTreeCost="0.01" StatementEstRows="10">
+            <QueryPlan>
+              <RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan"
+                     EstimateRows="10" EstimatedTotalSubtreeCost="0.01" />
+            </QueryPlan>
+          </StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let mut view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        assert_eq!(view.node_count(), 2);
+        assert_eq!(view.roots.len(), 1);
+        let root = &view.defs[0];
+        let child = &view.defs[1];
+        let root_id = root.id;
+        assert_eq!(root.operation, "SELECT");
+        assert_eq!(root.parent, 0);
+        assert_eq!(root.depth, 0);
+        assert_eq!(root.estimated_rows, Some(10.0));
+        assert_eq!(root.cost, Some(0.01));
+        assert_eq!(root.cost_percent, Some(0.0));
+        assert_eq!(operation_chip(&root.operation), "SQL");
+        assert_eq!(child.operation, "Table Scan");
+        assert_eq!(child.parent, root.id);
+        assert_eq!(child.depth, 1);
+        assert_eq!(child.cost_percent, Some(100.0));
+
+        let slots = layout_graph_slots(
+            &view.defs,
+            &view.roots,
+            &view.children,
+            &HashSet::new(),
+        );
+        assert!(slots[&root.id].pos.x < slots[&child.id].pos.x);
+
+        let summary_value = |label: &str| {
+            view.summary_items()
+                .iter()
+                .find(|(item_label, _)| item_label == label)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(summary_value("语句类型"), Some("SELECT"));
+        assert_eq!(summary_value("节点数"), Some("2"));
+
+        view.select_node(root_id);
+        let detail = view.selected_node_detail().unwrap();
+        assert_eq!(detail.operation, "SELECT");
+        assert_eq!(detail.rows, Some(10.0));
+        assert_eq!(detail.cost, Some(0.01));
+        assert_eq!(detail.cost_percent, Some(0.0));
+        assert!(
+            detail
+                .fields
+                .iter()
+                .any(|(label, value)| label == "估算行数" && value == "10")
+        );
+    }
+
+    #[test]
+    fn fit_graph_transform_centers_bounds_in_viewport_rect() {
+        let bounds = Rect::from_min_size(pos2(28.0, 28.0), vec2(272.0, 84.0));
+        let viewport = Rect::from_min_size(pos2(100.0, 300.0), vec2(800.0, 360.0));
+        let transform = fit_graph_transform(bounds, viewport);
+        assert_eq!(transform.scaling, 1.0);
+        let center = transform * bounds.center();
+        assert!((center.x - viewport.center().x).abs() < 0.01);
+        assert!((center.y - viewport.center().y).abs() < 0.01);
+
+        let big_bounds = Rect::from_min_size(pos2(0.0, 0.0), vec2(2400.0, 400.0));
+        let scaled = fit_graph_transform(big_bounds, viewport);
+        assert!(scaled.scaling > 0.31 && scaled.scaling < 0.33);
+        let scaled_center = scaled * big_bounds.center();
+        assert!((scaled_center.x - viewport.center().x).abs() < 0.01);
+        assert!((scaled_center.y - viewport.center().y).abs() < 0.01);
+    }
+
+    #[test]
+    fn missing_index_exposes_equality_inequality_include_groups() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="0.01" />
+            <MissingIndexes><MissingIndexGroup Impact="75">
+              <MissingIndex Database="[db]" Schema="[dbo]" Table="[orders]">
+                <ColumnGroup Usage="EQUALITY"><Column Name="[a]" /></ColumnGroup>
+                <ColumnGroup Usage="INEQUALITY"><Column Name="[b]" /></ColumnGroup>
+                <ColumnGroup Usage="INCLUDE"><Column Name="[c]" /></ColumnGroup>
+              </MissingIndex>
+            </MissingIndexGroup></MissingIndexes>
+          </QueryPlan></StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let view = PlanView::from_mssql_showplan_xml(xml).unwrap();
+        assert_eq!(
+            view.missing_indexes()[0].column_groups_text(),
+            "EQUALITY: a · INEQUALITY: b · INCLUDE: c"
+        );
+
+        let only_equality = r#"<ShowPlanXML><MissingIndexes>
+            <MissingIndexGroup Impact="20">
+              <MissingIndex Database="[db]" Schema="[dbo]" Table="[t]">
+                <ColumnGroup Usage="EQUALITY"><Column Name="[id]" /></ColumnGroup>
+              </MissingIndex>
+            </MissingIndexGroup>
+        </MissingIndexes></ShowPlanXML>"#;
+        let indexes = parse_missing_indexes(only_equality);
+        assert_eq!(indexes[0].column_groups_text(), "EQUALITY: id");
     }
 }

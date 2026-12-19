@@ -34,7 +34,9 @@ use crate::metadata::{
     quote_identifier,
 };
 use crate::paths;
-use crate::plan_view::{MissingIndex, PlanMode, PlanSnapshot, PlanView};
+use crate::plan_view::{
+    MissingIndex, PlanMode, PlanNodeDetail, PlanSnapshot, PlanView, format_row_count,
+};
 use crate::query::{QueryEvent, QueryJob};
 use crate::result_grid::{ResultGrid, SortSpec};
 use crate::sql_assist::{CompletionRuntime, SharedCatalog, SqlAssist};
@@ -533,6 +535,7 @@ struct QueryTab {
     plan_view_mode: PlanMode,
     plan_search: String,
     plan_min_cost: f64,
+    plan_index_notice: Option<String>,
     /// Snapshots of the last successful plan per plan-block position, for
     /// comparison.
     previous_plans: Vec<Option<PlanSnapshot>>,
@@ -2843,6 +2846,7 @@ impl DbCraftApp {
             plan_view_mode: PlanMode::default(),
             plan_search: String::new(),
             plan_min_cost: 0.0,
+            plan_index_notice: None,
             previous_plans: Vec::new(),
             in_transaction: false,
             snippet_jumps: Vec::new(),
@@ -7951,6 +7955,7 @@ impl DbCraftApp {
             tab.plan_error = Some("执行计划目前支持 SQLite / MySQL / MSSQL".into());
             tab.plan_elapsed_ms = 0.0;
             tab.plan_actual = false;
+            tab.plan_index_notice = None;
             return;
         }
         let source = plan_sql_source(&tab.editor.text(), &tab.editor.selected_text());
@@ -7961,6 +7966,7 @@ impl DbCraftApp {
                 tab.plan_error = Some(error);
                 tab.plan_elapsed_ms = 0.0;
                 tab.plan_actual = false;
+                tab.plan_index_notice = None;
                 return;
             }
         };
@@ -7978,6 +7984,7 @@ impl DbCraftApp {
         tab.plan_actual = false;
         tab.plan_search.clear();
         tab.plan_min_cost = 0.0;
+        tab.plan_index_notice = None;
     }
 
     /// Runs the statement for real and builds a plan from the engine's
@@ -8002,6 +8009,7 @@ impl DbCraftApp {
             tab.plan_error = Some(reason.into());
             tab.plan_elapsed_ms = 0.0;
             tab.plan_actual = false;
+            tab.plan_index_notice = None;
             return;
         }
         let source = plan_sql_source(&tab.editor.text(), &tab.editor.selected_text());
@@ -8012,6 +8020,7 @@ impl DbCraftApp {
                 tab.plan_error = Some(error);
                 tab.plan_elapsed_ms = 0.0;
                 tab.plan_actual = false;
+                tab.plan_index_notice = None;
                 return;
             }
         };
@@ -8029,6 +8038,7 @@ impl DbCraftApp {
         tab.plan_actual = true;
         tab.plan_search.clear();
         tab.plan_min_cost = 0.0;
+        tab.plan_index_notice = None;
         self.status = if tab.plan_blocks.iter().all(PlanBlock::is_ok) {
             "已生成实际执行计划（语句已真正执行）".into()
         } else {
@@ -15824,6 +15834,7 @@ impl DbCraftApp {
             tab.plan_elapsed_ms = 0.0;
             tab.plan_search.clear();
             tab.plan_min_cost = 0.0;
+            tab.plan_index_notice = None;
         }
         self.status = format!("已在新查询中打开 {row_count} 条 INSERT 语句");
         Ok(())
@@ -18024,6 +18035,16 @@ fn render_response_body(ui: &mut egui::Ui, tab: &mut QueryTab, tokens: &Tokens) 
 }
 
 fn render_plan_inline(ui: &mut egui::Ui, tab: &mut QueryTab, tokens: &Tokens) {
+    let search_trimmed = tab.plan_search.trim().to_string();
+    let search_matches: usize = if search_trimmed.is_empty() {
+        0
+    } else {
+        tab.plan_blocks
+            .iter()
+            .filter_map(|block| block.plan.as_ref())
+            .map(|plan| plan.search_match_count(&search_trimmed))
+            .sum()
+    };
     egui::Frame::new()
         .fill(mix_color(tokens.surface.canvas, tokens.surface.panel, 0.55))
         .inner_margin(egui::Margin::symmetric(10, 6))
@@ -18054,6 +18075,13 @@ fn render_plan_inline(ui: &mut egui::Ui, tab: &mut QueryTab, tokens: &Tokens) {
                         .hint_text("节点名称 / 属性")
                         .desired_width(180.0),
                 );
+                if !search_trimmed.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!("{search_matches} 个匹配"))
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    );
+                }
                 ui.separator();
                 ui.label(
                     egui::RichText::new("代价 ≥")
@@ -18114,6 +18142,10 @@ fn render_plan_inline(ui: &mut egui::Ui, tab: &mut QueryTab, tokens: &Tokens) {
         render_result_error(ui, error, tokens);
     }
 
+    if let Some(summary) = plan_summary_items(&tab.plan_blocks) {
+        render_plan_summary_line(ui, summary, tokens);
+    }
+
     if tab.plan_blocks.is_empty() {
         if tab.plan_error.is_none() {
             let height = ui.available_height().max(160.0);
@@ -18151,183 +18183,497 @@ fn render_plan_inline(ui: &mut egui::Ui, tab: &mut QueryTab, tokens: &Tokens) {
         }
     }
     if !indexes.is_empty() {
+        let mut notice = tab.plan_index_notice.take();
         egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(10, 4))
+            .fill(mix_color(
+                tokens.surface.canvas,
+                tokens.status.warning,
+                0.05,
+            ))
+            .stroke(egui::Stroke::new(
+                1.0,
+                mix_color(tokens.border.default, tokens.status.warning, 0.45),
+            ))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .outer_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top: 8,
+                bottom: 0,
+            })
             .show(ui, |ui| {
-                let _ = PlanView::show_missing_indexes(ui, &indexes);
+                PlanView::show_missing_indexes(ui, &indexes, &mut notice);
             });
+        tab.plan_index_notice = notice;
     }
 
     let mode = tab.plan_view_mode;
     let search = tab.plan_search.clone();
     let min_cost = tab.plan_min_cost;
     let tab_id = tab.id;
-    egui::ScrollArea::vertical()
-        .id_salt(("plan-blocks", tab_id))
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
+    let selected_detail = tab
+        .plan_blocks
+        .iter()
+        .rev()
+        .find_map(|block| block.plan.as_ref().and_then(PlanView::selected_node_detail));
+    let panel_width = 320.0;
+    let total_width = ui.available_width();
+    let available_height = ui.available_height().max(220.0);
+    let blocks_width = if selected_detail.is_some() {
+        (total_width - panel_width - 12.0).max(320.0)
+    } else {
+        total_width
+    };
+    let mut close_detail = false;
+    ui.horizontal_top(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(blocks_width, available_height),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(("plan-blocks", tab_id))
+                    .max_height(available_height)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(8.0);
+                        render_plan_block_list(
+                            ui,
+                            &mut tab.plan_blocks,
+                            tab_id,
+                            mode,
+                            &search,
+                            min_cost,
+                            tokens,
+                        );
+                        ui.add_space(4.0);
+                    });
+            },
+        );
+        if let Some(detail) = selected_detail {
             ui.add_space(8.0);
-            for block in &mut tab.plan_blocks {
-                let ok = block.is_ok();
-                let mut toggle_collapse = false;
-                let mut export_svg = false;
-                // Each block owns widgets with explicit salts (Snarl graph, tree
-                // headers, property grid); scope them so stacked blocks never
-                // share egui widget IDs.
-                ui.push_id(("plan-block", tab_id, block.index), |ui| {
+            render_plan_node_detail_panel(ui, &detail, tokens, available_height, &mut close_detail);
+        }
+    });
+    if close_detail {
+        for block in &mut tab.plan_blocks {
+            if let Some(plan) = block.plan.as_mut() {
+                plan.clear_selection();
+            }
+        }
+    }
+}
+
+fn plan_summary_items(blocks: &[PlanBlock]) -> Option<&[(String, String)]> {
+    blocks
+        .iter()
+        .filter_map(|block| block.plan.as_ref())
+        .find_map(|plan| {
+            let items = plan.summary_items();
+            (!items.is_empty()).then_some(items)
+        })
+}
+
+fn render_plan_summary_line(ui: &mut egui::Ui, summary: &[(String, String)], tokens: &Tokens) {
+    egui::Frame::new()
+        .inner_margin(egui::Margin {
+            left: 10,
+            right: 10,
+            top: 4,
+            bottom: 4,
+        })
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.spacing_mut().item_spacing.y = 2.0;
+                for (label, value) in summary {
+                    ui.label(
+                        egui::RichText::new(label)
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    );
+                    ui.label(
+                        egui::RichText::new(value)
+                            .strong()
+                            .size(11.0)
+                            .color(tokens.text.default),
+                    );
+                    ui.add_space(8.0);
+                }
+            });
+        });
+}
+
+fn render_plan_block_list(
+    ui: &mut egui::Ui,
+    blocks: &mut [PlanBlock],
+    tab_id: u64,
+    mode: PlanMode,
+    search: &str,
+    min_cost: f64,
+    tokens: &Tokens,
+) {
+    let before: Vec<Option<i64>> = blocks
+        .iter()
+        .map(|block| {
+            block
+                .plan
+                .as_ref()
+                .and_then(PlanView::selected_node_id)
+        })
+        .collect();
+    let mut activated: Option<usize> = None;
+    for (position, block) in blocks.iter_mut().enumerate() {
+        let ok = block.is_ok();
+        let mut toggle_collapse = false;
+        let mut export_svg = false;
+        let parallel_badge = block
+            .plan
+            .as_ref()
+            .filter(|plan| plan.parallel())
+            .map(|plan| match plan.degree_of_parallelism() {
+                Some(dop) => format!("并行 ×{dop}"),
+                None => "并行".to_string(),
+            });
+        // Each block owns widgets with explicit salts (Snarl graph, tree
+        // headers, property grid); scope them so stacked blocks never
+        // share egui widget IDs.
+        ui.push_id(("plan-block", tab_id, block.index), |ui| {
+            egui::Frame::new()
+                .fill(mix_color(tokens.surface.canvas, tokens.surface.panel, 0.55))
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if ok {
+                        tokens.border.default
+                    } else {
+                        mix_color(tokens.border.default, tokens.status.danger, 0.45)
+                    },
+                ))
+                .corner_radius(8)
+                .inner_margin(egui::Margin::same(0))
+                .outer_margin(egui::Margin {
+                    left: 10,
+                    right: 10,
+                    top: 0,
+                    bottom: 8,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     egui::Frame::new()
-                        .fill(mix_color(tokens.surface.canvas, tokens.surface.panel, 0.55))
-                        .stroke(egui::Stroke::new(
-                            1.0,
-                            if ok {
-                                tokens.border.default
-                            } else {
-                                mix_color(tokens.border.default, tokens.status.danger, 0.45)
-                            },
-                        ))
-                        .corner_radius(8)
-                        .inner_margin(egui::Margin::same(0))
-                        .outer_margin(egui::Margin {
-                            left: 10,
-                            right: 10,
-                            top: 0,
-                            bottom: 8,
-                        })
+                        .fill(mix_color(tokens.surface.panel, tokens.surface.raised, 0.55))
+                        .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            egui::Frame::new()
-                                .fill(mix_color(tokens.surface.panel, tokens.surface.raised, 0.55))
-                                .inner_margin(egui::Margin::symmetric(8, 4))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        let toggle = if block.collapsed { "▸" } else { "▾" };
-                                        if ui
-                                            .small_button(toggle)
-                                            .on_hover_text(if block.collapsed {
-                                                "展开计划块"
-                                            } else {
-                                                "折叠计划块"
-                                            })
-                                            .clicked()
-                                        {
-                                            toggle_collapse = true;
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(format!(
-                                                "语句 {}",
-                                                block.index + 1
-                                            ))
-                                            .strong()
-                                            .size(12.0)
-                                            .color(tokens.text.default),
-                                        );
-                                        if ok {
-                                            compact_badge(ui, "成功", tokens.status.success, tokens);
-                                        } else {
-                                            compact_badge(ui, "失败", tokens.status.danger, tokens);
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(format!("{:.0} ms", block.elapsed_ms))
-                                                .size(11.0)
-                                                .color(tokens.text.muted),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if let Some(notice) = &block.notice {
-                                                    ui.label(
-                                                        egui::RichText::new(notice)
-                                                            .size(11.0)
-                                                            .color(tokens.text.muted),
-                                                    );
-                                                }
-                                                if block.plan.is_some()
-                                                    && ui.button("导出 SVG").clicked()
-                                                {
-                                                    export_svg = true;
-                                                }
-                                                let preview = sql_preview(&block.sql, 180);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(preview)
-                                                            .monospace()
-                                                            .size(11.0)
-                                                            .color(tokens.text.muted),
-                                                    )
-                                                    .truncate()
-                                                    .sense(egui::Sense::hover()),
-                                                )
-                                                .on_hover_text(&block.sql);
-                                            },
-                                        );
-                                    });
-                                });
-                            if !block.collapsed {
-                                egui::Frame::new()
-                                    .inner_margin(egui::Margin {
-                                        left: 10,
-                                        right: 10,
-                                        top: 8,
-                                        bottom: 10,
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let toggle = if block.collapsed { "▸" } else { "▾" };
+                                if ui
+                                    .small_button(toggle)
+                                    .on_hover_text(if block.collapsed {
+                                        "展开计划块"
+                                    } else {
+                                        "折叠计划块"
                                     })
-                                    .show(ui, |ui| {
-                                        if let Some(error) = &block.error {
-                                            egui::Frame::new()
-                                                .fill(mix_color(
-                                                    tokens.surface.canvas,
-                                                    tokens.status.danger,
-                                                    0.08,
-                                                ))
-                                                .stroke(egui::Stroke::new(
-                                                    1.0,
-                                                    mix_color(
-                                                        tokens.surface.canvas,
-                                                        tokens.status.danger,
-                                                        0.32,
-                                                    ),
-                                                ))
-                                                .corner_radius(7)
-                                                .inner_margin(egui::Margin::symmetric(10, 8))
-                                                .show(ui, |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(error)
-                                                            .size(12.0)
-                                                            .color(mix_color(
-                                                                tokens.status.danger,
-                                                                tokens.text.strong,
-                                                                0.35,
-                                                            )),
-                                                    );
-                                                });
-                                        } else if let Some(plan) = block.plan.as_mut() {
-                                            plan.show_block(ui, mode, &search, min_cost);
+                                    .clicked()
+                                {
+                                    toggle_collapse = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "语句 {}",
+                                        block.index + 1
+                                    ))
+                                    .strong()
+                                    .size(12.0)
+                                    .color(tokens.text.default),
+                                );
+                                if ok {
+                                    compact_badge(ui, "成功", tokens.status.success, tokens);
+                                } else {
+                                    compact_badge(ui, "失败", tokens.status.danger, tokens);
+                                }
+                                if let Some(label) = &parallel_badge {
+                                    compact_badge(ui, label, tokens.status.info, tokens);
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("{:.0} ms", block.elapsed_ms))
+                                        .size(11.0)
+                                        .color(tokens.text.muted),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if let Some(notice) = &block.notice {
+                                            ui.label(
+                                                egui::RichText::new(notice)
+                                                    .size(11.0)
+                                                    .color(tokens.text.muted),
+                                            );
                                         }
-                                    });
-                            }
+                                        if block.plan.is_some()
+                                            && ui.button("导出 SVG").clicked()
+                                        {
+                                            export_svg = true;
+                                        }
+                                        let preview = sql_preview(&block.sql, 180);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(preview)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(tokens.text.muted),
+                                            )
+                                            .truncate()
+                                            .sense(egui::Sense::hover()),
+                                        )
+                                        .on_hover_text(&block.sql);
+                                    },
+                                );
+                            });
                         });
-                });
-                if toggle_collapse {
-                    block.collapsed = !block.collapsed;
-                }
-                if export_svg
-                    && let Some(plan) = block.plan.as_ref()
-                {
-                    let svg = plan.to_svg();
-                    if let Some(path) = rfd::FileDialog::new()
-                        .set_file_name("execution-plan.svg")
-                        .add_filter("SVG", &["svg"])
-                        .set_title("导出执行计划 SVG")
-                        .save_file()
-                    {
-                        block.notice = Some(match std::fs::write(&path, svg) {
-                            Ok(()) => format!("已导出 SVG {}", path.display()),
-                            Err(error) => format!("导出 SVG 失败：{error}"),
-                        });
+                    if !block.collapsed {
+                        egui::Frame::new()
+                            .inner_margin(egui::Margin {
+                                left: 10,
+                                right: 10,
+                                top: 8,
+                                bottom: 10,
+                            })
+                            .show(ui, |ui| {
+                                if let Some(error) = &block.error {
+                                    egui::Frame::new()
+                                        .fill(mix_color(
+                                            tokens.surface.canvas,
+                                            tokens.status.danger,
+                                            0.08,
+                                        ))
+                                        .stroke(egui::Stroke::new(
+                                            1.0,
+                                            mix_color(
+                                                tokens.surface.canvas,
+                                                tokens.status.danger,
+                                                0.32,
+                                            ),
+                                        ))
+                                        .corner_radius(7)
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(error)
+                                                    .size(12.0)
+                                                    .color(mix_color(
+                                                        tokens.status.danger,
+                                                        tokens.text.strong,
+                                                        0.35,
+                                                    )),
+                                            );
+                                        });
+                                } else if let Some(plan) = block.plan.as_mut() {
+                                    plan.show_block(ui, mode, search, min_cost);
+                                }
+                            });
                     }
+                });
+        });
+        if toggle_collapse {
+            block.collapsed = !block.collapsed;
+        }
+        if export_svg
+            && let Some(plan) = block.plan.as_ref()
+        {
+            let svg = plan.to_svg();
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(format!("execution-plan-{}.svg", block.index + 1))
+                .add_filter("SVG", &["svg"])
+                .set_title("导出执行计划 SVG")
+                .save_file()
+            {
+                block.notice = Some(match std::fs::write(&path, svg) {
+                    Ok(()) => format!("已导出 SVG {}", path.display()),
+                    Err(error) => format!("导出 SVG 失败：{error}"),
+                });
+            }
+        }
+        if let Some(plan) = block.plan.as_ref() {
+            let after = plan.selected_node_id();
+            if after != before[position] && after.is_some() {
+                activated = Some(position);
+            }
+        }
+    }
+    let active = activated.or_else(|| {
+        blocks.iter().rposition(|block| {
+            block
+                .plan
+                .as_ref()
+                .is_some_and(|plan| plan.selected_node_id().is_some())
+        })
+    });
+    if let Some(active) = active {
+        for (position, block) in blocks.iter_mut().enumerate() {
+            if position != active
+                && let Some(plan) = block.plan.as_mut()
+            {
+                plan.clear_selection();
+            }
+        }
+    }
+}
+
+fn format_metric_number(value: f64) -> String {
+    if (value.fract()).abs() < 1e-9 {
+        format!("{value:.0}")
+    } else {
+        format!("{value}")
+    }
+}
+
+fn render_detail_stat(ui: &mut egui::Ui, label: &str, value: String, tokens: &Tokens) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.label(
+            egui::RichText::new(label)
+                .size(11.0)
+                .color(tokens.text.muted),
+        );
+        ui.label(
+            egui::RichText::new(value)
+                .strong()
+                .size(11.0)
+                .color(tokens.text.default),
+        );
+    });
+}
+
+fn render_plan_node_detail_panel(
+    ui: &mut egui::Ui,
+    detail: &PlanNodeDetail,
+    tokens: &Tokens,
+    available_height: f32,
+    close_detail: &mut bool,
+) {
+    let panel_width = 320.0;
+    egui::Frame::new()
+        .fill(tokens.surface.panel)
+        .stroke(egui::Stroke::new(1.0, tokens.border.default))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.vertical(|ui| {
+            ui.set_width(panel_width - 20.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("节点详情")
+                        .strong()
+                        .size(12.0)
+                        .color(tokens.text.default),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .small_button("✕")
+                        .on_hover_text("关闭详情")
+                        .clicked()
+                    {
+                        *close_detail = true;
+                    }
+                });
+            });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(&detail.operation)
+                        .strong()
+                        .size(13.0)
+                        .color(tokens.text.strong),
+                );
+                if let Some(logical) = &detail.logical_operation {
+                    ui.label(
+                        egui::RichText::new(logical)
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    );
                 }
+            });
+            if let Some(object) = &detail.object {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(object)
+                            .monospace()
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
             }
             ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                if let Some(rows) = detail.rows {
+                    render_detail_stat(
+                        ui,
+                        "行数",
+                        format_row_count(rows),
+                        tokens,
+                    );
+                }
+                if let Some(cost) = detail.cost {
+                    render_detail_stat(ui, "估算代价", format!("{cost:.6}"), tokens);
+                }
+                if let Some(percent) = detail.cost_percent {
+                    render_detail_stat(
+                        ui,
+                        "占比",
+                        format!("{:.0}%", percent.round()),
+                        tokens,
+                    );
+                }
+                if let Some(ms) = detail.actual_time_ms {
+                    render_detail_stat(
+                        ui,
+                        "实际耗时",
+                        format!("{} ms", format_metric_number(ms)),
+                        tokens,
+                    );
+                }
+                if detail.parallel {
+                    render_detail_stat(ui, "并行执行", "是".to_string(), tokens);
+                }
+            });
+            if !detail.warnings.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for warning in &detail.warnings {
+                        compact_badge(ui, warning, tokens.status.warning, tokens);
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .id_salt(("plan-node-detail-scroll", detail.id))
+                .max_height((available_height - 150.0).max(120.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (label, value) in &detail.fields {
+                        ui.label(
+                            egui::RichText::new(label)
+                                .size(10.5)
+                                .color(tokens.text.muted),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(value)
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(tokens.text.default),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                        ui.add_space(4.0);
+                    }
+                });
+            });
         });
 }
 
@@ -26555,6 +26901,125 @@ mod app_tests {
             .collect()
     }
 
+    fn painted_text_items(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+        match shape {
+            egui::Shape::Text(text) => out.push((
+                text.galley.text().to_string(),
+                egui::Rect::from_min_size(text.pos, text.galley.size()),
+            )),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    painted_text_items(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn output_text_items(output: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        let mut items = Vec::new();
+        for clipped in &output.shapes {
+            painted_text_items(&clipped.shape, &mut items);
+        }
+        items
+    }
+
+    fn rich_ui_plan_xml() -> &'static str {
+        r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementType="SELECT" StatementSubTreeCost="1.0" StatementEstRows="10">
+            <QueryPlan DegreeOfParallelism="4">
+              <MemoryGrantInfo SerialRequiredMemory="512" SerialDesiredMemory="1024"
+                               GrantedMemory="2048" MaxUsedMemory="1024" />
+              <QueryTimeStats CpuTime="3" ElapsedTime="8" />
+              <MissingIndexes><MissingIndexGroup Impact="83.2">
+                <MissingIndex Database="[fanr]" Schema="[dbo]" Table="[orders]">
+                  <ColumnGroup Usage="EQUALITY"><Column Name="[user_id]" /></ColumnGroup>
+                  <ColumnGroup Usage="INCLUDE"><Column Name="[total]" /></ColumnGroup>
+                </MissingIndex>
+              </MissingIndexGroup></MissingIndexes>
+              <RelOp NodeId="0" PhysicalOp="Nested Loops" LogicalOp="Inner Join"
+                     EstimateRows="5" EstimatedTotalSubtreeCost="1.0" Parallel="1">
+                <RelOp NodeId="1" PhysicalOp="Clustered Index Scan" LogicalOp="Index Scan"
+                       EstimateRows="4" EstimatedTotalSubtreeCost="0.4" Parallel="1">
+                  <IndexScan>
+                    <Object Database="[fanr]" Schema="[dbo]" Table="[users]" Index="[PK_users]" />
+                  </IndexScan>
+                  <Predicate><ScalarOperator ScalarString="[users].[name]=(1)" /></Predicate>
+                  <Warnings><PlanAffectingConvert ConvertIssue="Cardinality Estimate" /></Warnings>
+                  <RunTimeInformation>
+                    <RunTimeCountersPerThread Thread="0" ActualRows="5" ActualRowsRead="6"
+                                              ActualElapsedms="4" ActualCPUms="2" ActualExecutions="1"
+                                              ActualLogicalReads="12" ActualPhysicalReads="3" />
+                  </RunTimeInformation>
+                </RelOp>
+                <RelOp NodeId="2" PhysicalOp="Clustered Index Seek" LogicalOp="Clustered Index Seek"
+                       EstimateRows="1" EstimatedTotalSubtreeCost="0.2">
+                  <IndexScan>
+                    <Object Database="[fanr]" Schema="[dbo]" Table="[orders]" Index="[IX_orders]" />
+                  </IndexScan>
+                </RelOp>
+              </RelOp>
+              <WaitStats>
+                <Wait WaitType="SOS_SCHEDULER_YIELD" WaitTimeMs="12" WaitCount="3" />
+              </WaitStats>
+            </QueryPlan>
+          </StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#
+    }
+
+    fn install_rich_mssql_plan(app: &mut DbCraftApp, index: usize) {
+        let plan = PlanView::from_mssql_showplan_xml(rich_ui_plan_xml()).unwrap();
+        let tab = &mut app.tabs[index];
+        tab.plan_blocks = vec![PlanBlock {
+            index: 0,
+            sql: "SELECT u.name FROM dbo.users u JOIN dbo.orders o ON o.user_id = u.id".into(),
+            elapsed_ms: 12.0,
+            error: None,
+            plan: Some(plan),
+            collapsed: false,
+            notice: None,
+        }];
+        tab.plan_error = None;
+        tab.plan_actual = false;
+        tab.plan_elapsed_ms = 12.0;
+        tab.plan_search.clear();
+        tab.plan_min_cost = 0.0;
+        tab.plan_index_notice = None;
+    }
+
+    fn render_plan_frames(
+        app: &mut DbCraftApp,
+        ctx: &egui::Context,
+        index: usize,
+        frames: usize,
+        width: f32,
+        height: f32,
+    ) -> (Vec<(String, egui::Rect)>, Vec<String>) {
+        let mut time = 0.0;
+        let mut items = Vec::new();
+        let mut clashes = Vec::new();
+        for _ in 0..frames {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let tab = &mut app.tabs[index];
+                let tokens = Tokens::of(ui.ctx());
+                render_plan_inline(ui, tab, &tokens);
+            });
+            items.extend(output_text_items(&frame));
+            clashes.extend(egui_id_clash_texts(&frame));
+            frame.textures_delta.clear();
+        }
+        (items, clashes)
+    }
+
     #[test]
     fn stacked_plan_blocks_render_without_egui_id_clashes() {
         let (mut app, ctx, data_dir) = test_app();
@@ -26698,6 +27163,387 @@ mod app_tests {
         assert!(labels.iter().any(|label| label == "图形"));
         assert!(labels.iter().any(|label| label == "原始"));
         assert!(labels.iter().any(|label| label == "表格"));
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn renders_plan_summary_parallel_badge_search_count_and_missing_indexes() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let index = app.create_tab(connection_id).unwrap();
+        install_rich_mssql_plan(&mut app, index);
+        app.tabs[index].plan_search = "users".into();
+        app.tabs[index].plan_view_mode = PlanMode::Graph;
+        let (items, clashes) = render_plan_frames(&mut app, &ctx, index, 2, 1280.0, 900.0);
+        assert!(clashes.is_empty(), "{clashes:?}");
+        let texts: Vec<&str> = items.iter().map(|(text, _)| text.as_str()).collect();
+        for expected in [
+            "总代价",
+            "1.0",
+            "并行计划",
+            "是",
+            "警告",
+            "缺失索引",
+            "1 个匹配",
+            "并行 ×4",
+            "缺失索引建议 (1)",
+            "影响 83.2%",
+            "图形",
+            "树",
+            "原始",
+            "表格",
+        ] {
+            assert!(
+                texts.iter().any(|text| *text == expected || text.contains(expected)),
+                "missing painted text {expected:?}; painted={:?}",
+                texts.iter().take(100).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("EQUALITY: user_id")),
+            "missing index column groups should include equality columns"
+        );
+        assert!(
+            texts.iter().any(|text| text.contains("INCLUDE: total")),
+            "missing index column groups should include INCLUDE columns"
+        );
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn renders_tree_rows_with_logical_object_cost_rows_and_warning_badge() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let index = app.create_tab(connection_id).unwrap();
+        install_rich_mssql_plan(&mut app, index);
+        app.tabs[index].plan_view_mode = PlanMode::Tree;
+        app.tabs[index].plan_search = "users".into();
+        let (items, clashes) = render_plan_frames(&mut app, &ctx, index, 2, 1280.0, 900.0);
+        assert!(clashes.is_empty(), "{clashes:?}");
+        let texts: Vec<&str> = items.iter().map(|(text, _)| text.as_str()).collect();
+        for expected in [
+            "Nested Loops",
+            "Inner Join",
+            "Clustered Index Scan",
+            "Index Scan",
+            "dbo.users.PK_users",
+            "40%",
+            "5 行",
+            "!",
+            "1 个匹配",
+        ] {
+            assert!(
+                texts.iter().any(|text| *text == expected || text.contains(expected)),
+                "missing tree text {expected:?}; painted={:?}",
+                texts.iter().take(120).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            !texts.iter().any(|text| text.contains("dbo.orders.IX_orders")),
+            "non-matching tree branch should be filtered out by search"
+        );
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn renders_selected_node_detail_panel_with_structured_fields() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let index = app.create_tab(connection_id).unwrap();
+        install_rich_mssql_plan(&mut app, index);
+        assert!(
+            app.tabs[index].plan_blocks[0]
+                .plan
+                .as_mut()
+                .unwrap()
+                .select_node_by_operation("Clustered Index Scan")
+        );
+        app.tabs[index].plan_view_mode = PlanMode::Graph;
+        let (items, clashes) = render_plan_frames(&mut app, &ctx, index, 2, 1280.0, 900.0);
+        assert!(clashes.is_empty(), "{clashes:?}");
+        let texts: Vec<&str> = items.iter().map(|(text, _)| text.as_str()).collect();
+        for expected in [
+            "节点详情",
+            "Clustered Index Scan",
+            "Index Scan",
+            "dbo.users.PK_users",
+            "行数",
+            "估算代价",
+            "0.400000",
+            "占比",
+            "40%",
+            "实际耗时",
+            "4 ms",
+            "并行执行",
+            "隐式转换影响计划",
+            "实际行数",
+            "实际逻辑读",
+            "✕",
+        ] {
+            assert!(
+                texts.iter().any(|text| *text == expected || text.contains(expected)),
+                "missing node detail text {expected:?}; painted={:?}",
+                texts.iter().take(140).collect::<Vec<_>>()
+            );
+        }
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn renders_graph_nodes_with_compact_cards_and_bounded_height() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let index = app.create_tab(connection_id).unwrap();
+        install_rich_mssql_plan(&mut app, index);
+        app.tabs[index].plan_view_mode = PlanMode::Graph;
+        let (items, clashes) = render_plan_frames(&mut app, &ctx, index, 2, 1280.0, 900.0);
+        assert!(clashes.is_empty(), "{clashes:?}");
+        let texts: Vec<&str> = items.iter().map(|(text, _)| text.as_str()).collect();
+        for expected in [
+            "SELECT",
+            "SQL",
+            "0%",
+            "10 行",
+            "Nested Loops",
+            "Inner Join",
+            "Clustered Index Scan",
+            "dbo.users.PK_users",
+            "Clustered Index Seek",
+            "dbo.orders.IX_orders",
+            "40%",
+            "20%",
+            "5 行",
+            "1 行",
+            "L0",
+            "L1",
+            "L2",
+        ] {
+            assert!(
+                texts.iter().any(|text| *text == expected || text.contains(expected)),
+                "missing graph card text {expected:?}; painted={:?}",
+                texts.iter().take(180).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.to_ascii_lowercase().contains("predicate:")),
+            "graph node cards should not dump raw multi-line detail"
+        );
+        let hint_rect = items
+            .iter()
+            .find(|(text, _)| text.starts_with("Ctrl + 滚轮缩放"))
+            .map(|(_, rect)| *rect)
+            .expect("graph hint should be painted");
+        let node_texts = [
+            "SELECT",
+            "SQL",
+            "0%",
+            "10 行",
+            "Nested Loops",
+            "Inner Join",
+            "Clustered Index Scan",
+            "dbo.users.PK_users",
+            "Clustered Index Seek",
+            "dbo.orders.IX_orders",
+            "40%",
+            "20%",
+            "5 行",
+            "1 行",
+            "L0",
+            "L1",
+            "L2",
+        ];
+        let rects: Vec<egui::Rect> = items
+            .iter()
+            .filter(|(text, rect)| {
+                node_texts.contains(&text.as_str()) && rect.top() > hint_rect.bottom()
+            })
+            .map(|(_, rect)| *rect)
+            .collect();
+        assert!(rects.len() >= 12, "node card texts should be painted");
+        assert!(
+            items
+                .iter()
+                .any(|(text, rect)| text == "SELECT" && rect.top() > hint_rect.bottom()),
+            "SELECT statement root node must be painted inside the graph viewport"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|(text, rect)| text == "0%" && rect.top() > hint_rect.bottom()),
+            "SELECT root cost percentage should be painted inside the graph viewport"
+        );
+        assert!(
+            items
+                .iter()
+                .any(|(text, rect)| text == "SQL" && rect.top() > hint_rect.bottom()),
+            "SELECT root op chip should be painted inside the graph viewport"
+        );
+        let min_y = rects
+            .iter()
+            .map(|rect| rect.top())
+            .fold(f32::INFINITY, f32::min);
+        let max_y = rects
+            .iter()
+            .map(|rect| rect.bottom())
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(
+            max_y - min_y <= 420.0,
+            "graph nodes should fit the bounded viewport: y range {min_y}..{max_y}"
+        );
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn plain_wheel_over_graph_scrolls_plan_list_without_panning_graph() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let index = app.create_tab(connection_id).unwrap();
+        install_rich_mssql_plan(&mut app, index);
+        app.tabs[index].plan_view_mode = PlanMode::Graph;
+
+        let mut time = 0.0;
+        let mut render = |app: &mut DbCraftApp,
+                          events: Vec<egui::Event>,
+                          time: &mut f64|
+         -> Vec<(String, egui::Rect)> {
+            *time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 650.0),
+                )),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let tab = &mut app.tabs[index];
+                let tokens = Tokens::of(ui.ctx());
+                render_plan_inline(ui, tab, &tokens);
+            });
+            let items = output_text_items(&frame);
+            assert!(egui_id_clash_texts(&frame).is_empty());
+            frame.textures_delta.clear();
+            items
+        };
+
+        let _ = render(&mut app, Vec::new(), &mut time);
+        let _ = render(&mut app, Vec::new(), &mut time);
+        let items = render(&mut app, Vec::new(), &mut time);
+        let hint_of = |items: &[(String, egui::Rect)]| {
+            items
+                .iter()
+                .find(|(text, _)| text.starts_with("Ctrl + 滚轮缩放"))
+                .map(|(_, rect)| *rect)
+        };
+        let text_below = |items: &[(String, egui::Rect)], needle: &str, min_y: f32| {
+            items
+                .iter()
+                .find(|(text, rect)| text == needle && rect.top() > min_y)
+                .map(|(_, rect)| *rect)
+        };
+
+        let before_hint = hint_of(&items).expect("graph hint before wheel");
+        let before_select =
+            text_below(&items, "SELECT", before_hint.bottom()).expect("SELECT node below hint");
+        let before_relative = before_select.top() - before_hint.top();
+        let pointer = egui::pos2(300.0, before_hint.bottom() + 80.0);
+
+        // Plain wheel: outer plan list scrolls; Snarl graph must not pan.
+        let plain_wheel = vec![
+            egui::Event::PointerMoved(pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -2.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let _ = render(&mut app, plain_wheel, &mut time);
+        let mut after_items = Vec::new();
+        let mut previous_hint_top: Option<f32> = None;
+        let mut stable_frames = 0usize;
+        for _ in 0..120 {
+            after_items = render(&mut app, Vec::new(), &mut time);
+            let Some(hint) = hint_of(&after_items) else {
+                continue;
+            };
+            if previous_hint_top
+                .is_some_and(|previous| (hint.top() - previous).abs() < 0.01)
+            {
+                stable_frames += 1;
+                if stable_frames >= 3 {
+                    break;
+                }
+            } else {
+                stable_frames = 0;
+            }
+            previous_hint_top = Some(hint.top());
+        }
+        let after_hint = hint_of(&after_items).expect("graph hint after wheel");
+        let after_select = text_below(&after_items, "SELECT", after_hint.bottom())
+            .expect("SELECT node still painted after scroll");
+        let after_relative = after_select.top() - after_hint.top();
+        assert!(
+            (after_hint.top() - before_hint.top()).abs() > 0.5,
+            "plain wheel over graph should scroll the outer plan list: before={before_hint:?} after={after_hint:?}"
+        );
+        assert!(
+            (after_relative - before_relative).abs() < 1.0,
+            "plain wheel must not pan the graph: before_rel={before_relative} after_rel={after_relative}"
+        );
+
+        // Ctrl + wheel: graph zooms; outer plan list stays still.
+        let before_zoom_hint = hint_of(&after_items).expect("graph hint before zoom");
+        let before_zoom_select =
+            text_below(&after_items, "SELECT", before_zoom_hint.bottom()).unwrap();
+        let before_zoom_join =
+            text_below(&after_items, "Nested Loops", before_zoom_hint.bottom()).unwrap();
+        let before_distance = (before_zoom_join.left() - before_zoom_select.left()).abs();
+        let zoom_pointer = egui::pos2(300.0, before_zoom_hint.bottom() + 80.0);
+        let ctrl_wheel = vec![
+            egui::Event::PointerMoved(zoom_pointer),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 80.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: egui::Modifiers::CTRL,
+            },
+        ];
+        let _ = render(&mut app, ctrl_wheel, &mut time);
+        let mut zoomed_items = Vec::new();
+        for _ in 0..20 {
+            zoomed_items = render(&mut app, Vec::new(), &mut time);
+        }
+        let zoomed_hint = hint_of(&zoomed_items).expect("graph hint after zoom");
+        let zoomed_select =
+            text_below(&zoomed_items, "SELECT", zoomed_hint.bottom()).unwrap();
+        let zoomed_join =
+            text_below(&zoomed_items, "Nested Loops", zoomed_hint.bottom()).unwrap();
+        let zoomed_distance = (zoomed_join.left() - zoomed_select.left()).abs();
+        assert!(
+            (zoomed_hint.top() - before_zoom_hint.top()).abs() < 1.0,
+            "Ctrl + wheel should not scroll the outer plan list"
+        );
+        assert!(
+            (zoomed_distance - before_distance).abs() > 0.5,
+            "Ctrl + wheel should zoom the graph: before={before_distance} after={zoomed_distance}"
+        );
 
         drop(app);
         drop(ctx);
