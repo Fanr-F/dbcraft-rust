@@ -34,7 +34,7 @@ use crate::metadata::{
     quote_identifier,
 };
 use crate::paths;
-use crate::plan_view::{PlanSnapshot, PlanView};
+use crate::plan_view::{MissingIndex, PlanMode, PlanSnapshot, PlanView};
 use crate::query::{QueryEvent, QueryJob};
 use crate::result_grid::{ResultGrid, SortSpec};
 use crate::sql_assist::{CompletionRuntime, SharedCatalog, SqlAssist};
@@ -466,6 +466,30 @@ fn grid_layout_key(connection_id: u64, table: &TableData) -> String {
     )
 }
 
+/// One execution-plan block shown in the result pane. Successful blocks carry
+/// a `PlanView`; failed/unsupported statements keep their error so later
+/// statements still render.
+struct PlanBlock {
+    index: usize,
+    sql: String,
+    elapsed_ms: f64,
+    error: Option<String>,
+    plan: Option<PlanView>,
+    collapsed: bool,
+    notice: Option<String>,
+}
+
+impl PlanBlock {
+    fn is_ok(&self) -> bool {
+        self.error.is_none() && self.plan.is_some()
+    }
+}
+
+struct PlanBuildOutcome {
+    blocks: Vec<PlanBlock>,
+    elapsed_ms: f64,
+}
+
 struct QueryTab {
     id: u64,
     title: String,
@@ -501,12 +525,15 @@ struct QueryTab {
     agent_job: Option<AgentJobTabState>,
     /// Set for table-design tabs.
     table_design: Option<TableDesignTabState>,
-    plans: Vec<PlanView>,
-    plan_labels: Vec<String>,
-    plan_selected: usize,
+    plan_blocks: Vec<PlanBlock>,
+    /// Request-level plan error (empty SQL / unsupported dialect / read-only).
     plan_error: Option<String>,
     plan_actual: bool,
-    /// Snapshots of the last successful plan per statement index, for
+    plan_elapsed_ms: f64,
+    plan_view_mode: PlanMode,
+    plan_search: String,
+    plan_min_cost: f64,
+    /// Snapshots of the last successful plan per plan-block position, for
     /// comparison.
     previous_plans: Vec<Option<PlanSnapshot>>,
     /// True while a manual `BEGIN TRANSACTION` is open on this MSSQL tab.
@@ -2809,11 +2836,13 @@ impl DbCraftApp {
             table: None,
             agent_job: None,
             table_design: None,
-            plans: Vec::new(),
-            plan_labels: Vec::new(),
-            plan_selected: 0,
+            plan_blocks: Vec::new(),
             plan_error: None,
             plan_actual: false,
+            plan_elapsed_ms: 0.0,
+            plan_view_mode: PlanMode::default(),
+            plan_search: String::new(),
+            plan_min_cost: 0.0,
             previous_plans: Vec::new(),
             in_transaction: false,
             snippet_jumps: Vec::new(),
@@ -7166,14 +7195,19 @@ impl DbCraftApp {
         let mut goto_definition = false;
         let mut tx_action: Option<MssqlTxAction> = None;
         let mut switch_db: Option<String> = None;
-        let (database_choices, current_database) = {
+        let (database_choices, current_database, tab_read_only) = {
             let tab = &self.tabs[index];
+            let read_only = self
+                .connections
+                .get(tab.connection_id)
+                .is_some_and(|profile| profile.read_only);
             match self.metadata.get(&tab.connection_id) {
                 Some(metadata) => (
                     metadata.databases.clone(),
                     metadata.current_database.clone(),
+                    read_only,
                 ),
-                None => (Vec::new(), None),
+                None => (Vec::new(), None, read_only),
             }
         };
         {
@@ -7410,10 +7444,9 @@ impl DbCraftApp {
                     tab.dialect,
                     Dialect::Sqlite | Dialect::MySql | Dialect::MsSql
                 );
-                let can_actual_plan = matches!(
-                    tab.kind,
-                    ConnectionKind::Mysql | ConnectionKind::Mssql
-                );
+                let actual_block_reason =
+                    actual_plan_unavailable_reason(tab.kind, tab_read_only);
+                let can_actual_plan = actual_block_reason.is_none();
                 let plan_response = pane_plan_button(
                     bar_ui,
                     tab.plan_actual,
@@ -7430,14 +7463,20 @@ impl DbCraftApp {
                         build_plan = true;
                         ui.close();
                     }
+                    let actual_label = if let Some(reason) = actual_block_reason {
+                        if tab.kind == ConnectionKind::Sqlite {
+                            "实际执行计划（SQLite 不支持）"
+                        } else {
+                            let _ = reason;
+                            "实际执行计划（只读连接不支持）"
+                        }
+                    } else {
+                        "实际执行计划（会执行 SELECT）"
+                    };
                     if ui
-                        .add_enabled(
-                            can_actual_plan,
-                            egui::Button::new(if can_actual_plan {
-                                "实际执行计划（会执行 SELECT）"
-                            } else {
-                                "实际执行计划（SQLite 不支持）"
-                            }),
+                        .add_enabled(can_actual_plan, egui::Button::new(actual_label))
+                        .on_disabled_hover_text(
+                            actual_block_reason.unwrap_or("当前连接不支持实际执行计划"),
                         )
                         .clicked()
                     {
@@ -7908,81 +7947,47 @@ impl DbCraftApp {
             tab.kind,
             ConnectionKind::Sqlite | ConnectionKind::Mysql | ConnectionKind::Mssql
         ) {
-            tab.plans.clear();
-            tab.plan_labels.clear();
-            tab.plan_selected = 0;
+            tab.plan_blocks.clear();
             tab.plan_error = Some("执行计划目前支持 SQLite / MySQL / MSSQL".into());
-            return;
-        }
-        let sql = tab.editor.text();
-        let statements = split_statements(&sql, tab.dialect);
-        if statements.is_empty() {
-            tab.plans.clear();
-            tab.plan_labels.clear();
-            tab.plan_selected = 0;
-            tab.plan_error = Some("没有可分析的语句".into());
+            tab.plan_elapsed_ms = 0.0;
             tab.plan_actual = false;
             return;
         }
-        let multiple = statements.len() > 1;
-        let mut plans = Vec::new();
-        let mut labels = Vec::new();
-        let mut errors = Vec::new();
-        for (statement_index, statement) in statements.iter().enumerate() {
-            let label = if multiple {
-                format!(
-                    "{}. {}",
-                    statement_index + 1,
-                    sql_preview(statement, 60)
-                )
-            } else {
-                "1".to_string()
-            };
-            if let Some(reason) = plan_unsupported_reason(tab.kind, statement, false) {
-                errors.push(if multiple {
-                    format!("第 {} 条：{reason}", statement_index + 1)
-                } else {
-                    reason
-                });
-                continue;
+        let source = plan_sql_source(&tab.editor.text(), &tab.editor.selected_text());
+        let statements = match prepare_plan_statements(&source, tab.dialect) {
+            Ok(statements) => statements,
+            Err(error) => {
+                tab.plan_blocks.clear();
+                tab.plan_error = Some(error);
+                tab.plan_elapsed_ms = 0.0;
+                tab.plan_actual = false;
+                return;
             }
-            match explain_statement(session.as_ref(), tab.kind, statement) {
-                Ok(mut plan) => {
-                    let comparison = tab
-                        .previous_plans
-                        .get(statement_index)
-                        .and_then(|previous| previous.as_ref())
-                        .map(|previous| plan.compare(previous));
-                    let snapshot = plan.snapshot();
-                    if tab.previous_plans.len() <= statement_index {
-                        tab.previous_plans.resize(statement_index + 1, None);
-                    }
-                    tab.previous_plans[statement_index] = Some(snapshot);
-                    plan.set_comparison(comparison);
-                    plans.push(plan);
-                    labels.push(label);
-                }
-                Err(error) => errors.push(if multiple {
-                    format!("第 {} 条：{error}", statement_index + 1)
-                } else {
-                    error
-                }),
-            }
-        }
-        tab.plan_actual = false;
-        tab.plan_selected = 0;
-        tab.plans = plans;
-        tab.plan_labels = labels;
-        tab.plan_error = if errors.is_empty() {
-            None
-        } else {
-            Some(errors.join("\n"))
         };
+        let outcome = collect_plan_blocks_with_statements(
+            session.as_ref(),
+            tab.kind,
+            tab.dialect,
+            &statements,
+            false,
+            &mut tab.previous_plans,
+        );
+        tab.plan_blocks = outcome.blocks;
+        tab.plan_elapsed_ms = outcome.elapsed_ms;
+        tab.plan_error = None;
+        tab.plan_actual = false;
+        tab.plan_search.clear();
+        tab.plan_min_cost = 0.0;
     }
 
     /// Runs the statement for real and builds a plan from the engine's
     /// actual-execution output. The caller confirms with the user first.
     fn build_actual_plan(&mut self, index: usize) {
+        let read_only = self
+            .tabs
+            .get(index)
+            .and_then(|tab| self.connections.get(tab.connection_id))
+            .is_some_and(|profile| profile.read_only);
         let Some(session) = self.ensure_tab_session(index) else {
             return;
         };
@@ -7992,82 +7997,42 @@ impl DbCraftApp {
         if tab.job.is_some() {
             return;
         }
-        if !matches!(tab.kind, ConnectionKind::Mysql | ConnectionKind::Mssql) {
-            tab.plans.clear();
-            tab.plan_labels.clear();
-            tab.plan_selected = 0;
-            tab.plan_error = Some("实际执行计划目前支持 MySQL / MSSQL".into());
+        if let Some(reason) = actual_plan_unavailable_reason(tab.kind, read_only) {
+            tab.plan_blocks.clear();
+            tab.plan_error = Some(reason.into());
+            tab.plan_elapsed_ms = 0.0;
             tab.plan_actual = false;
             return;
         }
-        let sql = tab.editor.text();
-        let statements = split_statements(&sql, tab.dialect);
-        if statements.is_empty() {
-            tab.plans.clear();
-            tab.plan_labels.clear();
-            tab.plan_selected = 0;
-            tab.plan_error = Some("没有可分析的语句".into());
-            tab.plan_actual = false;
-            return;
-        }
-        let multiple = statements.len() > 1;
-        let mut plans = Vec::new();
-        let mut labels = Vec::new();
-        let mut errors = Vec::new();
-        for (statement_index, statement) in statements.iter().enumerate() {
-            if let Some(reason) = plan_unsupported_reason(tab.kind, statement, true) {
-                errors.push(if multiple {
-                    format!("第 {} 条：{reason}", statement_index + 1)
-                } else {
-                    reason
-                });
-                continue;
+        let source = plan_sql_source(&tab.editor.text(), &tab.editor.selected_text());
+        let statements = match prepare_plan_statements(&source, tab.dialect) {
+            Ok(statements) => statements,
+            Err(error) => {
+                tab.plan_blocks.clear();
+                tab.plan_error = Some(error);
+                tab.plan_elapsed_ms = 0.0;
+                tab.plan_actual = false;
+                return;
             }
-            let plan = session
-                .actual_plan(statement)
-                .and_then(|text| {
-                    let view = match tab.kind {
-                        ConnectionKind::Mssql => PlanView::from_mssql_showplan_xml(&text),
-                        _ => PlanView::from_mysql_analyze(&text),
-                    };
-                    view.map_err(DbError::Other)
-                });
-            match plan {
-                Ok(mut plan) => {
-                    let comparison = tab
-                        .previous_plans
-                        .get(statement_index)
-                        .and_then(|previous| previous.as_ref())
-                        .map(|previous| plan.compare(previous));
-                    let snapshot = plan.snapshot();
-                    if tab.previous_plans.len() <= statement_index {
-                        tab.previous_plans.resize(statement_index + 1, None);
-                    }
-                    tab.previous_plans[statement_index] = Some(snapshot);
-                    plan.set_comparison(comparison);
-                    plans.push(plan);
-                    labels.push(if multiple {
-                        format!("{}. {}", statement_index + 1, sql_preview(statement, 60))
-                    } else {
-                        format!("1. {}", sql_preview(statement, 60))
-                    });
-                }
-                Err(error) => errors.push(if multiple {
-                    format!("第 {} 条实际计划失败：{error}", statement_index + 1)
-                } else {
-                    format!("实际计划失败：{error}")
-                }),
-            }
-        }
-        tab.plans = plans;
-        tab.plan_labels = labels;
-        tab.plan_selected = 0;
-        tab.plan_error = (!errors.is_empty()).then(|| errors.join("\n"));
+        };
+        let outcome = collect_plan_blocks_with_statements(
+            session.as_ref(),
+            tab.kind,
+            tab.dialect,
+            &statements,
+            true,
+            &mut tab.previous_plans,
+        );
+        tab.plan_blocks = outcome.blocks;
+        tab.plan_elapsed_ms = outcome.elapsed_ms;
+        tab.plan_error = None;
         tab.plan_actual = true;
-        self.status = if tab.plan_error.is_some() {
-            "实际执行计划生成失败".into()
-        } else {
+        tab.plan_search.clear();
+        tab.plan_min_cost = 0.0;
+        self.status = if tab.plan_blocks.iter().all(PlanBlock::is_ok) {
             "已生成实际执行计划（语句已真正执行）".into()
+        } else {
+            "实际执行计划生成失败".into()
         };
     }
 
@@ -8786,7 +8751,7 @@ impl DbCraftApp {
                                         .color(tokens.text.muted),
                                 );
                             }
-                        } else if tab.plans.is_empty() {
+                        } else if tab.plan_blocks.is_empty() {
                             bar.label(
                                 egui::RichText::new("尚未生成执行计划")
                                     .size(11.0)
@@ -8795,9 +8760,9 @@ impl DbCraftApp {
                         } else {
                             bar.label(
                                 egui::RichText::new(format!(
-                                    "{} 条 · {}计划",
-                                    tab.plans.len(),
-                                    if tab.plan_actual { "实际" } else { "估计" }
+                                    "{} · {}",
+                                    plan_summary_text(&tab.plan_blocks, tab.plan_elapsed_ms),
+                                    if tab.plan_actual { "实际计划" } else { "估计计划" }
                                 ))
                                 .size(11.0)
                                 .color(tokens.text.muted),
@@ -9523,46 +9488,7 @@ impl DbCraftApp {
                                     });
                                     ui.end_row();
 
-                                    if draft.kind == ConnectionKind::Sqlite {
-                                        ui.vertical(|ui| {
-                                            modal_field_label(ui, "数据库文件", &tokens);
-                                            let browse_width = 72.0;
-                                            let input_width =
-                                                (field_width * 2.0 + 14.0 - browse_width - 8.0)
-                                                    .max(180.0);
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 8.0;
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut draft.file_path,
-                                                    )
-                                                    .desired_width(input_width)
-                                                    .hint_text(
-                                                        "选择或粘贴 .db / .sqlite 文件路径",
-                                                    ),
-                                                );
-                                                if pane_button(
-                                                    ui,
-                                                    "浏览…",
-                                                    PaneButtonKind::Default,
-                                                    true,
-                                                    &tokens,
-                                                )
-                                                .clicked()
-                                                {
-                                                    browse = true;
-                                                }
-                                            });
-                                        });
-                                        ui.vertical(|ui| {
-                                            modal_field_label(ui, "访问模式", &tokens);
-                                            ui.checkbox(
-                                                &mut draft.read_only,
-                                                "只读连接（禁止编辑 / DDL）",
-                                            );
-                                        });
-                                        ui.end_row();
-                                    } else {
+                                    if draft.kind != ConnectionKind::Sqlite {
                                         ui.vertical(|ui| {
                                             modal_field_label(
                                                 ui,
@@ -9678,6 +9604,38 @@ impl DbCraftApp {
                                         ui.end_row();
                                     }
                                 });
+                            if draft.kind == ConnectionKind::Sqlite {
+                                ui.add_space(12.0);
+                                modal_field_label(ui, "数据库文件", &tokens);
+                                let browse_width = 72.0;
+                                let input_width =
+                                    (ui.available_width() - browse_width - 8.0).max(180.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut draft.file_path)
+                                            .desired_width(input_width)
+                                            .hint_text("选择或粘贴 .db / .sqlite 文件路径"),
+                                    );
+                                    if pane_button(
+                                        ui,
+                                        "浏览…",
+                                        PaneButtonKind::Default,
+                                        true,
+                                        &tokens,
+                                    )
+                                    .clicked()
+                                    {
+                                        browse = true;
+                                    }
+                                });
+                                ui.add_space(12.0);
+                                modal_field_label(ui, "访问模式", &tokens);
+                                ui.checkbox(
+                                    &mut draft.read_only,
+                                    "只读连接（禁止编辑 / DDL）",
+                                );
+                            }
                             ui.add_space(10.0);
                             if let Some(error) = &draft.error {
                                 modal_error(ui, error, &tokens);
@@ -14635,83 +14593,6 @@ impl DbCraftApp {
         });
     }
 
-    fn show_plan_window(&mut self, ctx: &egui::Context) {
-        let show_plan = self
-            .active_tab
-            .and_then(|index| self.tabs.get(index))
-            .is_some_and(|tab| tab.result_pane == ResultPane::Plan);
-        if !show_plan {
-            return;
-        }
-        let mut open = show_plan;
-        let active = self.active_tab;
-        let title = active
-            .and_then(|index| self.tabs.get(index))
-            .map(|tab| {
-                if tab.plan_actual {
-                    "执行计划（实际）"
-                } else {
-                    "执行计划（估计）"
-                }
-            })
-            .unwrap_or("执行计划");
-
-        reference_window(title)
-            .open(&mut open)
-            .default_size([960.0, 620.0])
-            .show(ctx, |ui| {
-                let Some(index) = active else {
-                    ui.weak("没有活动查询");
-                    return;
-                };
-                let Some(tab) = self.tabs.get_mut(index) else {
-                    return;
-                };
-                if tab.plans.len() > 1 {
-                    ui.horizontal(|ui| {
-                        ui.label("语句");
-                        let selected_label = tab
-                            .plan_labels
-                            .get(tab.plan_selected)
-                            .cloned()
-                            .unwrap_or_else(|| "?".into());
-                        egui::ComboBox::from_id_salt(("plan-statement", tab.id))
-                            .selected_text(selected_label)
-                            .width(520.0)
-                            .show_ui(ui, |ui| {
-                                for (index, label) in tab.plan_labels.iter().enumerate() {
-                                    ui.selectable_value(
-                                        &mut tab.plan_selected,
-                                        index,
-                                        label,
-                                    );
-                                }
-                            });
-                    });
-                    ui.separator();
-                }
-                if tab.plan_actual {
-                    ui.weak("该计划来自实际执行，已包含真实行数 / 时间");
-                    ui.separator();
-                }
-                if let Some(error) = &tab.plan_error {
-                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
-                }
-                if let Some(plan) = tab.plans.get_mut(tab.plan_selected) {
-                    plan.show(ui);
-                } else if tab.plan_error.is_none() {
-                    ui.weak("点击工具栏「执行计划」生成估计计划，或「实际计划」真正执行后生成实际计划");
-                }
-            });
-
-        if !open
-            && let Some(tab) = active.and_then(|index| self.tabs.get_mut(index))
-            && tab.result_pane == ResultPane::Plan
-        {
-            tab.result_pane = ResultPane::Results;
-        }
-    }
-
     fn show_actual_plan_modal(&mut self, ctx: &egui::Context) {
         let Some(index) = self.pending_actual_plan else {
             return;
@@ -14721,8 +14602,8 @@ impl DbCraftApp {
             return;
         };
         let statements = {
-            let sql = tab.editor.text();
-            split_statements(&sql, tab.dialect)
+            let source = plan_sql_source(&tab.editor.text(), &tab.editor.selected_text());
+            prepare_plan_statements(&source, tab.dialect).unwrap_or_default()
         };
         let multiple = statements.len() > 1;
         let mut decision = None;
@@ -15937,11 +15818,12 @@ impl DbCraftApp {
             tab.current_sql.clear();
             tab.statement_total = 0;
             tab.failed_statement = None;
-            tab.plans.clear();
-            tab.plan_labels.clear();
-            tab.plan_selected = 0;
+            tab.plan_blocks.clear();
             tab.plan_error = None;
             tab.plan_actual = false;
+            tab.plan_elapsed_ms = 0.0;
+            tab.plan_search.clear();
+            tab.plan_min_cost = 0.0;
         }
         self.status = format!("已在新查询中打开 {row_count} 条 INSERT 语句");
         Ok(())
@@ -18142,77 +18024,311 @@ fn render_response_body(ui: &mut egui::Ui, tab: &mut QueryTab, tokens: &Tokens) 
 }
 
 fn render_plan_inline(ui: &mut egui::Ui, tab: &mut QueryTab, tokens: &Tokens) {
-    if tab.plans.len() > 1 {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 9.0;
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new("语句")
-                    .size(11.0)
-                    .color(tokens.text.muted),
-            );
-            let selected_label = tab
-                .plan_labels
-                .get(tab.plan_selected)
-                .cloned()
-                .unwrap_or_else(|| "?".into());
-            egui::ComboBox::from_id_salt(("plan-statement", tab.id))
-                .selected_text(selected_label)
-                .width(520.0)
-                .show_ui(ui, |ui| {
-                    for (index, label) in tab.plan_labels.iter().enumerate() {
-                        ui.selectable_value(&mut tab.plan_selected, index, label);
+    egui::Frame::new()
+        .fill(mix_color(tokens.surface.canvas, tokens.surface.panel, 0.55))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (mode, label) in [
+                    (PlanMode::Graph, "图形"),
+                    (PlanMode::Tree, "树"),
+                    (PlanMode::Raw, "原始"),
+                    (PlanMode::Table, "表格"),
+                ] {
+                    if ui
+                        .selectable_label(tab.plan_view_mode == mode, label)
+                        .clicked()
+                    {
+                        tab.plan_view_mode = mode;
                     }
-                });
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("搜索")
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut tab.plan_search)
+                        .hint_text("节点名称 / 属性")
+                        .desired_width(180.0),
+                );
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("代价 ≥")
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                );
+                let threshold_label = if tab.plan_min_cost <= 0.0 {
+                    "全部节点".to_string()
+                } else {
+                    format!("代价 ≥ {:.0}%", tab.plan_min_cost)
+                };
+                egui::ComboBox::from_id_salt(("plan-min-cost", tab.id))
+                    .selected_text(threshold_label)
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for threshold in [0.0, 5.0, 10.0, 25.0, 50.0] {
+                            let label = if threshold <= 0.0 {
+                                "全部节点".to_string()
+                            } else {
+                                format!("代价 ≥ {threshold:.0}%")
+                            };
+                            ui.selectable_value(&mut tab.plan_min_cost, threshold, label);
+                        }
+                    });
+                ui.separator();
+                if tab.plan_actual {
+                    compact_badge(
+                        ui,
+                        "实际计划 · 已执行 SQL",
+                        tokens.status.warning,
+                        tokens,
+                    );
+                } else {
+                    compact_badge(ui, "估计计划", tokens.status.success, tokens);
+                }
+                if tab.plan_error.is_some() {
+                    compact_badge(ui, "执行计划失败", tokens.status.danger, tokens);
+                } else if tab.plan_blocks.is_empty() {
+                    ui.label(
+                        egui::RichText::new("尚未生成执行计划")
+                            .size(11.0)
+                            .color(tokens.text.muted),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(plan_summary_text(
+                            &tab.plan_blocks,
+                            tab.plan_elapsed_ms,
+                        ))
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                    );
+                }
+            });
         });
-        let (line, _) = ui.allocate_exact_size(
-            egui::vec2(ui.available_width(), 1.0),
-            egui::Sense::hover(),
-        );
-        ui.painter().rect_filled(line, 8.0, tokens.border.default);
-    }
-    if tab.plan_actual {
-        ui.horizontal(|ui| {
-            ui.add_space(10.0);
-            ui.label(
-                egui::RichText::new("该计划来自实际执行，已包含真实行数 / 时间")
-                    .size(11.0)
-                    .color(tokens.text.muted),
-            );
-        });
-    }
+
     if let Some(error) = &tab.plan_error {
         render_result_error(ui, error, tokens);
     }
-    let selected = tab.plan_selected;
-    if let Some(plan) = tab.plans.get_mut(selected) {
-        egui::Frame::new()
-            .inner_margin(egui::Margin {
-                left: 10,
-                right: 10,
-                top: 8,
-                bottom: 10,
-            })
-            .show(ui, |ui| {
-                plan.show(ui);
-            });
-    } else if tab.plan_error.is_none() {
-        let height = ui.available_height().max(160.0);
-        ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), height),
-            egui::Layout::top_down(egui::Align::Center),
-            |ui| {
-                ui.add_space((height * 0.32).max(20.0));
-                ui.label(
-                    egui::RichText::new(
-                        "点击工具栏「执行计划」生成估计计划，或「实际执行计划」真正执行后生成实际计划",
-                    )
-                    .size(11.0)
-                    .color(tokens.text.muted),
-                );
-            },
-        );
+
+    if tab.plan_blocks.is_empty() {
+        if tab.plan_error.is_none() {
+            let height = ui.available_height().max(160.0);
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), height),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.add_space((height * 0.32).max(20.0));
+                    ui.label(
+                        egui::RichText::new(
+                            "点击工具栏「执行计划」生成估计计划，或「实际执行计划」真正执行后生成实际计划",
+                        )
+                        .size(11.0)
+                        .color(tokens.text.muted),
+                    );
+                },
+            );
+        }
+        return;
     }
+
+    let mut indexes: Vec<MissingIndex> = Vec::new();
+    for block in &tab.plan_blocks {
+        let Some(plan) = block.plan.as_ref() else {
+            continue;
+        };
+        for index in plan.missing_indexes() {
+            let duplicate = indexes.iter().any(|existing| {
+                existing.table_label() == index.table_label()
+                    && existing.create_sql() == index.create_sql()
+            });
+            if !duplicate {
+                indexes.push(index.clone());
+            }
+        }
+    }
+    if !indexes.is_empty() {
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                let _ = PlanView::show_missing_indexes(ui, &indexes);
+            });
+    }
+
+    let mode = tab.plan_view_mode;
+    let search = tab.plan_search.clone();
+    let min_cost = tab.plan_min_cost;
+    let tab_id = tab.id;
+    egui::ScrollArea::vertical()
+        .id_salt(("plan-blocks", tab_id))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.add_space(8.0);
+            for block in &mut tab.plan_blocks {
+                let ok = block.is_ok();
+                let mut toggle_collapse = false;
+                let mut export_svg = false;
+                // Each block owns widgets with explicit salts (Snarl graph, tree
+                // headers, property grid); scope them so stacked blocks never
+                // share egui widget IDs.
+                ui.push_id(("plan-block", tab_id, block.index), |ui| {
+                    egui::Frame::new()
+                        .fill(mix_color(tokens.surface.canvas, tokens.surface.panel, 0.55))
+                        .stroke(egui::Stroke::new(
+                            1.0,
+                            if ok {
+                                tokens.border.default
+                            } else {
+                                mix_color(tokens.border.default, tokens.status.danger, 0.45)
+                            },
+                        ))
+                        .corner_radius(8)
+                        .inner_margin(egui::Margin::same(0))
+                        .outer_margin(egui::Margin {
+                            left: 10,
+                            right: 10,
+                            top: 0,
+                            bottom: 8,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::Frame::new()
+                                .fill(mix_color(tokens.surface.panel, tokens.surface.raised, 0.55))
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        let toggle = if block.collapsed { "▸" } else { "▾" };
+                                        if ui
+                                            .small_button(toggle)
+                                            .on_hover_text(if block.collapsed {
+                                                "展开计划块"
+                                            } else {
+                                                "折叠计划块"
+                                            })
+                                            .clicked()
+                                        {
+                                            toggle_collapse = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "语句 {}",
+                                                block.index + 1
+                                            ))
+                                            .strong()
+                                            .size(12.0)
+                                            .color(tokens.text.default),
+                                        );
+                                        if ok {
+                                            compact_badge(ui, "成功", tokens.status.success, tokens);
+                                        } else {
+                                            compact_badge(ui, "失败", tokens.status.danger, tokens);
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(format!("{:.0} ms", block.elapsed_ms))
+                                                .size(11.0)
+                                                .color(tokens.text.muted),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if let Some(notice) = &block.notice {
+                                                    ui.label(
+                                                        egui::RichText::new(notice)
+                                                            .size(11.0)
+                                                            .color(tokens.text.muted),
+                                                    );
+                                                }
+                                                if block.plan.is_some()
+                                                    && ui.button("导出 SVG").clicked()
+                                                {
+                                                    export_svg = true;
+                                                }
+                                                let preview = sql_preview(&block.sql, 180);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(preview)
+                                                            .monospace()
+                                                            .size(11.0)
+                                                            .color(tokens.text.muted),
+                                                    )
+                                                    .truncate()
+                                                    .sense(egui::Sense::hover()),
+                                                )
+                                                .on_hover_text(&block.sql);
+                                            },
+                                        );
+                                    });
+                                });
+                            if !block.collapsed {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin {
+                                        left: 10,
+                                        right: 10,
+                                        top: 8,
+                                        bottom: 10,
+                                    })
+                                    .show(ui, |ui| {
+                                        if let Some(error) = &block.error {
+                                            egui::Frame::new()
+                                                .fill(mix_color(
+                                                    tokens.surface.canvas,
+                                                    tokens.status.danger,
+                                                    0.08,
+                                                ))
+                                                .stroke(egui::Stroke::new(
+                                                    1.0,
+                                                    mix_color(
+                                                        tokens.surface.canvas,
+                                                        tokens.status.danger,
+                                                        0.32,
+                                                    ),
+                                                ))
+                                                .corner_radius(7)
+                                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(error)
+                                                            .size(12.0)
+                                                            .color(mix_color(
+                                                                tokens.status.danger,
+                                                                tokens.text.strong,
+                                                                0.35,
+                                                            )),
+                                                    );
+                                                });
+                                        } else if let Some(plan) = block.plan.as_mut() {
+                                            plan.show_block(ui, mode, &search, min_cost);
+                                        }
+                                    });
+                            }
+                        });
+                });
+                if toggle_collapse {
+                    block.collapsed = !block.collapsed;
+                }
+                if export_svg
+                    && let Some(plan) = block.plan.as_ref()
+                {
+                    let svg = plan.to_svg();
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_file_name("execution-plan.svg")
+                        .add_filter("SVG", &["svg"])
+                        .set_title("导出执行计划 SVG")
+                        .save_file()
+                    {
+                        block.notice = Some(match std::fs::write(&path, svg) {
+                            Ok(()) => format!("已导出 SVG {}", path.display()),
+                            Err(error) => format!("导出 SVG 失败：{error}"),
+                        });
+                    }
+                }
+            }
+            ui.add_space(4.0);
+        });
 }
 
 fn render_result_error(ui: &mut egui::Ui, error: &str, tokens: &Tokens) {
@@ -22966,6 +23082,143 @@ fn leading_statement_keyword(sql: &str) -> String {
     .to_ascii_uppercase()
 }
 
+const PLAN_SQL_LIMIT_CHARS: usize = 1_000_000;
+
+struct ExplainedPlan {
+    statement_text: Option<String>,
+    result: Result<PlanView, String>,
+}
+
+fn plan_sql_source(text: &str, selected: &str) -> String {
+    let selected = selected.trim();
+    if selected.is_empty() {
+        text.to_string()
+    } else {
+        selected.to_string()
+    }
+}
+
+fn prepare_plan_statements(sql: &str, dialect: Dialect) -> Result<Vec<String>, String> {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return Err("SQL 不能为空".into());
+    }
+    if sql.chars().count() > PLAN_SQL_LIMIT_CHARS {
+        return Err("SQL 超过 1 MB，无法分析；请拆分语句或保存为 .sql 文件".into());
+    }
+    let statements: Vec<String> = split_statements(trimmed, dialect)
+        .into_iter()
+        .filter(|statement| !leading_statement_keyword(statement).is_empty())
+        .collect();
+    if statements.is_empty() {
+        return Err("没有可分析的语句".into());
+    }
+    Ok(statements)
+}
+
+fn actual_plan_unavailable_reason(
+    kind: ConnectionKind,
+    read_only: bool,
+) -> Option<&'static str> {
+    match kind {
+        ConnectionKind::Sqlite => Some("实际执行计划目前支持 MySQL / MSSQL（SQLite 不支持）"),
+        _ if read_only => Some("当前为只读连接，不支持实际执行计划。"),
+        _ => None,
+    }
+}
+
+fn plan_summary_text(blocks: &[PlanBlock], elapsed_ms: f64) -> String {
+    let ok = blocks.iter().filter(|block| block.is_ok()).count();
+    let failed = blocks.len() - ok;
+    let mut text = format!("{} 条 · 成功 {ok}", blocks.len());
+    if failed > 0 {
+        text.push_str(&format!(" · 失败 {failed}"));
+    }
+    text.push_str(&format!(" · {elapsed_ms:.0} ms"));
+    text
+}
+
+/// Generates the estimated or actual plan(s) for one statement. MSSQL batches
+/// can contain several top-level statements without semicolons; those are
+/// returned as one `ExplainedPlan` per top-level `StmtSimple`.
+fn explain_statement_plans(
+    session: &dyn Session,
+    kind: ConnectionKind,
+    statement: &str,
+    actual: bool,
+) -> Result<Vec<ExplainedPlan>, String> {
+    match kind {
+        ConnectionKind::Mssql => {
+            let documents = if actual {
+                session.actual_plans(statement)
+            } else {
+                session.estimated_plans(statement)
+            }
+            .map_err(|error| error.to_string())?;
+            if documents.is_empty() {
+                return Err(if actual {
+                    "SET STATISTICS XML 没有返回 Showplan".into()
+                } else {
+                    "SET SHOWPLAN_XML 没有返回 Showplan".into()
+                });
+            }
+            let joined = documents.join("\n");
+            let parts = PlanView::mssql_statement_plans(&joined);
+            if parts.is_empty() {
+                return Err("没有返回可解析的 Showplan".into());
+            }
+            Ok(parts
+                .into_iter()
+                .map(|part| ExplainedPlan {
+                    statement_text: part.statement_text,
+                    result: part.result,
+                })
+                .collect())
+        }
+        ConnectionKind::Mysql if actual => {
+            let text = session
+                .actual_plan(statement)
+                .map_err(|error| error.to_string())?;
+            Ok(vec![ExplainedPlan {
+                statement_text: None,
+                result: PlanView::from_mysql_analyze(&text),
+            }])
+        }
+        ConnectionKind::Mysql => {
+            let explain = format!("EXPLAIN FORMAT=JSON {statement}");
+            match session.execute(&explain, 5_000) {
+                Ok(result) => {
+                    let parsed = result
+                        .rows
+                        .first()
+                        .and_then(|row| row.first())
+                        .map(|value| value.display())
+                        .ok_or_else(|| "EXPLAIN 没有返回 JSON".to_string())
+                        .and_then(|json| PlanView::from_mysql_json(&json));
+                    Ok(vec![ExplainedPlan {
+                        statement_text: None,
+                        result: parsed,
+                    }])
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        ConnectionKind::Sqlite => {
+            if actual {
+                return Err("SQLite 没有实际执行计划".into());
+            }
+            let explain = format!("EXPLAIN QUERY PLAN {statement}");
+            match session.execute(&explain, 5_000) {
+                Ok(result) => Ok(vec![ExplainedPlan {
+                    statement_text: None,
+                    result: Ok(PlanView::from_rows(&result.rows)),
+                }]),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+    }
+}
+
 /// Generates an estimated plan for one statement using the engine's EXPLAIN
 /// facility.
 fn explain_statement(
@@ -22973,35 +23226,182 @@ fn explain_statement(
     kind: ConnectionKind,
     statement: &str,
 ) -> Result<PlanView, String> {
-    if kind == ConnectionKind::Mssql {
-        return match session.estimated_plans(statement) {
-            Ok(plans) => {
-                let xml = plans.join("\n");
-                PlanView::from_mssql_showplan_xml(&xml)
-            }
-            Err(error) => Err(error.to_string()),
-        };
-    }
-    let explain = match kind {
-        ConnectionKind::Mysql => format!("EXPLAIN FORMAT=JSON {statement}"),
-        _ => format!("EXPLAIN QUERY PLAN {statement}"),
-    };
-    match session.execute(&explain, 5_000) {
-        Ok(result) => {
-            if kind == ConnectionKind::Mysql {
-                result
-                    .rows
-                    .first()
-                    .and_then(|row| row.first())
-                    .map(|value| value.display())
-                    .ok_or_else(|| "EXPLAIN 没有返回 JSON".to_string())
-                    .and_then(|json| PlanView::from_mysql_json(&json))
-            } else {
-                Ok(PlanView::from_rows(&result.rows))
-            }
+    explain_statement_plans(session, kind, statement, false)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| "没有返回执行计划".to_string())?
+        .result
+}
+
+fn collect_plan_blocks_with_statements(
+    session: &dyn Session,
+    kind: ConnectionKind,
+    _dialect: Dialect,
+    statements: &[String],
+    actual: bool,
+    previous_plans: &mut Vec<Option<PlanSnapshot>>,
+) -> PlanBuildOutcome {
+    let started = Instant::now();
+    let mut blocks: Vec<PlanBlock> = Vec::new();
+    for statement in statements {
+        let index = blocks.len();
+        if let Some(reason) = plan_unsupported_reason(kind, statement, actual) {
+            blocks.push(PlanBlock {
+                index,
+                sql: statement.clone(),
+                elapsed_ms: 0.0,
+                error: Some(reason),
+                plan: None,
+                collapsed: false,
+                notice: None,
+            });
+            continue;
         }
-        Err(error) => Err(error.to_string()),
+        let statement_started = Instant::now();
+        let explained = explain_statement_plans(session, kind, statement, actual);
+        let elapsed_ms = statement_started.elapsed().as_secs_f64() * 1000.0;
+        match explained {
+            Ok(parts) => {
+                if parts.is_empty() {
+                    blocks.push(PlanBlock {
+                        index,
+                        sql: statement.clone(),
+                        elapsed_ms,
+                        error: Some("数据库没有返回执行计划".into()),
+                        plan: None,
+                        collapsed: false,
+                        notice: None,
+                    });
+                    continue;
+                }
+                for part in parts {
+                    let index = blocks.len();
+                    let sql = part
+                        .statement_text
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or_else(|| statement.clone());
+                    match part.result {
+                        Ok(mut plan) => {
+                            let comparison = previous_plans
+                                .get(index)
+                                .and_then(|previous| previous.as_ref())
+                                .map(|previous| plan.compare(previous));
+                            let snapshot = plan.snapshot();
+                            if previous_plans.len() <= index {
+                                previous_plans.resize(index + 1, None);
+                            }
+                            previous_plans[index] = Some(snapshot);
+                            plan.set_comparison(comparison);
+                            blocks.push(PlanBlock {
+                                index,
+                                sql,
+                                elapsed_ms,
+                                error: None,
+                                plan: Some(plan),
+                                collapsed: false,
+                                notice: None,
+                            });
+                        }
+                        Err(error) => blocks.push(PlanBlock {
+                            index,
+                            sql,
+                            elapsed_ms,
+                            error: Some(error),
+                            plan: None,
+                            collapsed: false,
+                            notice: None,
+                        }),
+                    }
+                }
+            }
+            Err(error) => blocks.push(PlanBlock {
+                index,
+                sql: statement.clone(),
+                elapsed_ms,
+                error: Some(error),
+                plan: None,
+                collapsed: false,
+                notice: None,
+            }),
+        }
     }
+    PlanBuildOutcome {
+        blocks,
+        elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+fn collect_plan_blocks(
+    session: &dyn Session,
+    kind: ConnectionKind,
+    dialect: Dialect,
+    sql: &str,
+    actual: bool,
+    previous_plans: &mut Vec<Option<PlanSnapshot>>,
+) -> PlanBuildOutcome {
+    let statements = prepare_plan_statements(sql, dialect).unwrap_or_default();
+    collect_plan_blocks_with_statements(
+        session,
+        kind,
+        dialect,
+        &statements,
+        actual,
+        previous_plans,
+    )
+}
+
+/// Actual plans really execute the submitted SQL. Only readonly SELECT is
+/// accepted: reject WITH / DML / DDL / EXEC and `SELECT ... INTO`,
+/// `FOR UPDATE` / `FOR SHARE` / `LOCK IN SHARE MODE`.
+fn actual_plan_is_readonly_select(kind: ConnectionKind, statement: &str) -> bool {
+    if leading_statement_keyword(statement) != "SELECT" {
+        return false;
+    }
+    let dialect = match kind {
+        ConnectionKind::Sqlite => Dialect::Sqlite,
+        ConnectionKind::Mysql => Dialect::MySql,
+        ConnectionKind::Mssql => Dialect::MsSql,
+    };
+    let masked = dbcraft_sql::mask_sql(statement, dialect);
+    let tokens: Vec<String> = masked
+        .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        .filter(|token| !token.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if tokens.iter().any(|token| {
+        matches!(
+            token.as_str(),
+            "insert"
+                | "update"
+                | "delete"
+                | "merge"
+                | "exec"
+                | "execute"
+                | "create"
+                | "alter"
+                | "drop"
+                | "truncate"
+                | "into"
+                | "grant"
+                | "revoke"
+                | "deny"
+        )
+    }) {
+        return false;
+    }
+    if tokens
+        .windows(2)
+        .any(|pair| pair == ["for", "update"] || pair == ["for", "share"])
+    {
+        return false;
+    }
+    if tokens
+        .windows(4)
+        .any(|words| words == ["lock", "in", "share", "mode"])
+    {
+        return false;
+    }
+    true
 }
 
 /// Explains why a statement cannot be analysed, instead of letting the engine
@@ -23018,6 +23418,13 @@ fn plan_unsupported_reason(
     }
     if keyword == "EXPLAIN" {
         return Some("语句已经是 EXPLAIN；请直接分析原始 SELECT / DML 语句".into());
+    }
+    if actual && !actual_plan_is_readonly_select(kind, statement) {
+        return Some(
+            "实际计划只支持只读 SELECT（不含 WITH / SELECT INTO / FOR UPDATE / FOR SHARE / \
+             LOCK IN SHARE MODE 或批内其他写语句）；该语句已跳过。"
+                .into(),
+        );
     }
     match kind {
         ConnectionKind::Mysql => {
@@ -25775,14 +26182,526 @@ mod app_tests {
             plan_unsupported_reason(ConnectionKind::Mssql, "EXEC dbo.usp_run 1", false),
             None
         );
-        assert_eq!(
-            plan_unsupported_reason(ConnectionKind::Mssql, "EXECUTE dbo.usp_run", true),
-            None
+        assert!(
+            plan_unsupported_reason(ConnectionKind::Mssql, "EXECUTE dbo.usp_run", true)
+                .is_some_and(|reason| reason.contains("实际计划"))
         );
         assert_eq!(
             plan_unsupported_reason(ConnectionKind::Sqlite, "-- note\nWITH x AS (SELECT 1) SELECT * FROM x", false),
             None
         );
+    }
+
+    fn sample_plan_block(index: usize, error: Option<&str>) -> PlanBlock {
+        PlanBlock {
+            index,
+            sql: "SELECT 1".into(),
+            elapsed_ms: 0.0,
+            error: error.map(str::to_string),
+            plan: error.is_none().then(|| PlanView::from_rows(&[])),
+            collapsed: false,
+            notice: None,
+        }
+    }
+
+    fn mssql_plan_stmt(statement_text: &str, physical_op: &str) -> String {
+        format!(
+            r#"<StmtSimple StatementText="{statement_text}"><QueryPlan>
+              <RelOp NodeId="0" PhysicalOp="{physical_op}" LogicalOp="{physical_op}"
+                     EstimateRows="1" EstimatedTotalSubtreeCost="0.01" />
+            </QueryPlan></StmtSimple>"#
+        )
+    }
+
+    struct MssqlBatchPlanSession;
+
+    impl Session for MssqlBatchPlanSession {
+        fn execute(
+            &self,
+            _sql: &str,
+            _max_rows: usize,
+        ) -> Result<dbcraft_core::QueryResult, DbError> {
+            Err(DbError::Other("estimated_plans expected".into()))
+        }
+
+        fn estimated_plans(&self, sql: &str) -> Result<Vec<String>, DbError> {
+            if sql.contains("broken") {
+                return Err(DbError::Other("simulated plan failure".into()));
+            }
+            let objects = mssql_plan_stmt(
+                "SELECT TOP 1 * FROM sys.objects",
+                "Clustered Index Scan",
+            );
+            let tables = mssql_plan_stmt("SELECT TOP 1 * FROM sys.tables", "Table Scan");
+            let xml = match (sql.contains("sys.objects"), sql.contains("sys.tables")) {
+                (true, true) => format!(
+                    "<ShowPlanXML><BatchSequence><Batch><Statements>{objects}{tables}</Statements></Batch></BatchSequence></ShowPlanXML>"
+                ),
+                (true, false) => format!(
+                    "<ShowPlanXML><BatchSequence><Batch><Statements>{objects}</Statements></Batch></BatchSequence></ShowPlanXML>"
+                ),
+                (false, true) => format!(
+                    "<ShowPlanXML><BatchSequence><Batch><Statements>{tables}</Statements></Batch></BatchSequence></ShowPlanXML>"
+                ),
+                (false, false) => {
+                    return Err(DbError::Other("simulated plan failure".into()));
+                }
+            };
+            Ok(vec![xml])
+        }
+
+        fn interrupt(&self) {}
+    }
+
+    #[test]
+    fn actual_plan_only_allows_read_only_select() {
+        assert_eq!(
+            plan_unsupported_reason(ConnectionKind::Mysql, "SELECT * FROM users", true),
+            None
+        );
+        assert_eq!(
+            plan_unsupported_reason(
+                ConnectionKind::Mysql,
+                "/* note */ SELECT 'into the void' AS note",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            plan_unsupported_reason(
+                ConnectionKind::Mssql,
+                "SELECT TOP 1 * FROM dbo.users WITH (NOLOCK)",
+                true
+            ),
+            None
+        );
+        for (kind, sql) in [
+            (ConnectionKind::Mysql, "SELECT * INTO #tmp FROM users"),
+            (ConnectionKind::Mysql, "SELECT * FROM users FOR UPDATE"),
+            (ConnectionKind::Mysql, "SELECT * FROM users FOR SHARE"),
+            (
+                ConnectionKind::Mysql,
+                "SELECT * FROM users LOCK IN SHARE MODE",
+            ),
+            (ConnectionKind::Mysql, "UPDATE users SET name = 'x'"),
+            (ConnectionKind::Mysql, "DELETE FROM users"),
+            (ConnectionKind::Mssql, "WITH cte AS (SELECT 1) SELECT * FROM cte"),
+            (ConnectionKind::Mssql, "EXEC dbo.usp_run"),
+            (ConnectionKind::Mssql, "SELECT 1\nDELETE FROM users"),
+            (ConnectionKind::Mssql, "DROP TABLE dbo.users"),
+        ] {
+            assert!(
+                plan_unsupported_reason(kind, sql, true)
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("只读 SELECT")),
+                "{kind:?} actual plan should reject {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn expands_mssql_batch_statements_without_semicolons_into_separate_blocks() {
+        let sql = "SELECT TOP 1 * FROM sys.objects\nSELECT TOP 1 * FROM sys.tables";
+        assert_eq!(split_statements(sql, Dialect::MsSql).len(), 1);
+        let mut previous = Vec::new();
+        let outcome = collect_plan_blocks(
+            &MssqlBatchPlanSession,
+            ConnectionKind::Mssql,
+            Dialect::MsSql,
+            sql,
+            false,
+            &mut previous,
+        );
+        assert_eq!(
+            outcome.blocks.len(),
+            2,
+            "two top-level StmtSimple in one MSSQL batch must produce two blocks"
+        );
+        assert_eq!(
+            outcome.blocks[0].sql,
+            "SELECT TOP 1 * FROM sys.objects"
+        );
+        assert_eq!(outcome.blocks[1].sql, "SELECT TOP 1 * FROM sys.tables");
+        for block in &outcome.blocks {
+            assert!(block.error.is_none(), "{:?}", block.error);
+            assert!(block.plan.is_some());
+        }
+        let first_svg = outcome.blocks[0].plan.as_ref().unwrap().to_svg();
+        let second_svg = outcome.blocks[1].plan.as_ref().unwrap().to_svg();
+        assert!(first_svg.contains("Clustered Index Scan"));
+        assert!(!first_svg.contains("Table Scan"));
+        assert!(second_svg.contains("Table Scan"));
+        assert!(!second_svg.contains("Clustered Index Scan"));
+        assert!(previous.len() >= 2);
+        assert!(previous[0].is_some());
+        assert!(previous[1].is_some());
+    }
+
+    #[test]
+    fn collects_mssql_semicolon_statements_as_multiple_blocks() {
+        let sql = "SELECT TOP 1 * FROM sys.objects;\nSELECT TOP 1 * FROM sys.tables;";
+        let mut previous = Vec::new();
+        let outcome = collect_plan_blocks(
+            &MssqlBatchPlanSession,
+            ConnectionKind::Mssql,
+            Dialect::MsSql,
+            sql,
+            false,
+            &mut previous,
+        );
+        assert_eq!(outcome.blocks.len(), 2);
+        for block in &outcome.blocks {
+            assert!(block.error.is_none(), "{:?}", block.error);
+            assert!(block.plan.is_some());
+            assert_eq!(block.sql, block.sql.trim());
+        }
+        assert!(outcome.blocks[0].sql.contains("sys.objects"));
+        assert!(outcome.blocks[1].sql.contains("sys.tables"));
+    }
+
+    #[test]
+    fn collects_mssql_error_block_and_continues() {
+        let sql = "SELECT broken; SELECT TOP 1 * FROM sys.objects;";
+        let mut previous = Vec::new();
+        let outcome = collect_plan_blocks(
+            &MssqlBatchPlanSession,
+            ConnectionKind::Mssql,
+            Dialect::MsSql,
+            sql,
+            false,
+            &mut previous,
+        );
+        assert_eq!(outcome.blocks.len(), 2);
+        assert!(
+            outcome.blocks[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("simulated plan failure"))
+        );
+        assert!(outcome.blocks[0].plan.is_none());
+        assert!(outcome.blocks[1].error.is_none());
+        assert!(outcome.blocks[1].plan.is_some());
+    }
+
+    #[test]
+    fn collects_plan_blocks_for_each_sqlite_statement() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        session
+            .execute(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT);",
+                10,
+            )
+            .unwrap();
+        let mut previous = Vec::new();
+        let outcome = collect_plan_blocks(
+            &session,
+            ConnectionKind::Sqlite,
+            Dialect::Sqlite,
+            "SELECT * FROM users; SELECT * FROM missing_plan_table; SELECT * FROM users;",
+            false,
+            &mut previous,
+        );
+        assert_eq!(outcome.blocks.len(), 3);
+        assert_eq!(outcome.blocks[0].index, 0);
+        assert_eq!(outcome.blocks[1].index, 1);
+        assert_eq!(outcome.blocks[2].index, 2);
+        assert!(outcome.blocks[0].error.is_none());
+        assert!(outcome.blocks[0].plan.is_some());
+        assert!(
+            outcome.blocks[1]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("missing_plan_table")),
+            "{:?}",
+            outcome.blocks[1].error
+        );
+        assert!(outcome.blocks[1].plan.is_none());
+        assert!(outcome.blocks[2].error.is_none());
+        assert!(outcome.blocks[2].plan.is_some());
+        assert!(previous[0].is_some());
+        assert!(previous[1].is_none());
+        assert!(previous[2].is_some());
+        let users_svg = outcome.blocks[2].plan.as_ref().unwrap().to_svg();
+        assert!(users_svg.contains("users"));
+    }
+
+    #[test]
+    fn collects_blocks_for_unsupported_statements_and_continues() {
+        let session = SqliteSession::open_in_memory().unwrap();
+        let mut previous = Vec::new();
+        let outcome = collect_plan_blocks(
+            &session,
+            ConnectionKind::Sqlite,
+            Dialect::Sqlite,
+            "PRAGMA table_info(users); SELECT 1;",
+            false,
+            &mut previous,
+        );
+        assert_eq!(outcome.blocks.len(), 2);
+        assert!(
+            outcome.blocks[0]
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("PRAGMA")),
+            "{:?}",
+            outcome.blocks[0].error
+        );
+        assert!(outcome.blocks[0].plan.is_none());
+        assert!(outcome.blocks[1].error.is_none());
+        assert!(outcome.blocks[1].plan.is_some());
+    }
+
+    #[test]
+    fn plan_sql_source_prefers_selection_and_falls_back_to_full_text() {
+        assert_eq!(
+            plan_sql_source("SELECT 1;\nSELECT 2;", " SELECT 2; "),
+            "SELECT 2;"
+        );
+        assert_eq!(
+            plan_sql_source("SELECT 1;\nSELECT 2;", "  \n\t"),
+            "SELECT 1;\nSELECT 2;"
+        );
+        assert_eq!(plan_sql_source("", "SELECT 7;"), "SELECT 7;");
+    }
+
+    #[test]
+    fn prepare_plan_statements_rejects_empty_comment_only_and_oversized() {
+        assert_eq!(
+            prepare_plan_statements("   \n\t", Dialect::Sqlite).unwrap_err(),
+            "SQL 不能为空"
+        );
+        assert_eq!(
+            prepare_plan_statements("-- only comment\n/* block */", Dialect::Sqlite).unwrap_err(),
+            "没有可分析的语句"
+        );
+        let huge = format!("SELECT '{}';", "a".repeat(1_000_010));
+        assert!(
+            prepare_plan_statements(&huge, Dialect::Sqlite)
+                .unwrap_err()
+                .contains("1 MB")
+        );
+        assert_eq!(
+            prepare_plan_statements("SELECT 1;\nGO\nSELECT 2;", Dialect::MsSql).unwrap(),
+            vec!["SELECT 1", "SELECT 2"]
+        );
+        assert_eq!(
+            prepare_plan_statements(
+                "SELECT * FROM users; SELECT * FROM orders;",
+                Dialect::Sqlite
+            )
+            .unwrap(),
+            vec!["SELECT * FROM users", "SELECT * FROM orders"]
+        );
+    }
+
+    #[test]
+    fn actual_plan_unavailable_reason_checks_dialect_and_read_only() {
+        assert!(
+            actual_plan_unavailable_reason(ConnectionKind::Sqlite, false)
+                .is_some_and(|reason| reason.contains("SQLite"))
+        );
+        assert!(
+            actual_plan_unavailable_reason(ConnectionKind::Mysql, true)
+                .is_some_and(|reason| reason.contains("只读"))
+        );
+        assert!(
+            actual_plan_unavailable_reason(ConnectionKind::Mssql, true)
+                .is_some_and(|reason| reason.contains("只读"))
+        );
+        assert_eq!(
+            actual_plan_unavailable_reason(ConnectionKind::Mysql, false),
+            None
+        );
+        assert_eq!(
+            actual_plan_unavailable_reason(ConnectionKind::Mssql, false),
+            None
+        );
+    }
+
+    #[test]
+    fn plan_summary_counts_success_and_failure() {
+        let mixed = vec![
+            sample_plan_block(0, None),
+            sample_plan_block(1, Some("boom")),
+        ];
+        assert_eq!(
+            plan_summary_text(&mixed, 12.2),
+            "2 条 · 成功 1 · 失败 1 · 12 ms"
+        );
+        let ok = vec![sample_plan_block(0, None)];
+        assert_eq!(plan_summary_text(&ok, 3.0), "1 条 · 成功 1 · 3 ms");
+    }
+
+    fn painted_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_string()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    painted_texts(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn egui_id_clash_texts(output: &egui::FullOutput) -> Vec<String> {
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            painted_texts(&clipped.shape, &mut texts);
+        }
+        texts
+            .into_iter()
+            .filter(|text| text.contains("use of widget ID") || text.contains("ID clashes"))
+            .collect()
+    }
+
+    #[test]
+    fn stacked_plan_blocks_render_without_egui_id_clashes() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let index = app.create_tab(connection_id).unwrap();
+        app.tabs[index].editor.load(
+            "SELECT u.name, o.total FROM users u JOIN orders o ON o.user_id = u.id;\
+             SELECT o.total, u.name FROM orders o JOIN users u ON o.user_id = u.id;\
+             SELECT * FROM missing_plan_table;",
+        );
+        app.build_plan(index);
+        {
+            let tab = &app.tabs[index];
+            assert!(tab.plan_error.is_none(), "{:?}", tab.plan_error);
+            assert_eq!(tab.plan_blocks.len(), 3);
+            assert!(tab.plan_blocks[0].is_ok());
+            assert!(tab.plan_blocks[1].is_ok());
+            assert!(tab.plan_blocks[2].plan.is_none());
+            assert!(
+                tab.plan_blocks[0].plan.as_ref().unwrap().node_count() > 1,
+                "tree view needs a multi-node plan to exercise nested headers"
+            );
+        }
+
+        let mut time = 0.0;
+        for mode in [
+            PlanMode::Graph,
+            PlanMode::Tree,
+            PlanMode::Raw,
+            PlanMode::Table,
+        ] {
+            app.tabs[index].plan_view_mode = mode;
+            for _ in 0..2 {
+                time += 1.0 / 60.0;
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1100.0, 800.0),
+                    )),
+                    time: Some(time),
+                    ..Default::default()
+                };
+                let mut frame = ctx.run_ui(raw, |ui| {
+                    let tab = &mut app.tabs[index];
+                    let tokens = Tokens::of(ui.ctx());
+                    render_plan_inline(ui, tab, &tokens);
+                });
+                let clashes = egui_id_clash_texts(&frame);
+                frame.textures_delta.clear();
+                assert!(
+                    clashes.is_empty(),
+                    "mode {mode:?} rendered duplicate egui widget IDs: {clashes:?}"
+                );
+            }
+        }
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn builds_and_renders_stacked_plan_blocks_in_app() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let index = app.create_tab(connection_id).unwrap();
+        app.tabs[index].editor.load(
+            "SELECT * FROM users; SELECT * FROM missing_plan_table; SELECT * FROM orders;",
+        );
+        app.build_plan(index);
+        {
+            let tab = &app.tabs[index];
+            assert!(tab.plan_error.is_none(), "{:?}", tab.plan_error);
+            assert_eq!(tab.plan_blocks.len(), 3);
+            assert!(tab.plan_blocks[0].is_ok());
+            assert!(
+                tab.plan_blocks[1]
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("missing_plan_table")),
+                "{:?}",
+                tab.plan_blocks[1].error
+            );
+            assert!(tab.plan_blocks[1].plan.is_none());
+            assert!(tab.plan_blocks[2].is_ok());
+            assert!(
+                tab.plan_blocks[0]
+                    .plan
+                    .as_ref()
+                    .unwrap()
+                    .to_svg()
+                    .contains("users")
+            );
+            assert!(
+                tab.plan_blocks[2]
+                    .plan
+                    .as_ref()
+                    .unwrap()
+                    .to_svg()
+                    .contains("orders")
+            );
+        }
+
+        let mut time = 0.0;
+        let mut labels: Vec<String> = Vec::new();
+        for _ in 0..2 {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 800.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut frame = ctx.run_ui(raw, |ui| {
+                let tab = &mut app.tabs[index];
+                let tokens = Tokens::of(ui.ctx());
+                render_plan_inline(ui, tab, &tokens);
+            });
+            if labels.is_empty()
+                && let Some(update) = frame.platform_output.accesskit_update.as_ref()
+            {
+                labels.extend(
+                    update
+                        .nodes
+                        .iter()
+                        .filter_map(|(_, node)| node.label().map(str::to_string)),
+                );
+            }
+            frame.textures_delta.clear();
+        }
+        assert_eq!(
+            labels
+                .iter()
+                .filter(|label| label.as_str() == "导出 SVG")
+                .count(),
+            2,
+            "successful plan blocks should expose an SVG export action: {labels:?}"
+        );
+        assert!(labels.iter().any(|label| label == "图形"));
+        assert!(labels.iter().any(|label| label == "原始"));
+        assert!(labels.iter().any(|label| label == "表格"));
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[test]
@@ -28294,6 +29213,26 @@ mod app_tests {
         let estimated_view = PlanView::from_mssql_showplan_xml(&estimated_xml).unwrap();
         assert!(estimated_view.to_svg().contains("Clustered Index Scan"));
         assert!(estimated_xml.contains("dbcraft_verify_plan_table"));
+
+        // 两条没有分号 / GO 的 T-SQL 语句在同一个批处理里：Showplan 返回一个
+        // XML，其中有两个顶层 StmtSimple，必须拆成两个计划而不是合并成一个。
+        let batch_sql = "SELECT TOP 1 * FROM dbo.dbcraft_verify_plan_table\n\
+             SELECT TOP 1 * FROM dbo.dbcraft_verify_plan_table ORDER BY id DESC";
+        let batch_docs = session.estimated_plans(batch_sql).unwrap();
+        let batch_parts = PlanView::mssql_statement_plans(&batch_docs.join("\n"));
+        assert_eq!(batch_parts.len(), 2, "no-semicolon T-SQL batch must expose two plans");
+        assert!(batch_parts[0].result.is_ok());
+        assert!(batch_parts[1].result.is_ok());
+        assert_eq!(
+            batch_parts[0].statement_text.as_deref(),
+            Some("SELECT TOP 1 * FROM dbo.dbcraft_verify_plan_table")
+        );
+        assert!(
+            batch_parts[1]
+                .statement_text
+                .as_deref()
+                .is_some_and(|text| text.contains("ORDER BY id DESC"))
+        );
 
         let actual = session
             .actual_plan("EXEC dbo.dbcraft_verify_plan_proc")

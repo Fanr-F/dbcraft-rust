@@ -4,12 +4,19 @@ use dbcraft_core::DbValue;
 use egui_snarl::ui::{PinInfo, SnarlStyle, SnarlViewer, SnarlWidget};
 use egui_snarl::{InPin, InPinId, NodeId, OutPin, OutPinId, Snarl};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlanMode {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlanMode {
+    #[default]
     Graph,
     Tree,
     Raw,
     Table,
+}
+
+/// One top-level statement parsed from a SQL Server Showplan XML batch.
+pub struct MssqlStatementPlan {
+    pub statement_text: Option<String>,
+    pub result: Result<PlanView, String>,
 }
 
 #[derive(Clone, Debug)]
@@ -164,6 +171,8 @@ pub struct PlanView {
     /// Hides nodes whose cost is below this threshold in tree / table views
     /// and dims them in the graph.
     min_cost: f64,
+    /// Default extension when saving the raw plan text.
+    raw_extension: &'static str,
 }
 
 /// Lightweight copy of a plan used to diff the next plan against it.
@@ -248,7 +257,9 @@ impl PlanView {
             mysql_query_block_detail(query_block),
         ));
         collect_mysql_children(query_block, root, &mut defs, &mut next_id);
-        Ok(Self::from_defs(defs, text.to_string()))
+        let mut view = Self::from_defs(defs, text.to_string());
+        view.raw_extension = "json";
+        Ok(view)
     }
 
     /// Builds a view from MySQL's `EXPLAIN ANALYZE` text output.
@@ -550,7 +561,31 @@ impl PlanView {
         let mut view = Self::from_defs(defs, xml.to_string());
         view.missing_indexes = parse_missing_indexes(xml);
         view.info = info;
+        view.raw_extension = "sqlplan";
         Ok(view)
+    }
+
+    /// Splits one or more concatenated Showplan XML documents into top-level
+    /// `<StmtSimple>` statements. Nested statements inside
+    /// `StoredProc/Statements` stay attached to the outer `EXEC` statement so a
+    /// stored procedure call renders as one plan block.
+    pub fn mssql_statement_plans(xml: &str) -> Vec<MssqlStatementPlan> {
+        let fragments = mssql_top_level_statements(xml);
+        if fragments.is_empty() {
+            return vec![MssqlStatementPlan {
+                statement_text: None,
+                result: Self::from_mssql_showplan_xml(xml),
+            }];
+        }
+        fragments
+            .into_iter()
+            .map(|(statement_text, fragment)| MssqlStatementPlan {
+                statement_text: statement_text
+                    .map(|text| text.trim().to_string())
+                    .filter(|text| !text.is_empty()),
+                result: Self::from_mssql_showplan_xml(&fragment),
+            })
+            .collect()
     }
 
     fn from_defs(defs: Vec<PlanDef>, raw: String) -> Self {
@@ -606,6 +641,7 @@ impl PlanView {
             comparison: None,
             info: Vec::new(),
             min_cost: 0.0,
+            raw_extension: "txt",
         }
     }
 
@@ -666,115 +702,106 @@ impl PlanView {
         self.comparison = comparison;
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn node_count(&self) -> usize {
+        self.node_count
+    }
+
+    pub fn missing_indexes(&self) -> &[MissingIndex] {
+        &self.missing_indexes
+    }
+
+    /// Renders one plan block body using the shared plan-view state without
+    /// its own view toolbar (the plan pane owns the global toolbar).
+    pub fn show_block(
+        &mut self,
+        ui: &mut egui::Ui,
+        mode: PlanMode,
+        search: &str,
+        min_cost: f64,
+    ) {
         if self.node_count == 0 {
             ui.weak("没有可显示的计划节点");
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.mode, PlanMode::Graph, "节点图");
-            ui.selectable_value(&mut self.mode, PlanMode::Tree, "树");
-            ui.selectable_value(&mut self.mode, PlanMode::Raw, "原始");
-            ui.selectable_value(&mut self.mode, PlanMode::Table, "表格");
-            ui.separator();
-            ui.label("搜索");
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("节点名称 / 属性")
-                        .desired_width(180.0),
-                )
-                .changed()
-            {
-                self.apply_search();
-            }
-            ui.separator();
-            ui.label("代价 ≥");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.min_cost)
-                        .speed(0.01)
-                        .range(0.0..=1.0e12)
-                        .max_decimals(4),
-                )
-                .changed()
-            {
-                self.apply_search();
-            }
-            ui.separator();
-            ui.weak(format!("{} 个节点", self.node_count));
-            if !self.search.is_empty() {
-                let matched = self.snarl.nodes().filter(|node| node.matched).count();
-                ui.weak(format!("{matched} 个命中"));
-            }
-            if let Some(cost) = self.total_cost {
-                ui.separator();
-                ui.weak(format!("总代价 {cost:.4}"));
-            }
-        });
+        self.mode = mode;
+        self.search = search.to_string();
+        self.min_cost = min_cost;
+        self.apply_search();
+        if let Some(comparison) = &self.comparison {
+            show_comparison_section(ui, comparison);
+        }
+        self.show_info_section(ui);
+        if mode == PlanMode::Raw {
+            self.show_raw_actions(ui);
+        }
+        ui.separator();
+        self.show_body(ui);
+        self.show_selected_detail(ui);
+    }
+
+    fn save_raw_plan(&mut self) {
+        let extension = self.raw_extension;
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name(format!("execution-plan.{extension}"))
+            .add_filter("执行计划", &[extension])
+            .set_title("保存执行计划")
+            .save_file()
+        {
+            self.notice = Some(match std::fs::write(&path, &self.raw) {
+                Ok(()) => format!("已保存 {}", path.display()),
+                Err(error) => format!("保存失败：{error}"),
+            });
+        }
+    }
+
+    fn show_raw_actions(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             if ui.button("复制原始计划").clicked() {
                 ui.ctx().copy_text(self.raw.clone());
                 self.notice = Some("已复制原始计划".into());
             }
-            if ui.button("保存原始计划…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("execution-plan.txt")
-                    .add_filter("文本", &["txt", "xml", "json"])
-                    .set_title("保存执行计划")
-                    .save_file()
-            {
-                self.notice = Some(match std::fs::write(&path, &self.raw) {
-                    Ok(()) => format!("已保存 {}", path.display()),
-                    Err(error) => format!("保存失败：{error}"),
-                });
-            }
-            if ui.button("导出 SVG…").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("execution-plan.svg")
-                    .add_filter("SVG", &["svg"])
-                    .set_title("导出执行计划 SVG")
-                    .save_file()
-            {
-                self.notice = Some(match std::fs::write(&path, self.to_svg()) {
-                    Ok(()) => format!("已导出 SVG {}", path.display()),
-                    Err(error) => format!("导出 SVG 失败：{error}"),
-                });
+            if ui.button("保存原始计划…").clicked() {
+                self.save_raw_plan();
             }
             if let Some(notice) = &self.notice {
                 ui.weak(notice);
             }
         });
-        if let Some(comparison) = &self.comparison {
-            show_comparison_section(ui, comparison);
+    }
+
+    fn show_info_section(&self, ui: &mut egui::Ui) {
+        if self.info.is_empty() {
+            return;
         }
-        if !self.info.is_empty() {
-            egui::CollapsingHeader::new("计划属性 / 等待")
-                .id_salt("plan-info")
-                .default_open(true)
-                .show(ui, |ui| {
-                    for line in &self.info {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(line).monospace().size(12.0),
-                            )
+        egui::CollapsingHeader::new("计划属性 / 等待")
+            .id_salt("plan-info")
+            .default_open(true)
+            .show(ui, |ui| {
+                for line in &self.info {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(line).monospace().size(12.0))
                             .wrap()
                             .selectable(true),
-                        );
-                    }
-                });
+                    );
+                }
+            });
+    }
+
+    /// Renders the aggregated missing-index suggestions section.
+    pub fn show_missing_indexes(
+        ui: &mut egui::Ui,
+        indexes: &[MissingIndex],
+    ) -> Option<String> {
+        if indexes.is_empty() {
+            return None;
         }
-        if !self.missing_indexes.is_empty() {
-            let mut copy: Option<String> = None;
-            egui::CollapsingHeader::new(format!(
-                "缺失索引建议 ({})",
-                self.missing_indexes.len()
-            ))
+        let mut copy: Option<String> = None;
+        egui::CollapsingHeader::new(format!("缺失索引建议 ({})", indexes.len()))
             .id_salt("plan-missing-indexes")
             .default_open(true)
             .show(ui, |ui| {
                 ui.weak("来自优化器对当前语句的估算，仅供参考；创建前请确认索引名称与列顺序。");
-                for index in &self.missing_indexes {
+                for index in indexes {
                     ui.horizontal(|ui| {
                         ui.strong(index.table_label());
                         if let Some(impact) = index.impact() {
@@ -804,9 +831,9 @@ impl PlanView {
                     }
                     ui.add_space(4.0);
                 }
-                if self.missing_indexes.len() > 1 && ui.small_button("复制全部建议").clicked() {
+                if indexes.len() > 1 && ui.small_button("复制全部建议").clicked() {
                     copy = Some(
-                        self.missing_indexes
+                        indexes
                             .iter()
                             .map(MissingIndex::create_sql)
                             .filter(|sql| !sql.is_empty())
@@ -815,13 +842,13 @@ impl PlanView {
                     );
                 }
             });
-            if let Some(sql) = copy {
-                ui.ctx().copy_text(sql);
-                self.notice = Some("已复制缺失索引建议".into());
-            }
-        }
-        ui.separator();
+        copy.map(|sql| {
+            ui.ctx().copy_text(sql);
+            "已复制缺失索引建议".to_string()
+        })
+    }
 
+    fn show_body(&mut self, ui: &mut egui::Ui) {
         match self.mode {
             PlanMode::Graph => {
                 ui.weak("滚轮缩放 / 拖拽空白平移；点击节点查看完整属性");
@@ -901,7 +928,9 @@ impl PlanView {
                     });
             }
         }
+    }
 
+    fn show_selected_detail(&self, ui: &mut egui::Ui) {
         if let Some(selected) = self.selected
             && let Some(def) = self.defs.iter().find(|def| def.id == selected)
         {
@@ -1421,18 +1450,59 @@ fn xml_attr(tag: &str, name: &str) -> Option<String> {
         if let Some(start) = tag.find(&needle) {
             let value_start = start + needle.len();
             if let Some(end) = tag[value_start..].find(quote) {
-                return Some(
-                    tag[value_start..value_start + end]
-                        .replace("&quot;", "\"")
-                        .replace("&apos;", "'")
-                        .replace("&lt;", "<")
-                        .replace("&gt;", ">")
-                        .replace("&amp;", "&"),
-                );
+                return Some(unescape_xml_entities(
+                    &tag[value_start..value_start + end],
+                ));
             }
         }
     }
     None
+}
+
+/// Decodes XML character references in one pass. Showplan attributes often
+/// contain numeric references such as `&#xa;` for leading newlines in
+/// `StatementText`, and named entities such as `&lt;` for SQL predicates.
+fn unescape_xml_entities(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        let after = &rest[index..];
+        let Some(semicolon) = after.find(';') else {
+            out.push_str(after);
+            return out;
+        };
+        let entity = &after[1..semicolon];
+        let decoded = match entity {
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                u32::from_str_radix(&entity[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+            }
+            _ if entity.starts_with('#') => entity[1..]
+                .parse::<u32>()
+                .ok()
+                .and_then(char::from_u32),
+            _ => None,
+        };
+        if let Some(character) = decoded {
+            out.push(character);
+            rest = &after[semicolon + 1..];
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Lower-case element name of an opening or closing tag.
@@ -1453,6 +1523,68 @@ fn unquote_mssql(value: &str) -> String {
         .and_then(|rest| rest.strip_suffix(']'))
         .unwrap_or(trimmed);
     inner.replace("]]", "]")
+}
+
+fn mssql_top_level_statements(xml: &str) -> Vec<(Option<String>, String)> {
+    let mut fragments = Vec::new();
+    let mut depth = 0usize;
+    let mut current_start: Option<usize> = None;
+    let mut current_text: Option<String> = None;
+    let mut pos = 0usize;
+    while let Some(offset) = xml[pos..].find('<') {
+        let start = pos + offset;
+        let Some(end_offset) = xml[start..].find('>') else {
+            break;
+        };
+        let end = start + end_offset;
+        let tag = &xml[start + 1..end];
+        let trimmed = tag.trim_start();
+        if trimmed.starts_with('?') || trimmed.starts_with('!') || trimmed.starts_with("--") {
+            pos = end + 1;
+            continue;
+        }
+        let closing = trimmed.starts_with('/');
+        let name = xml_tag_name(tag);
+        if name == "StmtSimple" {
+            if closing {
+                if depth > 0 {
+                    depth -= 1;
+                    if depth == 0
+                        && let Some(stmt_start) = current_start.take()
+                    {
+                        fragments.push((
+                            current_text.take(),
+                            xml[stmt_start..end + 1].to_string(),
+                        ));
+                    }
+                }
+            } else {
+                let self_closing = tag.trim_end().ends_with('/');
+                if depth == 0 {
+                    current_start = Some(start);
+                    current_text = xml_attr(tag, "StatementText");
+                    if self_closing {
+                        fragments.push((
+                            current_text.take(),
+                            xml[start..end + 1].to_string(),
+                        ));
+                        current_start = None;
+                    } else {
+                        depth = 1;
+                    }
+                } else if !self_closing {
+                    depth += 1;
+                }
+            }
+        }
+        pos = end + 1;
+    }
+    if let Some(stmt_start) = current_start
+        && stmt_start < xml.len()
+    {
+        fragments.push((current_text.take(), xml[stmt_start..].to_string()));
+    }
+    fragments
 }
 
 /// Parses the `<MissingIndexes>` section of a Showplan XML document.
@@ -2153,5 +2285,138 @@ mod tests {
         view.search = "missing".into();
         view.apply_search();
         assert!(!view.tree_visible(1));
+    }
+
+    #[test]
+    fn splits_mssql_batch_statements_without_semicolons() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementText="SELECT TOP 1 * FROM sys.objects"><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Clustered Index Scan" LogicalOp="Clustered Index Scan"
+                   EstimateRows="1" EstimatedTotalSubtreeCost="0.01" />
+          </QueryPlan></StmtSimple>
+          <StmtSimple StatementText="SELECT TOP 1 * FROM sys.tables"><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Table Scan" LogicalOp="Table Scan"
+                   EstimateRows="2" EstimatedTotalSubtreeCost="0.02" />
+          </QueryPlan></StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let parts = PlanView::mssql_statement_plans(xml);
+        assert_eq!(parts.len(), 2, "each top-level StmtSimple must be one plan");
+        assert_eq!(
+            parts[0].statement_text.as_deref(),
+            Some("SELECT TOP 1 * FROM sys.objects")
+        );
+        assert_eq!(
+            parts[1].statement_text.as_deref(),
+            Some("SELECT TOP 1 * FROM sys.tables")
+        );
+        let first = parts[0].result.as_ref().unwrap();
+        let second = parts[1].result.as_ref().unwrap();
+        assert_eq!(first.node_count(), 1);
+        assert_eq!(second.node_count(), 1);
+        let first_svg = first.to_svg();
+        let second_svg = second.to_svg();
+        assert!(first_svg.contains("Clustered Index Scan"));
+        assert!(!first_svg.contains("Table Scan"));
+        assert!(second_svg.contains("Table Scan"));
+        assert!(!second_svg.contains("Clustered Index Scan"));
+    }
+
+    #[test]
+    fn decodes_xml_entities_in_mssql_statement_text() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementText="SELECT * FROM [dbo].[a]"><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="0.01" />
+          </QueryPlan></StmtSimple>
+          <StmtSimple StatementText="&#xa;SELECT * FROM [dbo].[b] WHERE x &lt; 1 AND y &gt; 0 AND z &amp; 1 = 1"><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="0.02" />
+          </QueryPlan></StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let parts = PlanView::mssql_statement_plans(xml);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0].statement_text.as_deref(),
+            Some("SELECT * FROM [dbo].[a]")
+        );
+        assert_eq!(
+            parts[1].statement_text.as_deref(),
+            Some("SELECT * FROM [dbo].[b] WHERE x < 1 AND y > 0 AND z & 1 = 1")
+        );
+    }
+
+    #[test]
+    fn keeps_mssql_stored_procedure_inner_statements_in_one_plan() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementText="EXEC dbo.p" StatementType="EXECUTE PROC">
+            <StoredProc ProcName="dbo.p"><Statements>
+              <StmtSimple StatementText="SELECT * FROM users"><QueryPlan>
+                <RelOp NodeId="0" PhysicalOp="Clustered Index Seek" LogicalOp="Clustered Index Seek"
+                       EstimateRows="1" EstimatedTotalSubtreeCost="0.003" />
+              </QueryPlan></StmtSimple>
+              <StmtSimple StatementText="UPDATE users SET name = 'x'"><QueryPlan>
+                <RelOp NodeId="1" PhysicalOp="Clustered Index Update" LogicalOp="Update"
+                       EstimateRows="1" EstimatedTotalSubtreeCost="0.005" />
+              </QueryPlan></StmtSimple>
+            </Statements></StoredProc>
+          </StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let parts = PlanView::mssql_statement_plans(xml);
+        assert_eq!(parts.len(), 1, "stored procedure inner statements stay grouped");
+        assert_eq!(parts[0].statement_text.as_deref(), Some("EXEC dbo.p"));
+        let view = parts[0].result.as_ref().unwrap();
+        assert_eq!(view.node_count(), 2);
+        assert_eq!(view.roots.len(), 2);
+        let svg = view.to_svg();
+        assert!(svg.contains("Clustered Index Seek"));
+        assert!(svg.contains("Clustered Index Update"));
+    }
+
+    #[test]
+    fn splits_multiple_mssql_showplan_documents() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementText="SELECT 1 FROM a"><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="0.01" />
+          </QueryPlan></StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>
+        <ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementText="SELECT 2 FROM b"><QueryPlan>
+            <RelOp NodeId="0" PhysicalOp="Index Seek" EstimateRows="1" EstimatedTotalSubtreeCost="0.02" />
+          </QueryPlan></StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let parts = PlanView::mssql_statement_plans(xml);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].statement_text.as_deref(), Some("SELECT 1 FROM a"));
+        assert_eq!(parts[1].statement_text.as_deref(), Some("SELECT 2 FROM b"));
+        assert!(parts[0].result.as_ref().unwrap().to_svg().contains("Table Scan"));
+        assert!(parts[1].result.as_ref().unwrap().to_svg().contains("Index Seek"));
+    }
+
+    #[test]
+    fn preserves_missing_indexes_on_split_batch_statements() {
+        let xml = r#"<ShowPlanXML><BatchSequence><Batch><Statements>
+          <StmtSimple StatementText="SELECT * FROM orders WHERE user_id = 1"><QueryPlan>
+            <MissingIndexes><MissingIndexGroup Impact="88">
+              <MissingIndex Database="[db]" Schema="[dbo]" Table="[orders]">
+                <ColumnGroup Usage="EQUALITY"><Column Name="[user_id]" /></ColumnGroup>
+              </MissingIndex>
+            </MissingIndexGroup></MissingIndexes>
+            <RelOp NodeId="0" PhysicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="0.01" />
+          </QueryPlan></StmtSimple>
+          <StmtSimple StatementText="SELECT * FROM users WHERE email = 'a'"><QueryPlan>
+            <MissingIndexes><MissingIndexGroup Impact="77">
+              <MissingIndex Database="[db]" Schema="[dbo]" Table="[users]">
+                <ColumnGroup Usage="EQUALITY"><Column Name="[email]" /></ColumnGroup>
+              </MissingIndex>
+            </MissingIndexGroup></MissingIndexes>
+            <RelOp NodeId="0" PhysicalOp="Table Scan" EstimateRows="1" EstimatedTotalSubtreeCost="0.02" />
+          </QueryPlan></StmtSimple>
+        </Statements></Batch></BatchSequence></ShowPlanXML>"#;
+        let parts = PlanView::mssql_statement_plans(xml);
+        assert_eq!(parts.len(), 2);
+        let first = parts[0].result.as_ref().unwrap();
+        let second = parts[1].result.as_ref().unwrap();
+        assert_eq!(first.missing_indexes().len(), 1);
+        assert_eq!(first.missing_indexes()[0].table_label(), "db.dbo.orders");
+        assert_eq!(second.missing_indexes().len(), 1);
+        assert_eq!(second.missing_indexes()[0].table_label(), "db.dbo.users");
     }
 }

@@ -101,9 +101,9 @@
 | 节点搜索 / 过滤 | ✅ | 搜索框高亮节点图命中节点，树视图只显示命中及其祖先，表格按详情过滤；新增「代价 ≥」阈值，树 / 表格隐藏低于阈值的节点，节点图变暗低于阈值的节点 | P2 |
 | 计划对比 | ✅ | 每个标签保存上一次成功计划的快照（操作行、代价、总代价）；再次生成执行计划或实际计划时在计划窗口显示「与上次计划对比」：总代价变化、新增 / 删除节点（`+` / `-`）与节点代价变化（`↑` / `↓`），一致时提示相同 | P2 |
 | MSSQL 缺失索引建议 | ✅ | 解析 Showplan XML 的 `MissingIndexes`，在计划窗口顶部显示表、预计提升与 `CREATE NONCLUSTERED INDEX ... INCLUDE (...)` 建议，可单条或全部复制；仅按估算属性生成，不执行 | P2 |
-| `EXEC` 存储过程展开 | ✅ | MSSQL 新增 `Session::estimated_plans` / `actual_plans`，通过 `simple_query` 收集 `SHOWPLAN_XML` / `STATISTICS XML` 全部结果集中的 Showplan XML 并合并解析，估计与实际计划都会把 `EXEC` 存储过程内部各语句作为计划节点展示；已在 MSSQL 2016 真机验证双语句存储过程的估计 / 实际计划（含真实行数）；MySQL `CALL` 仍受 `EXPLAIN` 限制无法展开并给出说明 | P2 |
+| `EXEC` 存储过程展开 | ✅ | MSSQL 新增 `Session::estimated_plans` / `actual_plans`，通过 `simple_query` 收集 `SHOWPLAN_XML` / `STATISTICS XML` 全部结果集中的 Showplan XML 并合并解析，估计计划把 `EXEC` 存储过程内部各语句作为计划节点展示（已在 MSSQL 2016 真机验证双语句存储过程的估计 / 实际计划会话输出与实际行数）；UI 实际计划入口仅允许只读 SELECT（拒绝 `EXEC` / `WITH` / DML / DDL）；MySQL `CALL` 仍受 `EXPLAIN` 限制无法展开并给出说明 | P2 |
 | 节点属性面板 | ✅ | 点击节点图 / 树 / 表格中的节点显示完整节点文本、代价与占比；MSSQL Showplan 解析 `Object` 的表 / schema / 索引、`Predicate` 谓词、`SeekPredicates` 列 / 值对与 `OutputList` 输出列附加到节点详情，并解析读取行数、CPU 时间、逻辑 / 物理读取与实际计数器 | P2 |
-| 多语句计划 | ✅ | 估计计划与实际计划都按脚本中每条语句分别生成，计划窗口顶部「语句」下拉可切换查看，每条语句各自保留上一次计划快照用于对比；实际计划在确认弹窗中列出将执行的全部语句，逐条执行并收集每条语句的错误 | P2 |
+| 多语句计划 | ✅ | 估计计划与实际计划按选区或全文拆分后逐条生成，计划区按语句顺序纵向堆叠计划块（块头含编号 / 状态 / 耗时 / SQL 预览 / 折叠 / SVG 导出，失败块只显示错误且不阻塞后续），每条语句独立保留上一次计划快照用于对比；MSSQL Showplan 顶层 `StmtSimple` 拆分使无分号多语句批处理也生成多个计划块，`EXEC` 存储过程内部 `StmtSimple` 仍归属一个计划块；实际计划在确认弹窗中列出将执行的全部语句，逐条执行并收集每条错误，只读连接与 SQLite 禁用 | P2 |
 | 不支持语句说明 | ✅ | 执行计划 / 实际计划前先识别语句关键字：MySQL 说明 CALL / DDL / SHOW 等不支持，MSSQL 说明 SET / USE / EXEC 与实际计划 DDL，SQLite 说明 PRAGMA / DDL 等无可用计划；已是 EXPLAIN 的语句与空语句也有明确提示 | P2 |
 
 ## 6. 数据库导出
