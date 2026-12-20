@@ -902,9 +902,9 @@ enum TreeAction {
     EditIndex(u64, TableRef, crate::metadata::IndexMeta),
     DropIndex(u64, TableRef, String),
     AddColumn(u64, TableRef),
-    DropColumn(u64, TableRef),
-    RenameColumn(u64, TableRef),
-    ModifyColumn(u64, TableRef),
+    DropColumn(u64, TableRef, Option<String>),
+    RenameColumn(u64, TableRef, Option<String>),
+    ModifyColumn(u64, TableRef, Option<String>),
     EditColumn(u64, TableRef, ColumnMeta),
     AddForeignKey(u64, TableRef),
     EditForeignKey(u64, TableRef, crate::metadata::ForeignKeyMeta),
@@ -1721,11 +1721,11 @@ impl DbCraftApp {
             }
             if let Ok(table) = std::env::var("DBCRAFT_SHOW_DROP_COLUMN") {
                 let table = app.table_ref(first, &table);
-                app.open_drop_column_dialog(first, table);
+                app.open_drop_column_dialog(first, table, None);
             }
             if let Ok(table) = std::env::var("DBCRAFT_SHOW_RENAME_COLUMN") {
                 let table = app.table_ref(first, &table);
-                app.open_rename_column_dialog(first, table);
+                app.open_rename_column_dialog(first, table, None);
             }
             if let Ok(table) = std::env::var("DBCRAFT_SHOW_REBUILD") {
                 let table = app.table_ref(first, &table);
@@ -1733,7 +1733,7 @@ impl DbCraftApp {
             }
             if let Ok(table) = std::env::var("DBCRAFT_SHOW_MODIFY_COLUMN") {
                 let table = app.table_ref(first, &table);
-                app.open_modify_column_dialog(first, table);
+                app.open_modify_column_dialog(first, table, None);
             }
             if let Ok(table) = std::env::var("DBCRAFT_SHOW_FOREIGN_KEY") {
                 let table = app.table_ref(first, &table);
@@ -3255,11 +3255,12 @@ impl DbCraftApp {
         let Some(profile) = self.connections.get(connection_id).cloned() else {
             return;
         };
-        let (id_type, name_type) = match profile.kind {
-            ConnectionKind::Sqlite => ("INTEGER", "TEXT"),
-            ConnectionKind::Mysql => ("BIGINT", "VARCHAR(255)"),
-            ConnectionKind::Mssql => ("INT", "NVARCHAR(255)"),
+        let id_type = match profile.kind {
+            ConnectionKind::Sqlite => "INTEGER",
+            ConnectionKind::Mysql => "BIGINT",
+            ConnectionKind::Mssql => "INT",
         };
+        let name_type = create_table_default_type(profile.kind);
         let database = self
             .metadata
             .get(&connection_id)
@@ -3267,7 +3268,10 @@ impl DbCraftApp {
         let schema = self
             .metadata
             .get(&connection_id)
-            .and_then(|metadata| metadata.current_schema.clone());
+            .and_then(|metadata| metadata.current_schema.clone())
+            .or_else(|| {
+                (profile.kind == ConnectionKind::Mssql).then(|| "dbo".to_string())
+            });
         self.create_table_dialog = Some(CreateTableDraft {
             connection_id,
             kind: profile.kind,
@@ -3297,6 +3301,12 @@ impl DbCraftApp {
     }
 
     fn create_table(&mut self, mut draft: CreateTableDraft) {
+        draft.schema = draft
+            .schema
+            .as_deref()
+            .map(str::trim)
+            .filter(|schema| !schema.is_empty())
+            .map(str::to_string);
         let sql = match create_table_sql(&draft) {
             Ok(sql) => sql,
             Err(error) => {
@@ -3593,7 +3603,12 @@ impl DbCraftApp {
         }
     }
 
-    fn open_drop_column_dialog(&mut self, connection_id: u64, table: TableRef) {
+    fn open_drop_column_dialog(
+        &mut self,
+        connection_id: u64,
+        table: TableRef,
+        column: Option<String>,
+    ) {
         let columns = self
             .metadata
             .get(&connection_id)
@@ -3606,11 +3621,12 @@ impl DbCraftApp {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let column = column.filter(|name| columns.iter().any(|candidate| candidate == name));
         self.drop_column_dialog = Some(DropColumnDraft {
             connection_id,
             table,
             columns,
-            column: None,
+            column,
             error: None,
         });
     }
@@ -3867,7 +3883,12 @@ impl DbCraftApp {
         }
     }
 
-    fn open_rename_column_dialog(&mut self, connection_id: u64, table: TableRef) {
+    fn open_rename_column_dialog(
+        &mut self,
+        connection_id: u64,
+        table: TableRef,
+        column: Option<String>,
+    ) {
         let columns = self
             .metadata
             .get(&connection_id)
@@ -3880,12 +3901,14 @@ impl DbCraftApp {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let column = column.filter(|name| columns.iter().any(|candidate| candidate == name));
+        let new_name = column.clone().unwrap_or_default();
         self.rename_column_dialog = Some(RenameColumnDraft {
             connection_id,
             table,
             columns,
-            column: None,
-            new_name: String::new(),
+            column,
+            new_name,
             error: None,
         });
     }
@@ -3933,7 +3956,12 @@ impl DbCraftApp {
         }
     }
 
-    fn open_modify_column_dialog(&mut self, connection_id: u64, table: TableRef) {
+    fn open_modify_column_dialog(
+        &mut self,
+        connection_id: u64,
+        table: TableRef,
+        column: Option<String>,
+    ) {
         let columns = self
             .metadata
             .get(&connection_id)
@@ -3947,12 +3975,18 @@ impl DbCraftApp {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let column = column.filter(|name| columns.iter().any(|candidate| &candidate.name == name));
+        let data_type = column
+            .as_deref()
+            .and_then(|name| columns.iter().find(|candidate| candidate.name == name))
+            .map(|column| column.data_type.clone())
+            .unwrap_or_default();
         self.modify_column_dialog = Some(ModifyColumnDraft {
             connection_id,
             table,
             columns,
-            column: None,
-            data_type: String::new(),
+            column,
+            data_type,
             error: None,
         });
     }
@@ -4172,7 +4206,7 @@ impl DbCraftApp {
                 } else if kind == ConnectionKind::Sqlite {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 170, 70),
-                        "SQLite 不支持直接修改列属性，请使用表右键「重建表…」编辑列定义。",
+                        "SQLite 不支持直接修改列属性，请使用「编辑表结构」中的「重建表…」编辑列定义。",
                     );
                 } else {
                     ui.weak("MSSQL 不支持调整列顺序；默认值与注释可直接修改。");
@@ -7055,7 +7089,6 @@ impl DbCraftApp {
         let mut format = false;
         let mut build_plan = false;
         let mut actual_plan = false;
-        let mut open_insert = false;
         let mut open_filter = false;
         let mut delete_rows = false;
         let mut run_current = false;
@@ -7250,9 +7283,9 @@ impl DbCraftApp {
                         } else if !table.pk_columns.is_empty() {
                             ui.weak(format!("主键：{}", table.pk_columns.join(", ")));
                         }
-                        if ui.button("新增行").clicked() {
-                            open_insert = true;
-                        }
+                        let _ = ui
+                            .add_enabled(false, egui::Button::new("新增行"))
+                            .on_hover_text("新增行已禁用");
                         let selected_count = tab
                             .results
                             .get_mut(selected)
@@ -7742,9 +7775,6 @@ impl DbCraftApp {
         {
             self.run_mssql_tx_action(index, action);
         }
-        if open_insert {
-            self.open_insert_dialog(index);
-        }
         if open_filter {
             self.open_filter_dialog(index);
         }
@@ -7949,7 +7979,6 @@ impl DbCraftApp {
         let mut sort_request: Option<(usize, String, bool)> = None;
         let mut view_toggle: Option<ResultPane> = None;
         let mut reload_table = false;
-        let mut open_insert = false;
         let mut paste_clipboard = false;
         let mut delete_rows = false;
         let mut save_edits = false;
@@ -8426,19 +8455,14 @@ impl DbCraftApp {
                                         &tokens,
                                     );
                                 }
-                                if !running
-                                    && pane_button(
-                                        ui,
-                                        "新增行",
-                                        PaneButtonKind::Default,
-                                        true,
-                                        &tokens,
-                                    )
-                                    .on_hover_text("在结果末尾追加一行，提交时执行 INSERT")
-                                    .clicked()
-                                {
-                                    open_insert = true;
-                                }
+                                pane_button(
+                                    ui,
+                                    "新增行",
+                                    PaneButtonKind::Default,
+                                    false,
+                                    &tokens,
+                                )
+                                .on_hover_text("新增行已禁用");
                                 if pane_button(
                                     ui,
                                     "从 Excel 粘贴",
@@ -8766,9 +8790,6 @@ impl DbCraftApp {
                 self.run_table_query(index);
             } else if save_edits {
                 self.request_save_table_edits(index, false);
-            }
-            if open_insert {
-                self.open_insert_dialog(index);
             }
             if delete_rows {
                 self.request_delete(index);
@@ -14760,10 +14781,13 @@ impl DbCraftApp {
                 });
                 ui.horizontal(|ui| {
                     ui.label("类型");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.data_type)
-                            .desired_width(320.0)
-                            .hint_text("TEXT"),
+                    data_type_input(
+                        ui,
+                        egui::Id::new("add-column-type"),
+                        &mut draft.data_type,
+                        kind,
+                        320.0,
+                        22.0,
                     );
                 });
                 ui.horizontal(|ui| {
@@ -15196,16 +15220,19 @@ impl DbCraftApp {
                 }
                 ui.horizontal(|ui| {
                     ui.label("新类型");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.data_type)
-                            .desired_width(300.0)
-                            .hint_text("VARCHAR(100)"),
+                    data_type_input(
+                        ui,
+                        egui::Id::new("modify-column-type"),
+                        &mut draft.data_type,
+                        kind,
+                        300.0,
+                        22.0,
                     );
                 });
                 if kind == ConnectionKind::Sqlite {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 170, 70),
-                        "SQLite 不支持直接修改列类型，请使用表右键「重建表…」编辑列定义。",
+                        "SQLite 不支持直接修改列类型，请使用「编辑表结构」中的「重建表…」编辑列定义。",
                     );
                 }
                 if let Some(sql) = &preview {
@@ -15341,7 +15368,7 @@ impl DbCraftApp {
                 if kind == ConnectionKind::Sqlite {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 170, 70),
-                        "SQLite 需要重建表才能添加外键，请使用表右键「重建表…」。",
+                        "SQLite 需要重建表才能添加外键，请使用「编辑表结构」中的「重建表…」。",
                     );
                 }
                 if let Some(sql) = &preview {
@@ -16132,7 +16159,7 @@ impl DbCraftApp {
                 if kind == ConnectionKind::Sqlite {
                     ui.colored_label(
                         egui::Color32::from_rgb(230, 170, 70),
-                        "SQLite 需要重建表才能添加 CHECK 约束，请使用表右键「重建表…」。",
+                        "SQLite 需要重建表才能添加 CHECK 约束，请使用「编辑表结构」中的「重建表…」。",
                     );
                 }
                 if let Some(sql) = &preview {
@@ -16345,15 +16372,40 @@ impl DbCraftApp {
                     ui.label("表名");
                     ui.add(
                         egui::TextEdit::singleline(&mut draft.name)
-                            .desired_width(240.0)
+                            .desired_width(200.0)
                             .hint_text("table_name"),
                     );
+                    if draft.kind == ConnectionKind::Mssql {
+                        ui.add_space(12.0);
+                        ui.label("Schema");
+                        let schema = draft.schema.get_or_insert_with(String::new);
+                        ui.add(
+                            egui::TextEdit::singleline(schema)
+                                .desired_width(160.0)
+                                .hint_text("dbo"),
+                        );
+                    }
                 });
                 ui.separator();
+                ui.horizontal(|ui| {
+                    ui.strong("列定义");
+                    if ui.button("添加列").clicked() {
+                        draft.columns.push(NewColumn {
+                            name: next_create_column_name(&draft.columns),
+                            data_type: create_table_default_type(draft.kind).into(),
+                            primary_key: false,
+                            autoincrement: false,
+                            not_null: false,
+                            default_value: String::new(),
+                        });
+                    }
+                    ui.weak("主键列可勾选自增；复合主键请勾选多列主键。");
+                });
 
                 egui::ScrollArea::vertical()
-                    .max_height(280.0)
-                    .auto_shrink([false, false])
+                    .id_salt("create-table-columns")
+                    .max_height(180.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.add_sized(
@@ -16390,24 +16442,32 @@ impl DbCraftApp {
                                     [110.0, 22.0],
                                     egui::TextEdit::singleline(&mut column.name).hint_text("列名"),
                                 );
-                                ui.add_sized(
-                                    [100.0, 22.0],
-                                    egui::TextEdit::singleline(&mut column.data_type)
-                                        .hint_text("TEXT"),
+                                data_type_input(
+                                    ui,
+                                    ui.make_persistent_id(("create-table-type", index)),
+                                    &mut column.data_type,
+                                    draft.kind,
+                                    100.0,
+                                    22.0,
                                 );
                                 ui.add_sized(
                                     [52.0, 22.0],
                                     egui::Checkbox::new(&mut column.primary_key, ""),
                                 );
                                 let can_auto = column.primary_key
-                                    && column.data_type.trim().eq_ignore_ascii_case("INTEGER");
+                                    && column_type_supports_autoincrement(
+                                        draft.kind,
+                                        &column.data_type,
+                                    );
                                 if !can_auto {
                                     column.autoincrement = false;
                                 }
-                                ui.add_sized(
-                                    [52.0, 22.0],
-                                    egui::Checkbox::new(&mut column.autoincrement, ""),
-                                );
+                                ui.add_enabled_ui(can_auto, |ui| {
+                                    ui.add_sized(
+                                        [52.0, 22.0],
+                                        egui::Checkbox::new(&mut column.autoincrement, ""),
+                                    );
+                                });
                                 ui.add_sized(
                                     [82.0, 22.0],
                                     egui::Checkbox::new(&mut column.not_null, ""),
@@ -16425,22 +16485,18 @@ impl DbCraftApp {
                         if let Some(index) = remove {
                             draft.columns.remove(index);
                         }
+                        if draft
+                            .columns
+                            .iter()
+                            .filter(|column| column.primary_key)
+                            .count()
+                            > 1
+                        {
+                            for column in &mut draft.columns {
+                                column.autoincrement = false;
+                            }
+                        }
                     });
-
-                ui.horizontal(|ui| {
-                    if ui.button("添加列").clicked() {
-                        let next = draft.columns.len() + 1;
-                        draft.columns.push(NewColumn {
-                            name: format!("column_{next}"),
-                            data_type: "TEXT".into(),
-                            primary_key: false,
-                            autoincrement: false,
-                            not_null: false,
-                            default_value: String::new(),
-                        });
-                    }
-                    ui.weak("主键列可勾选自增；复合主键请勾选多列主键。");
-                });
 
                 ui.separator();
                 let sql = create_table_sql(&draft);
@@ -16453,15 +16509,18 @@ impl DbCraftApp {
                                 egui::TextEdit::multiline(&mut preview)
                                     .font(egui::TextStyle::Monospace)
                                     .desired_width(f32::INFINITY)
-                                    .desired_rows(7)
+                                    .desired_rows(4)
                                     .interactive(false),
                             );
                         }
-                        Err(error) => {
-                            ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                        Err(_) => {
+                            ui.weak("修正下方错误后显示 SQL 预览。");
                         }
                     });
 
+                if let Some(error) = sql.as_ref().err() {
+                    ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
+                }
                 if let Some(error) = &draft.error {
                     ui.colored_label(egui::Color32::from_rgb(220, 90, 90), error);
                 }
@@ -24826,7 +24885,7 @@ fn modify_column_sql(
     let name = quote_identifier_for(kind, &column.name);
     match kind {
         ConnectionKind::Sqlite => {
-            Err("SQLite 不支持修改列类型，请使用表右键「重建表…」".into())
+            Err("SQLite 不支持修改列类型，请使用「编辑表结构」中的「重建表…」".into())
         }
         ConnectionKind::Mysql => {
             let mut sql = format!(
@@ -24875,7 +24934,7 @@ fn column_attr_sql(
     position: &str,
 ) -> Result<Vec<String>, String> {
     if kind == ConnectionKind::Sqlite {
-        return Err("SQLite 不支持直接修改列属性，请使用表右键「重建表…」".into());
+        return Err("SQLite 不支持直接修改列属性，请使用「编辑表结构」中的「重建表…」".into());
     }
     let old_default = column.default_value.as_deref().unwrap_or("").trim();
     let new_default = new_default.trim();
@@ -25013,7 +25072,7 @@ fn add_foreign_key_sql(
     spec: &ForeignKeySpec<'_>,
 ) -> Result<String, String> {
     if kind == ConnectionKind::Sqlite {
-        return Err("SQLite 需要重建表才能添加外键，请使用表右键「重建表…」".into());
+        return Err("SQLite 需要重建表才能添加外键，请使用「编辑表结构」中的「重建表…」".into());
     }
     if spec.name.trim().is_empty() {
         return Err("外键名不能为空".into());
@@ -25494,7 +25553,7 @@ fn add_check_sql(
     expression: &str,
 ) -> Result<String, String> {
     if kind == ConnectionKind::Sqlite {
-        return Err("SQLite 需要重建表才能添加 CHECK 约束，请使用表右键「重建表…」".into());
+        return Err("SQLite 需要重建表才能添加 CHECK 约束，请使用「编辑表结构」中的「重建表…」".into());
     }
     if name.trim().is_empty() {
         return Err("约束名不能为空".into());
@@ -25521,7 +25580,7 @@ fn drop_check_sql(
     let name = quote_identifier_for(kind, name);
     match kind {
         ConnectionKind::Sqlite => {
-            Err("SQLite 需要重建表才能删除 CHECK 约束，请使用表右键「重建表…」".into())
+            Err("SQLite 需要重建表才能删除 CHECK 约束，请使用「编辑表结构」中的「重建表…」".into())
         }
         ConnectionKind::Mysql => Ok(format!("ALTER TABLE {table} DROP CHECK {name};")),
         ConnectionKind::Mssql => Ok(format!("ALTER TABLE {table} DROP CONSTRAINT {name};")),
@@ -25560,7 +25619,7 @@ fn drop_foreign_key_sql(
     let name = quote_identifier_for(kind, name);
     match kind {
         ConnectionKind::Sqlite => {
-            Err("SQLite 需要重建表才能删除外键，请使用表右键「重建表…」".into())
+            Err("SQLite 需要重建表才能删除外键，请使用「编辑表结构」中的「重建表…」".into())
         }
         ConnectionKind::Mysql => Ok(format!("ALTER TABLE {table} DROP FOREIGN KEY {name};")),
         ConnectionKind::Mssql => Ok(format!("ALTER TABLE {table} DROP CONSTRAINT {name};")),
@@ -25638,6 +25697,234 @@ fn drop_column_sql(
     )
 }
 
+fn create_table_default_type(kind: ConnectionKind) -> &'static str {
+    match kind {
+        ConnectionKind::Sqlite => "TEXT",
+        ConnectionKind::Mysql => "VARCHAR(255)",
+        ConnectionKind::Mssql => "NVARCHAR(255)",
+    }
+}
+
+const SQLITE_DATA_TYPES: &[&str] = &[
+    "INTEGER",
+    "INT",
+    "BIGINT",
+    "SMALLINT",
+    "TINYINT",
+    "TEXT",
+    "VARCHAR(255)",
+    "CHAR(50)",
+    "CLOB",
+    "REAL",
+    "DOUBLE",
+    "FLOAT",
+    "NUMERIC",
+    "DECIMAL(10,2)",
+    "BOOLEAN",
+    "BLOB",
+    "DATE",
+    "DATETIME",
+    "TIMESTAMP",
+];
+
+const MYSQL_DATA_TYPES: &[&str] = &[
+    "INT",
+    "INT UNSIGNED",
+    "BIGINT",
+    "BIGINT UNSIGNED",
+    "SMALLINT",
+    "TINYINT",
+    "MEDIUMINT",
+    "DECIMAL(10,2)",
+    "FLOAT",
+    "DOUBLE",
+    "VARCHAR(255)",
+    "CHAR(50)",
+    "TEXT",
+    "MEDIUMTEXT",
+    "LONGTEXT",
+    "DATETIME",
+    "TIMESTAMP",
+    "DATE",
+    "TIME",
+    "YEAR",
+    "BOOLEAN",
+    "BIT(1)",
+    "JSON",
+    "BLOB",
+    "VARBINARY(255)",
+];
+
+const MSSQL_DATA_TYPES: &[&str] = &[
+    "INT",
+    "BIGINT",
+    "SMALLINT",
+    "TINYINT",
+    "BIT",
+    "DECIMAL(18,2)",
+    "NUMERIC(18,2)",
+    "FLOAT",
+    "REAL",
+    "MONEY",
+    "NVARCHAR(255)",
+    "NVARCHAR(MAX)",
+    "NVARCHAR(50)",
+    "VARCHAR(255)",
+    "VARCHAR(MAX)",
+    "CHAR(50)",
+    "NCHAR(50)",
+    "DATETIME2",
+    "DATETIME",
+    "DATE",
+    "TIME",
+    "UNIQUEIDENTIFIER",
+    "VARBINARY(MAX)",
+    "BINARY(16)",
+    "XML",
+    "SQL_VARIANT",
+];
+
+fn data_type_candidates(kind: ConnectionKind) -> &'static [&'static str] {
+    match kind {
+        ConnectionKind::Sqlite => SQLITE_DATA_TYPES,
+        ConnectionKind::Mysql => MYSQL_DATA_TYPES,
+        ConnectionKind::Mssql => MSSQL_DATA_TYPES,
+    }
+}
+
+fn is_subsequence(needle: &str, haystack: &str) -> bool {
+    let mut haystack = haystack.chars();
+    needle
+        .chars()
+        .all(|needle| haystack.any(|candidate| candidate == needle))
+}
+
+fn data_type_suggestions(kind: ConnectionKind, query: &str) -> Vec<String> {
+    let query = query.trim().to_ascii_uppercase();
+    let base = query.split('(').next().unwrap_or("").trim();
+    let mut ranked: Vec<(u8, usize, &str)> = data_type_candidates(kind)
+        .iter()
+        .enumerate()
+        .filter_map(|(index, candidate)| {
+            let upper = candidate.to_ascii_uppercase();
+            if base.is_empty() {
+                return Some((0, index, *candidate));
+            }
+            let rank = if upper == query {
+                0
+            } else if upper.starts_with(base) {
+                1
+            } else if upper.contains(base) {
+                2
+            } else if is_subsequence(base, &upper) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, index, *candidate))
+        })
+        .collect();
+    ranked.sort_by_key(|(rank, index, _)| (*rank, *index));
+    ranked
+        .into_iter()
+        .map(|(_, _, candidate)| candidate.to_string())
+        .collect()
+}
+
+fn data_type_input(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    value: &mut String,
+    kind: ConnectionKind,
+    width: f32,
+    height: f32,
+) -> egui::Response {
+    let response = ui.add_sized(
+        [width, height],
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .hint_text(create_table_default_type(kind)),
+    );
+    let popup_id = response.id.with("popup");
+    let pointer_on_popup = ui.ctx().memory(|memory| memory.area_rect(popup_id)).is_some_and(|rect| {
+        ui.ctx()
+            .pointer_interact_pos()
+            .is_some_and(|pos| rect.contains(pos))
+            && ui
+                .ctx()
+                .input(|input| input.pointer.any_down() || input.pointer.any_released())
+    });
+    if response.has_focus() || pointer_on_popup {
+        let suggestions = data_type_suggestions(kind, value);
+        if !suggestions.is_empty() {
+            let mut chosen: Option<String> = None;
+            egui::Popup::from_response(&response)
+                .open(true)
+                .gap(2.0)
+                .width(width.max(180.0))
+                .layout(egui::Layout::top_down_justified(egui::Align::Min))
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt((id, "data-type-suggestions"))
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            let current = value.trim();
+                            for suggestion in suggestions {
+                                let selected = suggestion.eq_ignore_ascii_case(current);
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        egui::RichText::new(&suggestion).monospace(),
+                                    )
+                                    .clicked()
+                                {
+                                    chosen = Some(suggestion);
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+            if let Some(suggestion) = chosen {
+                *value = suggestion;
+                response.surrender_focus();
+            }
+        }
+    }
+    response
+}
+
+
+fn column_type_supports_autoincrement(kind: ConnectionKind, data_type: &str) -> bool {
+    let upper = data_type.trim().to_ascii_uppercase();
+    let base = upper
+        .split(|ch: char| ch.is_whitespace() || ch == '(')
+        .next()
+        .unwrap_or("");
+    match kind {
+        ConnectionKind::Sqlite => base == "INTEGER",
+        ConnectionKind::Mysql => matches!(
+            base,
+            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "MEDIUMINT"
+        ),
+        ConnectionKind::Mssql => matches!(base, "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT"),
+    }
+}
+
+fn next_create_column_name(columns: &[NewColumn]) -> String {
+    let mut index = columns.len() + 1;
+    loop {
+        let name = format!("column_{index}");
+        if !columns
+            .iter()
+            .any(|column| column.name.trim().eq_ignore_ascii_case(&name))
+        {
+            return name;
+        }
+        index += 1;
+    }
+}
+
 fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
     let table = draft.name.trim();
     if table.is_empty() {
@@ -25673,7 +25960,7 @@ fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
         if column.autoincrement && !column.primary_key {
             return Err("自增只能用于主键列".into());
         }
-        if column.autoincrement && !data_type.to_ascii_uppercase().contains("INT") {
+        if column.autoincrement && !column_type_supports_autoincrement(kind, data_type) {
             return Err("自增只能用于整数主键".into());
         }
         if column.autoincrement && primary_keys > 1 {
@@ -25715,9 +26002,19 @@ fn create_table_sql(draft: &CreateTableDraft) -> Result<String, String> {
         definitions.push(format!("    PRIMARY KEY ({keys})"));
     }
 
+    let database = draft
+        .database
+        .as_deref()
+        .map(str::trim)
+        .filter(|database| !database.is_empty());
+    let schema = draft
+        .schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|schema| !schema.is_empty());
     Ok(format!(
         "CREATE TABLE {} (\n{}\n);",
-        quote_qualified_table(kind, draft.database.as_deref(), draft.schema.as_deref(), table),
+        quote_qualified_table(kind, database, schema, table),
         definitions.join(",\n")
     ))
 }
@@ -29851,7 +30148,7 @@ mod app_tests {
     fn builds_mssql_create_table_sql() {
         let mut id = test_column("id", "INT", true);
         id.autoincrement = true;
-        let draft = CreateTableDraft {
+        let mut draft = CreateTableDraft {
             connection_id: 1,
             kind: ConnectionKind::Mssql,
             database: None,
@@ -29864,6 +30161,15 @@ mod app_tests {
         assert!(sql.starts_with("CREATE TABLE [dbo].[users] ("));
         assert!(sql.contains("[id] INT IDENTITY(1,1) NOT NULL"));
         assert!(sql.contains("PRIMARY KEY ([id])"));
+
+        draft.database = Some("appdb".into());
+        draft.schema = Some(" sales ".into());
+        let sql = create_table_sql(&draft).unwrap();
+        assert!(sql.starts_with("CREATE TABLE [appdb].[sales].[users] ("));
+
+        draft.schema = Some("   ".into());
+        let sql = create_table_sql(&draft).unwrap();
+        assert!(sql.starts_with("CREATE TABLE [appdb].[users] ("));
     }
 
     #[test]
@@ -30578,5 +30884,604 @@ mod app_tests {
             remaining.rows.first().and_then(|row| row.first()).map(DbValue::display).as_deref(),
             Some("0")
         );
+    }
+
+    fn design_tab_test_app() -> (DbCraftApp, egui::Context, PathBuf, u64, TableRef) {
+        let (mut app, ctx, data_dir) = test_app();
+        let db_path = data_dir.join("design.db");
+        {
+            let session = SqliteSession::open(&db_path).unwrap();
+            session
+                .execute(
+                    "CREATE TABLE users (\
+                       id INTEGER PRIMARY KEY, \
+                       email TEXT NOT NULL, \
+                       note TEXT)",
+                    10,
+                )
+                .unwrap();
+        }
+        let target = db_path.to_string_lossy().to_string();
+        let id = app
+            .connections
+            .add("design-db", ConnectionKind::Sqlite, target.clone());
+        app.metadata.insert(id, Metadata::load(&target));
+        let table = TableRef {
+            database: None,
+            schema: None,
+            name: "users".into(),
+        };
+        app.handle_tree_action(
+            &ctx,
+            TreeAction::ShowTableStructure(id, table.clone()),
+        );
+        (app, ctx, data_dir, id, table)
+    }
+
+    fn design_tab_frame(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 950.0),
+            )),
+            time: Some(*time),
+            events: Vec::new(),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            app.show_table_design_tab(ui);
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn table_design_tab_contains_moved_ddl_actions() {
+        let (mut app, ctx, data_dir, _id, _table) = design_tab_test_app();
+        let mut time = 0.0;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            texts = output_texts(&design_tab_frame(&ctx, &mut app, &mut time));
+        }
+        for expected in [
+            "表设计 · users",
+            "添加列…",
+            "编辑列属性…",
+            "重命名列…",
+            "修改列类型…",
+            "删除列…",
+            "新建索引…",
+            "新建外键…",
+            "新建检查约束…",
+            "新建触发器…",
+            "重命名表…",
+            "重建表…",
+            "清空表…",
+            "查看 SQL",
+            "复制 DDL",
+            "刷新结构",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "missing design tab action {expected}: {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|text| text == "表注释…"),
+            "SQLite design tab must hide the unsupported table comment action: {texts:?}"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn design_tab_column_actions_preselect_selected_column() {
+        let (mut app, ctx, data_dir, id, table) = design_tab_test_app();
+
+        app.handle_tree_action(
+            &ctx,
+            TreeAction::RenameColumn(id, table.clone(), Some("email".into())),
+        );
+        let rename = app.rename_column_dialog.as_ref().expect("rename dialog");
+        assert_eq!(rename.column.as_deref(), Some("email"));
+        assert_eq!(rename.new_name, "email");
+        app.rename_column_dialog = None;
+
+        app.handle_tree_action(
+            &ctx,
+            TreeAction::ModifyColumn(id, table.clone(), Some("email".into())),
+        );
+        let modify = app.modify_column_dialog.as_ref().expect("modify dialog");
+        assert_eq!(modify.column.as_deref(), Some("email"));
+        assert!(modify.data_type.eq_ignore_ascii_case("TEXT"));
+        app.modify_column_dialog = None;
+
+        app.handle_tree_action(
+            &ctx,
+            TreeAction::DropColumn(id, table.clone(), Some("note".into())),
+        );
+        let drop_draft = app.drop_column_dialog.as_ref().expect("drop dialog");
+        assert_eq!(drop_draft.column.as_deref(), Some("note"));
+        app.drop_column_dialog = None;
+
+        app.handle_tree_action(
+            &ctx,
+            TreeAction::DropColumn(id, table, Some("missing".into())),
+        );
+        let drop_draft = app.drop_column_dialog.as_ref().expect("drop dialog");
+        assert_eq!(drop_draft.column, None);
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_create_table_dialog_exposes_schema_field() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = app
+            .connections
+            .add("mssql-db", ConnectionKind::Mssql, "127.0.0.1:1433");
+        app.metadata.insert(
+            id,
+            Metadata {
+                current_database: Some("appdb".into()),
+                current_schema: Some("sales".into()),
+                ..Metadata::default()
+            },
+        );
+        app.open_create_table_dialog(id);
+        assert_eq!(
+            app.create_table_dialog
+                .as_ref()
+                .and_then(|draft| draft.schema.as_deref()),
+            Some("sales")
+        );
+        let mut time = 0.0;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 760.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.show_create_table_window(ui.ctx());
+            });
+            output.textures_delta.clear();
+            texts = output_texts(&output);
+        }
+        assert!(
+            texts.iter().any(|text| text == "Schema"),
+            "MSSQL create-table dialog must show a Schema field: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "sales"),
+            "schema value must be shown in the dialog: {texts:?}"
+        );
+
+        let fallback_id = app
+            .connections
+            .add("mssql-fallback", ConnectionKind::Mssql, "127.0.0.1:1433");
+        app.open_create_table_dialog(fallback_id);
+        assert_eq!(
+            app.create_table_dialog
+                .as_ref()
+                .and_then(|draft| draft.schema.as_deref()),
+            Some("dbo")
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    fn create_table_frame(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 1200.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            app.show_create_table_window(ui.ctx());
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn create_table_dialog_keeps_autoincrement_and_uses_dialect_default_types() {
+        for (kind, target, id_type, name_type, add_type, auto_sql) in [
+            (
+                ConnectionKind::Sqlite,
+                "sqlite",
+                "INTEGER",
+                "TEXT",
+                "TEXT",
+                "PRIMARY KEY AUTOINCREMENT",
+            ),
+            (
+                ConnectionKind::Mysql,
+                "mysql",
+                "BIGINT",
+                "VARCHAR(255)",
+                "VARCHAR(255)",
+                "AUTO_INCREMENT",
+            ),
+            (
+                ConnectionKind::Mssql,
+                "mssql",
+                "INT",
+                "NVARCHAR(255)",
+                "NVARCHAR(255)",
+                "IDENTITY(1,1)",
+            ),
+        ] {
+            let (mut app, ctx, data_dir) = test_app();
+            let id = app.connections.add("target", kind, target);
+            if kind == ConnectionKind::Mssql {
+                app.metadata.insert(
+                    id,
+                    Metadata {
+                        current_database: Some("appdb".into()),
+                        current_schema: Some("dbo".into()),
+                        ..Metadata::default()
+                    },
+                );
+            }
+            app.open_create_table_dialog(id);
+            let mut time = 0.0;
+            let _ = create_table_frame(&ctx, &mut app, vec![], &mut time);
+            let draft = app.create_table_dialog.as_ref().expect("draft");
+            assert_eq!(draft.columns[0].data_type, id_type, "{kind:?}");
+            assert_eq!(draft.columns[1].data_type, name_type, "{kind:?}");
+            assert!(
+                draft.columns[0].autoincrement,
+                "{kind:?} default primary key must stay auto increment after rendering"
+            );
+            let sql = create_table_sql(draft).unwrap();
+            assert!(sql.contains(auto_sql), "{kind:?}: {sql}");
+            assert_eq!(create_table_default_type(kind), add_type, "{kind:?}");
+            let existing = [
+                test_column("id", id_type, true),
+                test_column("column_3", add_type, false),
+            ];
+            assert_eq!(
+                next_create_column_name(&existing),
+                "column_4",
+                "{kind:?} must skip an existing auto column name"
+            );
+
+            drop(app);
+            drop(ctx);
+            let _ = std::fs::remove_dir_all(data_dir);
+        }
+    }
+
+    #[test]
+    fn create_table_dialog_shows_columns_actions_without_scrolling() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = app
+            .connections
+            .add("mssql", ConnectionKind::Mssql, "127.0.0.1:1433");
+        app.metadata.insert(
+            id,
+            Metadata {
+                current_database: Some("appdb".into()),
+                current_schema: Some("dbo".into()),
+                ..Metadata::default()
+            },
+        );
+        app.open_create_table_dialog(id);
+        let mut time = 0.0;
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1100.0, 760.0),
+                )),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.show_create_table_window(ui.ctx());
+            });
+            output.textures_delta.clear();
+            texts = output_texts(&output);
+        }
+        for expected in ["表名", "Schema", "列定义", "添加列", "SQL 预览", "创建", "取消"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "new table dialog must show {expected} without scrolling: {texts:?}"
+            );
+        }
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn create_table_dialog_add_column_button_adds_column() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = app
+            .connections
+            .add("mssql", ConnectionKind::Mssql, "127.0.0.1:1433");
+        app.metadata.insert(
+            id,
+            Metadata {
+                current_database: Some("appdb".into()),
+                current_schema: Some("dbo".into()),
+                ..Metadata::default()
+            },
+        );
+        app.open_create_table_dialog(id);
+        let mut time = 0.0;
+        let _ = create_table_frame(&ctx, &mut app, vec![], &mut time);
+        let output = create_table_frame(&ctx, &mut app, vec![], &mut time);
+        let rect = accesskit_rect(&output, "添加列").expect("add column button");
+        let pos = rect.center();
+        let _ = create_table_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(pos)],
+            &mut time,
+        );
+        let _ = create_table_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut time,
+        );
+        let _ = create_table_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut time,
+        );
+        let draft = app
+            .create_table_dialog
+            .as_ref()
+            .expect("draft after clicking add column");
+        assert_eq!(draft.columns.len(), 3);
+        assert_eq!(draft.columns[2].name, "column_3");
+        assert_eq!(draft.columns[2].data_type, "NVARCHAR(255)");
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn data_type_suggestions_follow_dialect_and_rank_matches() {
+        let sqlite = data_type_suggestions(ConnectionKind::Sqlite, "inte");
+        assert_eq!(sqlite.first().map(String::as_str), Some("INTEGER"));
+        assert!(sqlite.iter().any(|item| item == "INTEGER"));
+        assert!(!sqlite.iter().any(|item| item == "NVARCHAR(255)"));
+
+        let mysql = data_type_suggestions(ConnectionKind::Mysql, "big");
+        assert_eq!(mysql.first().map(String::as_str), Some("BIGINT"));
+        assert!(mysql.iter().any(|item| item == "BIGINT UNSIGNED"));
+
+        let mssql = data_type_suggestions(ConnectionKind::Mssql, "NVARCHAR(255)");
+        assert_eq!(mssql.first().map(String::as_str), Some("NVARCHAR(255)"));
+        assert!(mssql.iter().any(|item| item == "NVARCHAR(MAX)"));
+        assert!(mssql.iter().any(|item| item == "NVARCHAR(50)"));
+        assert!(!mssql.iter().any(|item| item == "TEXT"));
+    }
+
+    #[test]
+    fn data_type_input_shows_completion_popup_and_applies_choice() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let id = egui::Id::new("test-data-type-input");
+        let mut value = "NVAR".to_string();
+        let mut time = 0.0;
+        let render = |events: Vec<egui::Event>, value: &mut String, time: &mut f64| {
+            *time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.set_min_size(egui::vec2(600.0, 400.0));
+                data_type_input(ui, id, value, ConnectionKind::Mssql, 200.0, 22.0);
+            });
+            output.textures_delta.clear();
+            output
+        };
+        let _ = render(vec![], &mut value, &mut time);
+        ctx.memory_mut(|memory| memory.request_focus(id));
+        let mut output = None;
+        for _ in 0..3 {
+            output = Some(render(vec![], &mut value, &mut time));
+        }
+        let output = output.expect("rendered frame");
+        let texts = output_texts(&output);
+        for expected in ["NVARCHAR(255)", "NVARCHAR(MAX)", "NVARCHAR(50)"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "completion popup is missing {expected}: {texts:?}"
+            );
+        }
+        let rect = accesskit_rect(&output, "NVARCHAR(MAX)").expect("suggestion rect");
+        let pos = rect.center();
+        let _ = render(vec![egui::Event::PointerMoved(pos)], &mut value, &mut time);
+        let _ = render(
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut value,
+            &mut time,
+        );
+        let _ = render(
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut value,
+            &mut time,
+        );
+        assert_eq!(value, "NVARCHAR(MAX)");
+    }
+
+    #[test]
+    fn create_table_sql_enforces_dialect_autoincrement_rules() {
+        let build = |kind, data_type: &str| {
+            let mut id = test_column("id", data_type, true);
+            id.autoincrement = true;
+            CreateTableDraft {
+                connection_id: 1,
+                kind,
+                database: None,
+                schema: None,
+                name: "t".into(),
+                columns: vec![id, test_column("v", "TEXT", false)],
+                error: None,
+            }
+        };
+        assert!(
+            create_table_sql(&build(ConnectionKind::Sqlite, "INTEGER"))
+                .unwrap()
+                .contains("PRIMARY KEY AUTOINCREMENT")
+        );
+        assert!(create_table_sql(&build(ConnectionKind::Sqlite, "INT")).is_err());
+        assert!(create_table_sql(&build(ConnectionKind::Sqlite, "BIGINT")).is_err());
+        assert!(
+            create_table_sql(&build(ConnectionKind::Mysql, "BIGINT"))
+                .unwrap()
+                .contains("AUTO_INCREMENT")
+        );
+        assert!(create_table_sql(&build(ConnectionKind::Mysql, "INT UNSIGNED")).is_ok());
+        assert!(create_table_sql(&build(ConnectionKind::Mysql, "POINT")).is_err());
+        assert!(
+            create_table_sql(&build(ConnectionKind::Mssql, "INT"))
+                .unwrap()
+                .contains("IDENTITY(1,1)")
+        );
+        assert!(create_table_sql(&build(ConnectionKind::Mssql, "BIGINT")).is_ok());
+        assert!(create_table_sql(&build(ConnectionKind::Mssql, "NVARCHAR(255)")).is_err());
+    }
+
+    #[test]
+    fn create_table_from_dialog_creates_sqlite_table_and_opens_it() {
+        let (mut app, ctx, data_dir) = test_app();
+        let db_path = data_dir.join("create-flow.db");
+        SqliteSession::open(&db_path).unwrap();
+        let target = db_path.to_string_lossy().to_string();
+        let id = app
+            .connections
+            .add("create-sqlite", ConnectionKind::Sqlite, target.clone());
+        app.metadata.insert(id, Metadata::load(&target));
+        app.open_create_table_dialog(id);
+        let mut draft = app.create_table_dialog.take().expect("draft");
+        draft.name = "orders".into();
+        draft.columns = vec![
+            NewColumn {
+                name: "id".into(),
+                data_type: "INTEGER".into(),
+                primary_key: true,
+                autoincrement: true,
+                not_null: true,
+                default_value: String::new(),
+            },
+            NewColumn {
+                name: "name".into(),
+                data_type: "TEXT".into(),
+                primary_key: false,
+                autoincrement: false,
+                not_null: true,
+                default_value: String::new(),
+            },
+            NewColumn {
+                name: "status".into(),
+                data_type: "TEXT".into(),
+                primary_key: false,
+                autoincrement: false,
+                not_null: false,
+                default_value: "'new'".into(),
+            },
+        ];
+        app.create_table(draft);
+
+        assert!(app.status.contains("已创建表 orders"), "{}", app.status);
+        let metadata = app.metadata.get(&id).expect("metadata");
+        let table = metadata.find_table(None, None, "orders").expect("metadata table");
+        assert_eq!(table.columns.len(), 3);
+        assert!(table.columns[0].primary_key);
+
+        let session = SqliteSession::open(&db_path).unwrap();
+        let ddl = session
+            .execute(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'orders'",
+                1,
+            )
+            .unwrap()
+            .rows[0][0]
+            .display();
+        assert!(ddl.contains("AUTOINCREMENT"), "{ddl}");
+        session
+            .execute("INSERT INTO orders (name) VALUES ('alpha')", 1)
+            .unwrap();
+        let rows = session
+            .execute("SELECT id, name, status FROM orders", 10)
+            .unwrap();
+        assert_eq!(rows.rows.len(), 1);
+        assert_eq!(rows.rows[0][0].display(), "1");
+        assert_eq!(rows.rows[0][1].display(), "alpha");
+        assert_eq!(rows.rows[0][2].display(), "new");
+        assert!(
+            app.tabs
+                .iter()
+                .any(|tab| tab.table.as_ref().is_some_and(|data| data.table == "orders")),
+            "created table should open a table tab"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 }

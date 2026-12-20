@@ -724,9 +724,9 @@ fn tree_action_write_connection(action: &TreeAction) -> Option<u64> {
         | TreeAction::EditIndex(id, _, _)
         | TreeAction::DropIndex(id, _, _)
         | TreeAction::AddColumn(id, _)
-        | TreeAction::DropColumn(id, _)
-        | TreeAction::RenameColumn(id, _)
-        | TreeAction::ModifyColumn(id, _)
+        | TreeAction::DropColumn(id, _, _)
+        | TreeAction::RenameColumn(id, _, _)
+        | TreeAction::ModifyColumn(id, _, _)
         | TreeAction::EditColumn(id, _, _)
         | TreeAction::AddForeignKey(id, _)
         | TreeAction::EditForeignKey(id, _, _)
@@ -811,14 +811,14 @@ impl DbCraftApp {
             TreeAction::AddColumn(id, table) => {
                 self.open_add_column_dialog(id, table);
             }
-            TreeAction::DropColumn(id, table) => {
-                self.open_drop_column_dialog(id, table);
+            TreeAction::DropColumn(id, table, column) => {
+                self.open_drop_column_dialog(id, table, column);
             }
-            TreeAction::RenameColumn(id, table) => {
-                self.open_rename_column_dialog(id, table);
+            TreeAction::RenameColumn(id, table, column) => {
+                self.open_rename_column_dialog(id, table, column);
             }
-            TreeAction::ModifyColumn(id, table) => {
-                self.open_modify_column_dialog(id, table);
+            TreeAction::ModifyColumn(id, table, column) => {
+                self.open_modify_column_dialog(id, table, column);
             }
             TreeAction::EditColumn(id, table, column) => {
                 self.open_column_attr_dialog(id, table, column);
@@ -1773,6 +1773,16 @@ impl DbCraftApp {
             })
             .unwrap_or((false, false, false));
         let tokens = Tokens::of(ui.ctx());
+        let selected_meta = selected_column.as_deref().and_then(|name| {
+            table_meta.as_ref().and_then(|table| {
+                table
+                    .columns
+                    .iter()
+                    .find(|column| column.name == name)
+                    .cloned()
+            })
+        });
+        let selected_name = selected_meta.as_ref().map(|column| column.name.clone());
         let mut action: Option<TreeAction> = None;
         let can_edit = !read_only;
         egui::Frame::new()
@@ -1812,6 +1822,34 @@ impl DbCraftApp {
                                 table_ref.clone(),
                             ));
                         }
+                        if pane_button(
+                            ui,
+                            "复制 DDL",
+                            PaneButtonKind::Default,
+                            true,
+                            &tokens,
+                        )
+                        .clicked()
+                        {
+                            action = Some(TreeAction::CopyTableDdl(
+                                connection_id,
+                                table_ref.clone(),
+                            ));
+                        }
+                        if pane_button(
+                            ui,
+                            "查看 SQL",
+                            PaneButtonKind::Default,
+                            true,
+                            &tokens,
+                        )
+                        .clicked()
+                        {
+                            action = Some(TreeAction::ShowDdl(
+                                connection_id,
+                                table_ref.clone(),
+                            ));
+                        }
                     });
                 });
                 ui.add_space(10.0);
@@ -1829,8 +1867,8 @@ impl DbCraftApp {
                             .color(tokens.text.muted),
                     );
                 }
-                ui.horizontal_wrapped(|ui| {
-                    if is_view {
+                if is_view {
+                    ui.horizontal_wrapped(|ui| {
                         if pane_button(
                             ui,
                             "编辑视图定义…",
@@ -1842,7 +1880,9 @@ impl DbCraftApp {
                         {
                             action = Some(TreeAction::EditView(connection_id, table_ref.clone()));
                         }
-                    } else {
+                    });
+                } else {
+                    ui.horizontal_wrapped(|ui| {
                         if pane_button(
                             ui,
                             "添加列…",
@@ -1854,15 +1894,6 @@ impl DbCraftApp {
                         {
                             action = Some(TreeAction::AddColumn(connection_id, table_ref.clone()));
                         }
-                        let selected_meta = selected_column.as_deref().and_then(|name| {
-                            table_meta.as_ref().and_then(|table| {
-                                table
-                                    .columns
-                                    .iter()
-                                    .find(|column| column.name == name)
-                                    .cloned()
-                            })
-                        });
                         if pane_button(
                             ui,
                             "编辑列属性…",
@@ -1882,6 +1913,41 @@ impl DbCraftApp {
                         }
                         if pane_button(
                             ui,
+                            "重命名列…",
+                            PaneButtonKind::Default,
+                            can_edit && selected_meta.is_some(),
+                            &tokens,
+                        )
+                        .on_hover_text("先在下方列表选择一个列")
+                        .clicked()
+                        {
+                            action = Some(TreeAction::RenameColumn(
+                                connection_id,
+                                table_ref.clone(),
+                                selected_name.clone(),
+                            ));
+                        }
+                        if pane_button(
+                            ui,
+                            "修改列类型…",
+                            PaneButtonKind::Default,
+                            can_edit
+                                && selected_meta
+                                    .as_ref()
+                                    .is_some_and(|column| column.computed.is_none()),
+                            &tokens,
+                        )
+                        .on_hover_text("先在下方列表选择一个非计算列")
+                        .clicked()
+                        {
+                            action = Some(TreeAction::ModifyColumn(
+                                connection_id,
+                                table_ref.clone(),
+                                selected_name.clone(),
+                            ));
+                        }
+                        if pane_button(
+                            ui,
                             "删除列…",
                             PaneButtonKind::Default,
                             can_edit && selected_meta.is_some(),
@@ -1893,22 +1959,12 @@ impl DbCraftApp {
                             action = Some(TreeAction::DropColumn(
                                 connection_id,
                                 table_ref.clone(),
+                                selected_name.clone(),
                             ));
                         }
-                        if pane_button(
-                            ui,
-                            "重命名表…",
-                            PaneButtonKind::Default,
-                            can_edit,
-                            &tokens,
-                        )
-                        .clicked()
-                        {
-                            action = Some(TreeAction::RenameTable(
-                                connection_id,
-                                table_ref.clone(),
-                            ));
-                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
                         if pane_button(
                             ui,
                             "新建索引…",
@@ -1962,22 +2018,66 @@ impl DbCraftApp {
                                 table_ref.clone(),
                             ));
                         }
-                        if pane_button(
-                            ui,
-                            "表注释…",
-                            PaneButtonKind::Default,
-                            can_edit,
-                            &tokens,
-                        )
-                        .clicked()
+                        if kind != ConnectionKind::Sqlite
+                            && pane_button(
+                                ui,
+                                "表注释…",
+                                PaneButtonKind::Default,
+                                can_edit,
+                                &tokens,
+                            )
+                            .clicked()
                         {
                             action = Some(TreeAction::EditTableComment(
                                 connection_id,
                                 table_ref.clone(),
                             ));
                         }
-                    }
-                });
+                        if pane_button(
+                            ui,
+                            "重命名表…",
+                            PaneButtonKind::Default,
+                            can_edit,
+                            &tokens,
+                        )
+                        .clicked()
+                        {
+                            action = Some(TreeAction::RenameTable(
+                                connection_id,
+                                table_ref.clone(),
+                            ));
+                        }
+                        if kind == ConnectionKind::Sqlite
+                            && pane_button(
+                                ui,
+                                "重建表…",
+                                PaneButtonKind::Default,
+                                can_edit,
+                                &tokens,
+                            )
+                            .clicked()
+                        {
+                            action = Some(TreeAction::RebuildTable(
+                                connection_id,
+                                table_ref.clone(),
+                            ));
+                        }
+                        if pane_button(
+                            ui,
+                            "清空表…",
+                            PaneButtonKind::Danger,
+                            can_edit,
+                            &tokens,
+                        )
+                        .clicked()
+                        {
+                            action = Some(TreeAction::TruncateTable(
+                                connection_id,
+                                table_ref.clone(),
+                            ));
+                        }
+                    });
+                }
                 ui.add_space(8.0);
                 ui.separator();
                 let Some(table) = &table_meta else {
@@ -2123,7 +2223,7 @@ impl DbCraftApp {
                         }
                     });
                 ui.add_space(4.0);
-                ui.weak("提示：双击列可编辑属性；MSSQL 双击触发器可切换启用/禁用。");
+                ui.weak("提示：先选中列再执行列操作；双击列可编辑属性；MSSQL 双击触发器可切换启用/禁用。");
             });
         if let Some(state) = self.tabs.get_mut(index).and_then(|tab| tab.table_design.as_mut()) {
             state.selected_column = selected_column;
@@ -5252,28 +5352,16 @@ impl<'a> TreeUi<'a> {
                 ));
                 ui.close();
             }
-            if !is_view && ui.button("编辑表结构（设计页签）…").clicked() {
+            if is_view {
+                if ui.button("设计 / 结构总览…").clicked() {
+                    menu_action = Some(TreeAction::ShowTableStructure(
+                        profile_owned.id,
+                        table_ref_menu.clone(),
+                    ));
+                    ui.close();
+                }
+            } else if ui.button("编辑表结构…").clicked() {
                 menu_action = Some(TreeAction::ShowTableStructure(
-                    profile_owned.id,
-                    table_ref_menu.clone(),
-                ));
-                ui.close();
-            } else if is_view && ui.button("设计 / 结构总览…").clicked() {
-                menu_action = Some(TreeAction::ShowTableStructure(
-                    profile_owned.id,
-                    table_ref_menu.clone(),
-                ));
-                ui.close();
-            }
-            if ui.button("查看 SQL").clicked() {
-                menu_action = Some(TreeAction::ShowDdl(
-                    profile_owned.id,
-                    table_ref_menu.clone(),
-                ));
-                ui.close();
-            }
-            if is_view && ui.button("编辑视图定义…").clicked() {
-                menu_action = Some(TreeAction::EditView(
                     profile_owned.id,
                     table_ref_menu.clone(),
                 ));
@@ -5287,20 +5375,7 @@ impl<'a> TreeUi<'a> {
                 }
                 ui.close();
             }
-            if ui.button("复制 DDL").clicked() {
-                menu_action = Some(TreeAction::CopyTableDdl(
-                    profile_owned.id,
-                    table_ref_menu.clone(),
-                ));
-                ui.close();
-            }
-            if !is_view && ui.button("新建索引…").clicked() {
-                menu_action = Some(TreeAction::CreateIndex(
-                    profile_owned.id,
-                    table_ref_menu.clone(),
-                ));
-                ui.close();
-            }
+            ui.separator();
             if ui.button("复制名称").clicked() {
                 ui.ctx().copy_text(table_for_menu.name.clone());
                 ui.close();
@@ -5313,86 +5388,6 @@ impl<'a> TreeUi<'a> {
                     &table_for_menu.name,
                 ));
                 ui.close();
-            }
-            if can_edit && !is_view {
-                ui.separator();
-                if ui.button("添加列…").clicked() {
-                    menu_action = Some(TreeAction::AddColumn(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if ui.button("删除列…").clicked() {
-                    menu_action = Some(TreeAction::DropColumn(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if ui.button("重命名列…").clicked() {
-                    menu_action = Some(TreeAction::RenameColumn(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if ui.button("修改列类型…").clicked() {
-                    menu_action = Some(TreeAction::ModifyColumn(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if ui.button("新建外键…").clicked() {
-                    menu_action = Some(TreeAction::AddForeignKey(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if ui.button("新建 CHECK 约束…").clicked() {
-                    menu_action = Some(TreeAction::AddCheck(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if ui.button("新建触发器…").clicked() {
-                    menu_action = Some(TreeAction::CreateTrigger(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if kind != ConnectionKind::Sqlite && ui.button("编辑表注释…").clicked() {
-                    menu_action = Some(TreeAction::EditTableComment(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if ui.button("重命名表…").clicked() {
-                    menu_action = Some(TreeAction::RenameTable(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if kind == ConnectionKind::Sqlite && ui.button("重建表…").clicked() {
-                    menu_action = Some(TreeAction::RebuildTable(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
-                if ui.button("清空表…").clicked() {
-                    menu_action = Some(TreeAction::TruncateTable(
-                        profile_owned.id,
-                        table_ref_menu.clone(),
-                    ));
-                    ui.close();
-                }
             }
             ui.separator();
             if ui
