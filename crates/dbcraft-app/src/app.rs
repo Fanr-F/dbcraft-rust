@@ -14783,7 +14783,7 @@ impl DbCraftApp {
                     ui.label("类型");
                     data_type_input(
                         ui,
-                        egui::Id::new("add-column-type"),
+                        egui::Id::unique("add-column-type"),
                         &mut draft.data_type,
                         kind,
                         320.0,
@@ -15222,7 +15222,7 @@ impl DbCraftApp {
                     ui.label("新类型");
                     data_type_input(
                         ui,
-                        egui::Id::new("modify-column-type"),
+                        egui::Id::unique("modify-column-type"),
                         &mut draft.data_type,
                         kind,
                         300.0,
@@ -31307,7 +31307,7 @@ mod app_tests {
     fn data_type_input_shows_completion_popup_and_applies_choice() {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
-        let id = egui::Id::new("test-data-type-input");
+        let id = egui::Id::unique("test-data-type-input");
         let mut value = "NVAR".to_string();
         let mut time = 0.0;
         let render = |events: Vec<egui::Event>, value: &mut String, time: &mut f64| {
