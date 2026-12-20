@@ -900,7 +900,6 @@ impl DbCraftApp {
             }
             TreeAction::Rename(id) => self.rename_connection(id),
             TreeAction::Group(id) => self.group_connection(id),
-            TreeAction::TestConnection(id) => self.test_connection(id),
             TreeAction::ExportConnections => self.export_connections_dialog(),
             TreeAction::ImportConnections => self.import_connections_dialog(),
             TreeAction::OpenObjectSearch(query) => {
@@ -4295,14 +4294,6 @@ impl<'a> TreeUi<'a> {
                 });
                 ui.close();
             }
-            if ui.button("导入数据…").clicked() {
-                menu_action = Some(TreeAction::ImportDatabase(profile_for_menu.id, None));
-                ui.close();
-            }
-            if ui.button("导出数据库…").clicked() {
-                menu_action = Some(TreeAction::ExportDatabase(profile_for_menu.id, None));
-                ui.close();
-            }
             if ui.button("断开连接").clicked() {
                 menu_action = Some(TreeAction::DisconnectConnection(profile_for_menu.id));
                 ui.close();
@@ -4343,10 +4334,6 @@ impl<'a> TreeUi<'a> {
             }
             if ui.button("复制地址").clicked() {
                 ui.ctx().copy_text(connection_target_label(&profile_for_menu));
-                ui.close();
-            }
-            if ui.button("测试连接").clicked() {
-                menu_action = Some(TreeAction::TestConnection(profile_for_menu.id));
                 ui.close();
             }
         });

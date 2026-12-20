@@ -925,7 +925,6 @@ enum TreeAction {
     EditTableComment(u64, TableRef),
     Rename(u64),
     Group(u64),
-    TestConnection(u64),
     ExportConnections,
     ImportConnections,
     OpenObjectSearch(String),
@@ -5376,41 +5375,6 @@ impl DbCraftApp {
         self.save_connections();
         self.status = format!("已重命名为 {name}");
         self.rename_dialog = None;
-    }
-
-    fn test_connection(&mut self, id: u64) {
-        let Some(profile) = self.connections.get(id).cloned() else {
-            return;
-        };
-        let result = match profile.kind {
-            ConnectionKind::Sqlite => SqliteSession::open(&profile.target)
-                .and_then(|session| session.execute("SELECT 1", 1))
-                .map(|_| ()),
-            ConnectionKind::Mysql => {
-                let Some(ServerConfig::Mysql(config)) = self.server_configs.get(&id).cloned()
-                else {
-                    self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
-                    return;
-                };
-                MysqlSession::connect(config)
-                    .and_then(|session| session.execute("SELECT 1", 1))
-                    .map(|_| ())
-            }
-            ConnectionKind::Mssql => {
-                let Some(ServerConfig::Mssql(config)) = self.server_configs.get(&id).cloned()
-                else {
-                    self.status = "该 MSSQL 连接缺少密码，请重新编辑连接".into();
-                    return;
-                };
-                MssqlSession::connect(config)
-                    .and_then(|session| session.execute("SELECT 1", 1))
-                    .map(|_| ())
-            }
-        };
-        match result {
-            Ok(()) => self.status = format!("连接正常：{}", profile.name),
-            Err(error) => self.status = format!("连接失败：{error}"),
-        }
     }
 
     fn export_connections_dialog(&mut self) {
