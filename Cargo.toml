@@ -4,6 +4,7 @@ members = [
     "crates/dbcraft-app",
     "crates/dbcraft-core",
     "crates/dbcraft-export",
+    "crates/dbcraft-import",
     "crates/dbcraft-spike",
     "crates/dbcraft-sql",
     "crates/dbcraft-storage",
@@ -34,13 +35,14 @@ rfd = "0.18"
 rusqlite = { version = "0.44.0", features = ["bundled", "column_decltype"] }
 rust_xlsxwriter = "0.105"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["preserve_order"] }
 sqlformat = "0.5.1"
 thiserror = "2.0"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }
 
 dbcraft-core = { path = "crates/dbcraft-core" }
 dbcraft-export = { path = "crates/dbcraft-export" }
+dbcraft-import = { path = "crates/dbcraft-import" }
 dbcraft-sql = { path = "crates/dbcraft-sql" }
 dbcraft-storage = { path = "crates/dbcraft-storage" }
 

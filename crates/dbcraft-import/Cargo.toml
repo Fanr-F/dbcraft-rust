@@ -1,0 +1,18 @@
+[package]
+name = "dbcraft-import"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "CSV, JSON, XLSX, SQL script and cross-database import for DBCraft"
+
+[dependencies]
+dbcraft-core.workspace = true
+dbcraft-sql.workspace = true
+serde_json.workspace = true
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+dbcraft-export.workspace = true
+rust_xlsxwriter.workspace = true

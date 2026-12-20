@@ -746,7 +746,8 @@ fn tree_action_write_connection(action: &TreeAction) -> Option<u64> {
         | TreeAction::NewTableIn { connection_id: id, .. }
         | TreeAction::NewViewIn { connection_id: id, .. }
         | TreeAction::NewTableExtra(id, _, _)
-        | TreeAction::ToggleTrigger(id, _, _, _) => Some(*id),
+        | TreeAction::ToggleTrigger(id, _, _, _)
+        | TreeAction::ImportDatabase(id, _) => Some(*id),
         _ => None,
     }
 }
@@ -787,6 +788,9 @@ impl DbCraftApp {
             }
             TreeAction::ExportDatabase(id, database) => {
                 self.open_export_dialog(id, database);
+            }
+            TreeAction::ImportDatabase(id, database) => {
+                self.open_import_dialog(id, database);
             }
             TreeAction::ExportMysqlUsers(id) => {
                 self.export_mysql_users(id);
@@ -4191,6 +4195,10 @@ impl<'a> TreeUi<'a> {
                 });
                 ui.close();
             }
+            if ui.button("导入数据…").clicked() {
+                menu_action = Some(TreeAction::ImportDatabase(profile_for_menu.id, None));
+                ui.close();
+            }
             if ui.button("导出数据库…").clicked() {
                 menu_action = Some(TreeAction::ExportDatabase(profile_for_menu.id, None));
                 ui.close();
@@ -4596,6 +4604,13 @@ impl<'a> TreeUi<'a> {
                     connection_id: profile_owned.id,
                     database: Some(database_owned.clone()),
                 });
+                ui.close();
+            }
+            if ui.button("导入数据…").clicked() {
+                menu_action = Some(TreeAction::ImportDatabase(
+                    profile_owned.id,
+                    Some(database_owned.clone()),
+                ));
                 ui.close();
             }
             if ui.button("导出数据库…").clicked() {
@@ -6719,6 +6734,10 @@ mod tests {
                 schema: None,
             }),
             Some(2)
+        );
+        assert_eq!(
+            tree_action_write_connection(&TreeAction::ImportDatabase(3, None)),
+            Some(3)
         );
         assert_eq!(
             tree_action_write_connection(&TreeAction::TableData(

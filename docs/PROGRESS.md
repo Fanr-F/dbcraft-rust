@@ -1,6 +1,6 @@
 # DBCraft 进度
 
-更新日期：2026-12-15
+更新日期：2026-12-19
 
 未完成功能与优先级见 [`prd/ROADMAP.md`](../prd/ROADMAP.md)。
 
@@ -135,6 +135,7 @@ SQLite 可日常使用；MySQL 8.4.7 与 MSSQL 2016 已真机验证。MySQL 多�
 121. 项目重命名与迁移：项目、workspace crate、二进制与显示名统一为 DBCraft（`dbcraft-app` / `dbcraft-core` / `dbcraft-export` / `dbcraft-spike` / `dbcraft-sql` / `dbcraft-storage`、`dbcraft.exe`、窗口标题与版本资源、导出头与默认文件名、`DBCRAFT_*` 环境变量及 `.env.example` / `.env.local` 键名、数据回退目录 `%LOCALAPPDATA%\DBCraft`）；项目目录迁移到 `D:\Code\dbcraft-rust`，用户环境变量 `CARGO_HOME` 与 PATH 同步更新；workspace 测试、release 构建与 smoke 启动通过
 122.1 开发环境全局化：原项目 `.toolchain` 下的 `cargo`（`CARGO_HOME`）、`msys64`（MinGW GCC）、`7zip` 迁至 `D:\Program Files\Rust`，安装包残留删除；用户环境变量 `CARGO_HOME` 与 `PATH` 改为全局路径；新增机器级 `D:\Program Files\Rust\env.ps1`，项目 `scripts/env.ps1` 改为 dot-source 它并仅保留 `CARGO_TARGET_DIR` / GNU 目标等项目配置，README 与 `.gitignore` 同步更新。
 122. UI 主题对齐旧版项目：引入 `egui-pop-core` 安装成对深色 / 浅色主题（`pop-dark` / `pop-light`），用旧项目 `D:\Code\dbcraft` 的 `styles.css` 变量覆盖表面 / 边框 / 文本 / 强调色 / 语义状态色及 SQL 编辑器与语法高亮 token，修复浅色主题下编辑器仍为黑色的问题；中文字体通过 egui-pop 字体注册作为 `sans-serif` / `monospace` 回退；顶栏新增品牌、主按钮「＋ 新建连接」与搜索 / 历史 / 设置快捷按钮，标签页按方言显示彩色圆点，「执行」按钮改为青色主操作，对象树增加系统对象开关，状态栏增加连接状态点
+123. 数据库导入（TDD，PRD：`prd/DATABASE_IMPORT.md`）：新增 `dbcraft-import` crate，支持 SQLite / MySQL / MSSQL 导出格式 SQL 脚本导入（方言检测、跳过 `USE` / `CREATE DATABASE`、MySQL 库限定 INSERT 重写、SQLite 触发器体分号保护、失败回滚与 `PRAGMA foreign_keys` 恢复）、CSV / JSON / XLSX 解析与类型推断（BOM、引号 / 换行、NULL 与空串区分、共享字符串 / 布尔 / 混合数值、表头校验）、跨数据库表复制（类型映射矩阵、主键 / NOT NULL / 自增 / 计算列跳过、流式 `for_each_row`、参数化 INSERT、事务回滚、MSSQL `SET IDENTITY_INSERT`）；支持新建表同名报错 / 跳过 / 覆盖重建与追加已有表按列名映射；应用层在连接 / 数据库右键新增「导入数据…」弹窗（文件 / 跨库源表选择、目标库 / schema、模式与选项校验）、后台进度 / 取消与元数据刷新；只读连接阻止导入，MSSQL `USE` 改走 `simple_query`；新增 58 个 `dbcraft-import` 集成测试、app 导入 UI / 调度测试与 SQLite 导出 → 导入闭环测试，`cargo test --workspace` 全部通过
 
 ## 当前能力（第二批）
 

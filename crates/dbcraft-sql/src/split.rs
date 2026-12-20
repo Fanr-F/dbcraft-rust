@@ -85,6 +85,12 @@ fn split_chars(chars: &[char], dialect: Dialect) -> Vec<(usize, usize)> {
                 i += delimiter.len();
                 continue;
             }
+            // SQLite trigger bodies are `CREATE ... TRIGGER ... BEGIN ... END`
+            // blocks whose inner statements end with semicolons.
+            if dialect == Dialect::Sqlite && sqlite_trigger_depth(&masked[start..i]) > 0 {
+                i += delimiter.len();
+                continue;
+            }
             push_segment(chars, start, i, &mut statements);
             i += delimiter.len();
             start = i;
@@ -119,6 +125,51 @@ fn is_mssql_definition(masked: &[char], start: usize, end: usize) -> bool {
         second.as_str(),
         "TRIGGER" | "PROCEDURE" | "PROC" | "FUNCTION" | "VIEW"
     )
+}
+
+/// Returns the open `BEGIN ... END` nesting depth when `statement` starts a
+/// SQLite `CREATE [TEMP|TEMPORARY] TRIGGER`. `CASE ... END` inside the trigger
+/// body also opens a level, so a nested `END` cannot close the trigger early.
+fn sqlite_trigger_depth(statement: &[char]) -> usize {
+    let mut words = statement
+        .split(|character: &char| !character.is_alphanumeric() && *character != '_')
+        .filter(|word| !word.is_empty())
+        .map(|word| word.iter().collect::<String>().to_ascii_uppercase());
+    let Some(first) = words.next() else {
+        return 0;
+    };
+    if first != "CREATE" {
+        return 0;
+    }
+    let mut next = words.next().unwrap_or_default();
+    if next == "TEMP" || next == "TEMPORARY" {
+        next = words.next().unwrap_or_default();
+    }
+    if next != "TRIGGER" {
+        return 0;
+    }
+    let mut started = false;
+    let mut depth = 0usize;
+    for word in words {
+        if !started {
+            if word == "BEGIN" {
+                started = true;
+                depth = 1;
+            }
+            continue;
+        }
+        match word.as_str() {
+            "BEGIN" | "CASE" => depth += 1,
+            "END" => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    started = false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth
 }
 
 fn skip_newline(chars: &[char], line_end: usize) -> usize {
@@ -282,6 +333,22 @@ mod tests {
         assert!(parts[0].contains("CREATE PROCEDURE"));
         assert!(parts[0].ends_with("END"));
         assert_eq!(parts[1], "SELECT 1");
+    }
+
+    #[test]
+    fn sqlite_trigger_bodies_keep_internal_semicolons() {
+        let sql = "CREATE TABLE t (id INTEGER, note TEXT);\n\
+                   CREATE TRIGGER trg AFTER UPDATE ON t BEGIN \
+                     UPDATE t SET note = CASE WHEN new.id > 0 THEN 'pos;' ELSE 'neg' END WHERE id = new.id; \
+                   END;\n\
+                   SELECT 1;";
+        let parts = split_statements(sql, Dialect::Sqlite);
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert!(parts[0].starts_with("CREATE TABLE t"));
+        assert!(parts[1].starts_with("CREATE TRIGGER trg"), "{parts:?}");
+        assert!(parts[1].contains("'pos;'"), "{parts:?}");
+        assert!(parts[1].trim_end().ends_with("END"), "{parts:?}");
+        assert_eq!(parts[2], "SELECT 1");
     }
 
     #[test]

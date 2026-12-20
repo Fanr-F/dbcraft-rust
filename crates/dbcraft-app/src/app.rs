@@ -45,6 +45,7 @@ use crate::sql_highlight::{
 };
 use crate::update;
 
+mod import;
 mod sidebar;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -279,6 +280,8 @@ pub struct DbCraftApp {
     server_dialog: Option<ServerDraft>,
     export_job: Option<ExportJob>,
     export_dialog: Option<ExportDraft>,
+    import_job: Option<import::ImportJob>,
+    import_dialog: Option<import::ImportDraft>,
     result_export_dialog: Option<ResultExportDraft>,
     cell_viewer: Option<CellViewer>,
     dark: bool,
@@ -945,6 +948,7 @@ enum TreeAction {
         database: Option<String>,
         schema: Option<String>,
     },
+    ImportDatabase(u64, Option<String>),
     NewViewIn {
         connection_id: u64,
         database: Option<String>,
@@ -1645,6 +1649,8 @@ impl DbCraftApp {
             server_dialog: None,
             export_job: None,
             export_dialog: None,
+            import_job: None,
+            import_dialog: None,
             result_export_dialog: None,
             cell_viewer: None,
             dark: true,
@@ -8977,6 +8983,32 @@ impl DbCraftApp {
                     progress.rows
                 ));
                 if ui.small_button("取消导出").clicked() {
+                    job.reporter.cancel();
+                }
+            }
+            if let Some(job) = &self.import_job {
+                status_sep(ui, tokens.border.default);
+                let progress = job.reporter.progress();
+                let fraction = if progress.total == 0 {
+                    0.0
+                } else {
+                    progress.done.min(progress.total) as f32 / progress.total as f32
+                };
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(100.0)
+                        .show_percentage(),
+                )
+                .on_hover_text(format!(
+                    "{} · {} 行",
+                    if progress.current.is_empty() {
+                        "准备导入"
+                    } else {
+                        progress.current.as_str()
+                    },
+                    progress.rows
+                ));
+                if ui.small_button("取消导入").clicked() {
                     job.reporter.cancel();
                 }
             }
@@ -19057,6 +19089,7 @@ impl eframe::App for DbCraftApp {
         self.tick_sidebar_state(ctx);
         self.poll_auto_commit(ctx);
         self.poll_export();
+        self.poll_import();
         self.poll_update();
         if self.update_job.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -19467,6 +19500,7 @@ impl eframe::App for DbCraftApp {
         self.show_foreign_key_window(ui.ctx());
         self.show_check_window(ui.ctx());
         self.show_export_window(ui.ctx());
+        self.show_import_window(ui.ctx());
         self.show_result_export_dialog(ui.ctx());
         self.show_trigger_window(ui.ctx());
         self.show_tab_rename_window(ui.ctx());
@@ -19603,7 +19637,11 @@ impl eframe::App for DbCraftApp {
             });
         }
 
-        if self.smoke && self.frame_count >= 70 && self.export_job.is_none() {
+        if self.smoke
+            && self.frame_count >= 70
+            && self.export_job.is_none()
+            && self.import_job.is_none()
+        {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
         if self.screenshot_path.is_none() {

@@ -2090,6 +2090,58 @@ mod tests {
     }
 
     #[test]
+    fn exported_sqlite_dump_imports_into_a_new_database() {
+        let source = source_database();
+        let mut bytes = Vec::new();
+        write_sqlite_database(
+            &source,
+            &mut bytes,
+            ExportMode::SchemaAndData,
+            &ExportSelection::default(),
+            &ExportReporter::new(),
+        )
+        .unwrap();
+        let script = String::from_utf8(bytes).unwrap();
+        let target = SqliteSession::open_in_memory().unwrap();
+        let outcome = dbcraft_import::import_sql_script(
+            &target,
+            dbcraft_import::DatabaseKind::Sqlite,
+            None,
+            &script,
+            &dbcraft_import::ImportReporter::new(),
+        )
+        .unwrap();
+        assert!(outcome.rows >= 4, "users/audit/gen inserts counted: {outcome:?}");
+
+        let users = target
+            .execute("SELECT id, name FROM users ORDER BY id", 100)
+            .unwrap();
+        assert_eq!(users.rows.len(), 2);
+        assert_eq!(users.rows[1][1], DbValue::Text("b".into()));
+        let audit = target.execute("SELECT COUNT(*) FROM audit", 10).unwrap();
+        assert_eq!(audit.rows[0][0], DbValue::Integer(2));
+        let generated = target.execute("SELECT a, b FROM gen", 10).unwrap();
+        assert_eq!(generated.rows[0][1], DbValue::Integer(6));
+        let view = target
+            .execute("SELECT COUNT(*) FROM active_users", 10)
+            .unwrap();
+        assert_eq!(view.rows[0][0], DbValue::Integer(2));
+        let index = target
+            .execute(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'idx_users_name'",
+                10,
+            )
+            .unwrap();
+        assert_eq!(index.rows[0][0], DbValue::Integer(1));
+        // The imported trigger still works for new rows.
+        target
+            .execute("INSERT INTO users (id, name) VALUES (3, 'c')", 10)
+            .unwrap();
+        let audit = target.execute("SELECT COUNT(*) FROM audit", 10).unwrap();
+        assert_eq!(audit.rows[0][0], DbValue::Integer(3));
+    }
+
+    #[test]
     fn safe_file_stem_replaces_reserved_characters() {
         assert_eq!(safe_file_stem("a/b:c"), "a_b_c");
         assert_eq!(safe_file_stem("   "), "database");

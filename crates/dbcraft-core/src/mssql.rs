@@ -461,6 +461,7 @@ fn needs_simple_batch(sql: &str) -> bool {
         || upper.starts_with("BEGIN TRAN")
         || upper.starts_with("COMMIT TRAN")
         || upper.starts_with("ROLLBACK TRAN")
+        || upper.starts_with("USE ")
 }
 
 fn returns_rows(sql: &str) -> bool {
@@ -674,6 +675,7 @@ mod tests {
         assert!(needs_simple_batch("BEGIN TRANSACTION"));
         assert!(needs_simple_batch("COMMIT TRANSACTION"));
         assert!(needs_simple_batch("ROLLBACK TRANSACTION"));
+        assert!(needs_simple_batch("USE [app]"));
         assert!(!needs_simple_batch("CREATE TABLE t (id int)"));
         assert!(!needs_simple_batch("INSERT INTO t VALUES (1)"));
     }
