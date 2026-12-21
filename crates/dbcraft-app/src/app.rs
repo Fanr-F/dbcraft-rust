@@ -967,6 +967,7 @@ enum TreeAction {
     DuplicateConnection(u64),
     DisconnectConnection(u64),
     LoadAgentJobs(u64),
+    NewAgentJob(u64),
     OpenAgentJob(u64, String),
     RunAgentAction {
         connection_id: u64,
@@ -15261,6 +15262,20 @@ impl DbCraftApp {
         Ok(())
     }
 
+    fn open_agent_job_demo(&mut self, connection_id: u64) {
+        if self.connections.get(connection_id).is_none() {
+            return;
+        }
+        let sql = mssql_agent_job_demo_sql().to_string();
+        let Some(index) = self.create_tab_with_sql(connection_id, sql, false) else {
+            return;
+        };
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.title = "创建作业示例".into();
+        }
+        self.status = "已在新查询中打开 SQL Server Agent 创建作业示例".into();
+    }
+
     fn show_result_export_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.result_export_dialog.take() else {
             return;
@@ -25883,13 +25898,19 @@ fn mssql_agent_jobs_sql() -> &'static str {
             CASE WHEN (SELECT COUNT(*) FROM msdb.dbo.sysjobservers s \
                        WHERE s.job_id = j.job_id) > 1 THEN 1 ELSE 0 END, \
             ISNULL(CONVERT(varchar(19), msdb.dbo.agent_datetime( \
-                a.last_run_date, a.last_run_time), 120), ''), \
+                lr.last_run_date, lr.last_run_time), 120), ''), \
             CASE WHEN a.start_execution_date IS NOT NULL \
                   AND a.stop_execution_date IS NULL THEN 1 ELSE 0 END \
      FROM msdb.dbo.sysjobs j \
      OUTER APPLY ( \
-         SELECT TOP (1) ja.last_run_date, ja.last_run_time, \
-                ja.start_execution_date, ja.stop_execution_date \
+         SELECT TOP (1) s.last_run_date, s.last_run_time \
+         FROM msdb.dbo.sysjobservers s \
+         WHERE s.job_id = j.job_id \
+         ORDER BY CASE WHEN s.server_id = 0 THEN 0 ELSE 1 END, \
+                  s.last_run_date DESC, s.last_run_time DESC \
+     ) lr \
+     OUTER APPLY ( \
+         SELECT TOP (1) ja.start_execution_date, ja.stop_execution_date \
          FROM msdb.dbo.sysjobactivity ja \
          WHERE ja.job_id = j.job_id \
            AND ja.session_id = (SELECT MAX(session_id) \
@@ -25897,6 +25918,32 @@ fn mssql_agent_jobs_sql() -> &'static str {
          ORDER BY ja.start_execution_date DESC \
      ) a \
      ORDER BY j.name"
+}
+
+fn mssql_agent_job_demo_sql() -> &'static str {
+    "-- SQL Server Agent 创建作业示例（可按需修改作业名、步骤与计划）\n\
+     EXEC msdb.dbo.sp_add_job\n\
+         @job_name = N'DBCraft 示例作业',\n\
+         @enabled = 1,\n\
+         @description = N'由 DBCraft 生成的示例作业';\n\n\
+     EXEC msdb.dbo.sp_add_jobstep\n\
+         @job_name = N'DBCraft 示例作业',\n\
+         @step_name = N'步骤 1',\n\
+         @subsystem = N'TSQL',\n\
+         @command = N'SELECT GETDATE() AS 当前时间;',\n\
+         @database_name = N'master';\n\n\
+     EXEC msdb.dbo.sp_add_schedule\n\
+         @schedule_name = N'DBCraft 示例每日计划',\n\
+         @enabled = 1,\n\
+         @freq_type = 4,\n\
+         @freq_interval = 1,\n\
+         @active_start_time = 020000;\n\n\
+     EXEC msdb.dbo.sp_attach_schedule\n\
+         @job_name = N'DBCraft 示例作业',\n\
+         @schedule_name = N'DBCraft 示例每日计划';\n\n\
+     EXEC msdb.dbo.sp_add_jobserver\n\
+         @job_name = N'DBCraft 示例作业',\n\
+         @server_name = N'(LOCAL)';"
 }
 
 fn mssql_agent_history_sql(job: &str) -> String {
@@ -29295,8 +29342,40 @@ mod app_tests {
     }
 
     #[test]
+    fn mssql_agent_job_demo_opens_query_tab() {
+        let sql = mssql_agent_job_demo_sql();
+        for expected in [
+            "msdb.dbo.sp_add_job",
+            "msdb.dbo.sp_add_jobstep",
+            "msdb.dbo.sp_add_schedule",
+            "msdb.dbo.sp_attach_schedule",
+            "msdb.dbo.sp_add_jobserver",
+        ] {
+            assert!(sql.contains(expected), "demo SQL missing {expected}");
+        }
+
+        let (mut app, ctx, data_dir) = test_app();
+        let target = data_dir.join("agent-demo.db").to_string_lossy().to_string();
+        let id = app
+            .connections
+            .add("demo", ConnectionKind::Sqlite, target);
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        let tab = app.tabs.last().expect("query tab");
+        assert_eq!(tab.title, "创建作业示例");
+        assert!(tab.editor.text().contains("msdb.dbo.sp_add_job"));
+        assert!(app.status.contains("创建作业示例"));
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
     fn builds_and_parses_mssql_agent_jobs() {
-        assert!(mssql_agent_jobs_sql().contains("msdb.dbo.sysjobs"));
+        let jobs_sql = mssql_agent_jobs_sql();
+        assert!(jobs_sql.contains("msdb.dbo.sysjobs"));
+        assert!(jobs_sql.contains("msdb.dbo.sysjobservers"));
+        assert!(!jobs_sql.contains("ja.last_run_date"));
         assert_eq!(
             mssql_agent_action_sql(AgentAction::Start, "nightly's"),
             "EXEC msdb.dbo.sp_start_job @job_name = N'nightly''s';"

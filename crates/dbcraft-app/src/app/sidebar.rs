@@ -1061,6 +1061,9 @@ impl DbCraftApp {
             TreeAction::LoadAgentJobs(id) => {
                 self.load_agent_jobs_async(ctx, id);
             }
+            TreeAction::NewAgentJob(id) => {
+                self.open_agent_job_demo(id);
+            }
             TreeAction::OpenAgentJob(id, job) => {
                 self.open_agent_job_tab(id, &job);
             }
@@ -6320,6 +6323,16 @@ impl<'a> TreeUi<'a> {
         let _ = response
             .clone()
             .on_hover_text("SQL Server Agent 作业（监控 + 启停/启用/禁用）");
+        let mut agent_menu_action: Option<TreeAction> = None;
+        response.clone().context_menu(|ui| {
+            if ui.button("创建作业").clicked() {
+                agent_menu_action = Some(TreeAction::NewAgentJob(connection_id));
+                ui.close();
+            }
+        });
+        if let Some(action) = agent_menu_action {
+            *self.action = Some(action);
+        }
         if response.clicked()
             && let Some(state) = self.states.get_mut(&connection_id)
         {
@@ -6368,6 +6381,16 @@ impl<'a> TreeUi<'a> {
             .response
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         let _ = jobs_response.clone().on_hover_text("展开/收起作业列表");
+        let mut jobs_menu_action: Option<TreeAction> = None;
+        jobs_response.clone().context_menu(|ui| {
+            if ui.button("创建作业").clicked() {
+                jobs_menu_action = Some(TreeAction::NewAgentJob(connection_id));
+                ui.close();
+            }
+        });
+        if let Some(action) = jobs_menu_action {
+            *self.action = Some(action);
+        }
         if jobs_response.clicked() {
             let mut open_now = false;
             let mut need_load = false;
