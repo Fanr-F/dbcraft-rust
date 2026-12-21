@@ -2,13 +2,14 @@
 
 use super::*;
 
-const LOG_DIALOG_WIDTH: f32 = 980.0;
+const LOG_DIALOG_WIDTH: f32 = 1020.0;
 const LOG_LIST_HEIGHT: f32 = 404.0;
 const LOG_TIME_WIDTH: f32 = 146.0;
-const LOG_JOB_WIDTH: f32 = 156.0;
-const LOG_STEP_WIDTH: f32 = 176.0;
+const LOG_DURATION_WIDTH: f32 = 78.0;
+const LOG_JOB_WIDTH: f32 = 150.0;
+const LOG_STEP_WIDTH: f32 = 164.0;
 const LOG_STATUS_WIDTH: f32 = 56.0;
-const LOG_MESSAGE_WIDTH: f32 = 320.0;
+const LOG_MESSAGE_WIDTH: f32 = 300.0;
 
 impl DbCraftApp {
     pub(super) fn open_agent_log_dialog(&mut self, connection_id: u64, job: Option<String>) {
@@ -135,7 +136,7 @@ impl DbCraftApp {
                                             return;
                                         }
                                         egui::Grid::new(("agent-log-grid", state.connection_id))
-                                            .num_columns(5)
+                                            .num_columns(6)
                                             .striped(true)
                                             .spacing([14.0, 7.0])
                                             .min_col_width(0.0)
@@ -144,6 +145,12 @@ impl DbCraftApp {
                                                     ui,
                                                     "运行时间",
                                                     LOG_TIME_WIDTH,
+                                                    &tokens,
+                                                );
+                                                log_header_cell(
+                                                    ui,
+                                                    "持续时间",
+                                                    LOG_DURATION_WIDTH,
                                                     &tokens,
                                                 );
                                                 log_header_cell(ui, "作业", LOG_JOB_WIDTH, &tokens);
@@ -174,6 +181,19 @@ impl DbCraftApp {
                                                         LOG_TIME_WIDTH,
                                                         &tokens,
                                                         tokens.text.default,
+                                                        true,
+                                                    );
+                                                    let duration = entry.duration_label();
+                                                    log_cell(
+                                                        ui,
+                                                        &duration,
+                                                        LOG_DURATION_WIDTH,
+                                                        &tokens,
+                                                        if entry.run_duration > 0 {
+                                                            tokens.text.default
+                                                        } else {
+                                                            tokens.text.muted
+                                                        },
                                                         true,
                                                     );
                                                     log_cell(

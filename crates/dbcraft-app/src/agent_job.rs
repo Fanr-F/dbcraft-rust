@@ -1330,6 +1330,7 @@ pub(crate) struct AgentJobLogEntry {
     pub job_name: String,
     pub run_date: String,
     pub run_time: String,
+    pub run_duration: i64,
     pub step_id: i64,
     pub step_name: String,
     pub run_status: i64,
@@ -1371,6 +1372,11 @@ impl AgentJobLogEntry {
         }
     }
 
+    /// 将 `sysjobhistory.run_duration`（HHMMSS）格式化为 `HH:MM:SS`。
+    pub(crate) fn duration_label(&self) -> String {
+        format_run_duration(self.run_duration)
+    }
+
     pub(crate) fn step_label(&self) -> String {
         let name = self.step_name.trim();
         if name.is_empty() {
@@ -1379,6 +1385,16 @@ impl AgentJobLogEntry {
             format!("{} · {name}", self.step_id)
         }
     }
+}
+
+fn format_run_duration(value: i64) -> String {
+    if value <= 0 {
+        return "00:00:00".into();
+    }
+    let seconds = value % 100;
+    let minutes = (value / 100) % 100;
+    let hours = value / 10_000;
+    format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
 #[derive(Clone, Debug)]
@@ -1410,8 +1426,8 @@ pub(crate) fn mssql_agent_job_logs_sql(job: Option<&str>) -> String {
     };
     format!(
         "SELECT TOP ({AGENT_LOG_LIMIT}) j.name, \
-                CONVERT(varchar(8), h.run_date), h.run_time, h.step_id, \
-                ISNULL(h.step_name, N''), h.run_status, ISNULL(h.message, N'')\n\
+                CONVERT(varchar(8), h.run_date), h.run_time, ISNULL(h.run_duration, 0), \
+                h.step_id, ISNULL(h.step_name, N''), h.run_status, ISNULL(h.message, N'')\n\
          FROM msdb.dbo.sysjobhistory h\n\
          JOIN msdb.dbo.sysjobs j ON j.job_id = h.job_id{filter}\n\
          ORDER BY h.run_date DESC, h.run_time DESC, h.step_id DESC"
@@ -1430,14 +1446,16 @@ pub(crate) fn parse_agent_job_logs(result: &QueryResult) -> Vec<AgentJobLogEntry
             let run_date = cell_text(row, 1).trim().to_string();
             let run_time_raw = cell_int(row, 2).rem_euclid(100_000_000);
             let run_time = format!("{run_time_raw:06}");
-            let step_id = cell_int(row, 3);
-            let step_name = cell_text(row, 4).trim().to_string();
-            let run_status = cell_int(row, 5);
-            let message = cell_text(row, 6).trim().to_string();
+            let run_duration = cell_int(row, 3);
+            let step_id = cell_int(row, 4);
+            let step_name = cell_text(row, 5).trim().to_string();
+            let run_status = cell_int(row, 6);
+            let message = cell_text(row, 7).trim().to_string();
             Some(AgentJobLogEntry {
                 job_name,
                 run_date,
                 run_time,
+                run_duration,
                 step_id,
                 step_name,
                 run_status,
@@ -2517,6 +2535,10 @@ mod tests {
         let job_sql = mssql_agent_job_logs_sql(Some("night's job"));
         assert!(job_sql.contains("WHERE j.name = N'night''s job'"));
 
+        assert!(
+            all_sql.contains("ISNULL(h.run_duration, 0)"),
+            "job log SQL must select run_duration: {all_sql}"
+        );
         let result = QueryResult {
             columns: Vec::new(),
             rows: vec![
@@ -2524,6 +2546,7 @@ mod tests {
                     DbValue::Text("nightly".into()),
                     DbValue::Text("20261221".into()),
                     DbValue::Integer(230000),
+                    DbValue::Integer(130),
                     DbValue::Integer(0),
                     DbValue::Text("(作业结果)".into()),
                     DbValue::Integer(1),
@@ -2533,6 +2556,7 @@ mod tests {
                     DbValue::Text("nightly".into()),
                     DbValue::Text("20261221".into()),
                     DbValue::Integer(20000),
+                    DbValue::Integer(10000),
                     DbValue::Integer(1),
                     DbValue::Text("步骤 1".into()),
                     DbValue::Integer(0),
@@ -2541,6 +2565,7 @@ mod tests {
                 vec![
                     DbValue::Text(String::new()),
                     DbValue::Text("20261220".into()),
+                    DbValue::Integer(0),
                     DbValue::Integer(0),
                     DbValue::Integer(0),
                     DbValue::Text(String::new()),
@@ -2556,12 +2581,18 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0].job_name, "nightly");
         assert_eq!(entries[0].time_label(), "2026-12-21 23:00:00");
+        assert_eq!(entries[0].duration_label(), "00:01:30");
         assert_eq!(entries[0].step_label(), "0 · (作业结果)");
         assert_eq!(entries[0].status_label(), "成功");
         assert_eq!(entries[0].message, "完成");
         assert_eq!(entries[1].time_label(), "2026-12-21 02:00:00");
+        assert_eq!(entries[1].duration_label(), "01:00:00");
         assert_eq!(entries[1].step_label(), "1 · 步骤 1");
         assert_eq!(entries[1].status_label(), "失败");
         assert_eq!(entries[1].message, "磁盘已满");
+        assert_eq!(format_run_duration(0), "00:00:00");
+        assert_eq!(format_run_duration(-5), "00:00:00");
+        assert_eq!(format_run_duration(230001), "23:00:01");
+        assert_eq!(format_run_duration(10_000_000), "1000:00:00");
     }
 }

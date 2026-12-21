@@ -1244,6 +1244,12 @@ impl ResultGrid {
             .show(ui, |ui| {
                 ui.set_min_width((frame_width - 2.0).max(0.0));
                 ui.scope(|ui| {
+                    // The app theme turns on `always_scroll_the_only_direction`
+                    // for single-axis strips. The grid nests a vertical table
+                    // scroll area inside a horizontal column scroll area, so
+                    // that flag would turn plain wheel scrolling over the header
+                    // or a scrollbar into horizontal scrolling.
+                    ui.style_mut().always_scroll_the_only_direction = false;
                     let visuals = ui.visuals_mut();
                     visuals.faint_bg_color = mix_color(
                         tokens.surface.canvas,
@@ -4473,5 +4479,183 @@ mod tests {
         let json = serde_json::to_string(&layout).unwrap();
         let restored: GridLayoutSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(restored, layout);
+    }
+
+    fn grid_text_pos(output: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
+        fn visit(shape: &egui::Shape, needle: &str, found: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(text) => {
+                    if text.galley.text() == needle {
+                        *found = Some(text.pos);
+                    }
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        visit(shape, needle, found);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut found = None;
+        for clipped in &output.shapes {
+            visit(&clipped.shape, needle, &mut found);
+        }
+        found
+    }
+
+    fn wide_scrollable_grid() -> ResultGrid {
+        let mut grid = ResultGrid::default();
+        let columns = (0..14)
+            .map(|c| QueryColumn {
+                name: format!("column_{c:02}"),
+                declared_type: Some("TEXT".into()),
+            })
+            .collect();
+        let rows = (0..120)
+            .map(|r| {
+                (0..14)
+                    .map(|c| DbValue::Text(format!("r{r:03}c{c:02}")))
+                    .collect()
+            })
+            .collect();
+        grid.set_result(&QueryResult {
+            columns,
+            rows,
+            affected_rows: None,
+            elapsed: std::time::Duration::ZERO,
+            truncated: false,
+        });
+        grid
+    }
+
+    fn wheel_event(delta_y: f32, shift: bool) -> egui::Event {
+        let modifiers = egui::Modifiers {
+            shift,
+            ..Default::default()
+        };
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, delta_y),
+            phase: egui::TouchPhase::Move,
+            modifiers,
+            source: egui::MouseWheelSource::Wheel,
+        }
+    }
+
+    fn run_scroll_probe(
+        ctx: &egui::Context,
+        grid: &mut ResultGrid,
+        time: &mut f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        *time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900.0, 600.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| {
+            // Mirror the app theme's setting, which is intended for
+            // single-axis strips and must not leak into the 2-axis grid.
+            ui.style_mut().always_scroll_the_only_direction = true;
+            egui::Area::new(egui::Id::unique("grid-scroll-probe"))
+                .fixed_pos(egui::pos2(0.0, 0.0))
+                .show(ui.ctx(), |ui| {
+                    ui.set_width(420.0);
+                    grid.show_sized(ui, 150.0);
+                });
+        });
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn plain_wheel_scrolls_rows_vertically_without_moving_horizontal_bar() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut grid = wide_scrollable_grid();
+        let mut time = 0.0;
+
+        // Wheel over the column header must not scroll the horizontal strip.
+        run_scroll_probe(
+            &ctx,
+            &mut grid,
+            &mut time,
+            vec![egui::Event::PointerMoved(egui::pos2(200.0, 8.0))],
+        );
+        let output = run_scroll_probe(&ctx, &mut grid, &mut time, vec![]);
+        let header_before = grid_text_pos(&output, "column_00").expect("header before");
+        let row_before = grid_text_pos(&output, "r000c00").expect("row before");
+        run_scroll_probe(&ctx, &mut grid, &mut time, vec![wheel_event(-3.0, false)]);
+        let mut header_after = None;
+        let mut row_after = None;
+        for _ in 0..12 {
+            let output = run_scroll_probe(&ctx, &mut grid, &mut time, vec![]);
+            header_after = grid_text_pos(&output, "column_00");
+            row_after = grid_text_pos(&output, "r000c00");
+        }
+        assert_eq!(header_after.map(|pos| pos.x), Some(header_before.x));
+        assert_eq!(row_after, Some(row_before));
+
+        // Wheel over the body scrolls rows vertically; horizontal offset stays put.
+        run_scroll_probe(
+            &ctx,
+            &mut grid,
+            &mut time,
+            vec![egui::Event::PointerMoved(egui::pos2(200.0, 100.0))],
+        );
+        let output = run_scroll_probe(&ctx, &mut grid, &mut time, vec![]);
+        let header_before = grid_text_pos(&output, "column_00").expect("header before body");
+        let row2_before = grid_text_pos(&output, "r002c00").expect("row2 before");
+        run_scroll_probe(&ctx, &mut grid, &mut time, vec![wheel_event(-1.0, false)]);
+        let mut header_after = None;
+        let mut row2_after = None;
+        for _ in 0..12 {
+            let output = run_scroll_probe(&ctx, &mut grid, &mut time, vec![]);
+            header_after = grid_text_pos(&output, "column_00");
+            row2_after = grid_text_pos(&output, "r002c00");
+        }
+        assert_eq!(header_after.map(|pos| pos.x), Some(header_before.x));
+        let row2_after = row2_after.expect("row2 should remain visible after a small scroll");
+        assert!(
+            row2_after.y < row2_before.y - 1.0,
+            "plain wheel must scroll rows vertically: before={row2_before:?} after={row2_after:?}"
+        );
+        assert!(
+            (row2_after.x - row2_before.x).abs() < 0.01,
+            "vertical wheel must not scroll columns horizontally: before={row2_before:?} after={row2_after:?}"
+        );
+    }
+
+    #[test]
+    fn shift_wheel_still_scrolls_columns_horizontally() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut grid = wide_scrollable_grid();
+        let mut time = 0.0;
+        run_scroll_probe(
+            &ctx,
+            &mut grid,
+            &mut time,
+            vec![egui::Event::PointerMoved(egui::pos2(200.0, 100.0))],
+        );
+        let output = run_scroll_probe(&ctx, &mut grid, &mut time, vec![]);
+        let header_before = grid_text_pos(&output, "column_00").expect("header before");
+        run_scroll_probe(&ctx, &mut grid, &mut time, vec![wheel_event(-3.0, true)]);
+        let mut header_after = None;
+        for _ in 0..12 {
+            let output = run_scroll_probe(&ctx, &mut grid, &mut time, vec![]);
+            header_after = grid_text_pos(&output, "column_00");
+        }
+        let moved_left = header_after.is_none_or(|pos| pos.x < header_before.x - 1.0);
+        assert!(
+            moved_left,
+            "Shift + wheel must scroll columns horizontally: before={header_before:?} after={header_after:?}"
+        );
     }
 }
