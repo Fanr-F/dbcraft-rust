@@ -1067,6 +1067,9 @@ impl DbCraftApp {
             TreeAction::OpenAgentJob(id, job) => {
                 self.open_agent_job_tab(id, &job);
             }
+            TreeAction::CreateAgentJobScript(id, job) => {
+                self.open_agent_job_create_sql(id, &job);
+            }
             TreeAction::ToggleTreeKey { key, default_open } => {
                 let was_open = collapsing_is_open(
                     &self.settings.collapsed_tree_nodes,
@@ -6522,6 +6525,13 @@ impl<'a> TreeUi<'a> {
                                     AgentAction::Enable
                                 },
                             });
+                            ui.close();
+                        }
+                        if ui.button("生成创建 SQL…").clicked() {
+                            menu_action = Some(TreeAction::CreateAgentJobScript(
+                                profile_owned.id,
+                                job_menu.name.clone(),
+                            ));
                             ui.close();
                         }
                         if ui.button("复制名称").clicked() {

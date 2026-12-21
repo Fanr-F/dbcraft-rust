@@ -969,6 +969,7 @@ enum TreeAction {
     LoadAgentJobs(u64),
     NewAgentJob(u64),
     OpenAgentJob(u64, String),
+    CreateAgentJobScript(u64, String),
     RunAgentAction {
         connection_id: u64,
         job: String,
@@ -15276,6 +15277,43 @@ impl DbCraftApp {
         self.status = "已在新查询中打开 SQL Server Agent 创建作业示例".into();
     }
 
+    fn open_agent_job_create_sql(&mut self, connection_id: u64, job: &str) {
+        match self.load_agent_job_create_script(connection_id, job) {
+            Ok(sql) => {
+                let Some(index) = self.create_tab_with_sql(connection_id, sql, false) else {
+                    return;
+                };
+                if let Some(tab) = self.tabs.get_mut(index) {
+                    tab.title = format!("创建作业 · {job}");
+                }
+                self.status = format!("已生成作业「{job}」的创建 SQL");
+            }
+            Err(error) => {
+                self.status = format!("生成作业创建 SQL 失败：{error}");
+            }
+        }
+    }
+
+    fn load_agent_job_create_script(
+        &self,
+        connection_id: u64,
+        job: &str,
+    ) -> Result<String, String> {
+        let session = self.connect_mssql_admin(connection_id)?;
+        let query = |sql: String| {
+            session
+                .execute(&sql, 10_000)
+                .map_err(|error| error.to_string())
+        };
+        let definition = query(mssql_agent_job_definition_sql(job))?;
+        let info = parse_agent_job_create_info(&definition)
+            .ok_or_else(|| format!("未找到作业「{job}」"))?;
+        let steps = parse_agent_job_steps(&query(mssql_agent_job_steps_sql(job))?);
+        let schedules = parse_agent_job_schedules(&query(mssql_agent_job_schedules_sql(job))?);
+        let servers = parse_agent_job_servers(&query(mssql_agent_job_servers_sql(job))?);
+        Ok(format_agent_job_create_sql(&info, &steps, &schedules, &servers))
+    }
+
     fn show_result_export_dialog(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.result_export_dialog.take() else {
             return;
@@ -25897,8 +25935,10 @@ fn mssql_agent_jobs_sql() -> &'static str {
     "SELECT j.name, j.enabled, ISNULL(j.description, N''), \
             CASE WHEN (SELECT COUNT(*) FROM msdb.dbo.sysjobservers s \
                        WHERE s.job_id = j.job_id) > 1 THEN 1 ELSE 0 END, \
-            ISNULL(CONVERT(varchar(19), msdb.dbo.agent_datetime( \
-                lr.last_run_date, lr.last_run_time), 120), ''), \
+            CASE WHEN lr.last_run_date IS NOT NULL AND lr.last_run_date > 0 \
+                 THEN ISNULL(CONVERT(varchar(19), msdb.dbo.agent_datetime( \
+                     lr.last_run_date, ISNULL(lr.last_run_time, 0)), 120), '') \
+                 ELSE '' END, \
             CASE WHEN a.start_execution_date IS NOT NULL \
                   AND a.stop_execution_date IS NULL THEN 1 ELSE 0 END \
      FROM msdb.dbo.sysjobs j \
@@ -25921,29 +25961,492 @@ fn mssql_agent_jobs_sql() -> &'static str {
 }
 
 fn mssql_agent_job_demo_sql() -> &'static str {
-    "-- SQL Server Agent 创建作业示例（可按需修改作业名、步骤与计划）\n\
-     EXEC msdb.dbo.sp_add_job\n\
-         @job_name = N'DBCraft 示例作业',\n\
-         @enabled = 1,\n\
-         @description = N'由 DBCraft 生成的示例作业';\n\n\
-     EXEC msdb.dbo.sp_add_jobstep\n\
-         @job_name = N'DBCraft 示例作业',\n\
-         @step_name = N'步骤 1',\n\
-         @subsystem = N'TSQL',\n\
-         @command = N'SELECT GETDATE() AS 当前时间;',\n\
-         @database_name = N'master';\n\n\
-     EXEC msdb.dbo.sp_add_schedule\n\
-         @schedule_name = N'DBCraft 示例每日计划',\n\
-         @enabled = 1,\n\
-         @freq_type = 4,\n\
-         @freq_interval = 1,\n\
-         @active_start_time = 020000;\n\n\
-     EXEC msdb.dbo.sp_attach_schedule\n\
-         @job_name = N'DBCraft 示例作业',\n\
-         @schedule_name = N'DBCraft 示例每日计划';\n\n\
-     EXEC msdb.dbo.sp_add_jobserver\n\
-         @job_name = N'DBCraft 示例作业',\n\
-         @server_name = N'(LOCAL)';"
+    r#"USE [msdb]
+GO
+
+/****** Object:  Job [DBCraft 示例作业] ******/
+BEGIN TRANSACTION
+DECLARE @ReturnCode INT
+SELECT @ReturnCode = 0
+/****** Object:  JobCategory [[Uncategorized (Local)]] ******/
+IF NOT EXISTS (SELECT name FROM msdb.dbo.syscategories WHERE name=N'[Uncategorized (Local)]' AND category_class=1)
+BEGIN
+EXEC @ReturnCode = msdb.dbo.sp_add_category @class=N'JOB', @type=N'LOCAL', @name=N'[Uncategorized (Local)]'
+IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback
+
+END
+
+DECLARE @jobId BINARY(16)
+EXEC @ReturnCode =  msdb.dbo.sp_add_job @job_name=N'DBCraft 示例作业', 
+		@enabled=1, 
+		@notify_level_eventlog=2, 
+		@notify_level_email=0, 
+		@notify_level_netsend=0, 
+		@notify_level_page=0, 
+		@delete_level=0, 
+		@description=N'由 DBCraft 生成的示例作业', 
+		@category_name=N'[Uncategorized (Local)]', 
+		@owner_login_name=N'sa', @job_id = @jobId OUTPUT
+IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback
+/****** Object:  Step [步骤 1] ******/
+EXEC @ReturnCode = msdb.dbo.sp_add_jobstep @job_id=@jobId, @step_name=N'步骤 1', 
+		@step_id=1, 
+		@cmdexec_success_code=0, 
+		@on_success_action=1, 
+		@on_success_step_id=0, 
+		@on_fail_action=2, 
+		@on_fail_step_id=0, 
+		@retry_attempts=0, 
+		@retry_interval=0, 
+		@os_run_priority=0, @subsystem=N'TSQL', 
+		@command=N'SELECT GETDATE() AS 当前时间;', 
+		@database_name=N'master', 
+		@flags=0
+IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback
+EXEC @ReturnCode = msdb.dbo.sp_update_job @job_id = @jobId, @start_step_id = 1
+IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback
+EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule @job_id=@jobId, @name=N'DBCraft 示例每日计划', 
+		@enabled=1, 
+		@freq_type=4, 
+		@freq_interval=1, 
+		@freq_subday_type=1, 
+		@freq_subday_interval=0, 
+		@freq_relative_interval=0, 
+		@freq_recurrence_factor=0, 
+		@active_start_date=20261221, 
+		@active_end_date=99991231, 
+		@active_start_time=20000, 
+		@active_end_time=235959
+IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback
+EXEC @ReturnCode = msdb.dbo.sp_add_jobserver @job_id = @jobId, @server_name = N'(local)'
+IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback
+COMMIT TRANSACTION
+GOTO EndSave
+QuitWithRollback:
+    IF (@@TRANCOUNT > 0) ROLLBACK TRANSACTION
+EndSave:
+GO
+"#
+}
+
+#[derive(Clone, Debug)]
+struct AgentJobCreateInfo {
+    name: String,
+    enabled: bool,
+    description: String,
+    owner_login_name: String,
+    category_name: String,
+    notify_level_eventlog: i64,
+    notify_level_email: i64,
+    notify_level_netsend: i64,
+    notify_level_page: i64,
+    delete_level: i64,
+    start_step_id: i64,
+    notify_email_operator: String,
+    notify_netsend_operator: String,
+    notify_page_operator: String,
+}
+
+#[derive(Clone, Debug)]
+struct AgentJobStepInfo {
+    step_id: i64,
+    step_name: String,
+    subsystem: String,
+    command: String,
+    additional_parameters: String,
+    cmdexec_success_code: i64,
+    on_success_action: i64,
+    on_success_step_id: i64,
+    on_fail_action: i64,
+    on_fail_step_id: i64,
+    database_name: String,
+    database_user_name: String,
+    retry_attempts: i64,
+    retry_interval: i64,
+    os_run_priority: i64,
+    output_file_name: String,
+    flags: i64,
+    proxy_name: String,
+}
+
+#[derive(Clone, Debug)]
+struct AgentJobScheduleInfo {
+    name: String,
+    enabled: bool,
+    freq_type: i64,
+    freq_interval: i64,
+    freq_subday_type: i64,
+    freq_subday_interval: i64,
+    freq_relative_interval: i64,
+    freq_recurrence_factor: i64,
+    active_start_date: i64,
+    active_end_date: i64,
+    active_start_time: i64,
+    active_end_time: i64,
+}
+
+fn sql_n_string_literal(value: &str) -> String {
+    format!("N{}", sql_string_literal(value))
+}
+
+fn agent_row_text(row: &[DbValue], index: usize) -> String {
+    match row.get(index) {
+        Some(DbValue::Null) | None => String::new(),
+        Some(value) => value.display(),
+    }
+}
+
+fn agent_row_int(row: &[DbValue], index: usize) -> i64 {
+    match row.get(index) {
+        Some(DbValue::Integer(value)) => *value,
+        Some(DbValue::Real(value)) => *value as i64,
+        Some(DbValue::Text(value)) => value.trim().parse().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn mssql_agent_job_definition_sql(job: &str) -> String {
+    format!(
+        "SELECT j.name, j.enabled, ISNULL(j.description, N''), \
+                ISNULL(SUSER_SNAME(j.owner_sid), N''), \
+                ISNULL(c.name, N''), \
+                j.notify_level_eventlog, j.notify_level_email, \
+                j.notify_level_netsend, j.notify_level_page, \
+                j.delete_level, j.start_step_id, \
+                ISNULL(eo.name, N''), ISNULL(no.name, N''), ISNULL(po.name, N'') \
+         FROM msdb.dbo.sysjobs j \
+         LEFT JOIN msdb.dbo.syscategories c \
+                ON c.category_id = j.category_id AND c.category_class = 1 \
+         LEFT JOIN msdb.dbo.sysoperators eo ON eo.id = j.notify_email_operator_id \
+         LEFT JOIN msdb.dbo.sysoperators no ON no.id = j.notify_netsend_operator_id \
+         LEFT JOIN msdb.dbo.sysoperators po ON po.id = j.notify_page_operator_id \
+         WHERE j.name = N{}",
+        sql_string_literal(job)
+    )
+}
+
+fn mssql_agent_job_steps_sql(job: &str) -> String {
+    format!(
+        "SELECT s.step_id, s.step_name, s.subsystem, s.command, \
+                ISNULL(s.additional_parameters, N''), \
+                s.cmdexec_success_code, s.on_success_action, s.on_success_step_id, \
+                s.on_fail_action, s.on_fail_step_id, \
+                ISNULL(s.database_name, N''), ISNULL(s.database_user_name, N''), \
+                s.retry_attempts, s.retry_interval, s.os_run_priority, \
+                ISNULL(s.output_file_name, N''), s.flags, ISNULL(p.name, N'') \
+         FROM msdb.dbo.sysjobsteps s \
+         JOIN msdb.dbo.sysjobs j ON j.job_id = s.job_id \
+         LEFT JOIN msdb.dbo.sysproxies p ON p.proxy_id = s.proxy_id \
+         WHERE j.name = N{} \
+         ORDER BY s.step_id",
+        sql_string_literal(job)
+    )
+}
+
+fn mssql_agent_job_schedules_sql(job: &str) -> String {
+    format!(
+        "SELECT sc.name, sc.enabled, sc.freq_type, sc.freq_interval, \
+                sc.freq_subday_type, sc.freq_subday_interval, \
+                sc.freq_relative_interval, sc.freq_recurrence_factor, \
+                sc.active_start_date, sc.active_end_date, \
+                sc.active_start_time, sc.active_end_time \
+         FROM msdb.dbo.sysschedules sc \
+         JOIN msdb.dbo.sysjobschedules js ON js.schedule_id = sc.schedule_id \
+         JOIN msdb.dbo.sysjobs j ON j.job_id = js.job_id \
+         WHERE j.name = N{} \
+         ORDER BY sc.name, sc.schedule_id",
+        sql_string_literal(job)
+    )
+}
+
+fn mssql_agent_job_servers_sql(job: &str) -> String {
+    format!(
+        "SELECT CASE WHEN js.server_id = 0 THEN N'(LOCAL)' \
+                     ELSE ISNULL(srv.name, N'(LOCAL)') END \
+         FROM msdb.dbo.sysjobservers js \
+         JOIN msdb.dbo.sysjobs j ON j.job_id = js.job_id \
+         LEFT JOIN msdb.sys.servers srv ON srv.server_id = js.server_id \
+         WHERE j.name = N{} \
+         ORDER BY CASE WHEN js.server_id = 0 THEN 0 ELSE 1 END, srv.name",
+        sql_string_literal(job)
+    )
+}
+
+fn parse_agent_job_create_info(result: &dbcraft_core::QueryResult) -> Option<AgentJobCreateInfo> {
+    let row = result.rows.first()?;
+    Some(AgentJobCreateInfo {
+        name: agent_row_text(row, 0),
+        enabled: agent_row_int(row, 1) != 0,
+        description: agent_row_text(row, 2),
+        owner_login_name: agent_row_text(row, 3),
+        category_name: agent_row_text(row, 4),
+        notify_level_eventlog: agent_row_int(row, 5),
+        notify_level_email: agent_row_int(row, 6),
+        notify_level_netsend: agent_row_int(row, 7),
+        notify_level_page: agent_row_int(row, 8),
+        delete_level: agent_row_int(row, 9),
+        start_step_id: agent_row_int(row, 10),
+        notify_email_operator: agent_row_text(row, 11),
+        notify_netsend_operator: agent_row_text(row, 12),
+        notify_page_operator: agent_row_text(row, 13),
+    })
+}
+
+fn parse_agent_job_steps(result: &dbcraft_core::QueryResult) -> Vec<AgentJobStepInfo> {
+    result
+        .rows
+        .iter()
+        .map(|row| AgentJobStepInfo {
+            step_id: agent_row_int(row, 0),
+            step_name: agent_row_text(row, 1),
+            subsystem: agent_row_text(row, 2),
+            command: agent_row_text(row, 3),
+            additional_parameters: agent_row_text(row, 4),
+            cmdexec_success_code: agent_row_int(row, 5),
+            on_success_action: agent_row_int(row, 6),
+            on_success_step_id: agent_row_int(row, 7),
+            on_fail_action: agent_row_int(row, 8),
+            on_fail_step_id: agent_row_int(row, 9),
+            database_name: agent_row_text(row, 10),
+            database_user_name: agent_row_text(row, 11),
+            retry_attempts: agent_row_int(row, 12),
+            retry_interval: agent_row_int(row, 13),
+            os_run_priority: agent_row_int(row, 14),
+            output_file_name: agent_row_text(row, 15),
+            flags: agent_row_int(row, 16),
+            proxy_name: agent_row_text(row, 17),
+        })
+        .collect()
+}
+
+fn parse_agent_job_schedules(result: &dbcraft_core::QueryResult) -> Vec<AgentJobScheduleInfo> {
+    result
+        .rows
+        .iter()
+        .map(|row| AgentJobScheduleInfo {
+            name: agent_row_text(row, 0),
+            enabled: agent_row_int(row, 1) != 0,
+            freq_type: agent_row_int(row, 2),
+            freq_interval: agent_row_int(row, 3),
+            freq_subday_type: agent_row_int(row, 4),
+            freq_subday_interval: agent_row_int(row, 5),
+            freq_relative_interval: agent_row_int(row, 6),
+            freq_recurrence_factor: agent_row_int(row, 7),
+            active_start_date: agent_row_int(row, 8),
+            active_end_date: agent_row_int(row, 9),
+            active_start_time: agent_row_int(row, 10),
+            active_end_time: agent_row_int(row, 11),
+        })
+        .collect()
+}
+
+fn parse_agent_job_servers(result: &dbcraft_core::QueryResult) -> Vec<String> {
+    result
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let value = agent_row_text(row, 0).trim().to_string();
+            (!value.is_empty()).then_some(value)
+        })
+        .collect()
+}
+
+fn format_agent_job_create_sql(
+    info: &AgentJobCreateInfo,
+    steps: &[AgentJobStepInfo],
+    schedules: &[AgentJobScheduleInfo],
+    servers: &[String],
+) -> String {
+    let mut sql = String::new();
+    sql.push_str("USE [msdb]\nGO\n\n");
+    sql.push_str(&format!("/****** Object:  Job [{}] ******/\n", info.name));
+    sql.push_str("BEGIN TRANSACTION\nDECLARE @ReturnCode INT\nSELECT @ReturnCode = 0\n");
+    let category = match info.category_name.trim() {
+        "" => "[Uncategorized (Local)]",
+        value => value,
+    };
+    let category_literal = sql_n_string_literal(category);
+    sql.push_str(&format!(
+        "/****** Object:  JobCategory [{}] ******/\n",
+        category
+    ));
+    sql.push_str(&format!(
+        "IF NOT EXISTS (SELECT name FROM msdb.dbo.syscategories WHERE name={} AND category_class=1)\n",
+        category_literal
+    ));
+    sql.push_str("BEGIN\n");
+    sql.push_str(&format!(
+        "EXEC @ReturnCode = msdb.dbo.sp_add_category @class=N'JOB', @type=N'LOCAL', @name={}\n",
+        category_literal
+    ));
+    sql.push_str("IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback\n\nEND\n\n");
+    sql.push_str("DECLARE @jobId BINARY(16)\n");
+
+    let mut job_params = vec![
+        format!("@job_name={}", sql_n_string_literal(&info.name)),
+        format!("@enabled={}", if info.enabled { 1 } else { 0 }),
+        format!("@notify_level_eventlog={}", info.notify_level_eventlog),
+        format!("@notify_level_email={}", info.notify_level_email),
+        format!("@notify_level_netsend={}", info.notify_level_netsend),
+        format!("@notify_level_page={}", info.notify_level_page),
+        format!("@delete_level={}", info.delete_level),
+        format!("@description={}", sql_n_string_literal(&info.description)),
+        format!("@category_name={}", category_literal),
+    ];
+    if !info.owner_login_name.trim().is_empty() {
+        job_params.push(format!(
+            "@owner_login_name={}",
+            sql_n_string_literal(info.owner_login_name.trim())
+        ));
+    }
+    if !info.notify_email_operator.trim().is_empty() {
+        job_params.push(format!(
+            "@notify_email_operator_name={}",
+            sql_n_string_literal(info.notify_email_operator.trim())
+        ));
+    }
+    if !info.notify_netsend_operator.trim().is_empty() {
+        job_params.push(format!(
+            "@notify_netsend_operator_name={}",
+            sql_n_string_literal(info.notify_netsend_operator.trim())
+        ));
+    }
+    if !info.notify_page_operator.trim().is_empty() {
+        job_params.push(format!(
+            "@notify_page_operator_name={}",
+            sql_n_string_literal(info.notify_page_operator.trim())
+        ));
+    }
+    job_params.push("@job_id = @jobId OUTPUT".into());
+    sql.push_str(&format!(
+        "EXEC @ReturnCode =  msdb.dbo.sp_add_job {} \n",
+        job_params.join(", \n\t\t")
+    ));
+    sql.push_str("IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback\n");
+
+    for step in steps {
+        let mut params = vec![
+            "@job_id=@jobId".to_string(),
+            format!("@step_name={}", sql_n_string_literal(&step.step_name)),
+            format!("@step_id={}", step.step_id),
+            format!("@cmdexec_success_code={}", step.cmdexec_success_code),
+            format!("@on_success_action={}", step.on_success_action),
+            format!("@on_success_step_id={}", step.on_success_step_id),
+            format!("@on_fail_action={}", step.on_fail_action),
+            format!("@on_fail_step_id={}", step.on_fail_step_id),
+            format!("@retry_attempts={}", step.retry_attempts),
+            format!("@retry_interval={}", step.retry_interval),
+            format!("@os_run_priority={}", step.os_run_priority),
+            format!("@subsystem={}", sql_n_string_literal(&step.subsystem)),
+            format!("@command={}", sql_n_string_literal(&step.command)),
+        ];
+        if !step.database_name.trim().is_empty() {
+            params.push(format!(
+                "@database_name={}",
+                sql_n_string_literal(step.database_name.trim())
+            ));
+        }
+        if !step.database_user_name.trim().is_empty() {
+            params.push(format!(
+                "@database_user_name={}",
+                sql_n_string_literal(step.database_user_name.trim())
+            ));
+        }
+        if !step.additional_parameters.trim().is_empty() {
+            params.push(format!(
+                "@additional_parameters={}",
+                sql_n_string_literal(step.additional_parameters.trim())
+            ));
+        }
+        if !step.output_file_name.trim().is_empty() {
+            params.push(format!(
+                "@output_file_name={}",
+                sql_n_string_literal(step.output_file_name.trim())
+            ));
+        }
+        if !step.proxy_name.trim().is_empty() {
+            params.push(format!(
+                "@proxy_name={}",
+                sql_n_string_literal(step.proxy_name.trim())
+            ));
+        }
+        params.push(format!("@flags={}", step.flags));
+        sql.push_str(&format!(
+            "/****** Object:  Step [{}] ******/\n",
+            step.step_name
+        ));
+        sql.push_str(&format!(
+            "EXEC @ReturnCode = msdb.dbo.sp_add_jobstep {} \n",
+            params.join(", \n\t\t")
+        ));
+        sql.push_str("IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback\n");
+    }
+
+    let start_step = if info.start_step_id > 0 {
+        info.start_step_id
+    } else {
+        1
+    };
+    sql.push_str(&format!(
+        "EXEC @ReturnCode = msdb.dbo.sp_update_job @job_id = @jobId, @start_step_id = {} \n",
+        start_step
+    ));
+    sql.push_str("IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback\n");
+
+    for schedule in schedules {
+        let params = vec![
+            "@job_id=@jobId".to_string(),
+            format!("@name={}", sql_n_string_literal(&schedule.name)),
+            format!("@enabled={}", if schedule.enabled { 1 } else { 0 }),
+            format!("@freq_type={}", schedule.freq_type),
+            format!("@freq_interval={}", schedule.freq_interval),
+            format!("@freq_subday_type={}", schedule.freq_subday_type),
+            format!("@freq_subday_interval={}", schedule.freq_subday_interval),
+            format!(
+                "@freq_relative_interval={}",
+                schedule.freq_relative_interval
+            ),
+            format!(
+                "@freq_recurrence_factor={}",
+                schedule.freq_recurrence_factor
+            ),
+            format!("@active_start_date={}", schedule.active_start_date),
+            format!("@active_end_date={}", schedule.active_end_date),
+            format!("@active_start_time={}", schedule.active_start_time),
+            format!("@active_end_time={}", schedule.active_end_time),
+        ];
+        sql.push_str(&format!(
+            "/****** Object:  Schedule [{}] ******/\n",
+            schedule.name
+        ));
+        sql.push_str(&format!(
+            "EXEC @ReturnCode = msdb.dbo.sp_add_jobschedule {} \n",
+            params.join(", \n\t\t")
+        ));
+        sql.push_str("IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback\n");
+    }
+
+    if servers.is_empty() {
+        sql.push_str(
+            "EXEC @ReturnCode = msdb.dbo.sp_add_jobserver @job_id = @jobId, @server_name = N'(local)'\n",
+        );
+        sql.push_str("IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback\n");
+    } else {
+        for server in servers {
+            let server = match server.trim() {
+                "" => "(local)",
+                value => value,
+            };
+            sql.push_str(&format!(
+                "EXEC @ReturnCode = msdb.dbo.sp_add_jobserver @job_id = @jobId, @server_name = {} \n",
+                sql_n_string_literal(server)
+            ));
+            sql.push_str("IF (@@ERROR <> 0 OR @ReturnCode <> 0) GOTO QuitWithRollback\n");
+        }
+    }
+
+    sql.push_str("COMMIT TRANSACTION\nGOTO EndSave\nQuitWithRollback:\n    IF (@@TRANCOUNT > 0) ROLLBACK TRANSACTION\nEndSave:\nGO\n");
+    sql
 }
 
 fn mssql_agent_history_sql(job: &str) -> String {
@@ -29345,11 +29848,14 @@ mod app_tests {
     fn mssql_agent_job_demo_opens_query_tab() {
         let sql = mssql_agent_job_demo_sql();
         for expected in [
+            "USE [msdb]",
+            "BEGIN TRANSACTION",
+            "msdb.dbo.sp_add_category",
             "msdb.dbo.sp_add_job",
             "msdb.dbo.sp_add_jobstep",
-            "msdb.dbo.sp_add_schedule",
-            "msdb.dbo.sp_attach_schedule",
+            "msdb.dbo.sp_add_jobschedule",
             "msdb.dbo.sp_add_jobserver",
+            "QuitWithRollback",
         ] {
             assert!(sql.contains(expected), "demo SQL missing {expected}");
         }
@@ -29371,10 +29877,116 @@ mod app_tests {
     }
 
     #[test]
+    fn formats_mssql_agent_job_create_script_like_ssms() {
+        let definition = dbcraft_core::QueryResult {
+            columns: Vec::new(),
+            rows: vec![vec![
+                DbValue::Text("nightly's job".into()),
+                DbValue::Integer(1),
+                DbValue::Text("desc 'x'".into()),
+                DbValue::Text("sa".into()),
+                DbValue::Text("[Uncategorized (Local)]".into()),
+                DbValue::Integer(2),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Integer(1),
+                DbValue::Text("ops".into()),
+                DbValue::Text(String::new()),
+                DbValue::Text(String::new()),
+            ]],
+            affected_rows: None,
+            elapsed: Duration::ZERO,
+            truncated: false,
+        };
+        let info = parse_agent_job_create_info(&definition).expect("job definition");
+        let steps = parse_agent_job_steps(&dbcraft_core::QueryResult {
+            columns: Vec::new(),
+            rows: vec![vec![
+                DbValue::Integer(1),
+                DbValue::Text("步骤 1".into()),
+                DbValue::Text("TSQL".into()),
+                DbValue::Text("SELECT 1;".into()),
+                DbValue::Text(String::new()),
+                DbValue::Integer(0),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(2),
+                DbValue::Integer(0),
+                DbValue::Text("master".into()),
+                DbValue::Text(String::new()),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Text(String::new()),
+                DbValue::Integer(0),
+                DbValue::Text(String::new()),
+            ]],
+            affected_rows: None,
+            elapsed: Duration::ZERO,
+            truncated: false,
+        });
+        let schedules = parse_agent_job_schedules(&dbcraft_core::QueryResult {
+            columns: Vec::new(),
+            rows: vec![vec![
+                DbValue::Text("每日计划".into()),
+                DbValue::Integer(1),
+                DbValue::Integer(4),
+                DbValue::Integer(1),
+                DbValue::Integer(1),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Integer(0),
+                DbValue::Integer(20261221),
+                DbValue::Integer(99991231),
+                DbValue::Integer(20000),
+                DbValue::Integer(235959),
+            ]],
+            affected_rows: None,
+            elapsed: Duration::ZERO,
+            truncated: false,
+        });
+        let servers = parse_agent_job_servers(&dbcraft_core::QueryResult {
+            columns: Vec::new(),
+            rows: vec![vec![DbValue::Text("(local)".into())]],
+            affected_rows: None,
+            elapsed: Duration::ZERO,
+            truncated: false,
+        });
+        let sql = format_agent_job_create_sql(&info, &steps, &schedules, &servers);
+        for expected in [
+            "USE [msdb]\nGO\n",
+            "BEGIN TRANSACTION",
+            "msdb.dbo.sp_add_category",
+            "msdb.dbo.sp_add_job",
+            "@job_name=N'nightly''s job'",
+            "@description=N'desc ''x'''",
+            "@owner_login_name=N'sa'",
+            "@notify_email_operator_name=N'ops'",
+            "msdb.dbo.sp_add_jobstep",
+            "@step_name=N'步骤 1'",
+            "@command=N'SELECT 1;'",
+            "@database_name=N'master'",
+            "msdb.dbo.sp_update_job @job_id = @jobId, @start_step_id = 1",
+            "msdb.dbo.sp_add_jobschedule",
+            "@name=N'每日计划'",
+            "@active_start_time=20000",
+            "msdb.dbo.sp_add_jobserver @job_id = @jobId, @server_name = N'(local)'",
+            "ROLLBACK TRANSACTION",
+            "COMMIT TRANSACTION",
+            "EndSave:\nGO",
+        ] {
+            assert!(sql.contains(expected), "generated SQL missing {expected}:\n{sql}");
+        }
+    }
+
+    #[test]
     fn builds_and_parses_mssql_agent_jobs() {
         let jobs_sql = mssql_agent_jobs_sql();
         assert!(jobs_sql.contains("msdb.dbo.sysjobs"));
         assert!(jobs_sql.contains("msdb.dbo.sysjobservers"));
+        assert!(jobs_sql.contains("lr.last_run_date > 0"));
         assert!(!jobs_sql.contains("ja.last_run_date"));
         assert_eq!(
             mssql_agent_action_sql(AgentAction::Start, "nightly's"),
