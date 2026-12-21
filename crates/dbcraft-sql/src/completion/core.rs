@@ -3614,11 +3614,22 @@ pub fn extract_completion_context(
         .unwrap_or("");
     let raw_before = text.get(scan.statement_start..safe_cursor).unwrap_or("");
     let is_mysql_family = matches!(dialect, Some(Dialect::MySql) | Some(Dialect::MariaDb));
-    let mysql_system_variable = if is_mysql_family {
+    let mysql_show_like = if is_mysql_family {
+        super::mysql::mysql_show_variables_like(raw_before, scan.statement_start)
+    } else {
+        None
+    };
+    let mysql_system_variable = if is_mysql_family && mysql_show_like.is_none() {
         super::mysql::mysql_system_variable_prefix(text, start, safe_cursor)
     } else {
         None
     };
+    if let Some(like) = &mysql_show_like {
+        prefix = like.needle.clone();
+        needle = like.needle.clone();
+        qualifier.clear();
+        replace_start = like.replace_start;
+    }
     if let Some((variable_start, variable_needle)) = &mysql_system_variable {
         prefix = variable_needle.clone();
         needle = variable_needle.clone();
@@ -3682,7 +3693,9 @@ pub fn extract_completion_context(
     }
     let star = wildcard_star_index(text, safe_cursor, scan.depth);
     let mut replace_end = safe_cursor;
-    if let Some(star_index) = star
+    if let Some(like) = &mysql_show_like {
+        replace_end = like.replace_end;
+    } else if let Some(star_index) = star
         && !in_literal
     {
         prefix.clear();
@@ -3725,7 +3738,9 @@ pub fn extract_completion_context(
         || DBCC_PARTIAL_CONTEXT_RE.is_match(&masked_before);
     let dbcc_with_context = DBCC_WITH_CONTEXT_RE.is_match(&masked_before)
         || DBCC_WITH_PARTIAL_RE.is_match(&masked_before);
-    let clause = if mysql_system_variable.is_some() {
+    let clause = if mysql_show_like.is_some() {
+        super::mysql::SHOW_VARIABLES_LIKE_CLAUSE.to_string()
+    } else if mysql_system_variable.is_some() {
         "mysql-system-variable".to_string()
     } else if mssql_system_variable {
         "mssql-system-variable".to_string()
@@ -4587,7 +4602,7 @@ pub fn should_open_completion_on_input(
         }
     };
     if context.in_literal {
-        return false;
+        return context.allows_literal_completion();
     }
     let hint_open = matches!(context.clause.as_str(), "table-hint" | "query-hint");
     if hint_open && typed.is_some_and(|character| matches!(character, '(' | ',') || character.is_whitespace()) {

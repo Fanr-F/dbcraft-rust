@@ -246,7 +246,7 @@ impl AssistProvider for SqlAssist {
         let offset = byte_offset(&text, request.at);
         let dialect = self.engine.dialect();
         let context = extract_completion_context(&text, offset, Some(dialect));
-        if context.in_literal {
+        if context.in_literal && !context.allows_literal_completion() {
             reply.deliver(Vec::new());
             return;
         }
@@ -640,6 +640,36 @@ mod tests {
     fn completes_tables_after_from() {
         let items = completions("SELECT * FROM us", Pos::new(0, 16));
         assert!(items.iter().any(|item| item.label == "users"));
+    }
+
+    #[test]
+    fn mysql_show_variables_like_completes_inside_literal() {
+        let mut assist = SqlAssist::new_with_usage(
+            Catalog::default(),
+            BTreeMap::new(),
+            Vec::new(),
+            Dialect::MySql,
+        );
+        let sql = "SHOW VARIABLES LIKE '%buffer%'";
+        let state = EditorState::new("test", sql);
+        let request = Request {
+            id: RequestId(4),
+            editor: "test".into(),
+            state,
+            version: 0,
+            at: Pos::new(0, sql.chars().count() - 1),
+            trigger: Trigger::Character('r'),
+        };
+        let (answer, reply) = reply_here::<Vec<CompletionItem>>(&request);
+        assist.complete(&request, reply);
+        let items = answer.take().expect("provider must answer");
+        assert!(
+            items
+                .iter()
+                .any(|item| item.label == "innodb_buffer_pool_size"),
+            "{:?}",
+            items.iter().map(|item| &item.label).collect::<Vec<_>>()
+        );
     }
 
     #[test]

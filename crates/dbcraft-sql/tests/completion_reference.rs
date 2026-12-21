@@ -1653,6 +1653,72 @@ fn engine_lists_mysql_information_schema_system_objects() {
 }
 
 #[test]
+fn mysql_static_system_objects_respect_their_own_schema() {
+    let mut catalog = Catalog::default();
+    catalog.system_objects = vec![
+        SystemObjectInfo {
+            database: Some("mysql".into()),
+            schema: Some("mysql".into()),
+            name: "user".into(),
+            kind: CompletionObjectKind::Table,
+            extended: false,
+            columns: vec![],
+        },
+        SystemObjectInfo {
+            database: Some("information_schema".into()),
+            schema: Some("information_schema".into()),
+            name: "EVENTS".into(),
+            kind: CompletionObjectKind::View,
+            extended: false,
+            columns: vec![],
+        },
+    ];
+    let engine = engine_with_catalog(Dialect::MySql, catalog);
+    let labels_for = |sql: &str| -> Vec<String> {
+        engine
+            .complete(sql, sql.len())
+            .into_iter()
+            .map(|item| item.label)
+            .collect()
+    };
+
+    let mysql = labels_for("SELECT * FROM mysql.");
+    assert!(mysql.iter().any(|label| label == "user"), "{mysql:?}");
+    assert!(!mysql.iter().any(|label| label == "EVENTS"), "{mysql:?}");
+    assert!(!mysql.iter().any(|label| label == "TABLES"), "{mysql:?}");
+    assert!(!mysql.iter().any(|label| label == "innodb_lock_waits"), "{mysql:?}");
+
+    let information_schema = labels_for("SELECT * FROM information_schema.");
+    assert!(information_schema.iter().any(|label| label == "EVENTS"));
+    assert!(information_schema.iter().any(|label| label == "TABLES"));
+    assert!(!information_schema
+        .iter()
+        .any(|label| label == "innodb_lock_waits"));
+
+    let sys = labels_for("SELECT * FROM sys.");
+    assert!(sys.iter().any(|label| label == "innodb_lock_waits"));
+    assert!(!sys.iter().any(|label| label == "EVENTS"));
+    assert!(!sys.iter().any(|label| label == "TABLES"));
+
+    let performance_schema = labels_for("SELECT * FROM performance_schema.");
+    assert!(!performance_schema.iter().any(|label| label == "EVENTS"));
+    assert!(!performance_schema.iter().any(|label| label == "TABLES"));
+
+    // Static information_schema columns must not leak into mysql tables with
+    // the same name.
+    assert!(engine
+        .complete("SELECT mysql.TABLES.", "SELECT mysql.TABLES.".len())
+        .is_empty());
+    assert!(engine
+        .complete(
+            "SELECT information_schema.TABLES.",
+            "SELECT information_schema.TABLES.".len(),
+        )
+        .iter()
+        .any(|item| item.label == "TABLE_NAME"));
+}
+
+#[test]
 fn from_only_offers_relations_and_never_procedures_or_scalar_functions() {
     use dbcraft_sql::CompletionEngine;
 

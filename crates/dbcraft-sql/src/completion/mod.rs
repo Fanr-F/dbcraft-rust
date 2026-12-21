@@ -300,6 +300,14 @@ pub struct CompletionContext {
     pub trigger_target: Option<String>,
 }
 
+impl CompletionContext {
+    /// Whether completion is allowed while the cursor is inside a string
+    /// literal (currently MySQL `SHOW VARIABLES LIKE '<pattern>'`).
+    pub fn allows_literal_completion(&self) -> bool {
+        self.clause == "mysql-show-variables-like"
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletionCandidate {
     pub label: String,

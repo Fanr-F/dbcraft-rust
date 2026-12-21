@@ -140,6 +140,70 @@ fn assert_empty(sql: &str) {
 }
 
 #[test]
+fn mysql_show_variables_like_completes_variable_names_in_pattern() {
+    let sql = "SHOW VARIABLES LIKE '%buffer%'";
+    for cursor in [sql.len() - 1, sql.len()] {
+        let items = engine().complete(sql, cursor);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert!(labels.contains(&"innodb_buffer_pool_size"), "{labels:?}");
+        assert!(labels.contains(&"sort_buffer_size"), "{labels:?}");
+        assert!(labels.contains(&"join_buffer_size"), "{labels:?}");
+        assert!(!labels.contains(&"autocommit"), "{labels:?}");
+
+        let item = items
+            .iter()
+            .find(|item| item.label == "innodb_buffer_pool_size")
+            .expect("matching variable");
+        assert_eq!(item.kind, CompletionKind::Variable);
+        assert_eq!(&sql[item.replace_start..item.replace_end], "buffer");
+        let updated = format!(
+            "{}{}{}",
+            &sql[..item.replace_start],
+            item.insert,
+            &sql[item.replace_end..]
+        );
+        assert_eq!(updated, "SHOW VARIABLES LIKE '%innodb_buffer_pool_size%'");
+    }
+
+    for prefix in [
+        "SHOW GLOBAL VARIABLES LIKE '%jo",
+        "SHOW SESSION VARIABLES LIKE \"%jo",
+        "show variables like '%buffer%'",
+    ] {
+        let items = engine().complete(prefix, prefix.len());
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        assert!(labels.contains(&"join_buffer_size"), "{prefix:?}: {labels:?}");
+    }
+
+    let sql = "SHOW VARIABLES LIKE '%bu";
+    let context = extract_completion_context(sql, sql.len(), Some(Dialect::MySql));
+    assert!(context.in_literal);
+    assert!(context.allows_literal_completion());
+    assert_eq!(context.needle, "bu");
+    assert!(should_open_completion_on_input(
+        sql,
+        sql.len(),
+        true,
+        Some(&context),
+        Some(Dialect::MySql),
+    ));
+
+    let generated = "SELECT * FROM users WHERE name LIKE '%bu";
+    let generated_context =
+        extract_completion_context(generated, generated.len(), Some(Dialect::MySql));
+    assert!(generated_context.in_literal);
+    assert!(!generated_context.allows_literal_completion());
+    assert!(engine().complete(generated, generated.len()).is_empty());
+    assert!(!should_open_completion_on_input(
+        generated,
+        generated.len(),
+        true,
+        Some(&generated_context),
+        Some(Dialect::MySql),
+    ));
+}
+
+#[test]
 fn mysql_keywords_and_identifier_lexing_follow_prd() {
     let keywords = keyword_completions(Some(Dialect::MySql), Some("8.0.44"));
     for expected in [

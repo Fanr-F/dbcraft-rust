@@ -155,10 +155,18 @@ impl CatalogProvider<'_> {
             && self.profile.is_system_database(database)
         {
             for object in super::system_objects::mysql_static_system_objects() {
+                // Static MySQL system objects are partitioned by schema
+                // (`information_schema` views vs. `sys` views). Only inject
+                // the ones that actually belong to the requested database;
+                // otherwise `mysql.` / `performance_schema.` would wrongly
+                // offer `information_schema.EVENTS` and other system views.
+                if !object.schema.eq_ignore_ascii_case(database) {
+                    continue;
+                }
                 objects.push(CompletionObject {
                     name: object.name.to_string(),
                     kind: object.kind,
-                    schema: Some(database.to_string()),
+                    schema: Some(object.schema.to_string()),
                     extended: false,
                 });
             }
@@ -257,17 +265,19 @@ impl CompletionMetadataProvider for CatalogProvider<'_> {
         if !dynamic_system.is_empty() {
             return dynamic_system;
         }
-        if self.profile.family() == DialectFamily::MySql {
-            if let Some(columns) = super::system_objects::mysql_static_columns(&target.table) {
-                return columns
-                    .iter()
-                    .map(|name| CompletionColumn {
-                        name: (*name).to_string(),
-                        data_type: None,
-                        primary_key: false,
-                    })
-                    .collect();
-            }
+        if self.profile.family() == DialectFamily::MySql
+            && (target.database.is_empty()
+                || target.database.eq_ignore_ascii_case("information_schema"))
+            && let Some(columns) = super::system_objects::mysql_static_columns(&target.table)
+        {
+            return columns
+                .iter()
+                .map(|name| CompletionColumn {
+                    name: (*name).to_string(),
+                    data_type: None,
+                    primary_key: false,
+                })
+                .collect();
         }
         if self.dialect.is_mssql()
             && let Some(schema) = target.schema.as_deref()
@@ -2876,7 +2886,7 @@ impl CompletionEngine {
     ) -> Vec<Completion> {
         let cursor = floor_char_boundary(sql, cursor_byte.min(sql.len()));
         let context = extract_completion_context(sql, cursor, Some(self.dialect));
-        if context.in_literal {
+        if context.in_literal && !context.allows_literal_completion() {
             return Vec::new();
         }
         let env = self.environment_for(sql, cursor, &config);

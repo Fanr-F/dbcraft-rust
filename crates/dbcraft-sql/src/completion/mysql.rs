@@ -422,6 +422,180 @@ pub(crate) fn mysql_system_variable_prefix(
     Some((value_start, needle))
 }
 
+pub(crate) const SHOW_VARIABLES_LIKE_CLAUSE: &str = "mysql-show-variables-like";
+
+pub(crate) struct ShowVariablesLikeLiteral {
+    pub needle: String,
+    pub replace_start: usize,
+    pub replace_end: usize,
+}
+
+struct MysqlLiteralSpan {
+    quote_start: usize,
+    content_start: usize,
+    content_end: usize,
+    closed_after: Option<usize>,
+}
+
+/// Detect a MySQL `SHOW [GLOBAL|SESSION] VARIABLES LIKE '<pattern>'` pattern
+/// under the cursor, either while the quote is still open or immediately after
+/// the closed literal. Returns the variable-name fragment to match and the byte
+/// range that should be replaced so the surrounding quotes / `%` wildcards are
+/// preserved.
+pub(crate) fn mysql_show_variables_like(
+    raw_before: &str,
+    statement_start: usize,
+) -> Option<ShowVariablesLikeLiteral> {
+    let span = mysql_show_literal_span(raw_before)?;
+    let tokens = tokenize(raw_before.get(..span.quote_start)?);
+    let is_variables_show = match tokens.as_slice() {
+        [Tok::Word(show), Tok::Word(scope), Tok::Word(variables), Tok::Word(like)] => {
+            show == "SHOW"
+                && matches!(scope.as_str(), "GLOBAL" | "SESSION")
+                && variables == "VARIABLES"
+                && like == "LIKE"
+        }
+        [Tok::Word(show), Tok::Word(variables), Tok::Word(like)] => {
+            show == "SHOW" && variables == "VARIABLES" && like == "LIKE"
+        }
+        _ => false,
+    };
+    if !is_variables_show {
+        return None;
+    }
+    let content = raw_before.get(span.content_start..span.content_end)?;
+    let bytes = content.as_bytes();
+    let mut fragment_end = bytes.len();
+    while fragment_end > 0 && bytes[fragment_end - 1] == b'%' {
+        fragment_end -= 1;
+    }
+    let before_fragment = content.get(..fragment_end)?;
+    let fragment_start = before_fragment.rfind('%').map(|index| index + 1).unwrap_or(0);
+    let needle = content.get(fragment_start..fragment_end)?.to_string();
+    let content_start = statement_start + span.content_start;
+    Some(ShowVariablesLikeLiteral {
+        needle,
+        replace_start: content_start + fragment_start,
+        replace_end: content_start + fragment_end,
+    })
+}
+
+fn mysql_show_literal_span(raw_before: &str) -> Option<MysqlLiteralSpan> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Normal,
+        Single,
+        Double,
+        Backtick,
+        Line,
+        Block,
+    }
+    let chars: Vec<(usize, char)> = raw_before.char_indices().collect();
+    let mut mode = Mode::Normal;
+    let mut open_quote: Option<usize> = None;
+    let mut last_closed: Option<MysqlLiteralSpan> = None;
+    let mut index = 0usize;
+    while index < chars.len() {
+        let (byte, character) = chars[index];
+        let next = chars.get(index + 1).copied();
+        match mode {
+            Mode::Normal => match character {
+                '\'' | '"' => {
+                    mode = if character == '\'' {
+                        Mode::Single
+                    } else {
+                        Mode::Double
+                    };
+                    open_quote = Some(byte);
+                    index += 1;
+                }
+                '`' => {
+                    mode = Mode::Backtick;
+                    index += 1;
+                }
+                '#' => {
+                    mode = Mode::Line;
+                    index += 1;
+                }
+                '-' if next.is_some_and(|(_, next)| next == '-')
+                    && chars
+                        .get(index + 2)
+                        .map(|(_, next)| next.is_whitespace() || next.is_control())
+                        .unwrap_or(true) =>
+                {
+                    mode = Mode::Line;
+                    index += 2;
+                }
+                '/' if next.is_some_and(|(_, next)| next == '*') => {
+                    mode = Mode::Block;
+                    index += 2;
+                }
+                _ => index += 1,
+            },
+            Mode::Single | Mode::Double => {
+                let quote = if mode == Mode::Single { '\'' } else { '"' };
+                if character == '\\' && index + 1 < chars.len() {
+                    index += 2;
+                } else if character == quote {
+                    if chars.get(index + 1).is_some_and(|(_, next)| *next == quote) {
+                        index += 2;
+                    } else {
+                        let quote_start = open_quote.take()?;
+                        last_closed = Some(MysqlLiteralSpan {
+                            quote_start,
+                            content_start: quote_start + 1,
+                            content_end: byte,
+                            closed_after: Some(byte + 1),
+                        });
+                        mode = Mode::Normal;
+                        index += 1;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            Mode::Backtick => {
+                if character == '`' {
+                    if chars.get(index + 1).is_some_and(|(_, next)| *next == '`') {
+                        index += 2;
+                    } else {
+                        mode = Mode::Normal;
+                        index += 1;
+                    }
+                } else {
+                    index += 1;
+                }
+            }
+            Mode::Line => {
+                if character == '\n' {
+                    mode = Mode::Normal;
+                }
+                index += 1;
+            }
+            Mode::Block => {
+                if character == '*' && next.is_some_and(|(_, next)| next == '/') {
+                    mode = Mode::Normal;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+    if matches!(mode, Mode::Single | Mode::Double) {
+        let quote_start = open_quote?;
+        return Some(MysqlLiteralSpan {
+            quote_start,
+            content_start: quote_start + 1,
+            content_end: raw_before.len(),
+            closed_after: None,
+        });
+    }
+    let span = last_closed?;
+    let after = raw_before.get(span.closed_after?..)?;
+    after.trim().is_empty().then_some(span)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Tok {
     Word(String),
@@ -1136,6 +1310,17 @@ fn option_list(list: &[(&'static str, &'static str)]) -> Vec<CompletionCandidate
     candidate_list(list, CompletionKind::Keyword)
 }
 
+fn variable_option_list(list: &[(&'static str, &'static str)]) -> Vec<CompletionCandidate> {
+    candidate_list(list, CompletionKind::Variable)
+        .into_iter()
+        .zip(list.iter())
+        .map(|(mut item, (label, _))| {
+            item.insert_text = Some((*label).to_string());
+            item
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Candidate tables (see prd/MySQL_SYNTAX.md for the syntax behind each item)
 // ---------------------------------------------------------------------------
@@ -1336,6 +1521,16 @@ const SYSTEM_VARIABLES: &[(&str, &str)] = &[
     ("basedir", "安装目录"),
     ("max_allowed_packet", "最大数据包大小"),
     ("innodb_buffer_pool_size", "InnoDB 缓冲池大小"),
+    ("innodb_buffer_pool_instances", "InnoDB 缓冲池实例数"),
+    ("innodb_buffer_pool_chunk_size", "InnoDB 缓冲池块大小"),
+    ("innodb_log_buffer_size", "InnoDB 日志缓冲区大小"),
+    ("innodb_change_buffer_max_size", "InnoDB 变更缓冲区最大比例"),
+    ("join_buffer_size", "每个连接连接缓冲区大小"),
+    ("read_buffer_size", "顺序读取缓冲区大小"),
+    ("read_rnd_buffer_size", "随机读取缓冲区大小"),
+    ("key_buffer_size", "MyISAM 键缓冲区大小"),
+    ("net_buffer_length", "网络缓冲区初始长度"),
+    ("bulk_insert_buffer_size", "批量插入缓冲区大小"),
     ("character_set_server", "服务器默认字符集"),
     ("collation_server", "服务器默认排序规则"),
     ("sql_require_primary_key", "要求表必须有主键"),
@@ -3149,6 +3344,7 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-show-index-from" => keyword_entries(&["FROM", "IN"]),
         "mysql-show-like-where" => option_list(SHOW_LIKE_WHERE),
         "mysql-show-like" => Vec::new(),
+        SHOW_VARIABLES_LIKE_CLAUSE => variable_option_list(SYSTEM_VARIABLES),
         "mysql-show-where" => Vec::new(),
         "mysql-show-warnings-tail" => keyword_entries(&["LIMIT"]),
         "mysql-show-create" => {
@@ -3166,7 +3362,6 @@ pub(crate) fn mysql_candidates(clause: &str, dialect: Option<Dialect>) -> Option
         "mysql-show-create-user" => Vec::new(),
         "mysql-show-scope" => keyword_entries(&["VARIABLES", "STATUS"]),
         "mysql-show-global-session" => keyword_entries(&["GLOBAL", "SESSION"]),
-        "mysql-show-variables-like" => option_list(SHOW_LIKE_WHERE),
         "mysql-show-status-like" => option_list(SHOW_LIKE_WHERE),
         "mysql-show-grants-for" => keyword_entries(&["FOR"]),
         "mysql-show-grants-user" => Vec::new(),
