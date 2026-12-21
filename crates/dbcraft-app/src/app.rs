@@ -27,6 +27,7 @@ use egui_pop_editors::selection::Selection;
 use egui_pop_editors::tokens::EditorTokens;
 use egui_pop_editors::{CodeEditor, EditorState};
 
+use crate::agent_job::*;
 use crate::db_export::ExportMode;
 use crate::fonts;
 use crate::metadata::{
@@ -45,6 +46,8 @@ use crate::sql_highlight::{
 };
 use crate::update;
 
+mod agent_job_ui;
+mod agent_log_ui;
 mod import;
 mod sidebar;
 
@@ -173,6 +176,8 @@ pub struct DbCraftApp {
     pending_connection_remove: Option<u64>,
     pending_group_delete: Option<String>,
     pending_agent_confirm: Option<(u64, String, AgentAction)>,
+    agent_job_dialog: Option<AgentJobDialogState>,
+    agent_log_dialog: Option<AgentLogDialogState>,
     table_structure: Option<(u64, TableRef)>,
     export_connection_picker: bool,
     browse_connection_id: Option<u64>,
@@ -523,8 +528,6 @@ struct QueryTab {
     statement_total: usize,
     last_run_ms: f64,
     table: Option<TableData>,
-    /// Set for SQL Server Agent job detail tabs.
-    agent_job: Option<AgentJobTabState>,
     /// Set for table-design tabs.
     table_design: Option<TableDesignTabState>,
     plan_blocks: Vec<PlanBlock>,
@@ -673,20 +676,6 @@ struct AgentJob {
     running: bool,
 }
 
-/// State carried by an "作业 · name" detail tab (reference app opens Agent
-/// job details as a tab instead of a modal window).
-#[derive(Clone, Debug)]
-struct AgentJobTabState {
-    connection_id: u64,
-    job: String,
-    snapshot: Option<AgentJob>,
-    history: Option<Result<Vec<String>, String>>,
-    message: Option<String>,
-}
-
-/// State carried by a "表设计 · name" tab. Column/index/constraint editing
-/// reuses the existing focused dialogs; the tab keeps the structure overview
-/// and entry points in one workspace like the reference table-design view.
 #[derive(Clone, Debug)]
 struct TableDesignTabState {
     connection_id: u64,
@@ -968,7 +957,9 @@ enum TreeAction {
     DisconnectConnection(u64),
     LoadAgentJobs(u64),
     NewAgentJob(u64),
-    OpenAgentJob(u64, String),
+    EditAgentJob(u64, String),
+    AgentJobDemo(u64),
+    ViewAgentLogs(u64, Option<String>),
     CreateAgentJobScript(u64, String),
     RunAgentAction {
         connection_id: u64,
@@ -1538,6 +1529,8 @@ impl DbCraftApp {
             pending_connection_remove: None,
             pending_group_delete: None,
             pending_agent_confirm: None,
+            agent_job_dialog: None,
+            agent_log_dialog: None,
             table_structure: None,
             export_connection_picker: false,
             browse_connection_id: None,
@@ -2744,7 +2737,6 @@ impl DbCraftApp {
             statement_total: 0,
             last_run_ms: 0.0,
             table: None,
-            agent_job: None,
             table_design: None,
             plan_blocks: Vec::new(),
             plan_error: None,
@@ -5172,10 +5164,6 @@ impl DbCraftApp {
             self.status = "表数据标签不能复制".into();
             return;
         }
-        if source.agent_job.is_some() {
-            self.status = "作业详情标签不能复制".into();
-            return;
-        }
         if source.table_design.is_some() {
             self.status = "表设计标签不能复制".into();
             return;
@@ -6593,7 +6581,6 @@ impl DbCraftApp {
                                         .iter()
                                         .any(|grid| grid.pending_edits() > 0);
                                 let is_table = tab.table.is_some()
-                                    || tab.agent_job.is_some()
                                     || tab.table_design.is_some();
                                 let tab_id = tab.id;
                                 let tab_name = tab.title.clone();
@@ -12450,14 +12437,6 @@ impl DbCraftApp {
             return Err("该 MSSQL 连接缺少密码，请重新编辑连接".into());
         };
         MssqlSession::connect(config).map_err(|error| error.to_string())
-    }
-
-    fn load_agent_history(&self, connection_id: u64, job: &str) -> Result<Vec<String>, String> {
-        let session = self.connect_mssql_admin(connection_id)?;
-        let result = session
-            .execute(&mssql_agent_history_sql(job), 100)
-            .map_err(|error| error.to_string())?;
-        Ok(parse_agent_history(&result))
     }
 
     fn run_agent_action(
@@ -19239,15 +19218,6 @@ impl eframe::App for DbCraftApp {
                     let _ = ui.allocate_rect(area, egui::Sense::hover());
                     return;
                 }
-                let is_agent_tab = self
-                    .active_tab
-                    .and_then(|index| self.tabs.get(index))
-                    .is_some_and(|tab| tab.agent_job.is_some());
-                if is_agent_tab {
-                    self.show_agent_detail_tab(ui);
-                    let _ = ui.allocate_rect(area, egui::Sense::hover());
-                    return;
-                }
                 let is_design_tab = self
                     .active_tab
                     .and_then(|index| self.tabs.get(index))
@@ -19409,6 +19379,8 @@ impl eframe::App for DbCraftApp {
         self.show_commit_confirm_modal(ui.ctx());
         self.show_confirm_modal(ui.ctx());
         self.show_sidebar_modals(ui.ctx());
+        self.show_agent_job_dialog(ui.ctx());
+        self.show_agent_log_dialog(ui.ctx());
 
         if !self.auto_update_checked && self.frame_count >= 30 {
             self.auto_update_checked = true;
@@ -22206,7 +22178,7 @@ fn history_connection_id(app: &DbCraftApp, entry: &HistoryEntry) -> Option<u64> 
 /// Tabs of SQL editors are prefixed with the connection name so several
 /// query tabs can be told apart at a glance.
 fn tab_connection_prefix(tab: &QueryTab) -> Option<&str> {
-    if tab.table.is_some() || tab.table_design.is_some() || tab.agent_job.is_some() {
+    if tab.table.is_some() || tab.table_design.is_some() {
         return None;
     }
     let name = tab.connection_name.trim();
@@ -26449,18 +26421,6 @@ fn format_agent_job_create_sql(
     sql
 }
 
-fn mssql_agent_history_sql(job: &str) -> String {
-    format!(
-        "SELECT TOP (20) CONVERT(varchar(8), h.run_date), h.run_time, h.step_id, \
-                h.step_name, h.run_status, ISNULL(h.message, N'') \
-         FROM msdb.dbo.sysjobhistory h \
-         JOIN msdb.dbo.sysjobs j ON j.job_id = h.job_id \
-         WHERE j.name = N{} \
-         ORDER BY h.run_date DESC, h.run_time DESC, h.step_id DESC",
-        sql_string_literal(job)
-    )
-}
-
 fn mssql_agent_action_sql(action: AgentAction, job: &str) -> String {
     let job = sql_string_literal(job);
     match action {
@@ -26473,14 +26433,6 @@ fn mssql_agent_action_sql(action: AgentAction, job: &str) -> String {
             format!("EXEC msdb.dbo.sp_update_job @job_name = N{job}, @enabled = 0;")
         }
     }
-}
-
-fn mssql_agent_update_script(job: &str) -> String {
-    format!(
-        "{}\n{}",
-        mssql_agent_action_sql(AgentAction::Enable, job),
-        mssql_agent_action_sql(AgentAction::Disable, job)
-    )
 }
 
 fn parse_agent_jobs(result: &dbcraft_core::QueryResult) -> Vec<AgentJob> {
@@ -26520,36 +26472,6 @@ fn parse_agent_jobs(result: &dbcraft_core::QueryResult) -> Vec<AgentJob> {
                 last_run_at,
                 running: bool_at(5),
             })
-        })
-        .collect()
-}
-
-fn parse_agent_history(result: &dbcraft_core::QueryResult) -> Vec<String> {
-    result
-        .rows
-        .iter()
-        .map(|row| {
-            let date = row.first().map(DbValue::display).unwrap_or_default();
-            let time = row.get(1).map(DbValue::display).unwrap_or_default();
-            let step_id = row.get(2).map(DbValue::display).unwrap_or_default();
-            let step_name = row.get(3).map(DbValue::display).unwrap_or_default();
-            let status_raw = row.get(4).map(DbValue::display).unwrap_or_default();
-            let status = match status_raw.as_str() {
-                "0" => "失败",
-                "1" => "成功",
-                "2" => "重试",
-                "3" => "已取消",
-                "4" => "执行中",
-                other => other,
-            };
-            let mut line = format!("{date} {time} · 步骤 {step_id} {step_name} · {status}");
-            let message = row.get(5).map(DbValue::display).unwrap_or_default();
-            let message = message.trim();
-            if !message.is_empty() {
-                line.push_str(" · ");
-                line.push_str(message);
-            }
-            line
         })
         .collect()
 }
@@ -29865,7 +29787,7 @@ mod app_tests {
         let id = app
             .connections
             .add("demo", ConnectionKind::Sqlite, target);
-        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        app.handle_tree_action(&ctx, TreeAction::AgentJobDemo(id));
         let tab = app.tabs.last().expect("query tab");
         assert_eq!(tab.title, "创建作业示例");
         assert!(tab.editor.text().contains("msdb.dbo.sp_add_job"));
@@ -30004,10 +29926,9 @@ mod app_tests {
             mssql_agent_action_sql(AgentAction::Disable, "nightly"),
             "EXEC msdb.dbo.sp_update_job @job_name = N'nightly', @enabled = 0;"
         );
-        assert!(mssql_agent_history_sql("nightly").contains("j.name = N'nightly'"));
-        let script = mssql_agent_update_script("nightly");
-        assert!(script.contains("@enabled = 1"));
-        assert!(script.contains("@enabled = 0"));
+        assert!(
+            mssql_agent_job_logs_sql(Some("nightly")).contains("j.name = N'nightly'")
+        );
 
         let result = dbcraft_core::QueryResult {
             columns: Vec::new(),
@@ -30045,26 +29966,6 @@ mod app_tests {
         assert!(!jobs[1].multi_server);
         assert_eq!(jobs[1].last_run_at, None);
         assert!(!jobs[1].running);
-
-        let history = dbcraft_core::QueryResult {
-            columns: Vec::new(),
-            rows: vec![vec![
-                DbValue::Text("20261214".into()),
-                DbValue::Integer(230000),
-                DbValue::Integer(0),
-                DbValue::Text("(作业结果)".into()),
-                DbValue::Integer(1),
-                DbValue::Text("完成".into()),
-            ]],
-            affected_rows: None,
-            elapsed: Duration::ZERO,
-            truncated: false,
-        };
-        let lines = parse_agent_history(&history);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].contains("20261214 230000"));
-        assert!(lines[0].contains("成功"));
-        assert!(lines[0].contains("完成"));
     }
 
     #[test]
@@ -31052,20 +30953,14 @@ mod app_tests {
 
         let jobs = parse_agent_jobs(&session.execute(mssql_agent_jobs_sql(), 100).unwrap());
         if let Some(job) = jobs.first() {
-            let history_result = session
-                .execute(&mssql_agent_history_sql(&job.name), 100)
+            let log_result = session
+                .execute(&mssql_agent_job_logs_sql(Some(&job.name)), 100)
                 .unwrap();
-            let lines = parse_agent_history(&history_result);
-            if !history_result.rows.is_empty() {
-                assert!(!lines.is_empty());
-                assert!(lines[0].contains("步骤"));
+            let entries = parse_agent_job_logs(&log_result);
+            if !log_result.rows.is_empty() {
+                assert!(!entries.is_empty());
+                assert!(!entries[0].status_label().is_empty());
             }
-            assert_eq!(
-                mssql_agent_update_script(&job.name)
-                    .matches("sp_update_job")
-                    .count(),
-                2
-            );
         }
 
         let all = Metadata::load_mssql(&session, true);
@@ -31941,6 +31836,959 @@ mod app_tests {
                 .iter()
                 .any(|tab| tab.table.as_ref().is_some_and(|data| data.table == "orders")),
             "created table should open a table tab"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    fn agent_job_dialog_frame(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| app.show_agent_job_dialog(ui.ctx()));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn accesskit_button_rect(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+        let update = output.platform_output.accesskit_update.as_ref()?;
+        update.nodes.iter().find_map(|(_, node)| {
+            if node.label() != Some(label) || node.role() != egui::accesskit::Role::Button {
+                return None;
+            }
+            let bounds = node.bounds()?;
+            Some(egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            ))
+        })
+    }
+
+    fn click_agent_job_dialog_button(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        time: &mut f64,
+        label: &str,
+    ) {
+        let _ = agent_job_dialog_frame(ctx, app, vec![], time);
+        let output = agent_job_dialog_frame(ctx, app, vec![], time);
+        let rect = accesskit_button_rect(&output, label).unwrap_or_else(|| {
+            let texts = output_texts(&output);
+            panic!("agent job dialog button {label} not found: {texts:?}")
+        });
+        let pos = rect.center();
+        let _ = agent_job_dialog_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerMoved(pos)],
+            time,
+        );
+        let _ = agent_job_dialog_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+        let _ = agent_job_dialog_frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+        let _ = agent_job_dialog_frame(ctx, app, vec![], time);
+    }
+
+    fn add_mssql_connection(app: &mut DbCraftApp, name: &str) -> u64 {
+        app.connections
+            .add(name, ConnectionKind::Mssql, "127.0.0.1:1433")
+    }
+
+    fn rendered_agent_job_texts(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        time: &mut f64,
+    ) -> Vec<String> {
+        let _ = agent_job_dialog_frame(ctx, app, vec![], time);
+        let output = agent_job_dialog_frame(ctx, app, vec![], time);
+        output_texts(&output)
+    }
+
+    #[test]
+    fn mssql_job_dialog_opens_from_tree_action_with_ssms_pages() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-demo");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        let state = app.agent_job_dialog.as_ref().expect("new job dialog");
+        assert_eq!(state.draft.connection_id, id);
+        assert_eq!(state.draft.page, AgentJobPage::General);
+        assert!(!state.draft.is_edit());
+        assert!(state.draft.enabled);
+        assert_eq!(state.draft.category, DEFAULT_JOB_CATEGORY);
+        assert_eq!(state.selected_step, None);
+        assert_eq!(state.selected_schedule, None);
+
+        let mut time = 0.0;
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in [
+            "新建作业",
+            "mssql-demo · SQL Server Agent",
+            "常规",
+            "步骤",
+            "计划",
+            "警报",
+            "通知",
+            "目标",
+            "名称",
+            "已启用",
+            "描述",
+            "类别",
+            "所有者",
+            "取消",
+            "复制脚本",
+            "创建",
+            "SQL 预览",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "new job dialog must show {expected}: {texts:?}"
+            );
+        }
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_dialog_navigates_pages_and_preserves_input() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-nav");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        {
+            let state = app.agent_job_dialog.as_mut().unwrap();
+            state.draft.name = "nightly".into();
+            state.draft.description = "每日备份与清理".into();
+        }
+        let mut time = 0.0;
+        let _ = agent_job_dialog_frame(&ctx, &mut app, vec![], &mut time);
+
+        for (button, page, marker) in [
+            ("步骤", AgentJobPage::Steps, "添加步骤"),
+            ("计划", AgentJobPage::Schedules, "添加计划"),
+            ("警报", AgentJobPage::Alerts, "警报"),
+            (
+                "通知",
+                AgentJobPage::Notifications,
+                "写入 Windows 应用程序事件日志",
+            ),
+            ("目标", AgentJobPage::Targets, "目标为本地服务器"),
+            ("常规", AgentJobPage::General, "名称"),
+        ] {
+            click_agent_job_dialog_button(&ctx, &mut app, &mut time, button);
+            {
+                let state = app.agent_job_dialog.as_ref().expect("dialog stays open");
+                assert_eq!(state.draft.page, page, "clicking {button} must select page");
+                assert_eq!(state.draft.name, "nightly");
+                assert_eq!(state.draft.description, "每日备份与清理");
+            }
+            let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+            assert!(
+                texts.iter().any(|text| text == marker),
+                "page {button} must show {marker}: {texts:?}"
+            );
+        }
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_dialog_adds_and_deletes_steps_and_schedules() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-add");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        let mut time = 0.0;
+        let _ = agent_job_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "步骤");
+
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "添加步骤");
+        {
+            let state = app.agent_job_dialog.as_ref().unwrap();
+            assert_eq!(state.draft.steps.len(), 1);
+            assert_eq!(state.selected_step, Some(0));
+            assert_eq!(state.draft.steps[0].step_id, 1);
+            assert_eq!(state.draft.steps[0].name, "步骤 1");
+            assert_eq!(state.draft.start_step_id, 1);
+        }
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "添加步骤");
+        {
+            let state = app.agent_job_dialog.as_ref().unwrap();
+            assert_eq!(state.draft.steps.len(), 2);
+            assert_eq!(state.selected_step, Some(1));
+            assert_eq!(state.draft.steps[1].step_id, 2);
+            assert_eq!(state.draft.steps[1].name, "步骤 2");
+        }
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "删除步骤");
+        {
+            let state = app.agent_job_dialog.as_ref().unwrap();
+            assert_eq!(state.draft.steps.len(), 1);
+            assert_eq!(state.selected_step, Some(0));
+            assert_eq!(state.draft.start_step_id, 1);
+        }
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "删除步骤");
+        {
+            let state = app.agent_job_dialog.as_ref().unwrap();
+            assert!(state.draft.steps.is_empty());
+            assert_eq!(state.selected_step, None);
+            assert_eq!(state.draft.start_step_id, 0);
+        }
+
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "计划");
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "添加计划");
+        {
+            let state = app.agent_job_dialog.as_ref().unwrap();
+            assert_eq!(state.draft.schedules.len(), 1);
+            assert_eq!(state.selected_schedule, Some(0));
+            assert_eq!(state.draft.schedules[0].name, "计划 1");
+            assert_eq!(state.draft.schedules[0].freq_type, 4);
+        }
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "删除计划");
+        {
+            let state = app.agent_job_dialog.as_ref().unwrap();
+            assert!(state.draft.schedules.is_empty());
+            assert_eq!(state.selected_schedule, None);
+        }
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_dialog_step_advanced_editor_is_exposed() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-step");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        let mut time = 0.0;
+        let _ = agent_job_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "步骤");
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "添加步骤");
+
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in [
+            "步骤名称",
+            "类型",
+            "数据库",
+            "运行身份（代理）",
+            "数据库用户名",
+            "命令",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "step basic editor must show {expected}: {texts:?}"
+            );
+        }
+
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "高级");
+        assert_eq!(
+            app.agent_job_dialog.as_ref().unwrap().step_page,
+            AgentJobStepPage::Advanced
+        );
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in [
+            "成功时操作",
+            "失败时操作",
+            "重试次数",
+            "重试间隔（分钟）",
+            "操作系统运行优先级",
+            "命令执行成功代码",
+            "输出文件",
+            "附加参数",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "step advanced editor must show {expected}: {texts:?}"
+            );
+        }
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_dialog_schedule_controls_and_summary_are_exposed() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-schedule");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        let mut time = 0.0;
+        let _ = agent_job_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "计划");
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "添加计划");
+
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in [
+            "计划名称",
+            "已启用",
+            "安排方式",
+            "重复执行",
+            "一次性",
+            "计划类型",
+            "每天间隔（天）",
+            "每日频率",
+            "执行时间",
+            "持续时间",
+            "开始日期",
+            "无结束日期",
+            "结束日期",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "schedule editor must show {expected}: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.starts_with("摘要：每天 00:00:00")),
+            "default daily schedule summary must be visible: {texts:?}"
+        );
+
+        {
+            let state = app.agent_job_dialog.as_mut().unwrap();
+            let schedule = &mut state.draft.schedules[0];
+            schedule.freq_subday_type = 4;
+            schedule.freq_subday_interval = 10;
+            schedule.active_start_time = "010000".into();
+            schedule.active_end_time = "050000".into();
+        }
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in ["间隔", "开始时间", "结束时间"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "sub-day recurring schedule must show {expected}: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("摘要：每天，每 10 分钟")),
+            "sub-day summary must mention interval: {texts:?}"
+        );
+
+        {
+            let state = app.agent_job_dialog.as_mut().unwrap();
+            let schedule = &mut state.draft.schedules[0];
+            schedule.set_one_time(true);
+            schedule.active_start_date = "20261221".into();
+            schedule.active_start_time = "023000".into();
+        }
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in ["发生日期", "发生时间"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "one-time schedule must show {expected}: {texts:?}"
+            );
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("摘要：一次性 2026-12-21 02:30:00")),
+            "one-time summary must show date and time: {texts:?}"
+        );
+
+        {
+            let state = app.agent_job_dialog.as_mut().unwrap();
+            let schedule = &mut state.draft.schedules[0];
+            schedule.set_one_time(false);
+            schedule.set_freq_type(32);
+            schedule.freq_interval = 1;
+            schedule.freq_relative_interval = 16;
+            schedule.freq_recurrence_factor = 1;
+            schedule.freq_subday_type = 1;
+            schedule.active_start_time = "030000".into();
+        }
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in ["每月", "反复出现（月）", "执行时间"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "monthly relative schedule must show {expected}: {texts:?}"
+            );
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("摘要：每月最后一个周日 03:00:00")),
+            "monthly relative summary must update: {texts:?}"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_dialog_reorders_steps_with_up_down_buttons() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-reorder");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        let mut time = 0.0;
+        let _ = agent_job_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "步骤");
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "添加步骤");
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "添加步骤");
+        {
+            let state = app.agent_job_dialog.as_mut().unwrap();
+            state.draft.steps[0].name = "第一步".into();
+            state.draft.steps[0].command = "SELECT 1;".into();
+            state.draft.steps[1].name = "第二步".into();
+            state.draft.steps[1].command = "SELECT 2;".into();
+        }
+        let _ = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "上移");
+        {
+            let state = app.agent_job_dialog.as_ref().unwrap();
+            let names: Vec<&str> = state
+                .draft
+                .steps
+                .iter()
+                .map(|step| step.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["第二步", "第一步"]);
+            assert_eq!(state.selected_step, Some(0));
+            assert_eq!(state.draft.steps[0].step_id, 1);
+            assert_eq!(state.draft.steps[1].step_id, 2);
+            assert_eq!(state.draft.start_step_id, 2);
+        }
+
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "下移");
+        {
+            let state = app.agent_job_dialog.as_ref().unwrap();
+            let names: Vec<&str> = state
+                .draft
+                .steps
+                .iter()
+                .map(|step| step.name.as_str())
+                .collect();
+            assert_eq!(names, vec!["第一步", "第二步"]);
+            assert_eq!(state.selected_step, Some(1));
+            assert_eq!(state.draft.start_step_id, 1);
+        }
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+    #[test]
+    fn mssql_job_dialog_notifications_and_targets_are_exposed() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-notify");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        let mut time = 0.0;
+        let _ = agent_job_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "通知");
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in [
+            "写入 Windows 应用程序事件日志",
+            "电子邮件",
+            "寻呼",
+            "网络发送",
+            "作业完成时自动删除",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "notifications page must show {expected}: {texts:?}"
+            );
+        }
+
+        {
+            let draft = &mut app.agent_job_dialog.as_mut().unwrap().draft;
+            draft.notify_level_email = 2;
+            draft.notify_email_operator = "ops@example.com".into();
+        }
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in ["操作员", "ops@example.com", "通知时机"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "enabled email notification must show {expected}: {texts:?}"
+            );
+        }
+
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "目标");
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in [
+            "目标为本地服务器",
+            "目标为多台服务器（MSX）",
+            "作业将在本地服务器 (local) 上运行。",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "targets page must show {expected}: {texts:?}"
+            );
+        }
+        {
+            let draft = &mut app.agent_job_dialog.as_mut().unwrap().draft;
+            draft.multi_server = true;
+            draft.targets = vec!["srv1".into(), "srv2".into()];
+        }
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in ["添加目标", "1. srv1", "2. srv2", "移除"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "multi-server targets page must show {expected}: {texts:?}"
+            );
+        }
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_dialog_validation_error_switches_to_page_and_stays_open() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-invalid");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        let mut time = 0.0;
+        let _ = agent_job_dialog_frame(&ctx, &mut app, vec![], &mut time);
+
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "创建");
+        {
+            let state = app.agent_job_dialog.as_ref().expect("dialog stays open");
+            assert_eq!(state.draft.page, AgentJobPage::General);
+            assert_eq!(state.error.as_deref(), Some("作业名称不能为空。"));
+        }
+
+        {
+            let state = app.agent_job_dialog.as_mut().unwrap();
+            state.draft.name = "nightly".into();
+            state.add_step();
+            state.draft.page = AgentJobPage::Schedules;
+        }
+        let _ = agent_job_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "创建");
+        {
+            let state = app.agent_job_dialog.as_ref().expect("dialog stays open");
+            assert_eq!(state.draft.page, AgentJobPage::Steps);
+            assert_eq!(state.error.as_deref(), Some("步骤「步骤 1」缺少命令。"));
+            assert_eq!(state.draft.name, "nightly");
+            assert_eq!(state.draft.steps.len(), 1);
+        }
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        assert!(
+            texts.iter().any(|text| text == "步骤「步骤 1」缺少命令。"),
+            "validation error must be visible: {texts:?}"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_dialog_preview_and_copy_script() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-preview");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        {
+            let state = app.agent_job_dialog.as_mut().unwrap();
+            state.draft.name = "nightly".into();
+            let step = state.add_step();
+            state.draft.steps[step].command = "SELECT 1;".into();
+        }
+        let mut time = 0.0;
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        assert!(
+            texts.iter().any(|text| text == "SQL 预览"),
+            "SQL preview heading must be visible: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| {
+                text.contains("USE [msdb]")
+                    && text.contains("msdb.dbo.sp_add_job")
+                    && text.contains("msdb.dbo.sp_add_jobstep")
+            }),
+            "SQL preview must render generated create script: {texts:?}"
+        );
+
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "复制脚本");
+        {
+            let state = app.agent_job_dialog.as_ref().expect("dialog stays open");
+            assert_eq!(state.message.as_deref(), Some("已复制创建脚本"));
+            assert!(state.error.is_none());
+        }
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        assert!(texts.iter().any(|text| text == "已复制创建脚本"));
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    fn sample_loaded_agent_job(connection_id: u64) -> AgentJobDraft {
+        let info = AgentJobCreateInfo {
+            name: "nightly's job".into(),
+            enabled: false,
+            description: "夜间批处理".into(),
+            owner_login_name: "sa".into(),
+            category_name: "[Uncategorized (Local)]".into(),
+            notify_level_eventlog: 2,
+            notify_level_email: 1,
+            notify_level_netsend: 0,
+            notify_level_page: 0,
+            delete_level: 0,
+            start_step_id: 1,
+            notify_email_operator: "ops".into(),
+            notify_netsend_operator: String::new(),
+            notify_page_operator: String::new(),
+        };
+        let steps = vec![AgentJobStepInfo {
+            step_id: 1,
+            step_name: "步骤 1".into(),
+            subsystem: "TSQL".into(),
+            command: "SELECT 1;".into(),
+            additional_parameters: String::new(),
+            cmdexec_success_code: 0,
+            on_success_action: 1,
+            on_success_step_id: 0,
+            on_fail_action: 2,
+            on_fail_step_id: 0,
+            database_name: "master".into(),
+            database_user_name: String::new(),
+            retry_attempts: 0,
+            retry_interval: 0,
+            os_run_priority: 0,
+            output_file_name: String::new(),
+            flags: 0,
+            proxy_name: String::new(),
+        }];
+        let schedules = vec![AgentJobScheduleInfo {
+            name: "每日计划".into(),
+            enabled: true,
+            freq_type: 4,
+            freq_interval: 1,
+            freq_subday_type: 1,
+            freq_subday_interval: 0,
+            freq_relative_interval: 0,
+            freq_recurrence_factor: 0,
+            active_start_date: 20261221,
+            active_end_date: 99991231,
+            active_start_time: 20000,
+            active_end_time: 235959,
+        }];
+        let servers = vec!["(local)".to_string()];
+        let alerts = vec![AgentJobAlert {
+            name: "Severity 17".into(),
+            severity: 17,
+            message_id: 50001,
+        }];
+        super::agent_job_ui::agent_job_draft_from_loaded(
+            connection_id,
+            &info,
+            &steps,
+            &schedules,
+            &servers,
+            alerts,
+        )
+    }
+
+    #[test]
+    fn mssql_job_dialog_edit_mode_loads_saved_values_and_update_sql() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-edit");
+        let draft = sample_loaded_agent_job(id);
+        assert!(draft.is_edit());
+        assert_eq!(draft.name, "nightly's job");
+        assert!(!draft.enabled);
+        assert_eq!(draft.description, "夜间批处理");
+        assert_eq!(draft.owner_login, "sa");
+        assert_eq!(draft.category, "[Uncategorized (Local)]");
+        assert_eq!(draft.notify_level_email, 1);
+        assert_eq!(draft.notify_email_operator, "ops");
+        assert_eq!(draft.start_step_id, 1);
+        assert_eq!(draft.steps.len(), 1);
+        assert_eq!(draft.steps[0].name, "步骤 1");
+        assert_eq!(draft.steps[0].command, "SELECT 1;");
+        assert_eq!(draft.steps[0].database_name, "master");
+        assert_eq!(draft.schedules.len(), 1);
+        assert_eq!(draft.schedules[0].name, "每日计划");
+        assert_eq!(draft.schedules[0].active_start_date, "20261221");
+        assert_eq!(draft.schedules[0].active_start_time, "020000");
+        assert_eq!(draft.schedules[0].active_end_time, "235959");
+        assert!(!draft.multi_server);
+        assert_eq!(draft.targets, vec!["(local)".to_string()]);
+        assert_eq!(draft.alerts.len(), 1);
+        assert_eq!(draft.alerts[0].severity, 17);
+        let original = draft.original.as_ref().expect("original job");
+        assert_eq!(original.name, "nightly's job");
+        assert_eq!(original.step_ids, vec![1]);
+        assert_eq!(original.schedule_names, vec!["每日计划".to_string()]);
+        assert_eq!(original.targets, vec!["(local)".to_string()]);
+
+        let expected_sql = draft.update_sql().unwrap();
+        for expected in [
+            "SELECT @jobId = job_id FROM msdb.dbo.sysjobs WHERE name = N'nightly''s job'",
+            "msdb.dbo.sp_update_job @job_id = @jobId",
+            "msdb.dbo.sp_update_jobstep @job_id = @jobId",
+            "msdb.dbo.sp_detach_schedule @job_id = @jobId, @schedule_name = N'每日计划'",
+            "msdb.dbo.sp_add_jobschedule",
+        ] {
+            assert!(expected_sql.contains(expected), "missing {expected}: {expected_sql}");
+        }
+        assert!(!expected_sql.contains("@new_name"));
+
+        app.agent_job_dialog = Some(AgentJobDialogState::new(draft));
+        let mut time = 0.0;
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        for expected in ["编辑作业 · nightly's job", "保存", "nightly's job", "夜间批处理"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "edit dialog must show {expected}: {texts:?}"
+            );
+        }
+
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "步骤");
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        assert!(
+            texts.iter().any(|text| text.contains("步骤 1")),
+            "edit dialog steps page must show saved step: {texts:?}"
+        );
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "计划");
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        assert!(
+            texts.iter().any(|text| text.contains("每日计划")),
+            "edit dialog schedules page must show saved schedule: {texts:?}"
+        );
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "警报");
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Severity 17 · 严重性 17 · 消息 50001"),
+            "edit dialog alerts page must show linked alerts: {texts:?}"
+        );
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "通知");
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        assert!(
+            texts.iter().any(|text| text == "ops"),
+            "edit dialog notifications page must show saved operator: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| {
+                text.contains("USE [msdb]")
+                    && text.contains("msdb.dbo.sp_update_job")
+                    && text.contains("@jobId")
+            }),
+            "edit dialog preview must show update SQL: {texts:?}"
+        );
+
+        {
+            let state = app.agent_job_dialog.as_mut().unwrap();
+            state.draft.name = "renamed job".into();
+        }
+        let _ = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        let state = app.agent_job_dialog.as_ref().unwrap();
+        let preview = state.preview_sql().unwrap();
+        assert!(preview.contains("@new_name=N'renamed job'"), "{preview}");
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_dialog_submit_failure_keeps_open_with_error() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-save-fail");
+        app.handle_tree_action(&ctx, TreeAction::NewAgentJob(id));
+        {
+            let state = app.agent_job_dialog.as_mut().unwrap();
+            state.draft.name = "nightly".into();
+            let step = state.add_step();
+            state.draft.steps[step].command = "SELECT 1;".into();
+        }
+        let mut time = 0.0;
+        let _ = agent_job_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        click_agent_job_dialog_button(&ctx, &mut app, &mut time, "创建");
+        let state = app.agent_job_dialog.as_ref().expect("dialog stays open");
+        assert_eq!(state.draft.name, "nightly");
+        assert_eq!(state.draft.steps.len(), 1);
+        let error = state.error.as_deref().expect("execution error");
+        assert!(error.contains("保存作业失败"), "{error}");
+        assert!(error.contains("缺少密码"), "{error}");
+        let texts = rendered_agent_job_texts(&ctx, &mut app, &mut time);
+        assert!(
+            texts.iter().any(|text| text.contains("保存作业失败")),
+            "execution error must be visible: {texts:?}"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_dialog_edit_entry_failure_reports_status() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-edit-fail");
+        app.handle_tree_action(&ctx, TreeAction::EditAgentJob(id, "nightly".into()));
+        assert!(app.agent_job_dialog.is_none());
+        assert!(app.status.contains("打开作业「nightly」失败"), "{}", app.status);
+        assert!(app.status.contains("缺少密码"), "{}", app.status);
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    fn agent_log_dialog_frame(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
+        *time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            time: Some(*time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| app.show_agent_log_dialog(ui.ctx()));
+        output.textures_delta.clear();
+        output
+    }
+
+    #[test]
+    fn mssql_job_log_dialog_opens_and_renders_entries() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-logs");
+        app.handle_tree_action(
+            &ctx,
+            TreeAction::ViewAgentLogs(id, Some("DB nightly".into())),
+        );
+        assert_eq!(app.status, "已打开作业日志 · DB nightly");
+        let state = app.agent_log_dialog.as_ref().expect("log dialog");
+        assert_eq!(state.connection_id, id);
+        assert_eq!(state.job.as_deref(), Some("DB nightly"));
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("缺少密码")),
+            "missing password must be reported: {:?}",
+            state.error
+        );
+
+        let mut time = 0.0;
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        for expected in [
+            "作业日志",
+            "mssql-logs · 作业「DB nightly」 · 最近 200 条",
+            "共 0 条记录",
+            "刷新",
+            "关闭",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "log dialog must show {expected}: {texts:?}"
+            );
+        }
+        assert!(
+            texts.iter().any(|text| text.contains("读取作业日志失败：")),
+            "log load error must be visible: {texts:?}"
+        );
+        assert!(accesskit_button_rect(&output, "刷新").is_some());
+
+        {
+            let state = app.agent_log_dialog.as_mut().unwrap();
+            state.error = None;
+            state.entries = vec![
+                AgentJobLogEntry {
+                    job_name: "DB nightly".into(),
+                    run_date: "20261221".into(),
+                    run_time: "230000".into(),
+                    step_id: 0,
+                    step_name: "(作业结果)".into(),
+                    run_status: 1,
+                    message: "完成".into(),
+                },
+                AgentJobLogEntry {
+                    job_name: "DB nightly".into(),
+                    run_date: "20261221".into(),
+                    run_time: "020000".into(),
+                    step_id: 1,
+                    step_name: "步骤 1".into(),
+                    run_status: 0,
+                    message: "磁盘已满".into(),
+                },
+            ];
+        }
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        for expected in [
+            "共 2 条记录",
+            "运行时间",
+            "作业",
+            "步骤",
+            "状态",
+            "消息",
+            "2026-12-21 23:00:00",
+            "2026-12-21 02:00:00",
+            "DB nightly",
+            "0 · (作业结果)",
+            "1 · 步骤 1",
+            "成功",
+            "失败",
+            "完成",
+            "磁盘已满",
+        ] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "log dialog must render {expected}: {texts:?}"
+            );
+        }
+
+        app.agent_log_dialog = None;
+        app.handle_tree_action(&ctx, TreeAction::ViewAgentLogs(id, None));
+        let state = app.agent_log_dialog.as_ref().expect("agent log dialog");
+        assert_eq!(state.job, None);
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "mssql-logs · SQL Server Agent · 最近 200 条"),
+            "agent-level log dialog subtitle must be visible: {texts:?}"
         );
 
         drop(app);

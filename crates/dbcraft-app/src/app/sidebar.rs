@@ -1062,10 +1062,16 @@ impl DbCraftApp {
                 self.load_agent_jobs_async(ctx, id);
             }
             TreeAction::NewAgentJob(id) => {
+                self.open_new_agent_job_dialog(id);
+            }
+            TreeAction::EditAgentJob(id, job) => {
+                self.open_edit_agent_job_dialog(id, &job);
+            }
+            TreeAction::AgentJobDemo(id) => {
                 self.open_agent_job_demo(id);
             }
-            TreeAction::OpenAgentJob(id, job) => {
-                self.open_agent_job_tab(id, &job);
+            TreeAction::ViewAgentLogs(id, job) => {
+                self.open_agent_log_dialog(id, job);
             }
             TreeAction::CreateAgentJobScript(id, job) => {
                 self.open_agent_job_create_sql(id, &job);
@@ -2230,325 +2236,6 @@ impl DbCraftApp {
         }
         if let Some(action) = action {
             self.handle_tree_action(ui.ctx(), action);
-        }
-    }
-
-    fn open_agent_job_tab(&mut self, connection_id: u64, job_name: &str) {
-        if let Some(index) = self.tabs.iter().position(|tab| {
-            tab.agent_job.as_ref().is_some_and(|detail| {
-                detail.connection_id == connection_id && detail.job == job_name
-            })
-        }) {
-            self.active_tab = Some(index);
-            return;
-        }
-        let snapshot = self
-            .tree_states
-            .get(&connection_id)
-            .and_then(|state| match &state.agent.jobs {
-                Some(Ok(jobs)) => jobs.iter().find(|job| job.name == job_name).cloned(),
-                _ => None,
-            });
-        let Some(index) = self.create_empty_query_tab(connection_id, None) else {
-            return;
-        };
-        if let Some(tab) = self.tabs.get_mut(index) {
-            tab.title = format!("作业 · {job_name}");
-            tab.summary = "SQL Server Agent 作业详情".into();
-            tab.results.clear();
-            tab.error = None;
-            tab.agent_job = Some(AgentJobTabState {
-                connection_id,
-                job: job_name.to_string(),
-                snapshot,
-                history: None,
-                message: None,
-            });
-        }
-        self.active_tab = Some(index);
-        self.status = format!("已打开作业 · {job_name}");
-    }
-
-    /// Renders the active SQL Server Agent job detail tab.
-    pub(super) fn show_agent_detail_tab(&mut self, ui: &mut egui::Ui) {
-        let Some(index) = self.active_tab else {
-            return;
-        };
-        let Some(tab) = self.tabs.get(index) else {
-            return;
-        };
-        let Some(detail) = tab.agent_job.as_ref() else {
-            return;
-        };
-        let connection_id = detail.connection_id;
-        let job_name = detail.job.clone();
-        let connection_name = tab.connection_name.clone();
-        let mut snapshot = detail.snapshot.clone();
-        let mut history = detail.history.clone();
-        let mut message = detail.message.clone();
-        if let Some(state) = self.tree_states.get(&connection_id)
-            && let Some(Ok(jobs)) = &state.agent.jobs
-            && let Some(job) = jobs.iter().find(|job| job.name == job_name)
-        {
-            snapshot = Some(job.clone());
-        }
-        let tokens = Tokens::of(ui.ctx());
-        let loading_jobs = self
-            .tree_states
-            .get(&connection_id)
-            .is_some_and(|state| state.agent.loading);
-        let mut run_action: Option<AgentAction> = None;
-        let mut confirm_action: Option<AgentAction> = None;
-        let mut refresh = false;
-        let mut reload_history = false;
-        let mut copy_script: Option<String> = None;
-        let mut copy_name = false;
-        egui::Frame::new()
-            .fill(tokens.surface.canvas)
-            .inner_margin(egui::Margin::same(18))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!("作业 · {job_name}"))
-                                .strong()
-                                .size(16.0)
-                                .color(tokens.text.strong),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{connection_name} · SQL Server Agent"
-                            ))
-                            .size(11.0)
-                            .color(tokens.text.muted),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if pane_button(
-                            ui,
-                            "刷新作业",
-                            PaneButtonKind::Default,
-                            !loading_jobs,
-                            &tokens,
-                        )
-                        .clicked()
-                        {
-                            refresh = true;
-                        }
-                        if pane_button(
-                            ui,
-                            "刷新历史",
-                            PaneButtonKind::Default,
-                            true,
-                            &tokens,
-                        )
-                        .clicked()
-                        {
-                            reload_history = true;
-                        }
-                    });
-                });
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    let Some(job) = &snapshot else {
-                        ui.label(
-                            egui::RichText::new("作业信息尚未加载，可点击「刷新作业」")
-                                .color(tokens.text.muted),
-                        );
-                        return;
-                    };
-                    if job.enabled {
-                        ui.colored_label(tokens.status.success, "已启用");
-                    } else {
-                        ui.colored_label(tokens.status.warning, "已禁用");
-                    }
-                    if job.running {
-                        ui.colored_label(tokens.accent.default, "运行中");
-                    } else {
-                        ui.weak("空闲");
-                    }
-                    if job.multi_server {
-                        ui.colored_label(tokens.accent.default, "多服务器（MSX）");
-                    } else {
-                        ui.weak("本地服务器");
-                    }
-                });
-                ui.add_space(10.0);
-                if let Some(error) = history.as_ref().and_then(|result| result.as_ref().err()) {
-                    ui.colored_label(tokens.status.danger, format!("读取作业历史失败：{error}"));
-                }
-                if let Some(note) = &message {
-                    ui.label(egui::RichText::new(note).size(11.0).color(tokens.text.muted));
-                }
-                ui.separator();
-                if let Some(job) = &snapshot {
-                    egui::Grid::new(("agent-tab-meta", connection_id))
-                        .num_columns(2)
-                        .spacing([18.0, 8.0])
-                        .show(ui, |ui| {
-                            ui.weak("作业名称");
-                            ui.label(&job.name);
-                            ui.end_row();
-                            ui.weak("状态");
-                            ui.label(if job.enabled { "已启用" } else { "已禁用" });
-                            ui.end_row();
-                            ui.weak("当前运行");
-                            ui.label(if job.running { "运行中" } else { "空闲" });
-                            ui.end_row();
-                            ui.weak("目标服务器");
-                            ui.label(if job.multi_server {
-                                "多服务器作业（MSX）"
-                            } else {
-                                "本地服务器"
-                            });
-                            ui.end_row();
-                            ui.weak("上次运行");
-                            ui.label(job.last_run_at.as_deref().unwrap_or("暂无记录"));
-                            ui.end_row();
-                            ui.weak("描述");
-                            ui.label(if job.description.trim().is_empty() {
-                                "（无）"
-                            } else {
-                                job.description.trim()
-                            });
-                            ui.end_row();
-                        });
-                    ui.add_space(12.0);
-                    ui.horizontal_wrapped(|ui| {
-                        if pane_button(
-                            ui,
-                            "启动",
-                            PaneButtonKind::Default,
-                            job.enabled && !job.running && !loading_jobs,
-                            &tokens,
-                        )
-                        .on_hover_text("启动该作业（立即执行，无需确认）")
-                        .clicked()
-                        {
-                            run_action = Some(AgentAction::Start);
-                        }
-                        if pane_button(
-                            ui,
-                            "停止",
-                            PaneButtonKind::Default,
-                            job.running && !loading_jobs,
-                            &tokens,
-                        )
-                        .on_hover_text("停止正在运行的作业（会先确认）")
-                        .clicked()
-                        {
-                            confirm_action = Some(AgentAction::Stop);
-                        }
-                        if pane_button(
-                            ui,
-                            "启用",
-                            PaneButtonKind::Default,
-                            !job.enabled && !loading_jobs,
-                            &tokens,
-                        )
-                        .clicked()
-                        {
-                            run_action = Some(AgentAction::Enable);
-                        }
-                        if pane_button(
-                            ui,
-                            "禁用",
-                            PaneButtonKind::Default,
-                            job.enabled && !loading_jobs,
-                            &tokens,
-                        )
-                        .on_hover_text("禁用后该作业的后续计划不再运行（会先确认）")
-                        .clicked()
-                        {
-                            confirm_action = Some(AgentAction::Disable);
-                        }
-                        if pane_button(
-                            ui,
-                            "复制 sp_update_job 脚本",
-                            PaneButtonKind::Default,
-                            true,
-                            &tokens,
-                        )
-                        .clicked()
-                        {
-                            copy_script = Some(mssql_agent_update_script(&job_name));
-                        }
-                        if pane_button(
-                            ui,
-                            "复制作业名",
-                            PaneButtonKind::Default,
-                            true,
-                            &tokens,
-                        )
-                        .clicked()
-                        {
-                            copy_name = true;
-                        }
-                    });
-                }
-                ui.add_space(14.0);
-                ui.separator();
-                ui.strong("最近历史");
-                ui.weak("来自 msdb.dbo.sysjobhistory，最多 20 条");
-                ui.add_space(6.0);
-                match &history {
-                    None => {
-                        ui.label(
-                            egui::RichText::new("正在加载最近历史…")
-                                .size(11.0)
-                                .color(tokens.text.muted),
-                        );
-                    }
-                    Some(Ok(lines)) if lines.is_empty() => {
-                        ui.weak("暂无历史记录");
-                    }
-                    Some(Ok(lines)) => {
-                        egui::ScrollArea::vertical()
-                            .id_salt(("agent-tab-history", connection_id))
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                for line in lines {
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(tokens.text.default),
-                                    );
-                                }
-                            });
-                    }
-                    Some(Err(_)) => {}
-                }
-            });
-        if refresh {
-            self.load_agent_jobs_async(ui.ctx(), connection_id);
-            reload_history = true;
-        }
-        if copy_name {
-            ui.ctx().copy_text(job_name.clone());
-            message = Some("已复制作业名".into());
-        }
-        if let Some(script) = copy_script {
-            ui.ctx().copy_text(script);
-            message = Some("已复制 sp_update_job 脚本".into());
-        }
-        if let Some(action) = confirm_action {
-            self.pending_agent_confirm = Some((connection_id, job_name.clone(), action));
-        } else if let Some(action) = run_action {
-            self.run_tree_agent_action(ui.ctx(), connection_id, &job_name, action);
-            message = Some(format!("{}已提交", action.label()));
-            reload_history = true;
-        }
-        if reload_history || history.is_none() {
-            history = Some(self.load_agent_history(connection_id, &job_name));
-        }
-        if let Some(tab) = self.tabs.get_mut(index)
-            && let Some(detail) = tab.agent_job.as_mut()
-        {
-            detail.snapshot = snapshot;
-            detail.history = history;
-            detail.message = message;
         }
     }
 
@@ -6328,8 +6015,16 @@ impl<'a> TreeUi<'a> {
             .on_hover_text("SQL Server Agent 作业（监控 + 启停/启用/禁用）");
         let mut agent_menu_action: Option<TreeAction> = None;
         response.clone().context_menu(|ui| {
-            if ui.button("创建作业").clicked() {
+            if ui.button("新建作业…").clicked() {
                 agent_menu_action = Some(TreeAction::NewAgentJob(connection_id));
+                ui.close();
+            }
+            if ui.button("查看作业日志…").clicked() {
+                agent_menu_action = Some(TreeAction::ViewAgentLogs(connection_id, None));
+                ui.close();
+            }
+            if ui.button("创建作业示例…").clicked() {
+                agent_menu_action = Some(TreeAction::AgentJobDemo(connection_id));
                 ui.close();
             }
         });
@@ -6386,8 +6081,16 @@ impl<'a> TreeUi<'a> {
         let _ = jobs_response.clone().on_hover_text("展开/收起作业列表");
         let mut jobs_menu_action: Option<TreeAction> = None;
         jobs_response.clone().context_menu(|ui| {
-            if ui.button("创建作业").clicked() {
+            if ui.button("新建作业…").clicked() {
                 jobs_menu_action = Some(TreeAction::NewAgentJob(connection_id));
+                ui.close();
+            }
+            if ui.button("查看作业日志…").clicked() {
+                jobs_menu_action = Some(TreeAction::ViewAgentLogs(connection_id, None));
+                ui.close();
+            }
+            if ui.button("创建作业示例…").clicked() {
+                jobs_menu_action = Some(TreeAction::AgentJobDemo(connection_id));
                 ui.close();
             }
         });
@@ -6458,7 +6161,7 @@ impl<'a> TreeUi<'a> {
                     if let Some(last) = &job.last_run_at {
                         tooltip.push_str(&format!("\n上次运行：{last}"));
                     }
-                    tooltip.push_str("\n单击选中，双击打开详情");
+                    tooltip.push_str("\n单击选中，双击编辑作业");
                     if !job.description.trim().is_empty() {
                         tooltip.push_str(&format!("\n{}", job.description.trim()));
                     }
@@ -6467,7 +6170,7 @@ impl<'a> TreeUi<'a> {
                     self.push_nav(
                         job_nav_key,
                         connection_id,
-                        Some(TreeAction::OpenAgentJob(connection_id, job.name.clone())),
+                        Some(TreeAction::EditAgentJob(connection_id, job.name.clone())),
                         response.rect,
                     );
                     if response.double_clicked() {
@@ -6475,7 +6178,7 @@ impl<'a> TreeUi<'a> {
                             state.agent.selected_job = Some(job.name.clone());
                         }
                         *self.action =
-                            Some(TreeAction::OpenAgentJob(connection_id, job.name.clone()));
+                            Some(TreeAction::EditAgentJob(connection_id, job.name.clone()));
                     } else if response.clicked()
                         && let Some(state) = self.states.get_mut(&connection_id)
                     {
@@ -6486,10 +6189,17 @@ impl<'a> TreeUi<'a> {
                     let mut menu_action: Option<TreeAction> = None;
                     response.clone().context_menu(|ui| {
                         let tokens = Tokens::of(ui.ctx());
-                        if ui.button("打开详情").clicked() {
-                            menu_action = Some(TreeAction::OpenAgentJob(
+                        if ui.button("编辑作业…").clicked() {
+                            menu_action = Some(TreeAction::EditAgentJob(
                                 profile_owned.id,
                                 job_menu.name.clone(),
+                            ));
+                            ui.close();
+                        }
+                        if ui.button("查看作业日志…").clicked() {
+                            menu_action = Some(TreeAction::ViewAgentLogs(
+                                profile_owned.id,
+                                Some(job_menu.name.clone()),
                             ));
                             ui.close();
                         }
@@ -6775,5 +6485,100 @@ mod tests {
         ];
         assert!(session.execute_params_batch(&batch).is_err());
         assert_eq!(inner.executed.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn agent_job_row_double_click_requests_edit_dialog() {
+        let mut states = HashMap::new();
+        let mut state = ConnectionTreeState::new(false);
+        state.status = TreeStatus::Ready;
+        state.agent = AgentTreeState {
+            expanded: true,
+            jobs_expanded: true,
+            jobs: Some(Ok(vec![AgentJob {
+                name: "nightly".into(),
+                enabled: true,
+                description: String::new(),
+                multi_server: false,
+                last_run_at: None,
+                running: false,
+            }])),
+            loading: false,
+            selected_job: None,
+            last_loaded: Some(std::time::Instant::now()),
+        };
+        states.insert(1, state);
+
+        let mut connection = profile(1, "mssql", None);
+        connection.kind = ConnectionKind::Mssql;
+
+        let mut collapsed_nodes = Vec::new();
+        let mut action = None;
+        let mut tree_changed = false;
+        let mut pending_collapse = None;
+        let mut group_rename = None;
+        let active_sessions = HashSet::new();
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(240.0, 240.0));
+        // Three rows stacked top-to-bottom without item spacing:
+        // SQL Server Agent, 作业, then the job row.
+        let job_pos = egui::pos2(100.0, 60.0);
+        let mut time = 0.0;
+
+        let mut frame = |events: Vec<egui::Event>, time: &mut f64| {
+            *time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let mut tree = TreeUi {
+                    states: &mut states,
+                    collapsed_nodes: &mut collapsed_nodes,
+                    active_connection_id: None,
+                    browse_connection_id: None,
+                    search: "",
+                    dark: false,
+                    active_sessions: &active_sessions,
+                    action: &mut action,
+                    tree_changed: &mut tree_changed,
+                    pending_collapse: &mut pending_collapse,
+                    group_rename: &mut group_rename,
+                    nav_items: Vec::new(),
+                };
+                tree.render_agent_section(ui, &connection, 0);
+            });
+            output.textures_delta.clear();
+        };
+
+        frame(vec![], &mut time);
+        frame(vec![egui::Event::PointerMoved(job_pos)], &mut time);
+        let button = |pressed| egui::Event::PointerButton {
+            pos: job_pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        for _ in 0..2 {
+            frame(vec![button(true)], &mut time);
+            frame(vec![button(false)], &mut time);
+        }
+        drop(frame);
+
+        match action {
+            Some(TreeAction::EditAgentJob(id, job)) if id == 1 && job == "nightly" => {}
+            Some(TreeAction::EditAgentJob(id, job)) => {
+                panic!("unexpected edit target: {id} {job}")
+            }
+            Some(_) => panic!("double-clicking a job row must open the edit dialog"),
+            None => panic!("double-clicking a job row must select an edit action"),
+        }
+        assert_eq!(
+            states.get(&1).and_then(|state| state.agent.selected_job.as_deref()),
+            Some("nightly")
+        );
     }
 }
