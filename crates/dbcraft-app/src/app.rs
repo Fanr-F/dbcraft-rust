@@ -275,8 +275,6 @@ pub struct DbCraftApp {
     trigger_dialog: Option<TriggerDraft>,
     tab_rename_dialog: Option<TabRenameDraft>,
     table_comment_dialog: Option<TableCommentDraft>,
-    rename_dialog: Option<RenameDraft>,
-    group_dialog: Option<GroupDraft>,
     server_dialog: Option<ServerDraft>,
     export_job: Option<ExportJob>,
     export_dialog: Option<ExportDraft>,
@@ -897,7 +895,6 @@ enum TreeAction {
     TableData(u64, TableRef),
     ShowDdl(u64, TableRef),
     ExportDatabase(u64, Option<String>),
-    ExportMysqlUsers(u64),
     CreateIndex(u64, TableRef),
     EditIndex(u64, TableRef, crate::metadata::IndexMeta),
     DropIndex(u64, TableRef, String),
@@ -923,8 +920,6 @@ enum TreeAction {
     RebuildTable(u64, TableRef),
     TruncateTable(u64, TableRef),
     EditTableComment(u64, TableRef),
-    Rename(u64),
-    Group(u64),
     ExportConnections,
     ImportConnections,
     OpenObjectSearch(String),
@@ -1107,16 +1102,6 @@ struct CreateTableDraft {
     name: String,
     columns: Vec<NewColumn>,
     error: Option<String>,
-}
-
-struct RenameDraft {
-    connection_id: u64,
-    name: String,
-}
-
-struct GroupDraft {
-    connection_id: u64,
-    group: String,
 }
 
 struct ExportDraft {
@@ -1643,8 +1628,6 @@ impl DbCraftApp {
             trigger_dialog: None,
             tab_rename_dialog: None,
             table_comment_dialog: None,
-            rename_dialog: None,
-            group_dialog: None,
             server_dialog: None,
             export_job: None,
             export_dialog: None,
@@ -5302,26 +5285,6 @@ impl DbCraftApp {
         self.sync_completion_catalogs();
     }
 
-    fn rename_connection(&mut self, id: u64) {
-        let Some(profile) = self.connections.get(id) else {
-            return;
-        };
-        self.rename_dialog = Some(RenameDraft {
-            connection_id: id,
-            name: profile.name.clone(),
-        });
-    }
-
-    fn group_connection(&mut self, id: u64) {
-        let Some(profile) = self.connections.get(id) else {
-            return;
-        };
-        self.group_dialog = Some(GroupDraft {
-            connection_id: id,
-            group: profile.group.clone().unwrap_or_default(),
-        });
-    }
-
     fn move_to_group(&mut self, connection_id: u64, group: Option<String>) {
         let group = group.filter(|group| !group.is_empty());
         let Some(profile) = self.connections.get_mut(connection_id) else {
@@ -5336,45 +5299,6 @@ impl DbCraftApp {
             Some(name) => format!("已移动到分组 {name}"),
             None => "已移出分组".into(),
         };
-    }
-
-    fn apply_group(&mut self, draft: GroupDraft) {
-        let group = {
-            let value = draft.group.trim();
-            if value.is_empty() {
-                None
-            } else {
-                Some(value.to_string())
-            }
-        };
-        if let Some(profile) = self.connections.get_mut(draft.connection_id) {
-            profile.group = group.clone();
-        }
-        self.save_connections();
-        self.status = match group {
-            Some(name) => format!("已移动到分组 {name}"),
-            None => "已移出分组".into(),
-        };
-        self.group_dialog = None;
-    }
-
-    fn apply_rename(&mut self, draft: RenameDraft) {
-        let name = draft.name.trim();
-        if name.is_empty() {
-            self.rename_dialog = Some(draft);
-            return;
-        }
-        if let Some(profile) = self.connections.get_mut(draft.connection_id) {
-            profile.name = name.to_string();
-        }
-        for tab in &mut self.tabs {
-            if tab.connection_id == draft.connection_id {
-                tab.connection_name = name.to_string();
-            }
-        }
-        self.save_connections();
-        self.status = format!("已重命名为 {name}");
-        self.rename_dialog = None;
     }
 
     fn export_connections_dialog(&mut self) {
@@ -5869,39 +5793,6 @@ impl DbCraftApp {
         self.refresh_metadata(connection_id);
         self.sync_completion_catalogs();
         self.status = format!("{name} 当前库已切换为 {database}");
-    }
-
-    fn export_mysql_users(&mut self, connection_id: u64) {
-        let Some(profile) = self.connections.get(connection_id).cloned() else {
-            return;
-        };
-        if profile.kind != ConnectionKind::Mysql {
-            self.status = "用户与权限导出仅支持 MySQL".into();
-            return;
-        }
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name("mysql_users.sql")
-            .add_filter("SQL", &["sql"])
-            .set_title("导出 MySQL 用户与权限")
-            .save_file()
-        else {
-            return;
-        };
-        let Some(ServerConfig::Mysql(config)) = self.server_configs.get(&connection_id).cloned()
-        else {
-            self.status = "该 MySQL 连接缺少密码，请重新编辑连接".into();
-            return;
-        };
-        let outcome: Result<(), String> = (|| {
-            let session = MysqlSession::connect(config).map_err(|error| error.to_string())?;
-            let mut bytes = Vec::new();
-            crate::db_export::write_mysql_users(&session, &mut bytes)?;
-            std::fs::write(&path, bytes).map_err(|error| error.to_string())
-        })();
-        match outcome {
-            Ok(()) => self.status = format!("已导出 MySQL 用户与权限到 {}", path.display()),
-            Err(error) => self.status = format!("导出用户与权限失败：{error}"),
-        }
     }
 
     fn open_export_dialog(&mut self, connection_id: u64, database: Option<String>) {
@@ -14464,87 +14355,6 @@ impl DbCraftApp {
         }
     }
 
-    fn show_rename_window(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.rename_dialog.take() else {
-            return;
-        };
-        let mut open = true;
-        let mut save = false;
-        let mut cancelled = false;
-
-        reference_window("重命名连接")
-            .open(&mut open)
-            .default_width(420.0)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("名称");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.name)
-                            .desired_width(260.0)
-                            .hint_text("连接名称"),
-                    );
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(!draft.name.trim().is_empty(), egui::Button::new("保存"))
-                        .clicked()
-                    {
-                        save = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        cancelled = true;
-                    }
-                });
-            });
-
-        if save {
-            self.apply_rename(draft);
-        } else if open && !cancelled {
-            self.rename_dialog = Some(draft);
-        }
-    }
-
-    fn show_group_window(&mut self, ctx: &egui::Context) {
-        let Some(mut draft) = self.group_dialog.take() else {
-            return;
-        };
-        let mut open = true;
-        let mut save = false;
-        let mut cancelled = false;
-
-        reference_window("连接分组")
-            .open(&mut open)
-            .default_width(420.0)
-            .resizable(false)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("分组");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut draft.group)
-                            .desired_width(260.0)
-                            .hint_text("留空表示不分组"),
-                    );
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("保存").clicked() {
-                        save = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        cancelled = true;
-                    }
-                });
-            });
-
-        if save {
-            self.apply_group(draft);
-        } else if open && !cancelled {
-            self.group_dialog = Some(draft);
-        }
-    }
-
     fn show_index_window(&mut self, ctx: &egui::Context) {
         let Some(mut draft) = self.index_dialog.take() else {
             return;
@@ -19532,8 +19342,6 @@ impl eframe::App for DbCraftApp {
         self.show_routine_drop_modal(ui.ctx());
         self.show_view_edit_window(ui.ctx());
         self.show_table_comment_window(ui.ctx());
-        self.show_rename_window(ui.ctx());
-        self.show_group_window(ui.ctx());
         self.show_server_window(ui.ctx());
         self.show_insert_window(ui.ctx());
         self.show_delete_modal(ui.ctx());

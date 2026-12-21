@@ -792,9 +792,6 @@ impl DbCraftApp {
             TreeAction::ImportDatabase(id, database) => {
                 self.open_import_dialog(id, database);
             }
-            TreeAction::ExportMysqlUsers(id) => {
-                self.export_mysql_users(id);
-            }
             TreeAction::CreateIndex(id, table) => {
                 self.open_index_dialog(id, table);
             }
@@ -898,8 +895,6 @@ impl DbCraftApp {
             TreeAction::EditTableComment(id, table) => {
                 self.open_table_comment_dialog(id, table);
             }
-            TreeAction::Rename(id) => self.rename_connection(id),
-            TreeAction::Group(id) => self.group_connection(id),
             TreeAction::ExportConnections => self.export_connections_dialog(),
             TreeAction::ImportConnections => self.import_connections_dialog(),
             TreeAction::OpenObjectSearch(query) => {
@@ -4299,41 +4294,11 @@ impl<'a> TreeUi<'a> {
                 ui.close();
             }
             if ui
-                .add_enabled(
-                    profile_for_menu
-                        .group
-                        .as_deref()
-                        .is_some_and(|group| !group.trim().is_empty()),
-                    egui::Button::new("移到未分组"),
-                )
-                .clicked()
-            {
-                menu_action = Some(TreeAction::MoveToGroup(profile_for_menu.id, None));
-                ui.close();
-            }
-            if ui
                 .button(egui::RichText::new("删除连接").color(tokens.status.danger))
                 .clicked()
             {
                 menu_action =
                     Some(TreeAction::RequestDeleteConnection(profile_for_menu.id));
-                ui.close();
-            }
-            ui.separator();
-            if ui.button("重命名…").clicked() {
-                menu_action = Some(TreeAction::Rename(profile_for_menu.id));
-                ui.close();
-            }
-            if ui.button("分组…").clicked() {
-                menu_action = Some(TreeAction::Group(profile_for_menu.id));
-                ui.close();
-            }
-            if profile_for_menu.kind == ConnectionKind::Mysql && ui.button("导出用户与权限…").clicked() {
-                menu_action = Some(TreeAction::ExportMysqlUsers(profile_for_menu.id));
-                ui.close();
-            }
-            if ui.button("复制地址").clicked() {
-                ui.ctx().copy_text(connection_target_label(&profile_for_menu));
                 ui.close();
             }
         });

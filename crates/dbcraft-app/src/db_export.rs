@@ -459,6 +459,7 @@ fn data_export_ref(kind: ConnectionKind, table: &DataExportTable) -> String {
 
 /// Writes `CREATE USER` / `GRANT` statements for the accounts visible in
 /// `mysql.user`, skipping MySQL's internal system accounts.
+#[allow(dead_code)]
 pub fn write_mysql_users(session: &dyn Session, out: &mut dyn Write) -> Result<(), String> {
     let result = session
         .execute(
