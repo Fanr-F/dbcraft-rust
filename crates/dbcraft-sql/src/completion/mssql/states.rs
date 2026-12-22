@@ -3,6 +3,9 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::*;
+use super::admin::*;
+use super::ddl::*;
+use super::dml::*;
 
 pub(crate) fn mssql_merge_update_complete(raw: &str) -> bool {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -55,7 +58,7 @@ pub(crate) fn mssql_clause(before: &str) -> Option<&'static str> {
     top_level_clause(&tokens)
 }
 
-fn top_level_clause(tokens: &[Tok]) -> Option<&'static str> {
+pub(super) fn top_level_clause(tokens: &[Tok]) -> Option<&'static str> {
     let first = first_word(tokens)?;
     // `OPTION ` (before its `(`) is always a query hint clause.
     if last_token_is_word(tokens, "OPTION")
@@ -512,1134 +515,1658 @@ fn join_completion_clause(tokens: &[Tok]) -> Option<&'static str> {
     })
 }
 
-// --- CREATE / ALTER / DROP ------------------------------------------------
+// ---------------------------------------------------------------------------
+// Parenthesized / clause detection helpers
+// ---------------------------------------------------------------------------
 
-fn create_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if let Some((object, position)) = create_object_word(tokens) {
-        return match object {
-            "TABLE" => create_table_clause(tokens, position),
-            "VIEW" => view_clause(tokens, position),
-            "INDEX" => create_index_clause(tokens, position),
-            "PROCEDURE" | "PROC" => procedure_clause(tokens, position),
-            "FUNCTION" => function_clause(tokens, position),
-            "TRIGGER" => trigger_clause(tokens, position),
-            "DATABASE" => database_create_clause(tokens, position),
-            "SCHEMA" => schema_clause(tokens, position),
-            "USER" => user_clause(tokens, position),
-            "SEQUENCE" => sequence_clause(tokens, position),
-            "STATISTICS" => statistics_clause(tokens, position),
-            "TYPE" => type_clause(tokens, position),
-            "SYNONYM" => synonym_clause(tokens, position),
-            "LOGIN" => login_clause(tokens, position),
-            "ROLE" => role_clause(tokens, position),
-            "PARTITION" => partition_clause(tokens, position),
-            "RULE" | "DEFAULT" => rule_default_clause(tokens, position),
-            "ASSEMBLY" => assembly_clause(tokens, position),
-            "AGGREGATE" => aggregate_clause(tokens, position),
-            "ENDPOINT" | "CREDENTIAL" => Some(NO_SUGGEST),
-            _ => None,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    QueryHint,
+    TableHint,
+    UseHint,
+    OptimizeFor,
+    HintIndex,
+    HintForceSeek,
+    HintForceSeekColumns,
+    WaitAtLowPriority,
+    PartitionList,
+    TruncateWith,
+    IndexOption,
+    IndexOptionSet,
+    LobCompaction,
+    DropIndexWith,
+    TableOption,
+    TableSetOption,
+    StatisticsWith,
+    SystemVersioning,
+    BulkOption,
+    DbccWith,
+    IndexColumns,
+    IncludeColumns,
+    IndexOrderColumns,
+    TableDef,
+    RoutineParams,
+    SelectStart,
+    AssemblyWith,
+    PartitionFunctionValues,
+    UnpivotParen,
+    UnpivotValues,
+    WindowSpec,
+    DatabaseFileSpec,
+    ConstraintColumns,
+    ReferencedColumns,
+    CdcOption,
+    CommitOption,
+    BackupWith,
+    RestoreWith,
+    PartitionFunctionArgs,
+    PartitionFilegroups,
+    PivotParen,
+    PivotArg,
+    PivotValues,
+    SpatialOption,
+    MaskedWith,
+    EncryptedWith,
+    IndexEnableColumns,
+    UpdateStatisticsList,
+    ComputedExpression,
+    RowsetColumns,
+    MergeInsertColumns,
+    BulkOrderColumns,
+    NoSuggest,
+}
+
+fn is_object_word(word: &str) -> bool {
+    matches!(
+        word,
+        "TABLE"
+            | "VIEW"
+            | "INDEX"
+            | "PROCEDURE"
+            | "PROC"
+            | "FUNCTION"
+            | "TRIGGER"
+            | "DATABASE"
+            | "SCHEMA"
+            | "USER"
+            | "ROLE"
+            | "LOGIN"
+            | "SEQUENCE"
+            | "SYNONYM"
+            | "TYPE"
+            | "STATISTICS"
+            | "PARTITION"
+            | "AGGREGATE"
+            | "RULE"
+            | "DEFAULT"
+            | "ASSEMBLY"
+            | "CREDENTIAL"
+            | "ENDPOINT"
+    )
+}
+
+pub(super) fn is_create_modifier(word: &str) -> bool {
+    matches!(
+        word,
+        "OR" | "ALTER"
+            | "UNIQUE"
+            | "CLUSTERED"
+            | "NONCLUSTERED"
+            | "COLUMNSTORE"
+            | "PRIMARY"
+            | "XML"
+            | "SPATIAL"
+            | "HASH"
+            | "FULLTEXT"
+            | "EXTERNAL"
+            | "TEMPORARY"
+    )
+}
+
+/// Position of the object keyword after `CREATE` (or `ALTER` for ALTER
+/// statements when `allow_alter` is true is not needed; callers pass tokens
+/// starting at the verb).
+fn create_object_position(tokens: &[Tok]) -> Option<usize> {
+    let mut index = 1usize;
+    while index < tokens.len() {
+        let Some(word) = word(&tokens[index]) else {
+            return None;
         };
+        if is_create_modifier(word) {
+            index += 1;
+            continue;
+        }
+        if is_object_word(word) {
+            return Some(index);
+        }
+        return None;
     }
-    create_modifier_tail(tokens)
+    None
 }
 
-fn create_modifier_tail(tokens: &[Tok]) -> Option<&'static str> {
-    let last = last_word(tokens)?;
-    match last {
-        "OR" => Some("mssql-create-alter"),
-        "UNIQUE" => Some("mssql-create-unique-tw"),
-        "CLUSTERED" => Some("mssql-create-clustered-tw"),
-        "NONCLUSTERED" => Some("mssql-create-nonclustered-tw"),
-        "COLUMNSTORE" | "HASH" | "XML" | "SPATIAL" => Some("mssql-create-order-tw"),
-        "PRIMARY" => Some("mssql-create-primary-tw"),
-        "ALTER" if tokens.len() == 3 && is_word(&tokens[1], "OR") => {
-            Some("mssql-create-or-alter-objects")
-        }
-        _ => {
-            if tokens.len() == 1 {
-                Some("mssql-create-object-keywords")
-            } else if tokens[1..]
-                .iter()
-                .all(|token| word(token).is_some_and(is_create_modifier))
-            {
-                Some("mssql-create-object-keywords")
-            } else {
-                None
-            }
-        }
-    }
-}
-
-fn alter_clause(tokens: &[Tok]) -> Option<&'static str> {
-    let position = alter_object_position(tokens)?;
-    let object = object_word_at(tokens, position)?;
-    match object {
-        "TABLE" => alter_table_clause(tokens, position),
-        "INDEX" => alter_index_clause(tokens, position),
-        "VIEW" => view_clause(tokens, position),
-        "PROCEDURE" | "PROC" => procedure_clause(tokens, position),
-        "FUNCTION" => function_clause(tokens, position),
-        "TRIGGER" => trigger_clause(tokens, position),
-        "DATABASE" => database_alter_clause(tokens, position),
+pub(super) fn alter_object_position(tokens: &[Tok]) -> Option<usize> {
+    match tokens.get(1) {
+        Some(token) if word(token).is_some_and(is_object_word) => Some(1),
         _ => None,
     }
 }
 
-fn drop_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if let Some(index_pos) = find_word(tokens, "INDEX")
-        && index_pos == 1
-    {
-        return Some(drop_index_clause(tokens, index_pos));
-    }
-    if tokens.get(1).is_some_and(|token| is_word(token, "STATISTICS")) {
-        return Some(if tokens.len() <= 2 {
-            "mssql-drop-statistics-name"
-        } else {
-            NO_SUGGEST
-        });
-    }
-    if tokens.get(1).is_some_and(|token| is_word(token, "TRIGGER")) {
-        if tokens.len() <= 2 {
-            return Some("mssql-trigger-drop-name");
-        }
-        if is_word(&tokens[2], "IF") && tokens.len() == 3 {
-            return Some("mssql-exists");
-        }
-        if is_word(&tokens[2], "IF") && tokens.get(3).is_some_and(|token| is_word(token, "EXISTS")) && tokens.len() == 4 {
-            return Some("mssql-trigger-drop-name");
-        }
-        return Some(NO_SUGGEST);
-    }
-    let object = word(tokens.get(1)?)?;
-    let name_clause = match object {
-        "TABLE" => "drop-table-name",
-        "VIEW" => "drop-view-name",
-        "PROCEDURE" | "PROC" => "drop-procedure-name",
-        "FUNCTION" => "drop-function-name",
-        "SCHEMA" => "mssql-schema-name",
-        "DATABASE" => "mssql-database-name",
-        "USER" => "mssql-drop-user-name",
-        "ROLE" => "mssql-drop-role-name",
-        "LOGIN" => "mssql-drop-login-name",
-        "TYPE" => "mssql-drop-type-name",
-        "SEQUENCE" => "mssql-drop-sequence-name",
-        "SYNONYM" => "mssql-drop-synonym-name",
-        "ASSEMBLY" => "mssql-drop-assembly-name",
-        "ENDPOINT" => NO_SUGGEST,
-        _ => return None,
-    };
-    let rest = &tokens[2..];
-    if rest.is_empty() {
-        return Some(name_clause);
-    }
-    if is_word(&rest[0], "IF") {
-        if rest.len() == 1 {
-            return Some("mssql-exists");
-        }
-        if is_word(&rest[1], "EXISTS") {
-            if rest.len() == 2 {
-                return Some(name_clause);
-            }
-            return Some(NO_SUGGEST);
-        }
-        return Some(NO_SUGGEST);
-    }
-    if matches!(rest.last(), Some(Tok::Comma)) {
-        return Some(name_clause);
-    }
-    Some(name_clause)
+pub(super) fn object_word_at(tokens: &[Tok], position: usize) -> Option<&str> {
+    word(tokens.get(position)?)
 }
 
-fn drop_index_clause(tokens: &[Tok], object_pos: usize) -> &'static str {
-    let mut i = object_pos + 1;
-    if i >= tokens.len() {
-        return "mssql-drop-index-name";
-    }
-    if is_word(&tokens[i], "IF") {
-        i += 1;
-        if i >= tokens.len() {
-            return "mssql-exists";
-        }
-        if !is_word(&tokens[i], "EXISTS") {
-            return NO_SUGGEST;
-        }
-        i += 1;
-        if i >= tokens.len() {
-            return "mssql-drop-index-name";
-        }
-    }
-    let name_end = match skip_identifier(tokens, i) {
-        Some(end) => end,
-        None => return NO_SUGGEST,
-    };
-    let qualified = tokens[i..name_end]
-        .iter()
-        .any(|token| matches!(token, Tok::Dot));
-    if name_end >= tokens.len() {
-        if qualified {
-            return NO_SUGGEST;
-        }
-        return "mssql-drop-index-name";
-    }
-    if is_word(&tokens[name_end], "ON") {
-        let table_start = name_end + 1;
-        if table_start >= tokens.len() {
-            return "mssql-table-name";
-        }
-        let table_end = match skip_identifier(tokens, table_start) {
-            Some(end) => end,
-            None => return "mssql-table-name",
-        };
-        if table_end >= tokens.len() {
-            return "mssql-drop-index-with";
-        }
-        if is_word(&tokens[table_end], "WITH") {
-            if matches!(tokens.get(table_end + 1), Some(Tok::Open)) {
-                return NO_SUGGEST;
-            }
-            return "mssql-option-paren-start";
-        }
-        return NO_SUGGEST;
-    }
-    NO_SUGGEST
+pub(super) fn create_object_word(tokens: &[Tok]) -> Option<(&str, usize)> {
+    let position = create_object_position(tokens)?;
+    Some((object_word_at(tokens, position)?, position))
 }
 
-fn truncate_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("truncate");
-    }
-    if is_word(&tokens[1], "TABLE") {
-        let table_start = 2;
-        if table_start >= tokens.len() {
-            return Some("drop-table-name");
-        }
-        let table_end = skip_identifier(tokens, table_start)?;
-        if table_end >= tokens.len() {
-            return Some("mssql-truncate-after-target");
-        }
-        if is_word(&tokens[table_end], "WITH") {
-            if matches!(tokens.get(table_end + 1), Some(Tok::Open)) {
-                return Some(NO_SUGGEST);
-            }
-            return Some("mssql-option-paren-start");
-        }
-        return Some(NO_SUGGEST);
-    }
-    None
-}
-
-// --- CREATE TABLE --------------------------------------------
-
-fn create_table_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-table-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-wait-paren");
-    }
-    let mut i = name_end;
-    if matches!(tokens.get(i), Some(Tok::Open)) {
-        i = skip_closed_group(tokens, i)?;
-        if i >= tokens.len() {
-            return Some("mssql-table-after-def");
-        }
-    }
-    while i < tokens.len() {
-        match &tokens[i] {
-            Tok::Open => {
-                i = skip_closed_group(tokens, i)?;
-            }
-            Tok::Word(word) => match word.as_str() {
-                "WITH" => {
-                    if matches!(tokens.get(i + 1), Some(Tok::Open)) {
-                        i = skip_closed_group(tokens, i + 1)?;
-                        if i >= tokens.len() {
-                            return Some("mssql-table-after-with");
-                        }
-                        continue;
-                    }
-                    if i + 1 >= tokens.len() {
-                        return Some("mssql-option-paren-start");
-                    }
-                    i += 1;
-                }
-                "ON" | "TEXTIMAGE_ON" | "FILESTREAM_ON" => {
-                    let keyword = word.clone();
-                    i += 1;
-                    let mut consumed_target = false;
-                    if let Some(end) = skip_identifier(tokens, i) {
-                        i = end;
-                        consumed_target = true;
-                    }
-                    if matches!(tokens.get(i), Some(Tok::Open)) {
-                        i = skip_closed_group(tokens, i)?;
-                        consumed_target = true;
-                    }
-                    if i >= tokens.len() {
-                        if !consumed_target {
-                            return Some("mssql-storage-target");
-                        }
-                        return Some(match keyword.as_str() {
-                            "ON" => "mssql-table-after-on",
-                            "TEXTIMAGE_ON" => "mssql-table-after-textimage",
-                            _ => NO_SUGGEST,
-                        });
-                    }
-                }
-                _ => i += 1,
-            },
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-// --- Views ----------------------------------------------------------------
-
-fn view_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-view-name");
-    }
-    let mut i = skip_identifier(tokens, name_start)?;
-    if i >= tokens.len() {
-        return Some("mssql-view-after-name");
-    }
-    if matches!(tokens.get(i), Some(Tok::Open)) {
-        i = skip_closed_group(tokens, i)?;
-        if i >= tokens.len() {
-            return Some("mssql-view-after-name");
-        }
-    }
-    if is_word(&tokens[i], "WITH") {
-        i += 1;
-        if i >= tokens.len() {
-            return Some("mssql-view-options");
-        }
-        let mut last_word_seen = None;
-        while i < tokens.len() {
-            if is_word(&tokens[i], "AS") {
-                break;
-            }
-            if matches!(tokens.get(i), Some(Tok::Comma)) {
-                if i + 1 >= tokens.len() {
-                    return Some("mssql-view-options-tail");
-                }
-                i += 1;
-                continue;
-            }
-            if let Some(word) = word(&tokens[i]) {
-                last_word_seen = Some(word);
-            }
-            i += 1;
-        }
-        if i >= tokens.len() {
-            return Some(match last_word_seen {
-                Some(word) if matches!(word, "ENCRYPTION" | "SCHEMABINDING" | "VIEW_METADATA") => {
-                    "mssql-view-options-tail"
-                }
-                Some("WITH") | None => "mssql-view-options",
-                _ => "mssql-view-options-tail",
-            });
-        }
-    }
-    if is_word(&tokens[i], "AS") {
-        let after = &tokens[i + 1..];
-        if after.is_empty() {
-            return Some("create-view-as");
-        }
-        if after.iter().any(|token| {
-            word(token).is_some_and(|word| {
-                matches!(word, "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE")
-            })
-        }) {
-            let last = last_word(tokens).unwrap_or("");
-            if last == "WITH" {
-                return Some("mssql-view-check");
-            }
-            if last == "CHECK" {
-                return Some("mssql-view-check-option");
-            }
-            if last == "OPTION" {
-                return Some(NO_SUGGEST);
-            }
-            return None;
-        }
-        return Some("create-view-as");
-    }
-    Some("mssql-view-after-name")
-}
-
-// --- Indexes --------------------------------------------------------------
-
-fn create_index_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-index-name");
-    }
-    if !matches!(tokens[name_start], Tok::Word(_)) {
-        return Some(NO_SUGGEST);
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("create-index-after-name");
-    }
-    if !is_word(&tokens[name_end], "ON") {
-        return Some(NO_SUGGEST);
-    }
-    let target_start = name_end + 1;
-    if target_start >= tokens.len() {
-        return Some("create-index-on");
-    }
-    let target_end = skip_identifier(tokens, target_start)?;
-    if target_end >= tokens.len() {
-        if is_columnstore_index(tokens, object_pos) {
-            return Some("mssql-columnstore-columns");
-        }
-        return Some("mssql-index-columns-start");
-    }
-    index_tail_clause(
-        tokens,
-        target_end,
-        is_columnstore_index(tokens, object_pos),
-        is_xml_index(tokens, object_pos),
-        is_spatial_index(tokens, object_pos),
-    )
-}
-
-fn find_after_where_terminator(tokens: &[Tok], start: usize) -> Option<usize> {
-    let mut depth = 0i32;
-    for index in start..tokens.len() {
-        match &tokens[index] {
-            Tok::Open => depth += 1,
-            Tok::Close => depth -= 1,
-            Tok::Word(word) if depth == 0 => {
-                if word == "WITH" {
-                    let next = tokens.get(index + 1);
-                    if matches!(next, Some(Tok::Open)) || next.is_none() {
-                        return Some(index);
-                    }
-                } else if word == "FILESTREAM_ON" {
-                    return Some(index);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn using_clause(tokens: &[Tok], using_pos: usize, is_xml: bool, is_spatial: bool) -> &'static str {
-    let after = &tokens[using_pos + 1..];
-    if is_spatial {
-        if after.is_empty() {
-            return "mssql-index-using-grid";
-        }
-        if after.len() == 1 {
-            return "mssql-index-after-using";
-        }
-        return NO_SUGGEST;
-    }
-    if is_xml {
-        if after.is_empty() {
-            return "mssql-xml-index-using";
-        }
-        if is_word(&after[0], "XML") {
-            if after.len() == 1 {
-                return "mssql-xml-index-index";
-            }
-            if after.len() == 2 && is_word(&after[1], "INDEX") {
-                return "mssql-xml-index-base-name";
-            }
-            let mut i = 2usize;
-            if let Some(end) = skip_identifier(after, i) {
-                i = end;
-            } else {
-                return NO_SUGGEST;
-            }
-            if i >= after.len() {
-                return "mssql-xml-index-for";
-            }
-            if is_word(&after[i], "FOR") {
-                if i + 1 >= after.len() {
-                    return "mssql-xml-index-for-target";
-                }
-                return "mssql-index-after-using";
-            }
-            return NO_SUGGEST;
-        }
-        return NO_SUGGEST;
-    }
-    NO_SUGGEST
-}
-
-fn index_tail_clause(
-    tokens: &[Tok],
-    mut i: usize,
-    is_columnstore: bool,
-    is_xml: bool,
-    is_spatial: bool,
-) -> Option<&'static str> {
-    let mut after_columns = false;
-    let mut after_include = false;
-    if matches!(tokens.get(i), Some(Tok::Open)) {
-        i = skip_closed_group(tokens, i)?;
-        after_columns = true;
-        if i >= tokens.len() {
-            return Some("mssql-index-after-columns");
-        }
-    }
-    while i < tokens.len() {
-        match &tokens[i] {
-            Tok::Open => {
-                i = skip_closed_group(tokens, i)?;
-            }
-            Tok::Word(word) => match word.as_str() {
-                "INCLUDE" => {
-                    if matches!(tokens.get(i + 1), Some(Tok::Open)) {
-                        i = skip_closed_group(tokens, i + 1)?;
-                        after_include = true;
-                        if i >= tokens.len() {
-                            return Some("mssql-index-after-include");
-                        }
-                        continue;
-                    }
-                    return Some("mssql-index-include-start");
-                }
-                "ORDER" if is_columnstore => {
-                    if matches!(tokens.get(i + 1), Some(Tok::Open)) {
-                        i = skip_closed_group(tokens, i + 1)?;
-                        if i >= tokens.len() {
-                            return Some("mssql-columnstore-after-order");
-                        }
-                        continue;
-                    }
-                    return Some("mssql-index-order-start");
-                }
-                "WHERE" => match find_after_where_terminator(tokens, i + 1) {
-                    Some(next) => {
-                        i = next;
-                        continue;
-                    }
-                    None => return Some("where"),
-                },
-                "WITH" => {
-                    if matches!(tokens.get(i + 1), Some(Tok::Open)) {
-                        i = skip_closed_group(tokens, i + 1)?;
-                        if i >= tokens.len() {
-                            return Some("mssql-index-after-with");
-                        }
-                        continue;
-                    }
-                    if i + 1 >= tokens.len() {
-                        return Some("mssql-option-paren-start");
-                    }
-                    i += 1;
-                }
-                "USING" => return Some(using_clause(tokens, i, is_xml, is_spatial)),
-                "FOR" if is_xml => {
-                    let after = &tokens[i + 1..];
-                    if after.is_empty() {
-                        return Some("mssql-xml-index-for-target");
-                    }
-                    return Some("mssql-index-after-using");
-                }
-                "ON" | "FILESTREAM_ON" => {
-                    let keyword = word.clone();
-                    i += 1;
-                    let mut consumed_target = false;
-                    if i < tokens.len() {
-                        if matches!(tokens.get(i), Some(Tok::Open)) {
-                            i = skip_closed_group(tokens, i)?;
-                            consumed_target = true;
-                        } else if let Some(end) = skip_identifier(tokens, i) {
-                            i = end;
-                            consumed_target = true;
-                        } else {
-                            i += 1;
-                        }
-                        if matches!(tokens.get(i), Some(Tok::Open)) {
-                            i = skip_closed_group(tokens, i)?;
-                        }
-                    }
-                    if i >= tokens.len() {
-                        if consumed_target && keyword == "ON" {
-                            return Some("mssql-index-after-on");
-                        }
-                        return Some("mssql-storage-target");
-                    }
-                }
-                _ => i += 1,
-            },
-            _ => i += 1,
-        }
-    }
-    if after_include {
-        Some("mssql-index-after-include")
-    } else if after_columns {
-        Some("mssql-index-after-columns")
-    } else {
-        None
-    }
-}
-
-fn alter_index_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("mssql-alter-index-name");
-    }
-    let name_end = if is_word(&tokens[name_start], "ALL") {
-        name_start + 1
-    } else {
-        skip_identifier(tokens, name_start)?
-    };
-    if name_end >= tokens.len() || !is_word(&tokens[name_end], "ON") {
-        return Some("mssql-alter-index-on");
-    }
-    let table_start = name_end + 1;
-    if table_start >= tokens.len() {
-        return Some("mssql-table-name");
-    }
-    let table_end = skip_identifier(tokens, table_start)?;
-    if table_end >= tokens.len() {
-        return Some("mssql-alter-index-action");
-    }
-    let action = word(&tokens[table_end])?;
-    let after = &tokens[table_end + 1..];
-    match action {
-        "REBUILD" => {
-            if after.is_empty() {
-                return Some("mssql-alter-index-rebuild");
-            }
-            if is_word(&after[0], "PARTITION") {
-                if after.len() == 1 {
-                    return Some("mssql-partition-all");
-                }
-                if matches!(after.get(1), Some(Tok::Eq)) {
-                    return Some(if after.len() <= 2 {
-                        "mssql-partition-all"
-                    } else {
-                        "mssql-alter-index-rebuild"
-                    });
-                }
-            }
-            if is_word(&after[0], "WITH") {
-                if matches!(after.get(1), Some(Tok::Open)) {
-                    return Some(NO_SUGGEST);
-                }
-                return Some("mssql-option-paren-start");
-            }
-            Some(NO_SUGGEST)
-        }
-        "REORGANIZE" => {
-            if after.is_empty() {
-                return Some("mssql-alter-index-reorganize");
-            }
-            if is_word(&after[0], "PARTITION") {
-                let rest = &after[1..];
-                if rest.is_empty() || matches!(rest.last(), Some(Tok::Eq)) {
-                    return Some("mssql-partition-all");
-                }
-                return Some("mssql-alter-index-reorganize-after");
-            }
-            if is_word(&after[0], "WITH") {
-                if matches!(after.get(1), Some(Tok::Open)) {
-                    return Some(NO_SUGGEST);
-                }
-                return Some("mssql-option-paren-start");
-            }
-            Some(NO_SUGGEST)
-        }
-        "SET" | "ENABLE" => {
-            if after.is_empty() {
-                Some("mssql-option-paren-start")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        "DISABLE" | "RESUME" | "PAUSE" | "ABORT" => None,
-        _ => Some("mssql-alter-index-action"),
-    }
-}
-
-// --- Procedures / functions ----------------------------------------------
-
-fn has_statement_start(tokens: &[Tok]) -> bool {
-    tokens.iter().any(|token| {
-        word(token).is_some_and(|word| {
-            matches!(
-                word,
-                "SELECT"
-                    | "WITH"
-                    | "INSERT"
-                    | "UPDATE"
-                    | "DELETE"
-                    | "MERGE"
-                    | "SET"
-                    | "DECLARE"
-                    | "IF"
-                    | "WHILE"
-                    | "BEGIN"
-                    | "RETURN"
-                    | "EXEC"
-                    | "EXECUTE"
-                    | "PRINT"
-                    | "RAISERROR"
-                    | "THROW"
-                    | "WAITFOR"
-                    | "TRUNCATE"
-                    | "CREATE"
-                    | "ALTER"
-                    | "DROP"
-                    | "GRANT"
-                    | "DENY"
-                    | "REVOKE"
-                    | "COMMIT"
-                    | "ROLLBACK"
-                    | "SAVE"
-                    | "DBCC"
-                    | "BACKUP"
-                    | "RESTORE"
-            )
-        })
-    })
-}
-
-fn parse_routine_head(tokens: &[Tok], object_pos: usize) -> Option<usize> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
+pub(super) fn skip_closed_group(tokens: &[Tok], open: usize) -> Option<usize> {
+    if !matches!(tokens.get(open), Some(Tok::Open)) {
         return None;
     }
-    let mut i = skip_identifier(tokens, name_start)?;
-    if matches!(tokens.get(i), Some(Tok::Open)) {
-        i = skip_closed_group(tokens, i)?;
-    }
-    Some(i)
-}
-
-fn procedure_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-routine-name");
-    }
-    let after_name = parse_routine_head(tokens, object_pos)?;
-    if after_name >= tokens.len() {
-        return Some("mssql-routine-after-name");
-    }
-    let tail = &tokens[after_name..];
-    if is_word(&tail[0], "FOR") {
-        if tail.len() == 1 {
-            return Some("mssql-for-replication");
-        }
-        if is_word(&tail[1], "REPLICATION") {
-            if tail.len() == 2 {
-                return Some("mssql-as");
-            }
-            if is_word(&tail[2], "AS") {
-                return procedure_body_clause(&tail[3..]);
-            }
-        }
-        return Some(NO_SUGGEST);
-    }
-    if is_word(&tail[0], "WITH") {
-        return with_options_clause(
-            &tail[1..],
-            true,
-            "mssql-procedure-options",
-            "mssql-procedure-options-tail",
-        );
-    }
-    if is_word(&tail[0], "AS") {
-        return procedure_body_clause(&tail[1..]);
-    }
-    if word(&tail[0]).is_some_and(|name| name.starts_with('@')) {
-        return routine_top_level_params(tail);
-    }
-    Some(NO_SUGGEST)
-}
-
-fn routine_top_level_params(tail: &[Tok]) -> Option<&'static str> {
-    let mut i = 0usize;
-    loop {
-        if i >= tail.len() {
-            return Some("mssql-routine-param-tail");
-        }
-        let current = word(&tail[i])?;
-        if current == "FOR" {
-            return Some(if i + 1 >= tail.len() {
-                "mssql-for-replication"
-            } else {
-                NO_SUGGEST
-            });
-        }
-        if current == "WITH" {
-            return with_options_clause(
-                &tail[i + 1..],
-                true,
-                "mssql-procedure-options",
-                "mssql-procedure-options-tail",
-            );
-        }
-        if current == "AS" {
-            return procedure_body_clause(&tail[i + 1..]);
-        }
-        if !current.starts_with('@') {
-            return Some(NO_SUGGEST);
-        }
-        i += 1;
-        if i >= tail.len() {
-            return Some("mssql-data-type");
-        }
-        if is_word(&tail[i], "AS") {
-            i += 1;
-            if i >= tail.len() {
-                return Some("mssql-data-type");
-            }
-        }
-        let Some(type_end) = skip_identifier(tail, i) else {
-            return Some("mssql-data-type");
-        };
-        i = type_end;
-        if matches!(tail.get(i), Some(Tok::Open)) {
-            i = skip_closed_group(tail, i)?;
-        }
-        if i >= tail.len() {
-            return Some("mssql-routine-param-tail");
-        }
-        while i < tail.len()
-            && !matches!(tail[i], Tok::Comma)
-            && !matches!(word(&tail[i]), Some("AS" | "WITH" | "FOR"))
-        {
-            i += 1;
-        }
-        if i >= tail.len() {
-            return Some("mssql-routine-param-tail");
-        }
-        if matches!(tail[i], Tok::Comma) {
-            i += 1;
-            if i >= tail.len() {
-                return Some(NO_SUGGEST);
-            }
-            continue;
-        }
-    }
-}
-
-fn procedure_body_clause(after_as: &[Tok]) -> Option<&'static str> {
-    if last_word(after_as) == Some("RETURN") {
-        return Some("mssql-expression");
-    }
-    if after_as.is_empty() {
-        return Some("mssql-statement-start");
-    }
-    if after_as.len() == 1
-        && last_word(after_as).is_some_and(|last| matches!(last, "BEGIN" | "TRY"))
-    {
-        return Some("mssql-statement-start");
-    }
-    if has_statement_start(after_as) {
-        None
-    } else {
-        Some("mssql-statement-start")
-    }
-}
-
-fn with_options_clause(
-    after_with: &[Tok],
-    is_procedure: bool,
-    options_clause: &'static str,
-    tail_clause: &'static str,
-) -> Option<&'static str> {
-    if after_with.is_empty() || matches!(after_with.last(), Some(Tok::Comma)) {
-        return Some(options_clause);
-    }
-    // Find a body-level `AS` (not the `AS` of `EXECUTE AS`).
     let mut depth = 0i32;
-    for (index, token) in after_with.iter().enumerate() {
+    for (offset, token) in tokens[open..].iter().enumerate() {
         match token {
             Tok::Open => depth += 1,
-            Tok::Close => depth -= 1,
-            Tok::Word(word) if depth == 0 && word == "AS" => {
-                let is_execute_as = index >= 1 && is_word(&after_with[index - 1], "EXECUTE");
-                if !is_execute_as {
-                    let body = &after_with[index + 1..];
-                    return if is_procedure {
-                        procedure_body_clause(body)
-                    } else {
-                        function_body_clause(body)
-                    };
+            Tok::Close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + offset + 1);
                 }
             }
             _ => {}
         }
     }
-    let words: Vec<&str> = after_with.iter().filter_map(|token| word(token)).collect();
-    let last = words.last().copied().unwrap_or("");
-    if last == "EXECUTE" {
-        return Some("mssql-execute-as-keyword");
-    }
-    if words.len() >= 2 && words[words.len() - 2] == "EXECUTE" && last == "AS" {
-        return Some("mssql-execute-as");
-    }
-    if last == "ON" && words.len() >= 2 && matches!(words[words.len() - 2], "NULL" | "CALLED") {
-        return Some("mssql-function-null-on");
-    }
-    if matches!(last, "CALLER" | "SELF" | "OWNER") {
-        return Some(tail_clause);
-    }
-    if matches!(last, "RECOMPILE" | "ENCRYPTION" | "SCHEMABINDING") {
-        return Some(tail_clause);
-    }
-    if matches!(last, "INPUT" | "NULL") {
-        return Some(tail_clause);
-    }
-    Some(options_clause)
+    None
 }
 
-fn function_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-routine-name");
+pub(super) fn is_columnstore_index(tokens: &[Tok], object_pos: usize) -> bool {
+    tokens[..object_pos]
+        .iter()
+        .any(|token| is_word(token, "COLUMNSTORE"))
+        && !tokens[..object_pos]
+            .iter()
+            .any(|token| is_word(token, "NONCLUSTERED"))
+}
+
+pub(super) fn is_xml_index(tokens: &[Tok], object_pos: usize) -> bool {
+    tokens[..object_pos]
+        .iter()
+        .any(|token| is_word(token, "XML"))
+}
+
+pub(super) fn is_spatial_index(tokens: &[Tok], object_pos: usize) -> bool {
+    tokens[..object_pos]
+        .iter()
+        .any(|token| is_word(token, "SPATIAL"))
+}
+
+fn is_index_statement(tokens: &[Tok]) -> bool {
+    match first_word(tokens) {
+        Some("CREATE") => matches!(create_object_word(tokens), Some(("INDEX", _))),
+        Some("ALTER") => {
+            matches!(alter_object_position(tokens), Some(position) if word(&tokens[position]) == Some("INDEX"))
+        }
+        Some("DROP") => matches!(tokens.get(1), Some(token) if is_word(token, "INDEX")),
+        _ => false,
     }
-    let after_name = parse_routine_head(tokens, object_pos)?;
-    if after_name >= tokens.len() {
-        return Some("mssql-function-after-name");
+}
+
+fn is_table_statement(tokens: &[Tok]) -> bool {
+    match first_word(tokens) {
+        Some("CREATE") | Some("ALTER") => {
+            let position = if first_word(tokens) == Some("ALTER") {
+                alter_object_position(tokens)
+            } else {
+                create_object_position(tokens)
+            };
+            position.is_some_and(|position| word(&tokens[position]) == Some("TABLE"))
+        }
+        _ => false,
     }
-    let tail = &tokens[after_name..];
-    if !is_word(&tail[0], "RETURNS") {
-        return Some("mssql-function-after-name");
+}
+
+fn is_database_statement(tokens: &[Tok]) -> bool {
+    match first_word(tokens) {
+        Some("CREATE") => matches!(create_object_word(tokens), Some(("DATABASE", _))),
+        Some("ALTER") => matches!(
+            alter_object_position(tokens),
+            Some(position) if word(&tokens[position]) == Some("DATABASE")
+        ),
+        _ => false,
     }
-    let after_returns = &tail[1..];
-    if after_returns.is_empty() {
-        return Some("mssql-function-returns");
+}
+
+fn is_update_statistics_statement(tokens: &[Tok]) -> bool {
+    first_word(tokens) == Some("UPDATE")
+        && tokens.get(1).is_some_and(|token| is_word(token, "STATISTICS"))
+}
+
+fn with_after_rowset_function(before: &[Tok]) -> bool {
+    let mut end = before.len();
+    if end > 0 && is_word(&before[end - 1], "WITH") {
+        end -= 1;
     }
-    if is_word(&after_returns[0], "TABLE") {
-        return function_returns_tail(&after_returns[1..], true);
+    if end == 0 || !matches!(before.get(end - 1), Some(Tok::Close)) {
+        return false;
     }
-    if matches!(after_returns[0], Tok::Word(_))
-        && after_returns
-            .get(1)
-            .is_some_and(|token| is_word(token, "TABLE"))
-    {
-        if matches!(after_returns.get(2), Some(Tok::Open))
-            && let Some(end) = skip_closed_group(after_returns, 2)
+    let mut depth = 0i32;
+    let mut index = end;
+    while index > 0 {
+        index -= 1;
+        match before[index] {
+            Tok::Close => depth += 1,
+            Tok::Open => {
+                depth -= 1;
+                if depth == 0 {
+                    return index > 0
+                        && matches!(
+                            word(&before[index - 1]),
+                            Some("OPENJSON" | "OPENROWSET" | "OPENXML")
+                        );
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn with_owner(tokens: &[Tok], open: usize) -> Owner {
+    let before = &tokens[..open];
+    let first = first_word(before).unwrap_or("");
+    if is_update_statistics_statement(before) {
+        return Owner::StatisticsWith;
+    }
+    if with_after_rowset_function(before) {
+        return Owner::RowsetColumns;
+    }
+    match first {
+        "DBCC" => Owner::DbccWith,
+        "BULK" => Owner::BulkOption,
+        "TRUNCATE" => Owner::TruncateWith,
+        "BACKUP" => Owner::BackupWith,
+        "RESTORE" => Owner::RestoreWith,
+        "COMMIT" => Owner::CommitOption,
+        "CREATE" => match create_object_word(before) {
+            Some(("INDEX", _)) if before.iter().any(|token| is_word(token, "SPATIAL")) => {
+                Owner::SpatialOption
+            }
+            Some(("INDEX", _)) => Owner::IndexOption,
+            Some(("TABLE", _)) => Owner::TableOption,
+            Some(("STATISTICS", _)) => Owner::StatisticsWith,
+            Some(("ASSEMBLY", _)) => Owner::AssemblyWith,
+            _ => Owner::TableHint,
+        },
+        "ALTER" => {
+            if is_index_statement(before) {
+                let last_words: Vec<&str> = before
+                    .iter()
+                    .rev()
+                    .filter_map(|token| word(token))
+                    .take(4)
+                    .collect();
+                if before.iter().any(|token| is_word(token, "REORGANIZE")) {
+                    Owner::LobCompaction
+                } else if last_words.iter().any(|word| *word == "SET")
+                    && !before.iter().any(|token| is_word(token, "REBUILD"))
+                {
+                    Owner::IndexOptionSet
+                } else if before.iter().any(|token| is_word(token, "REBUILD")) {
+                    Owner::IndexOption
+                } else {
+                    Owner::IndexOption
+                }
+            } else if is_table_statement(before) {
+                if before.iter().any(|token| is_word(token, "REBUILD")) {
+                    Owner::IndexOption
+                } else if before.iter().any(|token| is_word(token, "DROP"))
+                    && before.iter().any(|token| is_word(token, "COLUMN"))
+                {
+                    Owner::DropIndexWith
+                } else {
+                    Owner::TableOption
+                }
+            } else {
+                Owner::TableHint
+            }
+        }
+        "DROP" if is_index_statement(before) => Owner::DropIndexWith,
+        _ => Owner::TableHint,
+    }
+}
+
+fn is_table_def_statement(tokens: &[Tok], open: usize) -> bool {
+    if is_table_statement(tokens) {
+        return true;
+    }
+    // CREATE TYPE name AS TABLE ( ... )
+    if first_word(tokens) == Some("CREATE") {
+        if let Some((object, _)) = create_object_word(tokens) {
+            if object == "TYPE" && last_word(&tokens[..open]) == Some("TABLE") {
+                return true;
+            }
+        }
+        // CREATE PARTITION FUNCTION pf ( data_type ) ...
+        if tokens.get(1).is_some_and(|token| is_word(token, "PARTITION"))
+            && tokens.get(2).is_some_and(|token| is_word(token, "FUNCTION"))
         {
-            return function_returns_tail(&after_returns[end..], true);
+            if let Some(name_end) = skip_identifier(tokens, 3) {
+                if name_end == open {
+                    return true;
+                }
+            }
         }
-        return Some(NO_SUGGEST);
     }
-    let mut i = 1usize;
-    if matches!(after_returns.get(i), Some(Tok::Open)) {
-        i = skip_closed_group(after_returns, i)?;
+    // DECLARE @t TABLE ( ... )
+    if last_word(&tokens[..open]) == Some("TABLE") && first_word(tokens) == Some("DECLARE") {
+        return true;
     }
-    if i >= after_returns.len() {
-        return Some("mssql-function-after-returns");
-    }
-    function_returns_tail(&after_returns[i..], false)
-}
-
-fn function_returns_tail(tail: &[Tok], table_valued: bool) -> Option<&'static str> {
-    if tail.is_empty() {
-        return Some(if table_valued {
-            "mssql-function-table-tail"
-        } else {
-            "mssql-function-after-returns"
-        });
-    }
-    if is_word(&tail[0], "WITH") {
-        return with_options_clause(
-            &tail[1..],
-            false,
-            "mssql-function-options",
-            "mssql-function-options-tail",
-        );
-    }
-    if is_word(&tail[0], "AS") {
-        if table_valued && tail.len() == 1 {
-            return Some("mssql-function-table-return");
-        }
-        return function_body_clause(&tail[1..]);
-    }
-    Some(NO_SUGGEST)
-}
-
-fn function_body_clause(after_as: &[Tok]) -> Option<&'static str> {
-    if last_word(after_as) == Some("RETURN") {
-        return Some("mssql-expression");
-    }
-    if after_as.is_empty() {
-        return Some("mssql-function-as-start");
-    }
-    if after_as.len() == 1
-        && last_word(after_as).is_some_and(|last| matches!(last, "BEGIN" | "RETURN"))
+    // CREATE FUNCTION fn(...) RETURNS @t TABLE ( ... ) or RETURNS TABLE (...)
+    if find_word(&tokens[..open], "RETURNS").is_some()
+        && last_word(&tokens[..open]) == Some("TABLE")
+        && find_word(&tokens[..open], "FUNCTION").is_some()
     {
-        return Some("mssql-statement-start");
+        return true;
     }
-    if has_statement_start(after_as) {
-        None
-    } else {
-        Some("mssql-function-as-start")
-    }
+    false
 }
 
-// --- Triggers -------------------------------------------------------------
-
-fn trigger_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-trigger-name");
+/// Detect the `(` in `REFERENCES dbo.users (` after skipping the qualified
+/// table name backwards.
+fn references_columns_paren(tokens: &[Tok], open: usize) -> bool {
+    let mut i = open;
+    if i == 0 {
+        return false;
     }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() || !is_word(&tokens[name_end], "ON") {
-        return Some("mssql-trigger-after-name");
+    i -= 1;
+    let Some(Tok::Word(_)) = tokens.get(i) else {
+        return false;
+    };
+    while i >= 2
+        && matches!(tokens.get(i - 1), Some(Tok::Dot))
+        && matches!(tokens.get(i - 2), Some(Tok::Word(_)))
+    {
+        i -= 2;
     }
-    let target_start = name_end + 1;
-    if target_start >= tokens.len() {
-        return Some("mssql-trigger-target");
-    }
-    let ddl_trigger;
-    let target_end;
-    if is_word(&tokens[target_start], "DATABASE") {
-        ddl_trigger = true;
-        target_end = target_start + 1;
-    } else if is_word(&tokens[target_start], "ALL") {
-        if tokens.get(target_start + 1).is_none() {
-            return Some("mssql-all-server");
-        }
-        if is_word(&tokens[target_start + 1], "SERVER") {
-            ddl_trigger = true;
-            target_end = target_start + 2;
-        } else {
-            return Some("mssql-all-server");
-        }
-    } else {
-        let Some(end) = skip_identifier(tokens, target_start) else {
-            return Some("mssql-trigger-target");
-        };
-        if end >= tokens.len() {
-            return Some("mssql-trigger-timings");
-        }
-        return trigger_tail_clause(tokens, end, false);
-    }
-    if target_end >= tokens.len() {
-        return Some(if ddl_trigger {
-            "mssql-trigger-ddl-timings"
-        } else {
-            "mssql-trigger-timings"
-        });
-    }
-    trigger_tail_clause(tokens, target_end, ddl_trigger)
+    i > 0 && is_word(&tokens[i - 1], "REFERENCES")
 }
 
-fn trigger_tail_clause(
+fn is_constraint_columns_paren(tokens: &[Tok], open: usize) -> bool {
+    let mut j = open;
+    if j > 0
+        && matches!(
+            word(&tokens[j - 1]),
+            Some("CLUSTERED" | "NONCLUSTERED")
+        )
+    {
+        j -= 1;
+    }
+    if j >= 2
+        && is_word(&tokens[j - 1], "KEY")
+        && matches!(word(&tokens[j - 2]), Some("PRIMARY" | "FOREIGN"))
+    {
+        return true;
+    }
+    if j >= 1
+        && is_word(&tokens[j - 1], "UNIQUE")
+        && matches!(first_word(tokens), Some("CREATE" | "ALTER"))
+        && find_word(&tokens[..open], "TABLE").is_some()
+    {
+        return true;
+    }
+    let prev = word_before(tokens, open);
+    let prev2 = prev_word_before(tokens, open);
+    matches!((prev, prev2), (Some("SYSTEM_TIME"), Some("FOR")))
+        && find_word(&tokens[..open], "PERIOD").is_some()
+}
+
+fn base_owner(
     tokens: &[Tok],
-    target_end: usize,
-    ddl_trigger: bool,
-) -> Option<&'static str> {
-    let tail = &tokens[target_end..];
-    if tail.is_empty() {
-        return Some("mssql-trigger-timings");
-    }
-    if is_word(&tail[0], "WITH") {
-        let after_with = &tail[1..];
-        if after_with.is_empty() || matches!(after_with.last(), Some(Tok::Comma)) {
-            return Some("mssql-trigger-options");
+    stack: &[usize],
+    depth: usize,
+    parent: Option<Owner>,
+) -> Option<Owner> {
+    let open = stack[depth];
+    let prev = word_before(tokens, open);
+    let prev2 = prev_word_before(tokens, open);
+    if prev == Some("WITH") {
+        if prev2 == Some("MASKED") {
+            return Some(Owner::MaskedWith);
         }
-        let mut depth = 0i32;
-        for (index, token) in after_with.iter().enumerate() {
-            match token {
-                Tok::Open => depth += 1,
-                Tok::Close => depth -= 1,
-                Tok::Word(word) if depth == 0 && word == "AS" => {
-                    let is_execute_as = index >= 1 && is_word(&after_with[index - 1], "EXECUTE");
-                    if !is_execute_as {
-                        return trigger_body_clause(&after_with[index + 1..]);
+        if prev2 == Some("ENCRYPTED") {
+            return Some(Owner::EncryptedWith);
+        }
+        if first_word(tokens) == Some("CREATE")
+            && matches!(create_object_word(tokens), Some(("ASSEMBLY", _)))
+        {
+            return Some(Owner::AssemblyWith);
+        }
+    }
+    if prev == Some("OVER") {
+        return Some(Owner::WindowSpec);
+    }
+    if prev == Some("UPDATE")
+        && first_word(tokens) == Some("CREATE")
+        && find_word(&tokens[..open], "TRIGGER").is_some()
+        && find_word(&tokens[..open], "IF").is_some()
+    {
+        return Some(Owner::IndexEnableColumns);
+    }
+    if prev == Some("AS")
+        && matches!(first_word(tokens), Some("SELECT" | "WITH"))
+        && find_word(&tokens[..open], "WINDOW").is_some()
+    {
+        return Some(Owner::WindowSpec);
+    }
+    if prev == Some("RETURN") && open + 1 >= tokens.len() {
+        return Some(Owner::SelectStart);
+    }
+    if first_word(tokens) == Some("WITH")
+        && prev == Some("AS")
+        && open + 1 >= tokens.len()
+    {
+        return Some(Owner::SelectStart);
+    }
+    if prev == Some("VALUES")
+        && first_word(tokens) == Some("CREATE")
+        && matches!(
+            tokens.get(1),
+            Some(token) if is_word(token, "PARTITION")
+        )
+        && tokens
+            .get(2)
+            .is_some_and(|token| is_word(token, "FUNCTION"))
+    {
+        return Some(Owner::PartitionFunctionValues);
+    }
+    if matches!(prev, Some("OPENROWSET" | "OPENQUERY" | "OPENJSON")) {
+        return Some(Owner::NoSuggest);
+    }
+    if let Some(prev_word) = prev {
+        match prev_word {
+            "OPTION" if depth == 0 => return Some(Owner::QueryHint),
+            "WITH" => {
+                if depth > 0 {
+                    if parent == Some(Owner::TableDef) {
+                        if open >= 2 {
+                            match word(&tokens[open - 2]) {
+                                Some("MASKED") => return Some(Owner::MaskedWith),
+                                Some("ENCRYPTED") => return Some(Owner::EncryptedWith),
+                                _ => {}
+                            }
+                        }
+                        return Some(Owner::IndexOption);
+                    }
+                    return Some(Owner::NoSuggest);
+                }
+                return Some(with_owner(tokens, open));
+            }
+            "TABLESAMPLE" => return Some(Owner::NoSuggest),
+            "IN"
+                if find_word(&tokens[..open], "SYSTEM_TIME").is_some()
+                    && find_word(&tokens[..open], "CONTAINED").is_some() =>
+            {
+                return Some(Owner::NoSuggest);
+            }
+            "ENABLE" if is_index_statement(tokens) => {
+                return Some(Owner::IndexEnableColumns);
+            }
+            "INDEX" if parent == Some(Owner::TableHint) => return Some(Owner::HintIndex),
+            "FORCESEEK" if parent == Some(Owner::TableHint) => return Some(Owner::HintForceSeek),
+            "HINT" if prev2 == Some("USE") && parent == Some(Owner::QueryHint) => {
+                return Some(Owner::UseHint);
+            }
+            "FOR" if prev2 == Some("OPTIMIZE") && parent == Some(Owner::QueryHint) => {
+                return Some(Owner::OptimizeFor);
+            }
+            "WAIT_AT_LOW_PRIORITY"
+                if matches!(
+                    parent,
+                    Some(Owner::IndexOption) | Some(Owner::IndexOptionSet)
+                ) =>
+            {
+                return Some(Owner::WaitAtLowPriority);
+            }
+            "PARTITIONS" => return Some(Owner::PartitionList),
+            "ON" if open >= 3
+                && matches!(tokens[open - 2], Tok::Eq)
+                && is_word(&tokens[open - 3], "SYSTEM_VERSIONING") =>
+            {
+                return Some(Owner::SystemVersioning);
+            }
+            _ => {}
+        }
+    }
+    if parent == Some(Owner::HintForceSeek) {
+        return Some(Owner::HintForceSeekColumns);
+    }
+    if prev == Some("INSERT")
+        && first_word(tokens) == Some("MERGE")
+        && find_word(&tokens[..open], "WHEN").is_some()
+    {
+        return Some(Owner::MergeInsertColumns);
+    }
+    if parent == Some(Owner::BulkOption) && prev == Some("ORDER") {
+        return Some(Owner::BulkOrderColumns);
+    }
+    if parent == Some(Owner::TableDef) {
+        if prev == Some("AS") {
+            return Some(Owner::ComputedExpression);
+        }
+        let mut j = open;
+        if j > 0 && matches!(tokens.get(j - 1), Some(Tok::Word(_))) {
+            j -= 1;
+        }
+        if j > 0
+            && matches!(
+                word(&tokens[j - 1]),
+                Some("CLUSTERED" | "NONCLUSTERED")
+            )
+        {
+            j -= 1;
+        }
+        if j > 0 && is_word(&tokens[j - 1], "INDEX") {
+            return Some(Owner::ConstraintColumns);
+        }
+    }
+    if is_update_statistics_statement(tokens) && parent.is_none() {
+        return Some(Owner::UpdateStatisticsList);
+    }
+    if parent == Some(Owner::PivotParen) {
+        if prev == Some("IN") {
+            return Some(Owner::PivotValues);
+        }
+        return Some(Owner::PivotArg);
+    }
+    if parent == Some(Owner::UnpivotParen) {
+        if prev == Some("IN") {
+            return Some(Owner::UnpivotValues);
+        }
+        return Some(Owner::PivotArg);
+    }
+    if matches!(first_word(tokens), Some("DBCC" | "RAISERROR")) && parent.is_none() {
+        return Some(Owner::NoSuggest);
+    }
+    if references_columns_paren(tokens, open) {
+        return Some(Owner::ReferencedColumns);
+    }
+    if is_constraint_columns_paren(tokens, open) {
+        return Some(Owner::ConstraintColumns);
+    }
+    if prev == Some("CHECK")
+        && matches!(first_word(tokens), Some("CREATE" | "ALTER"))
+        && (find_word(&tokens[..open], "TABLE").is_some())
+    {
+        return Some(Owner::ConstraintColumns);
+    }
+    if prev == Some("CHANGE_DATA_CAPTURE") {
+        return Some(Owner::CdcOption);
+    }
+    if prev == Some("PIVOT") {
+        return Some(Owner::PivotParen);
+    }
+    if prev == Some("UNPIVOT") {
+        return Some(Owner::UnpivotParen);
+    }
+    if first_word(tokens) == Some("CREATE")
+        && tokens.get(1).is_some_and(|token| is_word(token, "PARTITION"))
+        && tokens.get(2).is_some_and(|token| is_word(token, "SCHEME"))
+        && prev == Some("TO")
+    {
+        return Some(Owner::PartitionFilegroups);
+    }
+    if is_database_statement(tokens)
+        && matches!(prev, Some("FILE" | "PRIMARY" | "ON"))
+    {
+        return Some(Owner::DatabaseFileSpec);
+    }
+    if depth == 0 && prev == Some("SET") {
+        if is_index_statement(tokens) {
+            return Some(Owner::IndexOptionSet);
+        }
+        if is_table_statement(tokens) {
+            return Some(Owner::TableSetOption);
+        }
+    }
+    if depth > 0 {
+        return if parent.is_some() {
+            Some(Owner::NoSuggest)
+        } else {
+            None
+        };
+    }
+    // Statement-level parentheses (outermost unmatched group).
+    if prev == Some("INCLUDE") && is_index_statement(tokens) {
+        return Some(Owner::IncludeColumns);
+    }
+    if prev == Some("ORDER") && is_index_statement(tokens) {
+        return Some(Owner::IndexOrderColumns);
+    }
+    if first_word(tokens) == Some("CREATE") {
+        if let Some((object, position)) = create_object_word(tokens) {
+            match object {
+                "TABLE" => {
+                    let table_name = position + 1;
+                    if skip_identifier(tokens, table_name) == Some(open) {
+                        return Some(Owner::TableDef);
+                    }
+                }
+                "TYPE" => {
+                    if last_word(&tokens[..open]) == Some("TABLE") {
+                        return Some(Owner::TableDef);
+                    }
+                }
+                "PARTITION" => {
+                    if tokens.get(position + 1).is_some_and(|token| is_word(token, "FUNCTION"))
+                        && skip_identifier(tokens, position + 2) == Some(open)
+                    {
+                        return Some(Owner::PartitionFunctionArgs);
+                    }
+                }
+                "VIEW" => {
+                    if skip_identifier(tokens, position + 1) == Some(open) {
+                        return Some(Owner::NoSuggest);
+                    }
+                }
+                "INDEX" | "STATISTICS" => {
+                    if let Some(on_pos) = last_top_word_before(tokens, open, "ON") {
+                        if let Some(end) = skip_identifier(tokens, on_pos + 1) {
+                            if end == open {
+                                return Some(Owner::IndexColumns);
+                            }
+                        }
+                    }
+                }
+                "PROCEDURE" | "PROC" | "FUNCTION" => {
+                    if skip_identifier(tokens, position + 1) == Some(open) {
+                        return Some(Owner::RoutineParams);
                     }
                 }
                 _ => {}
             }
         }
-        let words: Vec<&str> = after_with.iter().filter_map(|token| word(token)).collect();
-        let last = words.last().copied().unwrap_or("");
-        if last == "EXECUTE" {
-            return Some("mssql-execute-as-keyword");
-        }
-        if words.len() >= 2 && words[words.len() - 2] == "EXECUTE" && last == "AS" {
-            return Some("mssql-execute-as");
-        }
-        if matches!(last, "CALLER" | "SELF" | "OWNER" | "ENCRYPTION") {
-            return Some("mssql-trigger-timings");
-        }
-        return Some("mssql-trigger-options");
     }
-    let mut timing_pos = None;
-    for (index, token) in tail.iter().enumerate() {
-        if word(token).is_some_and(|word| matches!(word, "FOR" | "AFTER" | "INSTEAD")) {
-            timing_pos = Some(index);
-            break;
-        }
-    }
-    let Some(tpos) = timing_pos else {
-        if is_word(&tail[0], "NOT") {
-            return Some("mssql-trigger-not");
-        }
-        return Some("mssql-trigger-timings");
-    };
-    let mut i = tpos + 1;
-    if is_word(&tail[tpos], "INSTEAD") {
-        if i >= tail.len() {
-            return Some("mssql-trigger-instead");
-        }
-        if is_word(&tail[i], "OF") {
-            i += 1;
+    if first_word(tokens) == Some("ALTER") {
+        if let Some(position) = alter_object_position(tokens) {
+            match word(&tokens[position]) {
+                Some("PROCEDURE" | "PROC" | "FUNCTION") => {
+                    if skip_identifier(tokens, position + 1) == Some(open) {
+                        return Some(Owner::RoutineParams);
+                    }
+                }
+                Some("INDEX") => {
+                    if let Some(on_pos) = last_top_word_before(tokens, open, "ON") {
+                        if skip_identifier(tokens, on_pos + 1) == Some(open) {
+                            return Some(Owner::IndexColumns);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
     }
-    let events = &tail[i..];
-    if let Some(as_pos) = top_level_word_position(events, "AS") {
-        return trigger_body_clause(&events[as_pos + 1..]);
+    if is_table_def_statement(tokens, open) {
+        // The outermost unmatched group of a table definition is its column list.
+        return Some(Owner::TableDef);
     }
-    if events.is_empty() || matches!(events.last(), Some(Tok::Comma)) {
-        return Some(if ddl_trigger {
-            "mssql-trigger-ddl-events"
-        } else {
-            "mssql-trigger-events"
-        });
-    }
-    let last = last_word(events).unwrap_or("");
-    if last == "NOT" {
-        return Some("mssql-trigger-not");
-    }
-    if events.len() >= 2 && is_word(&events[events.len() - 2], "NOT") && last == "FOR" {
-        return Some("mssql-trigger-not-for");
-    }
-    if last == "REPLICATION" {
-        return Some("mssql-as");
-    }
-    Some("mssql-trigger-events-tail")
+    None
 }
 
-fn trigger_body_clause(after_as: &[Tok]) -> Option<&'static str> {
-    if last_word(after_as) == Some("RETURN") {
-        return Some("mssql-expression");
+fn last_top_word_before(tokens: &[Tok], end: usize, expected: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut found = None;
+    for (index, token) in tokens[..end].iter().enumerate() {
+        match token {
+            Tok::Open => depth += 1,
+            Tok::Close => depth -= 1,
+            other if depth == 0 && is_word(other, expected) => found = Some(index),
+            _ => {}
+        }
     }
-    if after_as.is_empty() {
-        return Some("mssql-statement-start");
-    }
-    if after_as.len() == 1
-        && last_word(after_as).is_some_and(|last| matches!(last, "BEGIN" | "TRY"))
-    {
-        return Some("mssql-statement-start");
-    }
-    if has_statement_start(after_as) {
-        None
+    found
+}
+
+fn owner_for_open(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<Owner> {
+    let parent = if depth > 0 {
+        owner_for_open(tokens, stack, depth - 1)
     } else {
-        Some("mssql-statement-start")
+        None
+    };
+    let mut owner = base_owner(tokens, stack, depth, parent);
+    if owner.is_none() && parent.is_some() {
+        owner = Some(Owner::NoSuggest);
+    }
+    owner
+}
+
+fn paren_state(tokens: &[Tok], stack: &[usize], depth: usize) -> Option<&'static str> {
+    let open = stack[depth];
+    let inner = &tokens[open + 1..];
+    let owner = owner_for_open(tokens, stack, depth)?;
+    if matches!(owner, Owner::PartitionList | Owner::NoSuggest) {
+        return Some(NO_SUGGEST);
+    }
+    let hint_item_tokens = hint_item(inner);
+    let hint_words: Vec<&str> = hint_item_tokens
+        .iter()
+        .filter_map(|token| word(token))
+        .collect();
+    let hint_ends_eq = matches!(hint_item_tokens.last(), Some(Tok::Eq));
+    match owner {
+        Owner::HintIndex => {
+            return Some(if hint_words.is_empty() {
+                "mssql-table-hint-index"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::HintForceSeek => {
+            return Some(if hint_words.is_empty() {
+                "mssql-table-hint-forceseek"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::HintForceSeekColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-table-hint-forceseek-columns"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::ConstraintColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-constraint-columns"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::ReferencedColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-referenced-columns"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::DatabaseFileSpec => {
+            return Some(if hint_words.is_empty() {
+                "mssql-filespec-option"
+            } else if hint_ends_eq {
+                NO_SUGGEST
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::BackupWith => {
+            return Some(if hint_words.is_empty() {
+                "mssql-backup-with"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::RestoreWith => {
+            return Some(if hint_words.is_empty() {
+                "mssql-restore-with"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::CommitOption => {
+            return Some(if hint_words.is_empty() {
+                "mssql-commit-option"
+            } else if hint_ends_eq {
+                "mssql-index-option-onoff"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::CdcOption => {
+            return Some(if hint_words.is_empty() {
+                "mssql-cdc-option"
+            } else if hint_ends_eq {
+                "mssql-cdc-onoff"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PartitionFunctionArgs => {
+            return Some(if hint_words.is_empty() {
+                "mssql-data-type"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PartitionFilegroups => return Some("mssql-partition-filegroup"),
+        Owner::UpdateStatisticsList => {
+            return Some(if hint_words.is_empty() {
+                "mssql-update-statistics-index"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::ComputedExpression => {
+            return Some(if hint_words.is_empty() {
+                "mssql-computed-expression"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::SelectStart => return Some("mssql-select-start"),
+        Owner::WindowSpec => return Some(window_spec_paren(inner)),
+        Owner::AssemblyWith => {
+            return Some(if hint_words.is_empty() {
+                "mssql-assembly-options"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PartitionFunctionValues => return Some(NO_SUGGEST),
+        Owner::UnpivotValues => return Some("mssql-column-name"),
+        Owner::UnpivotParen => {
+            let last = hint_words.last().copied().unwrap_or("");
+            return Some(if hint_words.is_empty() || last == "FOR" {
+                "select"
+            } else if last == "IN" {
+                NO_SUGGEST
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::RowsetColumns => {
+            return Some(if hint_words.len() == 1 {
+                "mssql-data-type"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::SpatialOption => {
+            if hint_words.is_empty() {
+                return Some("mssql-spatial-option");
+            }
+            if hint_ends_eq && hint_words.last() == Some(&"GRIDS") {
+                return Some("mssql-spatial-grids");
+            }
+            return Some(NO_SUGGEST);
+        }
+        Owner::PivotParen => {
+            let last = hint_words.last().copied().unwrap_or("");
+            return Some(if hint_words.is_empty() || last == "FOR" {
+                "select"
+            } else if matches!(last, "IN" | "ON") {
+                NO_SUGGEST
+            } else if hint_item_tokens
+                .iter()
+                .any(|token| matches!(token, Tok::Other('(')))
+            {
+                "mssql-pivot-for"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PivotArg => {
+            return Some(if hint_words.is_empty() {
+                "select"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::PivotValues => return Some(NO_SUGGEST),
+        Owner::MaskedWith => {
+            return Some(if hint_words.is_empty() {
+                "mssql-masked-function"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::EncryptedWith => {
+            if hint_words.is_empty() {
+                return Some("mssql-encrypted-option");
+            }
+            if hint_ends_eq && hint_words.last() == Some(&"ENCRYPTION_TYPE") {
+                return Some("mssql-encryption-type");
+            }
+            return Some(NO_SUGGEST);
+        }
+        Owner::IndexEnableColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-column-name"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::MergeInsertColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-merge-insert-columns"
+            } else {
+                NO_SUGGEST
+            });
+        }
+        Owner::BulkOrderColumns => {
+            return Some(if hint_words.is_empty() {
+                "mssql-constraint-columns"
+            } else {
+                "mssql-index-column-sort"
+            });
+        }
+        _ => {}
+    }
+    let items = split_top_items(inner);
+    let words = top_words(&items);
+    let ended_close = item_ended_with_close(inner);
+    match owner {
+        Owner::QueryHint => Some(query_hint_paren(&words, ended_close)),
+        Owner::TableHint => Some(table_hint_paren(inner, ended_close)),
+        Owner::UseHint => Some(if words.is_empty() {
+            "mssql-use-hint"
+        } else {
+            NO_SUGGEST
+        }),
+        Owner::OptimizeFor => Some(optimize_for_paren(&words)),
+        Owner::WaitAtLowPriority => Some(wait_at_low_priority_paren(&words, inner)),
+        Owner::TruncateWith => Some("mssql-truncate-with"),
+        Owner::IndexOption => Some(index_option_paren(&words, inner, false)),
+        Owner::IndexOptionSet => Some(index_option_paren(&words, inner, true)),
+        Owner::LobCompaction => Some(lob_compaction_paren(&words, inner)),
+        Owner::DropIndexWith => Some(drop_index_with_paren(&words, inner)),
+        Owner::TableOption => Some(table_option_paren(&words, inner)),
+        Owner::TableSetOption => Some(table_set_option_paren(&words, inner)),
+        Owner::StatisticsWith => Some("mssql-statistics-with"),
+        Owner::SystemVersioning => Some(system_versioning_paren(&words, inner)),
+        Owner::BulkOption => Some(bulk_option_paren(&words, inner)),
+        Owner::DbccWith => Some("dbcc-with"),
+        Owner::IndexColumns => Some(if words.is_empty() {
+            "mssql-create-index-columns"
+        } else {
+            "mssql-index-column-sort"
+        }),
+        Owner::IncludeColumns | Owner::IndexOrderColumns => {
+            if words.is_empty() {
+                Some(if owner == Owner::IncludeColumns {
+                    "mssql-create-index-include-columns"
+                } else {
+                    "mssql-create-index-columns"
+                })
+            } else if owner == Owner::IndexOrderColumns {
+                Some("mssql-index-column-sort")
+            } else {
+                Some(NO_SUGGEST)
+            }
+        }
+        Owner::TableDef => Some(table_def_paren(inner)),
+        Owner::RoutineParams => Some(routine_params_paren(&words)),
+        _ => None,
     }
 }
 
-fn top_level_word_position(tokens: &[Tok], expected: &str) -> Option<usize> {
+fn window_spec_paren(inner: &[Tok]) -> &'static str {
+    let words: Vec<&str> = inner.iter().filter_map(|token| word(token)).collect();
+    if words.is_empty() {
+        return "mssql-window-spec";
+    }
+    if let Some(order_pos) = words.iter().rposition(|word| *word == "ORDER") {
+        if words.get(order_pos + 1).copied() == Some("BY") {
+            if order_pos + 2 >= words.len() {
+                return "mssql-column-name";
+            }
+            let last = *words.last().unwrap_or(&"");
+            if matches!(last, "ASC" | "DESC") {
+                return "mssql-window-order-tail";
+            }
+            if matches!(
+                inner.last(),
+                Some(Tok::Word(_) | Tok::Close | Tok::Other('\''))
+            ) {
+                return "mssql-window-order-tail";
+            }
+            return "mssql-column-name";
+        }
+    }
+    if words.iter().any(|word| *word == "PARTITION") {
+        return "mssql-column-name";
+    }
+    "mssql-window-spec"
+}
+
+fn query_hint_paren(words: &[&str], ended_close: bool) -> &'static str {
+    if words.is_empty() {
+        return "query-hint";
+    }
+    let first = words[0];
+    match first {
+        "EXPAND" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-expand"
+            } else {
+                NO_SUGGEST
+            };
+        }
+        "FORCE" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-force"
+            } else {
+                NO_SUGGEST
+            };
+        }
+        "KEEP" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-keep"
+            } else {
+                NO_SUGGEST
+            };
+        }
+        "KEEPFIXED" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-keepfixed"
+            } else {
+                NO_SUGGEST
+            };
+        }
+        "ROBUST" => {
+            return if words.len() == 1 {
+                "mssql-query-hint-robust"
+            } else {
+                NO_SUGGEST
+            };
+        }
+        "PARAMETERIZATION" => {
+            if words.len() == 1 {
+                return "query-hint-parameterization";
+            }
+            NO_SUGGEST
+        }
+        "MAXDOP" | "MAXRECURSION" | "FAST" | "QUERYTRACEON" => {
+            if words.len() == 1 {
+                "mssql-hint-argument"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "LABEL" => NO_SUGGEST,
+        "USE" => {
+            if words.len() == 1 {
+                "mssql-query-hint-use"
+            } else if words.len() == 2 && words[1] == "HINT" {
+                NO_SUGGEST
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "OPTIMIZE" => {
+            if words.len() == 1 {
+                "mssql-query-hint-optimize"
+            } else if words.len() == 2 && words[1] == "FOR" {
+                if ended_close {
+                    NO_SUGGEST
+                } else {
+                    "mssql-query-hint-optimize-for"
+                }
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "HASH" => {
+            if words.len() == 1 {
+                "mssql-query-hint-group"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "ORDER" => {
+            if words.len() == 1 {
+                "mssql-query-hint-order"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "MERGE" => {
+            if words.len() == 1 {
+                "mssql-query-hint-join-union"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "LOOP" => {
+            if words.len() == 1 {
+                "mssql-query-hint-loop"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "CONCAT" => {
+            if words.len() == 1 {
+                "mssql-query-hint-concat"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        _ => NO_SUGGEST,
+    }
+}
+
+/// Collect the current top-level table-hint item (the tokens after the last
+/// top-level comma). Nested parenthesised groups are represented by a single
+/// `Tok::Other('(')` marker so callers can tell `INDEX (...)` from a bare
+/// `INDEX`.
+fn hint_item(inner: &[Tok]) -> Vec<Tok> {
+    let mut item = Vec::new();
+    let mut depth = 0i32;
+    for token in inner {
+        match token {
+            Tok::Open if depth == 0 => {
+                depth = 1;
+                item.push(Tok::Other('('));
+            }
+            Tok::Open => depth += 1,
+            Tok::Close if depth > 0 => depth -= 1,
+            Tok::Comma if depth == 0 => item.clear(),
+            other if depth == 0 => item.push(other.clone()),
+            _ => {}
+        }
+    }
+    item
+}
+
+fn table_hint_paren(inner: &[Tok], ended_close: bool) -> &'static str {
+    let _ = ended_close;
+    let current = hint_item(inner);
+    let words: Vec<&str> = current.iter().filter_map(|token| word(token)).collect();
+    if words.is_empty() {
+        return "table-hint";
+    }
+    let ends_eq = matches!(current.last(), Some(Tok::Eq));
+    let has_group = current
+        .iter()
+        .any(|token| matches!(token, Tok::Other('(')));
+    match words[0] {
+        "INDEX" => {
+            if words.len() > 1 || has_group {
+                NO_SUGGEST
+            } else if ends_eq {
+                "mssql-table-hint-index"
+            } else if current.len() == 1 {
+                "mssql-table-hint-index-space"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "SPATIAL_WINDOW_MAX_CELLS" => {
+            if words.len() == 1 && !has_group && ends_eq {
+                "mssql-table-hint-spatial"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        // `FORCESEEK (...)` is handled by the nested paren owner. Bare
+        // `FORCESEEK` is complete by itself, and another comma opens the next
+        // hint through the empty current item path.
+        "FORCESEEK" => NO_SUGGEST,
+        _ => NO_SUGGEST,
+    }
+}
+
+fn optimize_for_paren(words: &[&str]) -> &'static str {
+    if words.is_empty() {
+        return NO_SUGGEST;
+    }
+    if words.len() == 1 && words[0].starts_with('@') {
+        return "mssql-query-hint-optimize-for";
+    }
+    NO_SUGGEST
+}
+
+fn wait_at_low_priority_paren(words: &[&str], inner: &[Tok]) -> &'static str {
+    if words.is_empty() {
+        return "mssql-wait-at-low-priority-option";
+    }
+    let current_eq = matches!(inner.last(), Some(Tok::Eq));
+    match words[0] {
+        "MAX_DURATION" => {
+            if current_eq {
+                NO_SUGGEST
+            } else if words.len() >= 2
+                && words
+                    .last()
+                    .is_some_and(|word| word.chars().all(|c| c.is_ascii_digit()))
+            {
+                "mssql-wait-minutes"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "ABORT_AFTER_WAIT" => {
+            if current_eq {
+                "mssql-abort-after-wait"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        _ => NO_SUGGEST,
+    }
+}
+
+fn index_option_value_clause(option: &str) -> &'static str {
+    match option {
+        "PAD_INDEX"
+        | "SORT_IN_TEMPDB"
+        | "IGNORE_DUP_KEY"
+        | "STATISTICS_NORECOMPUTE"
+        | "STATISTICS_INCREMENTAL"
+        | "DROP_EXISTING"
+        | "ONLINE"
+        | "RESUMABLE"
+        | "ALLOW_ROW_LOCKS"
+        | "ALLOW_PAGE_LOCKS"
+        | "OPTIMIZE_FOR_SEQUENTIAL_KEY"
+        | "XML_COMPRESSION"
+        | "MEMORY_OPTIMIZED" => "mssql-index-option-onoff",
+        "DATA_COMPRESSION" => "mssql-index-option-compression",
+        _ => NO_SUGGEST,
+    }
+}
+
+fn index_option_paren(words: &[&str], inner: &[Tok], set_mode: bool) -> &'static str {
+    if words.is_empty() {
+        return if set_mode {
+            "mssql-index-option-set"
+        } else {
+            "mssql-index-option"
+        };
+    }
+    let first = words[0];
+    let current_eq = matches!(inner.last(), Some(Tok::Eq));
+    match first {
+        "WAIT_AT_LOW_PRIORITY" => NO_SUGGEST,
+        "DATA_COMPRESSION" => {
+            if current_eq {
+                "mssql-index-option-compression"
+            } else if words.len() == 1 {
+                NO_SUGGEST
+            } else if words.last() == Some(&"ON") {
+                "mssql-partition-keyword"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "LOB_COMPACTION" => {
+            if current_eq {
+                "mssql-lob-compaction-value"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        _ => {
+            if current_eq && words.len() == 1 {
+                index_option_value_clause(first)
+            } else if words.len() == 1 {
+                NO_SUGGEST
+            } else if words.last() == Some(&"ON") && first == "DATA_COMPRESSION" {
+                "mssql-partition-keyword"
+            } else {
+                NO_SUGGEST
+            }
+        }
+    }
+}
+
+fn lob_compaction_paren(words: &[&str], inner: &[Tok]) -> &'static str {
+    if words.is_empty() {
+        return "mssql-lob-compaction";
+    }
+    let current_eq = matches!(inner.last(), Some(Tok::Eq));
+    if words[0] == "LOB_COMPACTION" && current_eq {
+        return "mssql-lob-compaction-value";
+    }
+    NO_SUGGEST
+}
+
+fn drop_index_with_paren(words: &[&str], inner: &[Tok]) -> &'static str {
+    if words.is_empty() {
+        return "mssql-drop-index-with-option";
+    }
+    if words[0] == "ONLINE" && matches!(inner.last(), Some(Tok::Eq)) {
+        return "mssql-index-option-onoff";
+    }
+    NO_SUGGEST
+}
+
+fn table_option_value_clause(option: &str) -> &'static str {
+    match option {
+        "DATA_COMPRESSION" => "mssql-table-data-compression",
+        "MEMORY_OPTIMIZED" | "XML_COMPRESSION" | "REMOTE_DATA_ARCHIVE" => {
+            "mssql-table-option-onoff"
+        }
+        "DURABILITY" => "mssql-table-durability",
+        "LOCK_ESCALATION" => "mssql-table-lock-escalation",
+        "SYSTEM_VERSIONING" => "mssql-system-versioning-value",
+        _ => NO_SUGGEST,
+    }
+}
+
+fn table_option_paren(words: &[&str], inner: &[Tok]) -> &'static str {
+    if words.is_empty() {
+        return "mssql-table-option";
+    }
+    let first = words[0];
+    let current_eq = matches!(inner.last(), Some(Tok::Eq));
+    if current_eq && words.len() == 1 {
+        return table_option_value_clause(first);
+    }
+    if words.len() == 1 {
+        return NO_SUGGEST;
+    }
+    if first == "DATA_COMPRESSION" && words.last() == Some(&"ON") {
+        return "mssql-partition-keyword";
+    }
+    NO_SUGGEST
+}
+
+fn table_set_option_paren(words: &[&str], inner: &[Tok]) -> &'static str {
+    if words.is_empty() {
+        return "mssql-table-set-option";
+    }
+    let first = words[0];
+    let current_eq = matches!(inner.last(), Some(Tok::Eq));
+    if current_eq && words.len() == 1 {
+        return match first {
+            "LOCK_ESCALATION" => "mssql-table-lock-escalation",
+            "SYSTEM_VERSIONING" => "mssql-system-versioning-value",
+            "DATA_COMPRESSION" => "mssql-table-data-compression",
+            _ => NO_SUGGEST,
+        };
+    }
+    if words.len() == 1 {
+        return NO_SUGGEST;
+    }
+    if first == "DATA_COMPRESSION" && words.last() == Some(&"ON") {
+        return "mssql-partition-keyword";
+    }
+    NO_SUGGEST
+}
+
+fn system_versioning_paren(words: &[&str], inner: &[Tok]) -> &'static str {
+    if words.is_empty() {
+        return "mssql-system-versioning-option";
+    }
+    let first = words[0];
+    let current_eq = matches!(inner.last(), Some(Tok::Eq));
+    match first {
+        "HISTORY_TABLE" => {
+            if current_eq {
+                "mssql-table-name"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "DATA_CONSISTENCY_CHECK" => {
+            if current_eq {
+                "mssql-data-consistency-check-value"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "HISTORY_RETENTION_PERIOD" => "mssql-history-retention",
+        _ => NO_SUGGEST,
+    }
+}
+
+fn bulk_option_paren(words: &[&str], inner: &[Tok]) -> &'static str {
+    if words.is_empty() {
+        return "mssql-bulk-option";
+    }
+    let current_eq = matches!(inner.last(), Some(Tok::Eq));
+    if current_eq && words.len() == 1 {
+        return match words[0] {
+            "DATAFILETYPE" => "mssql-bulk-datafiletype",
+            "CODEPAGE" => "mssql-bulk-codepage",
+            _ => NO_SUGGEST,
+        };
+    }
+    NO_SUGGEST
+}
+
+fn routine_params_paren(words: &[&str]) -> &'static str {
+    if words.is_empty() {
+        return NO_SUGGEST;
+    }
+    if words.len() == 1 && words[0].starts_with('@') {
+        return "mssql-data-type";
+    }
+    if words.len() >= 2 {
+        return "mssql-routine-param-options";
+    }
+    NO_SUGGEST
+}
+
+fn last_top_level_item(tokens: &[Tok]) -> &[Tok] {
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (index, token) in tokens.iter().enumerate() {
+        match token {
+            Tok::Open => depth += 1,
+            Tok::Close => depth -= 1,
+            Tok::Comma if depth == 0 => start = index + 1,
+            _ => {}
+        }
+    }
+    &tokens[start..]
+}
+
+fn matching_open_back(tokens: &[Tok], close_index: usize) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut index = close_index;
+    loop {
+        match &tokens[index] {
+            Tok::Close => depth += 1,
+            Tok::Open => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        if index == 0 {
+            return None;
+        }
+        index -= 1;
+    }
+}
+
+fn constraint_trailing_clause(inner: &[Tok]) -> Option<&'static str> {
+    let item = last_top_level_item(inner);
+    let last = item.last()?;
+    if matches!(last, Tok::Close) {
+        let open = matching_open_back(item, item.len() - 1)?;
+        let before = &item[..open];
+        let before_words: Vec<&str> = before.iter().filter_map(|token| word(token)).collect();
+        if before_words.last() == Some(&"WITH") {
+            return Some("mssql-constraint-after-with");
+        }
+        let item_words: Vec<&str> = item.iter().filter_map(|token| word(token)).collect();
+        let first = *item_words.first()?;
+        let is_constraint = matches!(
+            first,
+            "PRIMARY" | "UNIQUE" | "FOREIGN" | "INDEX" | "KEY" | "CONSTRAINT"
+        );
+        if is_constraint {
+            if item_words.contains(&"REFERENCES") {
+                return Some("mssql-fk-on-tail");
+            }
+            if !item_words.contains(&"CHECK") {
+                return Some("mssql-constraint-after-columns");
+            }
+        }
+        return None;
+    }
+    if let Some(last_word) = word(last) {
+        if last_word == "FOR" {
+            let prev = item.len().checked_sub(2).and_then(|index| word(&item[index]));
+            if prev == Some("NOT") {
+                return Some("mssql-for-replication");
+            }
+        }
+    }
+    None
+}
+
+fn table_def_paren(inner: &[Tok]) -> &'static str {
+    if let Some(clause) = constraint_trailing_clause(inner) {
+        return clause;
+    }
+    let items = split_top_items(inner);
+    let words = top_words(&items);
+    let current = current_item(&items);
+    let current_eq = matches!(current.last(), Some(Tok::Eq));
+    if words.is_empty() {
+        return "mssql-table-def-start";
+    }
+    let first = words[0];
+    if matches!(
+        first,
+        "CONSTRAINT" | "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK" | "DEFAULT" | "PERIOD" | "INDEX"
+    ) {
+        let kind_words: &[&str] = if first == "CONSTRAINT" {
+            if words.len() == 1 {
+                return NO_SUGGEST;
+            }
+            &words[2..]
+        } else {
+            &words[..]
+        };
+        if kind_words.is_empty() {
+            return "mssql-constraint-kind";
+        }
+        return constraint_tail_clause(kind_words, current_eq);
+    }
+    // Column definition: column_name data_type [column options...]
+    if words.len() == 1 {
+        return "mssql-data-type";
+    }
+    let last = *words.last().unwrap_or(&"");
+    let prev = if words.len() >= 2 {
+        words[words.len() - 2]
+    } else {
+        ""
+    };
+    if words.iter().any(|word| *word == "FOREIGN" || *word == "REFERENCES")
+        && let Some(fk) = foreign_key_tail_clause(&words)
+    {
+        return fk;
+    }
+    if words.contains(&"DEFAULT") && last == "FOR" {
+        return "mssql-constraint-columns";
+    }
+    match last {
+        "NOT" => "mssql-not-null",
+        "PRIMARY" | "FOREIGN" => "mssql-primary-key",
+        "KEY" if matches!(prev, "PRIMARY" | "FOREIGN") => "mssql-key-index-kind",
+        "UNIQUE" => "mssql-key-index-kind",
+        "GENERATED" => "mssql-generated-always",
+        "ALWAYS" if prev == "GENERATED" => "mssql-generated-as",
+        "AS" if prev == "ALWAYS" => "mssql-generated-row",
+        "ROW" if prev == "AS" => "mssql-generated-position",
+        "AS" => "mssql-computed-expression",
+        "MASKED" => "mssql-masked-with",
+        "ENCRYPTED" => "mssql-encrypted-with",
+        "REFERENCES" => "mssql-table-name",
+        "COLLATE" => "mssql-collation-name",
+        "IDENTITY" => "mssql-identity-options",
+        "NULL" => "mssql-column-options",
+        "DEFAULT" | "CHECK" | "CONSTRAINT" => {
+            if current_eq {
+                NO_SUGGEST
+            } else {
+                NO_SUGGEST
+            }
+        }
+        _ => "mssql-column-options",
+    }
+}
+
+fn foreign_key_tail_clause(words: &[&str]) -> Option<&'static str> {
+    let last = *words.last()?;
+    if last == "ON" {
+        return Some("mssql-fk-on");
+    }
+    if words.len() >= 2
+        && words[words.len() - 2] == "ON"
+        && matches!(last, "DELETE" | "UPDATE")
+    {
+        return Some("mssql-fk-on-action");
+    }
+    if last == "REFERENCES" {
+        return Some("mssql-table-name");
+    }
+    if matches!(last, "ACTION" | "CASCADE" | "NULL" | "DEFAULT") && words.contains(&"ON") {
+        return Some("mssql-fk-next");
+    }
+    None
+}
+
+fn constraint_tail_clause(words: &[&str], current_eq: bool) -> &'static str {
+    let first = words[0];
+    match first {
+        "PRIMARY" => {
+            if words.len() == 1 {
+                "mssql-primary-key"
+            } else if words.len() == 2 && words[1] == "KEY" {
+                "mssql-key-index-kind"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "FOREIGN" => {
+            if words.len() == 1 {
+                "mssql-primary-key"
+            } else if words.len() == 2 && words[1] == "KEY" {
+                NO_SUGGEST
+            } else if let Some(fk) = foreign_key_tail_clause(words) {
+                fk
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "DEFAULT" => {
+            if words.last() == Some(&"FOR") {
+                "mssql-constraint-columns"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "UNIQUE" => {
+            if words.len() == 1 {
+                "mssql-key-index-kind"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "PERIOD" => {
+            if words.len() == 1 {
+                "mssql-for"
+            } else if words.len() == 2 && words[1] == "FOR" {
+                "mssql-system-time"
+            } else {
+                NO_SUGGEST
+            }
+        }
+        "INDEX" => {
+            if words.len() == 1 {
+                NO_SUGGEST
+            } else if words.len() == 2 && words[1] == "CLUSTERED" {
+                "mssql-key-index-kind"
+            } else {
+                let _ = current_eq;
+                NO_SUGGEST
+            }
+        }
+        _ => NO_SUGGEST,
+    }
+}
+
+// --- Shared top-level word helpers ------------------------------------------
+
+pub(super) fn top_level_word_position(tokens: &[Tok], expected: &str) -> Option<usize> {
     let mut depth = 0i32;
     for (index, token) in tokens.iter().enumerate() {
         match token {
@@ -1652,2179 +2179,7 @@ fn top_level_word_position(tokens: &[Tok], expected: &str) -> Option<usize> {
     None
 }
 
-// --- Databases / schemas / users / sequences / statistics / types ---------
-
-fn database_create_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-database-create-options");
-    }
-    let tail = &tokens[name_end..];
-    if matches!(tail.last(), Some(Tok::Eq)) {
-        let words: Vec<&str> = tail.iter().filter_map(|token| word(token)).collect();
-        if words.contains(&"CATALOG_COLLATION") {
-            return Some("mssql-catalog-collation");
-        }
-        if words.contains(&"CONTAINMENT") {
-            return Some("mssql-database-containment");
-        }
-        if words
-            .iter()
-            .any(|word| matches!(*word, "DB_CHAINING" | "TRUSTWORTHY"))
-        {
-            return Some("mssql-table-option-onoff");
-        }
-        return Some(NO_SUGGEST);
-    }
-    let last = last_word(tail).unwrap_or("");
-    match last {
-        "CONTAINMENT" => Some("mssql-database-with-value"),
-        "WITH" => Some("mssql-database-with"),
-        "ON" => {
-            let words: Vec<&str> = tail.iter().filter_map(|token| word(token)).collect();
-            if words.len() >= 2 && words[words.len() - 2] == "LOG" {
-                Some("mssql-database-filespec-start")
-            } else {
-                Some("mssql-database-primary")
-            }
-        }
-        "LOG" => Some("mssql-database-log"),
-        "COLLATE" => Some("mssql-collation-name"),
-        "PRIMARY" => Some("mssql-database-filespec-start"),
-        _ => {
-            if tail.iter().any(|token| is_word(token, "WITH")) {
-                Some("mssql-database-with")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-    }
-}
-
-fn database_alter_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("alter-database-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-database-alter");
-    }
-    let tail = &tokens[name_end..];
-    let first = word(&tail[0]).unwrap_or("");
-    match first {
-        "SET" => {
-            if tail.len() == 1 {
-                return Some("mssql-database-set");
-            }
-            let last = last_word(tail).unwrap_or("");
-            match last {
-                "SET" => Some("mssql-database-set"),
-                "RECOVERY" => Some("mssql-database-recovery"),
-                "PAGE_VERIFY" => Some("mssql-database-page-verify"),
-                "COLLATE" => Some("mssql-collation-name"),
-                "WITH" => Some("mssql-database-set-with"),
-                "READ_ONLY" | "READ_WRITE" | "SINGLE_USER" | "RESTRICTED_USER"
-                | "MULTI_USER" => Some(NO_SUGGEST),
-                _ => None,
-            }
-        }
-        "COLLATE" => Some("mssql-collation-name"),
-        "MODIFY" => Some(if tail.len() == 1 {
-            "mssql-database-modify"
-        } else {
-            NO_SUGGEST
-        }),
-        "ADD" => Some(if tail.len() == 1 {
-            "mssql-database-add"
-        } else {
-            NO_SUGGEST
-        }),
-        "REMOVE" => Some(if tail.len() == 1 {
-            "mssql-database-remove"
-        } else {
-            NO_SUGGEST
-        }),
-        _ => Some("mssql-database-alter"),
-    }
-}
-
-fn schema_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-schema-after-name");
-    }
-    if last_word(&tokens[name_end..]) == Some("AUTHORIZATION") {
-        return Some("mssql-schema-name");
-    }
-    Some("mssql-schema-after-name")
-}
-
-fn user_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-user-options");
-    }
-    let tail = &tokens[name_end..];
-    let last = last_word(tail).unwrap_or("");
-    match last {
-        "FOR" => Some("mssql-user-for"),
-        "WITH" => Some("mssql-user-with"),
-        "LOGIN" => Some("mssql-login-name"),
-        "DEFAULT_SCHEMA" => Some("mssql-schema-name"),
-        _ => {
-            if matches!(tail.last(), Some(Tok::Eq)) {
-                let words: Vec<&str> = tail.iter().filter_map(|token| word(token)).collect();
-                if words.last() == Some(&"DEFAULT_SCHEMA") {
-                    return Some("mssql-schema-name");
-                }
-            }
-            Some(NO_SUGGEST)
-        }
-    }
-}
-
-fn sequence_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-sequence-options");
-    }
-    let tail = &tokens[name_end..];
-    let last = last_word(tail).unwrap_or("");
-    match last {
-        "AS" => Some("mssql-data-type"),
-        "NO" => Some("mssql-sequence-no"),
-        "START" => Some("mssql-sequence-start"),
-        "INCREMENT" => Some("mssql-sequence-increment"),
-        "MINVALUE" | "MAXVALUE" | "CYCLE" | "CACHE" | "WITH" | "BY" => Some(NO_SUGGEST),
-        _ => Some("mssql-sequence-options"),
-    }
-}
-
-fn statistics_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("mssql-statistics-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() || !is_word(&tokens[name_end], "ON") {
-        return Some("mssql-statistics-on");
-    }
-    let table_start = name_end + 1;
-    if table_start >= tokens.len() {
-        return Some("mssql-table-name");
-    }
-    let table_end = skip_identifier(tokens, table_start)?;
-    if table_end >= tokens.len() {
-        return Some("mssql-statistics-columns-start");
-    }
-    if matches!(tokens.get(table_end), Some(Tok::Open)) {
-        let after = skip_closed_group(tokens, table_end)?;
-        if after >= tokens.len() {
-            return Some("mssql-statistics-after-columns");
-        }
-        let rest = &tokens[after..];
-        if is_word(&rest[0], "WITH") {
-            return Some("mssql-statistics-with");
-        }
-        if is_word(&rest[0], "WHERE") {
-            return Some("where");
-        }
-        return None;
-    }
-    Some(NO_SUGGEST)
-}
-
-fn type_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-type-after-name");
-    }
-    let tail = &tokens[name_end..];
-    if is_word(&tail[0], "FROM") {
-        let rest = &tail[1..];
-        if rest.is_empty() {
-            return Some("mssql-data-type");
-        }
-        let Some(type_end) = skip_identifier(rest, 0) else {
-            return Some("mssql-data-type");
-        };
-        let mut i = type_end;
-        if matches!(rest.get(i), Some(Tok::Open)) {
-            i = skip_closed_group(rest, i)?;
-        }
-        if i >= rest.len() {
-            return Some("mssql-type-nullability");
-        }
-        let last = last_word(&rest[i..]).unwrap_or("");
-        Some(if matches!(last, "NULL" | "NOT") {
-            "mssql-type-nullability"
-        } else {
-            NO_SUGGEST
-        })
-    } else if tail.len() == 1 && is_word(&tail[0], "AS") {
-        Some("mssql-type-as")
-    } else {
-        Some(NO_SUGGEST)
-    }
-}
-
-fn synonym_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-synonym-for");
-    }
-    if last_word(&tokens[name_end..]) == Some("FOR") {
-        return Some("mssql-table-name");
-    }
-    Some(NO_SUGGEST)
-}
-
-fn login_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-login-start");
-    }
-    let tail = &tokens[name_end..];
-    if is_word(&tail[0], "FROM") {
-        if tail.len() == 1 {
-            return Some("mssql-login-from");
-        }
-        if is_word(&tail[1], "WINDOWS") {
-            if tail.len() == 2 {
-                return Some("mssql-login-from-windows");
-            }
-            return login_options_tail(&tail[2..]);
-        }
-        return Some(NO_SUGGEST);
-    }
-    if is_word(&tail[0], "WITH") {
-        return login_options_tail(&tail[1..]);
-    }
-    Some("mssql-login-start")
-}
-
-fn login_options_tail(after_with: &[Tok]) -> Option<&'static str> {
-    if after_with.is_empty() || matches!(after_with.last(), Some(Tok::Comma)) {
-        return Some("mssql-login-options");
-    }
-    let last = last_word(after_with).unwrap_or("");
-    if matches!(
-        last,
-        "PASSWORD" | "DEFAULT_DATABASE" | "DEFAULT_LANGUAGE" | "CHECK_POLICY" | "CHECK_EXPIRATION"
-    ) && !after_with.iter().any(|token| matches!(token, Tok::Eq))
-    {
-        return Some("mssql-login-options");
-    }
-    let eq_count = after_with
-        .iter()
-        .filter(|token| matches!(token, Tok::Eq))
-        .count();
-    if eq_count == 0 {
-        return Some("mssql-login-options");
-    }
-    let last_eq = after_with
-        .iter()
-        .rposition(|token| matches!(token, Tok::Eq))?;
-    let rhs = &after_with[last_eq + 1..];
-    let option = after_with[..last_eq]
-        .iter()
-        .rev()
-        .filter_map(|token| word(token))
-        .find(|word| !matches!(*word, "WITH"))
-        .unwrap_or("");
-    if rhs.is_empty() {
-        return Some(match option {
-            "CHECK_POLICY" | "CHECK_EXPIRATION" | "MUST_CHANGE" => "mssql-login-onoff",
-            "DEFAULT_DATABASE" => "mssql-database-name",
-            "DEFAULT_LANGUAGE" => "mssql-login-language",
-            "PASSWORD" => "mssql-login-after-password",
-            _ => NO_SUGGEST,
-        });
-    }
-    if !matches!(rhs.last(), Some(Tok::Other('\'')) | Some(Tok::Word(_)) | Some(Tok::Close)) {
-        return Some(NO_SUGGEST);
-    }
-    // Value complete; continue with remaining options.
-    if last_word(after_with) == Some("CHECK_POLICY")
-        || last_word(after_with) == Some("CHECK_EXPIRATION")
-        || last_word(after_with) == Some("DEFAULT_DATABASE")
-        || last_word(after_with) == Some("DEFAULT_LANGUAGE")
-        || last_word(after_with) == Some("PASSWORD")
-        || matches!(rhs.last(), Some(Tok::Other('\'')))
-    {
-        return Some("mssql-login-after-password");
-    }
-    Some("mssql-login-options")
-}
-
-// --- ALTER TABLE ----------------------------------------------------------
-
-fn alter_table_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("alter-table-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-alter-table-action");
-    }
-    let tail = &tokens[name_end..];
-    let first = word(&tail[0]).unwrap_or("");
-    match first {
-        "WITH" => alter_table_with_clause(&tail[1..]),
-        "ADD" => alter_table_add_clause(&tail[1..]),
-        "DROP" => alter_table_drop_clause(&tail[1..]),
-        "ALTER" => alter_table_alter_clause(&tail[1..]),
-        "CHECK" | "NOCHECK" => {
-            if tail.len() == 1 {
-                Some("mssql-alter-table-check-constraint")
-            } else if last_word(tail) == Some("CONSTRAINT") {
-                Some("mssql-check-constraint-target")
-            } else {
-                None
-            }
-        }
-        "ENABLE" | "DISABLE" => {
-            if tail.len() == 1 {
-                Some("mssql-enable-disable")
-            } else if last_word(tail) == Some("TRIGGER") {
-                Some("mssql-trigger-enable-name")
-            } else if tail.get(1).is_some_and(|token| is_word(token, "TRIGGER")) {
-                if last_word(tail) == Some("ON") || matches!(tail.last(), Some(Tok::Comma)) {
-                    Some("mssql-table-name")
-                } else {
-                    Some(NO_SUGGEST)
-                }
-            } else if tail
-                .get(1)
-                .is_some_and(|token| is_word(token, "CHANGE_TRACKING"))
-            {
-                Some(NO_SUGGEST)
-            } else if tail
-                .get(1)
-                .is_some_and(|token| is_word(token, "CHANGE_DATA_CAPTURE"))
-            {
-                Some(NO_SUGGEST)
-            } else {
-                None
-            }
-        }
-        "SWITCH" => {
-            if tail.len() == 1 {
-                Some("mssql-partition")
-            } else {
-                let last = last_word(tail).unwrap_or("");
-                if last == "PARTITION" {
-                    Some(NO_SUGGEST)
-                } else if last == "TO" {
-                    Some("mssql-table-name")
-                } else if let Some(to_pos) = top_level_word_position(tail, "TO") {
-                    let after_to = &tail[to_pos + 1..];
-                    if after_to.is_empty() {
-                        Some("mssql-table-name")
-                    } else if let Some(end) = skip_identifier(after_to, 0) {
-                        if end >= after_to.len() {
-                            Some("mssql-partition-switch-tail")
-                        } else {
-                            let remaining = &after_to[end..];
-                            if is_word(&remaining[0], "PARTITION") {
-                                let after_part = &remaining[1..];
-                                if after_part.is_empty() {
-                                    Some(NO_SUGGEST)
-                                } else if matches!(after_part.last(), Some(Tok::Word(_))) {
-                                    Some("mssql-partition-switch-tail")
-                                } else {
-                                    Some(NO_SUGGEST)
-                                }
-                            } else {
-                                Some(NO_SUGGEST)
-                            }
-                        }
-                    } else {
-                        Some(NO_SUGGEST)
-                    }
-                } else if last.chars().all(|c| c.is_ascii_digit()) {
-                    Some("mssql-partition-to")
-                } else {
-                    Some(NO_SUGGEST)
-                }
-            }
-        }
-        "REBUILD" => {
-            if tail.len() == 1 {
-                Some("mssql-alter-index-rebuild")
-            } else if last_word(tail) == Some("WITH") {
-                Some("mssql-option-paren-start")
-            } else if let Some(part_pos) = top_level_word_position(tail, "PARTITION") {
-                let after_part = &tail[part_pos + 1..];
-                if after_part.is_empty()
-                    || matches!(after_part.last(), Some(Tok::Eq))
-                {
-                    Some("mssql-partition-all")
-                } else {
-                    Some("mssql-rebuild-with")
-                }
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        "SET" => {
-            if tail.len() == 1 {
-                Some("mssql-option-paren-start")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        _ => Some("mssql-alter-table-action"),
-    }
-}
-
-fn alter_table_with_clause(after_with: &[Tok]) -> Option<&'static str> {
-    if after_with.is_empty() {
-        return Some("mssql-alter-table-with");
-    }
-    let first = word(&after_with[0]).unwrap_or("");
-    if (first == "CHECK" || first == "NOCHECK") && after_with.len() == 1 {
-        return Some("mssql-alter-table-with-check");
-    }
-    if first == "CHECK" || first == "NOCHECK" {
-        let rest = &after_with[1..];
-        if rest.is_empty() {
-            return Some("mssql-alter-table-with-check");
-        }
-        if is_word(&rest[0], "CHECK") {
-            if rest.len() == 1 {
-                return Some("mssql-alter-table-with-check-constraint");
-            }
-            if is_word(&rest[1], "CONSTRAINT") && rest.len() == 2 {
-                return Some("mssql-check-constraint-target");
-            }
-            return None;
-        }
-        if is_word(&rest[0], "ADD") {
-            return alter_table_add_clause(&rest[1..]);
-        }
-    }
-    Some(NO_SUGGEST)
-}
-
-fn alter_table_add_clause(after_add: &[Tok]) -> Option<&'static str> {
-    if after_add.is_empty() {
-        return Some("mssql-alter-table-add");
-    }
-    let first = word(&after_add[0]).unwrap_or("");
-    match first {
-        "COLUMN" => {
-            let rest = &after_add[1..];
-            if rest.is_empty() {
-                return Some("mssql-column-name");
-            }
-            let name_end = skip_identifier(rest, 0)?;
-            if name_end >= rest.len() {
-                return Some("mssql-data-type");
-            }
-            alter_column_tail_clause(&rest[name_end..])
-        }
-        "CONSTRAINT" => {
-            let rest = &after_add[1..];
-            if rest.is_empty() {
-                return Some("mssql-column-name");
-            }
-            let name_end = skip_identifier(rest, 0)?;
-            if name_end >= rest.len() {
-                return Some("mssql-constraint-kind");
-            }
-            alter_constraint_tail_clause(&rest[name_end..])
-        }
-        "PRIMARY" | "FOREIGN" | "UNIQUE" | "CHECK" | "DEFAULT" | "PERIOD" => {
-            alter_constraint_tail_clause(after_add)
-        }
-        _ => {
-            let name_end = skip_identifier(after_add, 0)?;
-            if name_end >= after_add.len() {
-                return Some("mssql-data-type");
-            }
-            alter_column_tail_clause(&after_add[name_end..])
-        }
-    }
-}
-
-fn alter_constraint_tail_clause(words: &[Tok]) -> Option<&'static str> {
-    let top: Vec<&str> = words.iter().filter_map(|token| word(token)).collect();
-    if top.is_empty() {
-        return Some("mssql-constraint-kind");
-    }
-    if top == ["PERIOD", "FOR"] {
-        return Some("mssql-system-time");
-    }
-    if top.last() == Some(&"FOR") {
-        let prev = top.len().checked_sub(2).and_then(|index| top.get(index));
-        if prev == Some(&"PERIOD") {
-            return Some("mssql-system-time");
-        }
-    }
-    if matches!(words.last(), Some(Tok::Close)) {
-        if top.iter().any(|word| *word == "WITH") {
-            return Some("mssql-constraint-after-with");
-        }
-        if top.iter().any(|word| *word == "REFERENCES") {
-            return Some("mssql-fk-on-tail");
-        }
-        if top.first().is_some_and(|word| {
-            matches!(
-                *word,
-                "PRIMARY" | "UNIQUE" | "INDEX" | "FOREIGN" | "CONSTRAINT"
-            )
-        }) {
-            return Some("mssql-constraint-after-columns");
-        }
-    }
-    if top.last() == Some(&"REFERENCES") {
-        return Some("mssql-table-name");
-    }
-    if top.contains(&"REFERENCES") {
-        return Some(if matches!(words.last(), Some(Tok::Open)) {
-            "mssql-referenced-columns"
-        } else {
-            "mssql-referenced-columns"
-        });
-    }
-    let clause = match top[0] {
-        "PRIMARY" => {
-            if top.len() == 1 {
-                "mssql-primary-key"
-            } else if top.len() == 2 && top[1] == "KEY" {
-                "mssql-key-index-kind"
-            } else {
-                NO_SUGGEST
-            }
-        }
-        "FOREIGN" => {
-            if top.len() == 1 {
-                "mssql-primary-key"
-            } else {
-                NO_SUGGEST
-            }
-        }
-        "UNIQUE" => {
-            if top.len() == 1 {
-                "mssql-key-index-kind"
-            } else {
-                NO_SUGGEST
-            }
-        }
-        "PERIOD" => {
-            if top.len() == 1 {
-                "mssql-for"
-            } else {
-                NO_SUGGEST
-            }
-        }
-        _ => NO_SUGGEST,
-    };
-    Some(clause)
-}
-
-fn alter_column_tail_clause(tail: &[Tok]) -> Option<&'static str> {
-    let top: Vec<&str> = tail.iter().filter_map(|token| word(token)).collect();
-    if top.is_empty() {
-        return Some("mssql-data-type");
-    }
-    let last = *top.last().unwrap();
-    let prev = if top.len() >= 2 {
-        top[top.len() - 2]
-    } else {
-        ""
-    };
-    match last {
-        "NOT" => Some("mssql-not-null"),
-        "PRIMARY" | "FOREIGN" => Some("mssql-primary-key"),
-        "GENERATED" => Some("mssql-generated-always"),
-        "ALWAYS" if prev == "GENERATED" => Some("mssql-generated-as"),
-        "MASKED" => Some("mssql-masked-with"),
-        "ENCRYPTED" => Some("mssql-encrypted-with"),
-        "COLLATE" => Some("mssql-collation-name"),
-        "AS" => Some("mssql-computed-expression"),
-        "FOR" if prev == "NOT" => Some("mssql-for-replication"),
-        _ => Some("mssql-column-options"),
-    }
-}
-
-fn alter_table_drop_clause(after_drop: &[Tok]) -> Option<&'static str> {
-    if after_drop.is_empty() {
-        return Some("mssql-alter-table-drop");
-    }
-    let first = word(&after_drop[0]).unwrap_or("");
-    if after_drop.len() == 1 && first == "PERIOD" {
-        return Some("mssql-drop-if-exists");
-    }
-    if first == "COLUMN" {
-        let rest = &after_drop[1..];
-        if rest.is_empty() {
-            return Some("mssql-drop-column-name");
-        }
-        if is_word(&rest[0], "IF") {
-            return Some(match rest.get(1) {
-                None => "mssql-exists",
-                Some(token) if is_word(token, "EXISTS") && rest.len() == 2 => {
-                    "mssql-drop-column-name"
-                }
-                _ => NO_SUGGEST,
-            });
-        }
-        if is_word(&rest[0], "EXISTS") {
-            return Some(if rest.len() == 1 {
-                "mssql-drop-column-name"
-            } else {
-                NO_SUGGEST
-            });
-        }
-        if matches!(rest.last(), Some(Tok::Word(_))) {
-            return Some("mssql-drop-column-with");
-        }
-        return Some("mssql-drop-column-name");
-    }
-    if first == "CONSTRAINT" {
-        let rest = &after_drop[1..];
-        if rest.is_empty() {
-            return Some("mssql-drop-constraint-name");
-        }
-        if is_word(&rest[0], "IF") {
-            return Some(match rest.get(1) {
-                None => "mssql-exists",
-                Some(token) if is_word(token, "EXISTS") && rest.len() == 2 => {
-                    "mssql-drop-constraint-name"
-                }
-                _ => NO_SUGGEST,
-            });
-        }
-        if is_word(&rest[0], "EXISTS") {
-            return Some(if rest.len() == 1 {
-                "mssql-drop-constraint-name"
-            } else {
-                NO_SUGGEST
-            });
-        }
-        return Some("mssql-drop-constraint-name");
-    }
-    if first == "PERIOD" {
-        let rest = &after_drop[1..];
-        if rest.is_empty() {
-            return Some("mssql-for");
-        }
-        if is_word(&rest[0], "FOR") && rest.len() == 1 {
-            return Some("mssql-system-time");
-        }
-        return Some(NO_SUGGEST);
-    }
-    Some(NO_SUGGEST)
-}
-
-fn alter_table_alter_clause(after_alter: &[Tok]) -> Option<&'static str> {
-    if after_alter.is_empty() {
-        return Some("mssql-column-keyword");
-    }
-    if !is_word(&after_alter[0], "COLUMN") {
-        return Some("mssql-column-keyword");
-    }
-    let rest = &after_alter[1..];
-    if rest.is_empty() {
-        return Some("mssql-column-name");
-    }
-    let name_end = skip_identifier(rest, 0)?;
-    if name_end >= rest.len() {
-        return Some("mssql-data-type");
-    }
-    alter_column_tail_clause(&rest[name_end..])
-}
-
-// --- MERGE ----------------------------------------------------------------
-
-fn merge_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if let Some(output) = output_continuation_clause(tokens) {
-        return Some(output);
-    }
-    if last_token_is_word(tokens, "OUTPUT") {
-        return Some("mssql-output");
-    }
-    if last_select_top_word(tokens) == Some("OUTPUT") {
-        return Some("mssql-output");
-    }
-    let Some(using_pos) = top_level_word_position(tokens, "USING") else {
-        return merge_before_using(tokens);
-    };
-    if let Some(relative) = top_level_word_position(&tokens[using_pos..], "WHEN") {
-        return merge_when_clause(&tokens[using_pos + relative..]);
-    }
-    let after_using = using_pos + 1;
-    if after_using >= tokens.len() {
-        return Some("mssql-merge-source");
-    }
-    let mut i = if matches!(tokens.get(after_using), Some(Tok::Open)) {
-        skip_closed_group(tokens, after_using)?
-    } else {
-        skip_identifier(tokens, after_using)?
-    };
-    if i >= tokens.len() {
-        return Some("mssql-merge-source-tail");
-    }
-    let rest = &tokens[i..];
-    if is_word(&rest[0], "AS") {
-        if rest.len() == 1 {
-            return Some(NO_SUGGEST);
-        }
-        i += 2;
-        if i >= tokens.len() {
-            return Some("mssql-merge-source-tail");
-        }
-    } else if matches!(rest.first(), Some(Tok::Word(_)))
-        && !is_word(&rest[0], "ON")
-        && !is_word(&rest[0], "WITH")
-    {
-        i += 1;
-        if i >= tokens.len() {
-            return Some("mssql-merge-source-tail");
-        }
-    }
-    let rest = &tokens[i..];
-    if is_word(&rest[0], "ON") {
-        let after_on = &rest[1..];
-        if after_on.is_empty() {
-            return None;
-        }
-        return merge_condition_state(rest);
-    }
-    if is_word(&rest[0], "WITH") {
-        if rest.len() == 1 {
-            return Some("mssql-option-paren-start");
-        }
-        return Some(NO_SUGGEST);
-    }
-    Some("mssql-merge-source-tail")
-}
-
-fn merge_condition_state(rest: &[Tok]) -> Option<&'static str> {
-    if let Some(position) = top_level_word_position(rest, "WHEN") {
-        return merge_when_clause(&rest[position..]);
-    }
-    let last = last_word(rest).unwrap_or("");
-    if rest.len() > 1
-        && matches!(rest.last(), Some(Tok::Word(_) | Tok::Close | Tok::Other('\'')))
-        && !matches!(
-            last,
-            "AND" | "OR" | "NOT" | "IN" | "BETWEEN" | "LIKE" | "IS" | "BY"
-        )
-        && !matches!(rest.last(), Some(Tok::Eq))
-    {
-        return Some("mssql-merge-after-on");
-    }
-    None
-}
-
-fn merge_before_using(tokens: &[Tok]) -> Option<&'static str> {
-    let mut i = 1usize;
-    while i < tokens.len() {
-        match &tokens[i] {
-            Tok::Open => {
-                i = skip_closed_group(tokens, i)?;
-            }
-            Tok::Word(word)
-                if matches!(word.as_str(), "INTO" | "TOP" | "PERCENT" | "AS" | "WITH") =>
-            {
-                i += 1;
-            }
-            Tok::Word(_) => {
-                let target_end = skip_identifier(tokens, i)?;
-                if target_end >= tokens.len() {
-                    return Some("mssql-merge-after-target");
-                }
-                return merge_after_target(&tokens[target_end..]);
-            }
-            _ => i += 1,
-        }
-    }
-    Some("mssql-merge-target")
-}
-
-fn merge_after_target(rest: &[Tok]) -> Option<&'static str> {
-    if rest.is_empty() {
-        return Some("mssql-merge-after-target");
-    }
-    match &rest[0] {
-        Tok::Word(word) if word == "AS" => {
-            if rest.len() == 1 {
-                return Some(NO_SUGGEST);
-            }
-            if rest.len() == 2 {
-                return Some("mssql-merge-after-target");
-            }
-            merge_after_target(&rest[2..])
-        }
-        Tok::Word(word) if word == "WITH" => {
-            if rest.len() == 1 {
-                return Some("mssql-option-paren-start");
-            }
-            if matches!(rest.get(1), Some(Tok::Open)) {
-                let after = skip_closed_group(rest, 1)?;
-                if after >= rest.len() {
-                    return Some("mssql-merge-after-target");
-                }
-                return merge_after_target(&rest[after..]);
-            }
-            Some(NO_SUGGEST)
-        }
-        Tok::Word(word) if word == "USING" => {
-            if rest.len() == 1 {
-                Some("mssql-merge-source")
-            } else {
-                None
-            }
-        }
-        _ => Some("mssql-merge-after-target"),
-    }
-}
-
-fn merge_when_clause(when_tokens: &[Tok]) -> Option<&'static str> {
-    let after_when = &when_tokens[1..];
-    if after_when.is_empty() {
-        return Some("mssql-merge-when");
-    }
-    let then_pos = top_level_word_position(after_when, "THEN");
-    let clause_slice = match then_pos {
-        Some(position) => &after_when[..position],
-        None => after_when,
-    };
-    let words: Vec<&str> = clause_slice
-        .iter()
-        .filter_map(|token| word(token))
-        .collect();
-    let Some(then_pos) = then_pos else {
-        if words.is_empty() {
-            return Some("mssql-merge-when");
-        }
-        if words.len() == 1 {
-            return Some(match words[0] {
-                "MATCHED" => "mssql-merge-when-matched",
-                "NOT" => "mssql-merge-when-not",
-                _ => NO_SUGGEST,
-            });
-        }
-        if words.len() == 2 && words[0] == "NOT" && words[1] == "MATCHED" {
-            return Some("mssql-merge-when-not-matched");
-        }
-        if words.len() == 3 && words[0] == "NOT" && words[1] == "MATCHED" && words[2] == "BY" {
-            return Some("mssql-merge-by");
-        }
-        if words.last() == Some(&"AND") {
-            return Some("where");
-        }
-        return Some("mssql-merge-then-keyword");
-    };
-    let after_then = &after_when[then_pos + 1..];
-    if after_then.is_empty() {
-        let is_not_matched = words.first() == Some(&"NOT");
-        let by_source = words.windows(2).any(|pair| pair == ["BY", "SOURCE"]);
-        return Some(if is_not_matched {
-            if by_source {
-                "mssql-merge-then-source"
-            } else {
-                "mssql-merge-then-insert"
-            }
-        } else {
-            "mssql-merge-then-matched"
-        });
-    }
-    let first = word(&after_then[0])?;
-    match first {
-        "UPDATE" => {
-            if after_then.len() == 1 {
-                Some("mssql-merge-update")
-            } else if is_word(&after_then[1], "SET") {
-                let assignments = &after_then[2..];
-                if assignments.is_empty() {
-                    Some("set")
-                } else if assignments.iter().any(|token| matches!(token, Tok::Eq))
-                    && matches!(
-                        assignments.last(),
-                        Some(Tok::Word(_) | Tok::Close | Tok::Other('\''))
-                    )
-                {
-                    Some("mssql-merge-after-action")
-                } else {
-                    Some("set")
-                }
-            } else {
-                Some("mssql-merge-update")
-            }
-        }
-        "DELETE" => {
-            if after_then.len() == 1 {
-                Some("mssql-merge-after-action")
-            } else {
-                Some("mssql-merge-after-action")
-            }
-        }
-        "INSERT" => {
-            if after_then.len() == 1 {
-                return Some("mssql-merge-insert");
-            }
-            if matches!(after_then.get(1), Some(Tok::Open)) {
-                if let Some(after_columns) = skip_closed_group(after_then, 1) {
-                    if after_columns >= after_then.len() {
-                        return Some("mssql-merge-insert");
-                    }
-                    let tail = &after_then[after_columns..];
-                    if is_word(&tail[0], "VALUES") {
-                        return None;
-                    }
-                    if is_word(&tail[0], "DEFAULT") {
-                        return Some("mssql-merge-insert-default");
-                    }
-                    return Some(NO_SUGGEST);
-                }
-                return Some("mssql-merge-insert-columns");
-            }
-            if is_word(&after_then[1], "DEFAULT") {
-                return Some("mssql-merge-insert-default");
-            }
-            if is_word(&after_then[1], "VALUES") {
-                return None;
-            }
-            if let Some(position) = top_level_word_position(after_then, "WHEN") {
-                return merge_when_clause(&after_then[position..]);
-            }
-            Some(NO_SUGGEST)
-        }
-        _ => {
-            if let Some(position) = top_level_word_position(after_then, "WHEN") {
-                return merge_when_clause(&after_then[position..]);
-            }
-            Some(NO_SUGGEST)
-        }
-    }
-}
-
-// --- SET options ----------------------------------------------------------
-
-fn set_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("mssql-set-option");
-    }
-    let second = word(&tokens[1])?;
-    if second.starts_with('@') {
-        if let Some(cursor_pos) = top_level_word_position(tokens, "CURSOR") {
-            let tail = &tokens[cursor_pos + 1..];
-            if tail.is_empty() || matches!(tail.last(), Some(Tok::Comma)) {
-                return Some("mssql-declare-cursor-options");
-            }
-            if last_word(tail) == Some("FOR") {
-                return Some("mssql-cursor-for");
-            }
-            if tail.iter().any(|token| is_word(token, "FOR")) {
-                return None;
-            }
-            const CURSOR_OPTIONS: &[&str] = &[
-                "LOCAL",
-                "GLOBAL",
-                "FORWARD_ONLY",
-                "SCROLL",
-                "STATIC",
-                "KEYSET",
-                "DYNAMIC",
-                "FAST_FORWARD",
-                "READ_ONLY",
-                "SCROLL_LOCKS",
-                "OPTIMISTIC",
-                "TYPE_WARNING",
-            ];
-            if last_word(tail).is_some_and(|word| CURSOR_OPTIONS.contains(&word)) {
-                return Some("mssql-declare-cursor-options");
-            }
-            return Some(NO_SUGGEST);
-        }
-        return None;
-    }
-    if second == "TRANSACTION" {
-        if tokens.len() == 2 {
-            return Some("mssql-set-transaction");
-        }
-        if is_word(&tokens[2], "ISOLATION") {
-            if tokens.len() == 3 {
-                return Some("mssql-set-transaction-isolation");
-            }
-            if is_word(&tokens[3], "LEVEL") {
-                if tokens.len() == 4 {
-                    return Some("mssql-set-isolation");
-                }
-                return Some(match &tokens[4..] {
-                    [first] if is_word(first, "READ") => "mssql-set-isolation-read",
-                    [first] if is_word(first, "REPEATABLE") => "mssql-set-isolation-repeatable",
-                    _ => NO_SUGGEST,
-                });
-            }
-            return Some("mssql-set-transaction-isolation");
-        }
-        return Some("mssql-set-transaction");
-    }
-    if tokens.len() == 2 {
-        return Some(if is_word(&tokens[1], "STATISTICS") {
-            "mssql-set-statistics"
-        } else if is_word(&tokens[1], "DATEFORMAT") {
-            "mssql-set-dateformat"
-        } else if is_word(&tokens[1], "DEADLOCK_PRIORITY") {
-            "mssql-set-deadlock"
-        } else if is_word(&tokens[1], "IDENTITY_INSERT") {
-            "mssql-table-name"
-        } else if is_word(&tokens[1], "LANGUAGE") {
-            "mssql-set-language"
-        } else if is_word(&tokens[1], "DATEFIRST") {
-            "mssql-set-datefirst"
-        } else if matches!(
-            word(&tokens[1]),
-            Some(
-                "ROWCOUNT"
-                    | "LOCK_TIMEOUT"
-                    | "CONTEXT_INFO"
-                    | "QUERY_GOVERNOR_COST_LIMIT"
-            )
-        ) {
-            NO_SUGGEST
-        } else {
-            "mssql-set-on-off-value"
-        });
-    }
-    match second {
-        "STATISTICS" => {
-            if tokens.len() == 3 {
-                if matches!(word(&tokens[2]), Some("IO" | "TIME" | "XML" | "PROFILE")) {
-                    Some("mssql-set-on-off-value")
-                } else {
-                    Some("mssql-set-statistics")
-                }
-            } else {
-                None
-            }
-        }
-        "IDENTITY_INSERT" => {
-            if tokens.len() == 3 {
-                return Some("mssql-table-name");
-            }
-            if skip_identifier(tokens, 2).is_some_and(|end| end >= tokens.len()) {
-                return Some("mssql-set-on-off-value");
-            }
-            Some(NO_SUGGEST)
-        }
-        "DATEFORMAT" => Some(if tokens.len() == 3 {
-            "mssql-set-dateformat"
-        } else {
-            NO_SUGGEST
-        }),
-        "DEADLOCK_PRIORITY" => Some(if tokens.len() == 3 {
-            "mssql-set-deadlock"
-        } else {
-            NO_SUGGEST
-        }),
-        "LANGUAGE" => Some(if tokens.len() == 3 {
-            "mssql-set-language"
-        } else {
-            NO_SUGGEST
-        }),
-        "DATEFIRST" => Some(if tokens.len() == 2 {
-            "mssql-set-datefirst"
-        } else {
-            NO_SUGGEST
-        }),
-        "ROWCOUNT" | "LOCK_TIMEOUT" | "CONTEXT_INFO" | "QUERY_GOVERNOR_COST_LIMIT" => {
-            Some(NO_SUGGEST)
-        }
-        _ => None,
-    }
-}
-
-// --- DECLARE / transactions / GRANT --------------------------------------
-
-fn declare_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return None;
-    }
-    if matches!(tokens.last(), Some(Tok::Eq)) {
-        return Some("mssql-expression");
-    }
-    if matches!(tokens.last(), Some(Tok::Comma)) {
-        return Some("mssql-declare-var-name");
-    }
-    if tokens
-        .last()
-        .and_then(|token| word(token))
-        .is_some_and(|name| name.starts_with('@'))
-    {
-        return Some("mssql-declare-type");
-    }
-    if let Some(cursor_pos) = find_word(tokens, "CURSOR") {
-        let tail = &tokens[cursor_pos + 1..];
-        if tail.is_empty() || matches!(tail.last(), Some(Tok::Comma)) {
-            return Some("mssql-declare-cursor-options");
-        }
-        if last_word(tail) == Some("FOR") {
-            return Some("mssql-cursor-for");
-        }
-        if tail.iter().any(|token| is_word(token, "FOR")) {
-            return None;
-        }
-        const CURSOR_OPTIONS: &[&str] = &[
-            "LOCAL",
-            "GLOBAL",
-            "FORWARD_ONLY",
-            "SCROLL",
-            "STATIC",
-            "KEYSET",
-            "DYNAMIC",
-            "FAST_FORWARD",
-            "READ_ONLY",
-            "SCROLL_LOCKS",
-            "OPTIMISTIC",
-            "TYPE_WARNING",
-        ];
-        if last_word(tail).is_some_and(|word| CURSOR_OPTIONS.contains(&word)) {
-            return Some("mssql-declare-cursor-options");
-        }
-        return Some(NO_SUGGEST);
-    }
-    if let Some(table_pos) = find_word(tokens, "TABLE") {
-        if tokens.len() == table_pos + 1 {
-            return Some(NO_SUGGEST);
-        }
-        if matches!(tokens.get(table_pos + 1), Some(Tok::Open)) {
-            return None;
-        }
-    }
-    if tokens.len() == 2 && word(&tokens[1]).is_some_and(|name| name.starts_with('@')) {
-        return Some("mssql-declare-type");
-    }
-    if tokens.len() == 3 && word(&tokens[1]).is_some_and(|name| name.starts_with('@')) {
-        return Some("mssql-declare-after-type");
-    }
-    None
-}
-
-fn transaction_clause(tokens: &[Tok], verb: &str) -> Option<&'static str> {
-    match verb {
-        "BEGIN" => {
-            if tokens.len() == 1 {
-                return Some("mssql-begin-keywords");
-            }
-            if is_word(&tokens[1], "TRY") || is_word(&tokens[1], "CATCH") {
-                if tokens.len() == 2 {
-                    return Some("mssql-statement-start");
-                }
-                let rest = &tokens[2..];
-                if let Some(clause) = top_level_clause(rest) {
-                    return Some(clause);
-                }
-                return None;
-            }
-            if is_word(&tokens[1], "DISTRIBUTED") {
-                if tokens.len() == 2 {
-                    return Some("mssql-transaction-keywords");
-                }
-                return Some(NO_SUGGEST);
-            }
-            if is_word(&tokens[1], "TRANSACTION") || is_word(&tokens[1], "TRAN") {
-                if tokens.len() == 2 {
-                    return Some("mssql-begin-transaction-tail");
-                }
-                if last_word(tokens) == Some("WITH") {
-                    return Some("mssql-begin-with");
-                }
-                if last_word(tokens) == Some("MARK") || tokens.iter().any(|token| is_word(token, "MARK")) {
-                    return Some(NO_SUGGEST);
-                }
-                return Some("mssql-begin-transaction-tail");
-            }
-            None
-        }
-        "COMMIT" => {
-            if tokens.len() == 1 {
-                return Some("mssql-transaction-keywords");
-            }
-            if tokens.get(1).is_some_and(|token| {
-                is_word(token, "TRANSACTION") || is_word(token, "TRAN") || is_word(token, "WORK")
-            }) {
-                if last_word(tokens) == Some("WITH") {
-                    return Some("mssql-commit-with-paren");
-                }
-                if tokens.len() == 2 {
-                    return Some("mssql-commit-transaction-tail");
-                }
-                return Some(NO_SUGGEST);
-            }
-            None
-        }
-        "ROLLBACK" => {
-            if tokens.len() == 1 {
-                Some("mssql-transaction-keywords")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        "SAVE" => {
-            if tokens.len() == 1 {
-                Some("mssql-transaction-keywords")
-            } else if tokens.len() == 2
-                && tokens.get(1).is_some_and(|token| {
-                    is_word(token, "TRANSACTION") || is_word(token, "TRAN")
-                })
-            {
-                Some("mssql-savepoint-name")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        _ => None,
-    }
-}
-
-fn grant_clause(tokens: &[Tok], verb: &str) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("mssql-grant-privileges");
-    }
-    let after_privilege = if verb == "REVOKE" {
-        "mssql-revoke-after-privilege"
-    } else {
-        "mssql-grant-after-privilege"
-    };
-    if let Some(on_pos) = top_level_word_position(tokens, "ON") {
-        let rest = &tokens[on_pos + 1..];
-        if rest.is_empty() {
-            return Some("mssql-grant-on");
-        }
-        let last = last_word(rest).unwrap_or("");
-        if matches!(last, "TO" | "FROM") {
-            return Some("mssql-grant-principal");
-        }
-        if let Some(principal_pos) = top_level_word_position(rest, "TO")
-            .or_else(|| top_level_word_position(rest, "FROM"))
-            .or_else(|| top_level_word_position(rest, "WITH"))
-            .or_else(|| top_level_word_position(rest, "CASCADE"))
-        {
-            let after = &rest[principal_pos + 1..];
-            if !after.is_empty() {
-                let default = if verb == "GRANT" {
-                    "mssql-grant-tail"
-                } else {
-                    "mssql-deny-tail"
-                };
-                if let Some(tail) = grant_principal_tail(after, verb, default) {
-                    return Some(tail);
-                }
-            }
-        }
-        let first = word(&rest[0]).unwrap_or("");
-        let classes = [
-            "OBJECT", "SCHEMA", "DATABASE", "SERVER", "USER", "ROLE", "LOGIN", "TYPE",
-            "PARTITION", "SYNONYM", "VIEW", "PROCEDURE", "FUNCTION",
-        ];
-        if classes.contains(&first) {
-            if rest.len() == 1 {
-                return Some("mssql-grant-class-separator");
-            }
-            let mut colon_end = None;
-            let mut i = 1usize;
-            while i + 1 < rest.len() {
-                if matches!(rest.get(i), Some(Tok::Other(':')))
-                    && matches!(rest.get(i + 1), Some(Tok::Other(':')))
-                {
-                    colon_end = Some(i + 2);
-                    break;
-                }
-                i += 1;
-            }
-            let Some(colon_end) = colon_end else {
-                return Some("mssql-grant-class-separator");
-            };
-            let after_colons = &rest[colon_end..];
-            if after_colons.is_empty() {
-                return Some(match first {
-                    "SCHEMA" => "mssql-schema-name",
-                    "DATABASE" => "mssql-database-name",
-                    "OBJECT" => "mssql-grant-object",
-                    "USER" => "mssql-grant-user-name",
-                    "ROLE" => "mssql-grant-role-name",
-                    "SERVER" => "mssql-grant-server-name",
-                    "TYPE" => "mssql-grant-type-name",
-                    "LOGIN" => "mssql-grant-login-name",
-                    _ => NO_SUGGEST,
-                });
-            }
-            if last == "TO" || last == "FROM" {
-                return Some("mssql-grant-principal");
-            }
-            if let Some(tail_pos) = top_level_word_position(after_colons, "TO")
-                .or_else(|| top_level_word_position(after_colons, "FROM"))
-                .or_else(|| top_level_word_position(after_colons, "WITH"))
-                .or_else(|| top_level_word_position(after_colons, "CASCADE"))
-            {
-                let after = &after_colons[tail_pos + 1..];
-                if !after.is_empty() {
-                    let default = if verb == "GRANT" {
-                        "mssql-grant-tail"
-                    } else {
-                        "mssql-deny-tail"
-                    };
-                    if let Some(tail) = grant_principal_tail(after, verb, default) {
-                        return Some(tail);
-                    }
-                }
-            }
-            return Some("mssql-grant-to");
-        }
-        if rest.len() == 1 {
-            return Some("mssql-grant-table");
-        }
-        if rest.iter().any(|token| matches!(token, Tok::Other(':'))) {
-            return Some("mssql-grant-to");
-        }
-        return Some("mssql-grant-to");
-    }
-    if let Some(principal_pos) = top_level_word_position(tokens, "TO")
-        .or_else(|| top_level_word_position(tokens, "FROM"))
-    {
-        let after = &tokens[principal_pos + 1..];
-        if after.is_empty() {
-            return Some("mssql-grant-principal");
-        }
-        let default = if verb == "GRANT" {
-            "mssql-grant-tail"
-        } else {
-            "mssql-deny-tail"
-        };
-        if let Some(tail) = grant_principal_tail(after, verb, default) {
-            return Some(tail);
-        }
-    }
-    if matches!(tokens.last(), Some(Tok::Comma)) {
-        return Some("mssql-grant-privileges");
-    }
-    Some(after_privilege)
-}
-
-fn backup_restore_clause(tokens: &[Tok], verb: &str) -> Option<&'static str> {
-    let is_backup = verb == "BACKUP";
-    let target_clause = if is_backup {
-        "mssql-backup-target"
-    } else {
-        "mssql-restore-target"
-    };
-    if tokens.len() <= 1 {
-        return Some(target_clause);
-    }
-    if !is_word(&tokens[1], "DATABASE") && !is_word(&tokens[1], "LOG") {
-        return Some(target_clause);
-    }
-    if tokens.len() == 2 {
-        return Some("mssql-database-name");
-    }
-    let name_end = skip_identifier(tokens, 2)?;
-    if name_end >= tokens.len() {
-        return Some(if is_backup {
-            "mssql-backup-after-database"
-        } else {
-            "mssql-restore-after-database"
-        });
-    }
-    let tail = &tokens[name_end..];
-    let with_clause = if is_backup {
-        "mssql-backup-with"
-    } else {
-        "mssql-restore-with"
-    };
-    if matches!(tail.last(), Some(Tok::Comma)) {
-        if tail.iter().any(|token| is_word(token, "WITH")) {
-            return Some(with_clause);
-        }
-        return Some(if is_backup {
-            "mssql-backup-device"
-        } else {
-            "mssql-restore-device"
-        });
-    }
-    let last = last_word(tail).unwrap_or("");
-    if last == "WITH" {
-        return Some(with_clause);
-    }
-    if is_backup && last == "TO" {
-        return Some("mssql-backup-device");
-    }
-    if !is_backup && last == "FROM" {
-        return Some("mssql-restore-device");
-    }
-    if tail.iter().any(|token| is_word(token, "WITH")) {
-        return Some(NO_SUGGEST);
-    }
-    if let Some(device_pos) = top_level_word_position(tail, "TO")
-        .or_else(|| top_level_word_position(tail, "FROM"))
-    {
-        let after_device = &tail[device_pos + 1..];
-        if !after_device.is_empty() {
-            return Some(if is_backup {
-                "mssql-backup-tail"
-            } else {
-                "mssql-restore-tail"
-            });
-        }
-    }
-    Some(NO_SUGGEST)
-}
-
-// --- More statement phases (PRD sections 3-9) ----------------------------
-
-fn update_statistics_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 2 {
-        return Some("mssql-table-name");
-    }
-    let table_end = skip_identifier(tokens, 2)?;
-    if table_end >= tokens.len() {
-        return Some("mssql-update-statistics-target");
-    }
-    let tail = &tokens[table_end..];
-    let mut i = 0usize;
-    if matches!(tail.get(i), Some(Tok::Open)) {
-        i = skip_closed_group(tail, i)?;
-        if i >= tail.len() {
-            return Some("mssql-update-statistics-after-index");
-        }
-    }
-    let rest = &tail[i..];
-    if is_word(&rest[0], "WITH") {
-        if rest.len() == 1 {
-            return Some("mssql-statistics-with");
-        }
-        return Some(NO_SUGGEST);
-    }
-    Some("mssql-update-statistics-after-index")
-}
-
-fn enable_disable_clause(tokens: &[Tok], _verb: &str) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("mssql-enable-disable");
-    }
-    if !is_word(&tokens[1], "TRIGGER") {
-        return Some(NO_SUGGEST);
-    }
-    if tokens.len() == 2 {
-        return Some("mssql-trigger-enable-name");
-    }
-    let tail = &tokens[2..];
-    let mut i = 0usize;
-    while i < tail.len() && !is_word(&tail[i], "ON") {
-        i += 1;
-    }
-    if i >= tail.len() {
-        return Some("mssql-trigger-after-name");
-    }
-    let after_on = &tail[i + 1..];
-    if after_on.is_empty() {
-        return Some("mssql-table-name");
-    }
-    Some(NO_SUGGEST)
-}
-
-fn dbcc_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("dbcc");
-    }
-    if top_level_word_position(tokens, "WITH").is_some() {
-        return Some("dbcc-with");
-    }
-    Some("mssql-dbcc-with")
-}
-
-fn raiserror_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if last_word(tokens) == Some("WITH") {
-        return Some("mssql-raiserror-with");
-    }
-    Some(NO_SUGGEST)
-}
-
-fn waitfor_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("mssql-waitfor-modes");
-    }
-    Some(NO_SUGGEST)
-}
-
-fn shutdown_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("mssql-shutdown-with");
-    }
-    if is_word(&tokens[1], "WITH") {
-        if tokens.len() == 2 {
-            return Some("mssql-shutdown-nowait");
-        }
-        return Some(NO_SUGGEST);
-    }
-    Some(NO_SUGGEST)
-}
-
-fn reconfigure_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("mssql-reconfigure-with");
-    }
-    if is_word(&tokens[1], "WITH") {
-        if tokens.len() == 2 {
-            return Some("mssql-reconfigure-override");
-        }
-        return Some(NO_SUGGEST);
-    }
-    Some(NO_SUGGEST)
-}
-
-fn kill_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some(NO_SUGGEST);
-    }
-    if last_word(tokens) == Some("WITH") {
-        return Some("mssql-kill-statusonly");
-    }
-    if tokens.iter().any(|token| is_word(token, "STATUSONLY")) {
-        return Some(NO_SUGGEST);
-    }
-    Some("mssql-kill-with")
-}
-
-fn fetch_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("mssql-cursor-fetch-mode");
-    }
-    let last = last_word(tokens).unwrap_or("");
-    match last {
-        "NEXT" | "PRIOR" | "FIRST" | "LAST" => Some("mssql-fetch-from"),
-        "FROM" => Some("mssql-cursor-name"),
-        "INTO" => Some(NO_SUGGEST),
-        "ABSOLUTE" | "RELATIVE" => Some(NO_SUGGEST),
-        _ => {
-            if tokens.iter().any(|token| is_word(token, "INTO")) {
-                Some(NO_SUGGEST)
-            } else if tokens.iter().any(|token| is_word(token, "FROM")) {
-                Some("mssql-fetch-into")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-    }
-}
-
-fn cursor_statement_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("mssql-cursor-name");
-    }
-    Some(NO_SUGGEST)
-}
-
-fn else_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return Some("mssql-statement-start");
-    }
-    None
-}
-
-fn exec_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 {
-        return None;
-    }
-    if matches!(tokens.get(1), Some(Tok::Open)) {
-        if let Some(close) = skip_closed_group(tokens, 1) {
-            if close >= tokens.len() {
-                return Some(NO_SUGGEST);
-            }
-        }
-        return None;
-    }
-    let mut i = 1usize;
-    if tokens
-        .get(i)
-        .and_then(word)
-        .is_some_and(|name| name.starts_with('@'))
-        && matches!(tokens.get(i + 1), Some(Tok::Eq))
-    {
-        i += 2;
-        if i >= tokens.len() {
-            return None;
-        }
-    }
-    let Some(end) = skip_identifier(tokens, i) else {
-        return None;
-    };
-    if end >= tokens.len() {
-        return Some("mssql-exec-params");
-    }
-    let tail = &tokens[end..];
-    if last_word(tail) == Some("WITH") {
-        return Some("mssql-exec-option-list");
-    }
-    if is_word(&tail[0], "WITH") {
-        if tail.len() == 1 {
-            return Some("mssql-exec-option-list");
-        }
-        // WITH RESULT SETS (
-        if is_word(&tail[1], "RESULT")
-            && tail.get(2).is_some_and(|token| is_word(token, "SETS"))
-        {
-            if tail.len() == 3 {
-                return Some("mssql-exec-result-sets");
-            }
-            if matches!(tail.get(3), Some(Tok::Open)) {
-                if tail.len() == 4 {
-                    return Some("mssql-exec-result-sets-open");
-                }
-                return None;
-            }
-            return Some(NO_SUGGEST);
-        }
-        return Some(NO_SUGGEST);
-    }
-    if matches!(tail.last(), Some(Tok::Eq)) {
-        return Some("mssql-expression");
-    }
-    Some("mssql-exec-params")
-}
-
-fn role_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-role-with");
-    }
-    if last_word(&tokens[name_end..]) == Some("AUTHORIZATION") {
-        return Some(NO_SUGGEST);
-    }
-    Some("mssql-role-with")
-}
-
-fn rule_default_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-rule-as");
-    }
-    if is_word(&tokens[name_end], "AS") && tokens.len() == name_end + 1 {
-        return Some(NO_SUGGEST);
-    }
-    Some(NO_SUGGEST)
-}
-
-fn assembly_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some("mssql-assembly-start");
-    }
-    let tail = &tokens[name_end..];
-    if last_word(tail) == Some("FROM") {
-        return Some(NO_SUGGEST);
-    }
-    if is_word(&tail[0], "WITH") && tail.len() == 1 {
-        return Some("mssql-assembly-with");
-    }
-    Some(NO_SUGGEST)
-}
-
-fn aggregate_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let name_start = object_pos + 1;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if name_end >= tokens.len() {
-        return Some(NO_SUGGEST);
-    }
-    Some(NO_SUGGEST)
-}
-
-fn partition_clause(tokens: &[Tok], object_pos: usize) -> Option<&'static str> {
-    let kind = word(tokens.get(object_pos + 1)?)?;
-    if kind != "FUNCTION" && kind != "SCHEME" {
-        return Some(NO_SUGGEST);
-    }
-    let name_start = object_pos + 2;
-    if name_start >= tokens.len() {
-        return Some("create-object-name");
-    }
-    let name_end = skip_identifier(tokens, name_start)?;
-    if kind == "FUNCTION" {
-        let mut i = name_end;
-        if matches!(tokens.get(i), Some(Tok::Open)) {
-            i = skip_closed_group(tokens, i)?;
-            if i >= tokens.len() {
-                return Some("mssql-partition-as");
-            }
-        }
-        let tail = &tokens[i..];
-        let last = last_word(tail).unwrap_or("");
-        return Some(match last {
-            "AS" => "mssql-partition-range-start",
-            "RANGE" => "mssql-partition-range",
-            "LEFT" | "RIGHT" => "mssql-partition-for",
-            "FOR" => "mssql-partition-values",
-            "VALUES" => NO_SUGGEST,
-            _ => {
-                if matches!(tail.last(), Some(Tok::Close)) {
-                    NO_SUGGEST
-                } else {
-                    "mssql-partition-as"
-                }
-            }
-        });
-    }
-    let tail = &tokens[name_end..];
-    let last = last_word(tail).unwrap_or("");
-    Some(match last {
-        "AS" => "mssql-partition-scheme-partition",
-        "PARTITION" => "mssql-partition-function-name",
-        "TO" => "mssql-partition-scheme-open",
-        _ => {
-            if tail.iter().any(|token| is_word(token, "TO")) {
-                NO_SUGGEST
-            } else if matches!(tail.last(), Some(Tok::Close)) {
-                NO_SUGGEST
-            } else {
-                "mssql-partition-scheme-to"
-            }
-        }
-    })
-}
-
-// --- DML / BULK / SELECT extras ------------------------------------------
-
-fn output_continuation_clause(tokens: &[Tok]) -> Option<&'static str> {
-    let output_pos = last_top_level_word_position(tokens, "OUTPUT")?;
-    let tail = &tokens[output_pos + 1..];
-    if tail.is_empty() {
-        return Some("mssql-output");
-    }
-    if matches!(tail.last(), Some(Tok::Comma)) {
-        return Some("mssql-output");
-    }
-    None
-}
-
-fn insert_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if let Some(output) = output_continuation_clause(tokens) {
-        return Some(output);
-    }
-    if last_token_is_word(tokens, "OUTPUT") {
-        return Some("mssql-output");
-    }
-    if tokens.len() <= 1 {
-        return None;
-    }
-    if is_word(&tokens[1], "BULK") {
-        if tokens.len() == 2 {
-            return Some("mssql-table-name");
-        }
-        let table_end = skip_identifier(tokens, 2)?;
-        if table_end >= tokens.len() {
-            return Some("mssql-insert-bulk-tail");
-        }
-        let rest = &tokens[table_end..];
-        if matches!(rest.first(), Some(Tok::Open)) {
-            return Some("mssql-bulk-columns");
-        }
-        if is_word(&rest[0], "WITH") {
-            if matches!(rest.get(1), Some(Tok::Open)) {
-                return Some(NO_SUGGEST);
-            }
-            return Some("mssql-option-paren-start");
-        }
-        return Some(NO_SUGGEST);
-    }
-    let mut i = 1usize;
-    while i < tokens.len() {
-        match &tokens[i] {
-            Tok::Word(word) if matches!(word.as_str(), "INTO" | "TOP" | "PERCENT") => {
-                i += 1;
-            }
-            Tok::Open => {
-                i = skip_closed_group(tokens, i)?;
-            }
-            Tok::Word(_) => {
-                let target_end = skip_identifier(tokens, i)?;
-                if target_end >= tokens.len() {
-                    return Some("mssql-insert-after-target");
-                }
-                let rest = &tokens[target_end..];
-                return insert_after_target(rest);
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn insert_after_target(rest: &[Tok]) -> Option<&'static str> {
-    if rest.is_empty() {
-        return Some("mssql-insert-after-target");
-    }
-    if is_word(&rest[0], "WITH") && matches!(rest.get(1), Some(Tok::Open)) {
-        let close = skip_closed_group(rest, 1)?;
-        let tail = &rest[close..];
-        if tail.is_empty() {
-            return Some("mssql-insert-after-with");
-        }
-        return insert_after_target(tail);
-    }
-    match &rest[0] {
-        Tok::Open => match skip_closed_group(rest, 0) {
-            Some(close) => {
-                let tail = &rest[close..];
-                if tail.is_empty() {
-                    Some("mssql-insert-after-columns")
-                } else {
-                    insert_after_columns_tail(tail)
-                }
-            }
-            None => Some("mssql-insert-columns"),
-        },
-        Tok::Word(word) if word == "DEFAULT" => {
-            if rest.len() == 1 {
-                Some("mssql-insert-default")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        Tok::Word(word) if matches!(word.as_str(), "VALUES" | "VALUE") => {
-            insert_values_tail(rest)
-        }
-        Tok::Word(word) if word == "OUTPUT" => output_tail_clause(rest, "mssql-insert-after-output"),
-        Tok::Word(word) if matches!(word.as_str(), "EXEC" | "EXECUTE") => {
-            if rest.len() == 1 {
-                Some("exec")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        Tok::Word(word) if matches!(word.as_str(), "SELECT" | "WITH") => None,
-        _ => Some(NO_SUGGEST),
-    }
-}
-
-fn insert_after_columns_tail(tail: &[Tok]) -> Option<&'static str> {
-    if tail.is_empty() {
-        return Some("mssql-insert-after-columns");
-    }
-    match &tail[0] {
-        Tok::Word(word) if matches!(word.as_str(), "VALUES" | "VALUE") => {
-            insert_values_tail(tail)
-        }
-        Tok::Word(word) if word == "OUTPUT" => {
-            output_tail_clause(tail, "mssql-insert-after-output")
-        }
-        Tok::Word(word) if word == "DEFAULT" => {
-            if tail.len() == 1 {
-                Some("mssql-insert-default")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        Tok::Word(word) if matches!(word.as_str(), "EXEC" | "EXECUTE") => {
-            if tail.len() == 1 {
-                Some("exec")
-            } else {
-                Some(NO_SUGGEST)
-            }
-        }
-        Tok::Word(word) if word == "WITH" && matches!(tail.get(1), Some(Tok::Open)) => {
-            let close = skip_closed_group(tail, 1)?;
-            insert_after_columns_tail(&tail[close..])
-        }
-        Tok::Word(word) if matches!(word.as_str(), "SELECT" | "WITH") => None,
-        _ => Some(NO_SUGGEST),
-    }
-}
-
-fn insert_values_tail(rest: &[Tok]) -> Option<&'static str> {
-    // rest starts with VALUES
-    let mut pos = 1usize;
-    if pos >= rest.len() {
-        return Some("mssql-insert-values-paren");
-    }
-    let mut saw_group = false;
-    while pos < rest.len() {
-        match &rest[pos] {
-            Tok::Open => {
-                if let Some(close) = skip_closed_group(rest, pos) {
-                    saw_group = true;
-                    pos = close;
-                } else {
-                    return None;
-                }
-            }
-            Tok::Comma => {
-                pos += 1;
-                if pos >= rest.len() {
-                    return Some(if saw_group {
-                        "mssql-insert-values-comma"
-                    } else {
-                        "mssql-insert-values-paren"
-                    });
-                }
-            }
-            Tok::Word(word) if word == "OUTPUT" => {
-                return output_tail_clause(&rest[pos..], "mssql-insert-after-output");
-            }
-            _ => return Some(NO_SUGGEST),
-        }
-    }
-    Some(NO_SUGGEST)
-}
-
-fn output_tail_clause(rest: &[Tok], after_output: &'static str) -> Option<&'static str> {
-    // rest starts with OUTPUT
-    let tail = &rest[1..];
-    if tail.is_empty() || matches!(tail.last(), Some(Tok::Comma)) {
-        return Some("mssql-output");
-    }
-    // Look for a later clause keyword at top level.
-    let mut depth = 0i32;
-    for (index, token) in tail.iter().enumerate() {
-        match token {
-            Tok::Open => depth += 1,
-            Tok::Close => depth -= 1,
-            Tok::Word(word) if depth == 0 => match word.as_str() {
-                "INTO" => {
-                    let after_into = &tail[index + 1..];
-                    if after_into.is_empty() {
-                        return Some("mssql-table-name");
-                    }
-                    let Some(target_end) = skip_identifier(after_into, 0) else {
-                        return Some(NO_SUGGEST);
-                    };
-                    let after_target = &after_into[target_end..];
-                    if after_target.is_empty() {
-                        return Some(NO_SUGGEST);
-                    }
-                    if matches!(after_target[0], Tok::Open) {
-                        if let Some(close) = skip_closed_group(after_target, 0) {
-                            let after_cols = &after_target[close..];
-                            if after_cols.is_empty() {
-                                return Some(NO_SUGGEST);
-                            }
-                            return insert_after_columns_tail(after_cols);
-                        }
-                        return Some(NO_SUGGEST);
-                    }
-                    return insert_after_columns_tail(after_target);
-                }
-                "VALUES" | "VALUE" => return insert_values_tail(&tail[index..]),
-                "WHERE" | "SET" | "ORDER" | "OPTION" => return None,
-                "SELECT" | "WITH" => return None,
-                "DEFAULT" => {
-                    return if index + 1 >= tail.len() {
-                        Some("mssql-insert-default")
-                    } else {
-                        Some(NO_SUGGEST)
-                    };
-                }
-                "EXEC" | "EXECUTE" => {
-                    return if index + 1 >= tail.len() {
-                        Some("exec")
-                    } else {
-                        Some(NO_SUGGEST)
-                    };
-                }
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    if matches!(tail.last(), Some(Tok::Dot)) {
-        return Some("mssql-output");
-    }
-    if matches!(tail.last(), Some(Tok::Word(_) | Tok::Close | Tok::Other('\''))) {
-        return Some(after_output);
-    }
-    None
-}
-
-fn update_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if let Some(output) = output_continuation_clause(tokens) {
-        return Some(output);
-    }
-    if last_token_is_word(tokens, "OUTPUT") {
-        return Some("mssql-output");
-    }
-    if tokens.len() <= 1 {
-        return None;
-    }
-    let mut i = 1usize;
-    while i < tokens.len() {
-        match &tokens[i] {
-            Tok::Word(word) if matches!(word.as_str(), "TOP" | "PERCENT") => i += 1,
-            Tok::Open => i = skip_closed_group(tokens, i)?,
-            Tok::Word(_) => {
-                let target_end = skip_identifier(tokens, i)?;
-                if target_end >= tokens.len() {
-                    return Some("mssql-update-after-target");
-                }
-                let rest = &tokens[target_end..];
-                return update_after_target(rest);
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn update_after_target(rest: &[Tok]) -> Option<&'static str> {
-    if rest.is_empty() {
-        return Some("mssql-update-after-target");
-    }
-    if is_word(&rest[0], "WITH") && matches!(rest.get(1), Some(Tok::Open)) {
-        let close = skip_closed_group(rest, 1)?;
-        let tail = &rest[close..];
-        if tail.is_empty() {
-            return Some("mssql-update-after-with");
-        }
-        return update_after_target(tail);
-    }
-    match &rest[0] {
-        Tok::Word(word) if word == "SET" => None,
-        Tok::Word(word) if word == "OUTPUT" => {
-            output_tail_clause(rest, "mssql-update-after-output")
-        }
-        Tok::Word(word) if word == "WHERE" => None,
-        _ => None,
-    }
-}
-
-fn delete_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if let Some(output) = output_continuation_clause(tokens) {
-        return Some(output);
-    }
-    if last_token_is_word(tokens, "OUTPUT") {
-        return Some("mssql-output");
-    }
-    if tokens.len() <= 1 {
-        return None;
-    }
-    let mut i = 1usize;
-    if is_word(tokens.get(i).unwrap_or(&Tok::Comma), "TOP") {
-        i += 1;
-        if matches!(tokens.get(i), Some(Tok::Open)) {
-            i = skip_closed_group(tokens, i)?;
-        } else {
-            i += 1;
-        }
-        if is_word(tokens.get(i).unwrap_or(&Tok::Comma), "PERCENT") {
-            i += 1;
-        }
-    }
-    if i < tokens.len() && is_word(&tokens[i], "FROM") {
-        i += 1;
-    }
-    if i >= tokens.len() {
-        return Some("from");
-    }
-    let target_end = match skip_identifier(tokens, i) {
-        Some(end) => end,
-        None => return None,
-    };
-    if target_end >= tokens.len() {
-        return Some("mssql-delete-after-target");
-    }
-    let rest = &tokens[target_end..];
-    delete_after_target(rest)
-}
-
-fn delete_after_target(rest: &[Tok]) -> Option<&'static str> {
-    if rest.is_empty() {
-        return Some("mssql-delete-after-target");
-    }
-    if is_word(&rest[0], "WITH") && matches!(rest.get(1), Some(Tok::Open)) {
-        let close = skip_closed_group(rest, 1)?;
-        let tail = &rest[close..];
-        if tail.is_empty() {
-            return Some("mssql-delete-after-with");
-        }
-        return delete_after_target(tail);
-    }
-    match &rest[0] {
-        Tok::Word(word) if word == "WHERE" => None,
-        Tok::Word(word) if word == "OUTPUT" => {
-            output_tail_clause(rest, "mssql-delete-after-output")
-        }
-        _ => None,
-    }
-}
-
-fn bulk_insert_clause(tokens: &[Tok]) -> Option<&'static str> {
-    if tokens.len() <= 1 || !is_word(&tokens[1], "INSERT") {
-        return Some(NO_SUGGEST);
-    }
-    let table_start = 2;
-    if table_start >= tokens.len() {
-        return Some("mssql-table-name");
-    }
-    let table_end = skip_identifier(tokens, table_start)?;
-    if table_end >= tokens.len() {
-        return Some("mssql-bulk-after-table");
-    }
-    let rest = &tokens[table_end..];
-    if matches!(rest.last(), Some(Tok::Comma)) {
-        return Some(NO_SUGGEST);
-    }
-    let last = last_word(rest).unwrap_or("");
-    if last == "WITH" {
-        return Some("mssql-option-paren-start");
-    }
-    if last == "FROM" {
-        return Some(NO_SUGGEST);
-    }
-    if matches!(rest.first(), Some(Tok::Word(word)) if word == "FROM" || word == "WITH") {
-        return Some(NO_SUGGEST);
-    }
-    Some("mssql-bulk-after-table")
-}
-
-fn last_select_top_word(tokens: &[Tok]) -> Option<&str> {
+pub(super) fn last_select_top_word(tokens: &[Tok]) -> Option<&str> {
     let mut depth = 0i32;
     let mut found = None;
     for token in tokens {
@@ -3860,7 +2215,7 @@ fn top_level_word_indices(tokens: &[Tok]) -> Vec<(usize, &str)> {
     found
 }
 
-fn last_top_level_word_position(tokens: &[Tok], expected: &str) -> Option<usize> {
+pub(super) fn last_top_level_word_position(tokens: &[Tok], expected: &str) -> Option<usize> {
     top_level_word_indices(tokens)
         .into_iter()
         .filter(|(_, word)| *word == expected)
@@ -4659,7 +3014,6 @@ pub(crate) fn statistics_target_table(statement: &str) -> Option<String> {
     )
 }
 
-
 /// Extract columns declared in the current CREATE TABLE / CREATE TYPE AS TABLE
 /// definition so constraint column lists can be completed before the table
 /// exists in the catalog.
@@ -4752,7 +3106,6 @@ pub(crate) fn referenced_table(statement: &str) -> Option<String> {
     )
 }
 
-
 /// Target table for `BULK INSERT <table> ...`.
 pub(crate) fn bulk_target_table(statement: &str) -> Option<String> {
     static BULK_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -4768,47 +3121,4 @@ pub(crate) fn bulk_target_table(statement: &str) -> Option<String> {
             .filter(|character| !character.is_whitespace())
             .collect(),
     )
-}
-
-fn grant_principal_tail(tokens: &[Tok], verb: &str, default: &'static str) -> Option<&'static str> {
-    let last = last_word(tokens).unwrap_or("");
-    if last == "WITH" && verb == "GRANT" {
-        return Some("mssql-grant-with-option");
-    }
-    if last == "AS" {
-        return Some("mssql-grant-principal");
-    }
-    if last == "CASCADE" {
-        return Some("mssql-grant-as");
-    }
-    if last == "OPTION"
-        && tokens
-            .len()
-            .checked_sub(2)
-            .and_then(|index| tokens.get(index))
-            .is_some_and(|token| is_word(token, "GRANT"))
-    {
-        return Some("mssql-grant-as");
-    }
-    if last == "GRANT" && tokens.iter().any(|token| is_word(token, "WITH")) {
-        return Some("mssql-grant-with-option");
-    }
-    if last == "OPTION" {
-        return Some(if verb == "GRANT" {
-            "mssql-grant-with-option"
-        } else {
-            NO_SUGGEST
-        });
-    }
-    if tokens.iter().any(|token| is_word(token, "CASCADE")) {
-        return Some(if tokens.iter().any(|token| is_word(token, "AS")) {
-            "mssql-grant-principal"
-        } else {
-            NO_SUGGEST
-        });
-    }
-    if tokens.iter().any(|token| is_word(token, "WITH")) {
-        return Some("mssql-grant-with-option");
-    }
-    Some(default)
 }

@@ -281,6 +281,41 @@ fn mssql_table_hints_complete_with_details() {
 }
 
 #[test]
+fn mssql_table_hint_with_keyword_is_suggested_after_table_source() {
+    let sql = "SELECT * FROM [dbo].[aaa_rename] with";
+    assert_eq!(clause(sql), "mssql-from-after-source");
+    assert_has(sql, &["WITH"]);
+    let context = extract_completion_context(sql, sql.len(), Some(Dialect::MsSql));
+    assert!(should_open_completion_on_input(
+        sql,
+        sql.len(),
+        true,
+        Some(&context),
+        Some(Dialect::MsSql)
+    ));
+
+    let sql = "SELECT * FROM [dbo].[aaa_rename] with ";
+    assert_eq!(clause(sql), "table-hint-paren");
+    assert_exact(sql, &["("]);
+
+    assert_has(
+        "SELECT * FROM [dbo].[aaa_rename] with (",
+        &["NOLOCK", "INDEX", "FORCESEEK"],
+    );
+
+    for sql in [
+        "SELECT * FROM users ",
+        "SELECT * FROM users JOIN orders ",
+        "SELECT * FROM users CROSS JOIN orders ",
+    ] {
+        assert_has(sql, &["WITH"]);
+    }
+    let join_with = "SELECT * FROM users JOIN orders with";
+    assert_eq!(clause(join_with), "mssql-join-on");
+    assert_has(join_with, &["WITH"]);
+}
+
+#[test]
 fn mssql_query_hints_complete_with_details() {
     let engine = engine();
     let sql = "SELECT * FROM dbo.users OPTION (";
