@@ -2406,7 +2406,12 @@ impl DbCraftApp {
 
     /// Builds the catalog snapshot used to seed an editor's completion
     /// provider for the given connection and optional explicit database.
-    fn completion_catalog_for(&self, connection_id: u64, database: Option<&str>) -> Catalog {
+    fn completion_catalog_for(
+        &self,
+        connection_id: u64,
+        kind: ConnectionKind,
+        database: Option<&str>,
+    ) -> Catalog {
         let mut catalog = self
             .metadata
             .get(&connection_id)
@@ -2422,7 +2427,36 @@ impl DbCraftApp {
                 .and_then(|profile| profile.database.clone())
                 .or_else(|| catalog.databases.first().cloned());
         }
+        catalog.snippets = self.completion_snippets_for_kind(kind);
         catalog
+    }
+
+    fn completion_snippets_for_kind(&self, kind: ConnectionKind) -> Vec<dbcraft_sql::SnippetInfo> {
+        self.settings
+            .custom_snippets
+            .iter()
+            .filter(|snippet| {
+                snippet.enabled && snippet_dialect_matches_kind(snippet.dialect, kind)
+            })
+            .map(|snippet| dbcraft_sql::SnippetInfo {
+                prefix: snippet.prefix.clone(),
+                name: snippet.name.clone(),
+                body: snippet.sql.clone(),
+                scope: match snippet.dialect {
+                    dbcraft_storage::SnippetDialect::All => dbcraft_sql::SnippetScope::All,
+                    dbcraft_storage::SnippetDialect::MsSql => dbcraft_sql::SnippetScope::MsSql,
+                    dbcraft_storage::SnippetDialect::MySql => dbcraft_sql::SnippetScope::MySql,
+                    dbcraft_storage::SnippetDialect::Sqlite => dbcraft_sql::SnippetScope::Sqlite,
+                },
+                enabled: snippet.enabled,
+                boost: dbcraft_storage::snippet_usage_boost(
+                    &self.settings.snippet_usage,
+                    &snippet.id,
+                    now_millis(),
+                ),
+                id: Some(snippet.id.clone()),
+            })
+            .collect()
     }
 
     /// Pushes fresh metadata into every open editor's live completion catalog.
@@ -2436,6 +2470,7 @@ impl DbCraftApp {
                     index,
                     self.completion_catalog_for(
                         tab.connection_id,
+                        tab.kind,
                         tab.completion_database.as_deref(),
                     ),
                 )
@@ -2458,35 +2493,7 @@ impl DbCraftApp {
         database: Option<&str>,
     ) -> (EditorState, SharedCatalog) {
         let usage = completion_usage(&self.history);
-        let mut catalog = self.completion_catalog_for(connection_id, database);
-        catalog.snippets = self
-            .settings
-            .custom_snippets
-            .iter()
-            .filter(|snippet| {
-                snippet.enabled && snippet_dialect_matches_kind(snippet.dialect, kind)
-            })
-            .map(|snippet| {
-                dbcraft_sql::SnippetInfo {
-                    prefix: snippet.prefix.clone(),
-                    name: snippet.name.clone(),
-                    body: snippet.sql.clone(),
-                    scope: match snippet.dialect {
-                        dbcraft_storage::SnippetDialect::All => dbcraft_sql::SnippetScope::All,
-                        dbcraft_storage::SnippetDialect::MsSql => dbcraft_sql::SnippetScope::MsSql,
-                        dbcraft_storage::SnippetDialect::MySql => dbcraft_sql::SnippetScope::MySql,
-                        dbcraft_storage::SnippetDialect::Sqlite => dbcraft_sql::SnippetScope::Sqlite,
-                    },
-                    enabled: snippet.enabled,
-                    boost: dbcraft_storage::snippet_usage_boost(
-                        &self.settings.snippet_usage,
-                        &snippet.id,
-                        now_millis(),
-                    ),
-                    id: Some(snippet.id.clone()),
-                }
-            })
-            .collect();
+        let catalog = self.completion_catalog_for(connection_id, kind, database);
         let indent = " ".repeat(self.settings.editor_tab_size.clamp(1, 16) as usize);
         let shared = SharedCatalog::new(catalog);
         let editor = EditorState::new(editor_id, sql)
