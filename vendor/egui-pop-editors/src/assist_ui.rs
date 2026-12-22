@@ -693,6 +693,30 @@ fn completion_job(
     job
 }
 
+const COMPLETION_POPUP_DEFAULT_ROWS: usize = 7;
+const COMPLETION_POPUP_MIN_ROWS: usize = 2;
+const COMPLETION_POPUP_MAX_ROWS: usize = 30;
+const COMPLETION_POPUP_HANDLE_HEIGHT: f32 = 10.0;
+
+/// Paints the three-dot grip on a completion popup handle.
+fn paint_completion_grip(ui: &Ui, rect: egui::Rect, color: egui::Color32) {
+    let center = rect.center();
+    for offset in [-4.0f32, 0.0, 4.0] {
+        ui.painter()
+            .circle_filled(egui::pos2(center.x + offset, center.y), 1.2, color);
+    }
+}
+
+/// Keeps a dragged completion popup inside the visible content rect.
+fn clamp_completion_pos(pos: Pos2, size: egui::Vec2, screen: egui::Rect) -> Pos2 {
+    let max_x = (screen.right() - size.x).max(screen.left());
+    let max_y = (screen.bottom() - size.y).max(screen.top());
+    Pos2::new(
+        pos.x.clamp(screen.left(), max_x),
+        pos.y.clamp(screen.top(), max_y),
+    )
+}
+
 /// Draws the completion list, the actions list, and the cards.
 pub(crate) fn surfaces(
     ui: &Ui,
@@ -732,13 +756,31 @@ pub(crate) fn surfaces(
             let items = c.items.clone();
             drop(m);
             let row_height = (font.size + 12.0).max(ui.spacing().interact_size.y).max(24.0);
-            let max_height = row_height * 7.0;
             let screen = ctx.content_rect();
-            let area_pos = if below.y + max_height + 12.0 > screen.bottom() {
-                cursor.left_top() - vec2(0.0, max_height + 2.0)
-            } else {
-                below
-            };
+            let area_id = id.with("completion");
+            let rows_state_id = Id::unique("egui-pop-editors-completion-popup-rows");
+            let max_rows = COMPLETION_POPUP_MAX_ROWS.min(
+                (((screen.height() - 32.0) / row_height).floor() as usize)
+                    .max(COMPLETION_POPUP_MIN_ROWS),
+            );
+            let visible_rows = ctx
+                .data(|data| data.get_temp::<usize>(rows_state_id))
+                .unwrap_or(COMPLETION_POPUP_DEFAULT_ROWS)
+                .clamp(COMPLETION_POPUP_MIN_ROWS, max_rows);
+            let content_rows = rows.len().min(visible_rows).max(1);
+            let max_height = row_height * content_rows as f32;
+            let popup_height = max_height + COMPLETION_POPUP_HANDLE_HEIGHT * 2.0;
+            let position_id = area_id.with("manual-position");
+            let drag_base_id = area_id.with("drag-base");
+            let resize_start_id = area_id.with("resize-start-rows");
+            let manual_pos = ctx.data(|data| data.get_temp::<Pos2>(position_id));
+            let area_pos = manual_pos.unwrap_or_else(|| {
+                if below.y + popup_height + 12.0 > screen.bottom() {
+                    cursor.left_top() - vec2(0.0, popup_height + 2.0)
+                } else {
+                    below
+                }
+            });
             let longest_label = rows
                 .iter()
                 .map(|(_, label, _, _, _)| label.chars().count())
@@ -753,7 +795,6 @@ pub(crate) fn surfaces(
                 + (longest_detail.min(24) as f32) * font.size * 0.5
                 + 52.0)
                 .clamp(300.0, 600.0);
-            let area_id = id.with("completion");
             let last_selected_id = area_id.with("last-selected");
             let visible_range_id = area_id.with("visible-range");
             let last_selected = ctx
@@ -769,7 +810,14 @@ pub(crate) fn surfaces(
                 }
                 ctx.data_mut(|data| data.insert_temp(last_selected_id, selected));
             }
-            egui::Area::new(area_id)
+            let drag_base_pos = ctx
+                .memory(|memory| memory.area_rect(area_id))
+                .map_or(area_pos, |rect| rect.min);
+            let mut drag_target: Option<Pos2> = None;
+            let mut reset_position = false;
+            let mut new_rows: Option<usize> = None;
+            let mut keep_focus = false;
+            let area_response = egui::Area::new(area_id)
                 .order(Order::Foreground)
                 .fixed_pos(area_pos)
                 .show(&ctx, |ui| {
@@ -777,6 +825,57 @@ pub(crate) fn surfaces(
                         ui.set_min_width(width);
                         ui.set_max_width(width);
                         ui.spacing_mut().item_spacing.y = 0.0;
+                        let (top_rect, top_response) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), COMPLETION_POPUP_HANDLE_HEIGHT),
+                            egui::Sense::click_and_drag(),
+                        );
+                        top_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                "移动补全弹窗",
+                            )
+                        });
+                        let top_dragged = top_response.dragged();
+                        if top_response.double_clicked() {
+                            reset_position = true;
+                            keep_focus = true;
+                        }
+                        if top_response.clicked() {
+                            keep_focus = true;
+                        }
+                        if top_response.drag_started() {
+                            ctx.data_mut(|data| {
+                                data.insert_temp(drag_base_id, drag_base_pos);
+                            });
+                        }
+                        if top_dragged {
+                            let base = ctx
+                                .data(|data| data.get_temp::<Pos2>(drag_base_id))
+                                .unwrap_or(drag_base_pos);
+                            drag_target = Some(
+                                base + top_response.total_drag_delta().unwrap_or_default(),
+                            );
+                            keep_focus = true;
+                            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        } else if top_response.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                        }
+                        if top_response.drag_stopped() {
+                            ctx.data_mut(|data| data.remove::<Pos2>(drag_base_id));
+                        }
+                        let top_active = top_response.hovered() || top_dragged;
+                        paint_completion_grip(
+                            ui,
+                            top_rect,
+                            if top_active {
+                                t.accent.default
+                            } else {
+                                t.border.default
+                            },
+                        );
+                        let _ = top_response
+                            .on_hover_text("拖动移动补全弹窗；双击恢复跟随光标");
                         let mut scroll = egui::ScrollArea::vertical()
                             .max_height(max_height)
                             .auto_shrink([false, false]);
@@ -815,8 +914,31 @@ pub(crate) fn surfaces(
                                             let response = ui.interact(
                                                 rect,
                                                 ui.scope_id().with(("completion-row", k)),
-                                                egui::Sense::click(),
+                                                egui::Sense::click_and_drag(),
                                             );
+                                            if response.drag_started() {
+                                                ctx.data_mut(|data| {
+                                                    data.insert_temp(drag_base_id, drag_base_pos);
+                                                });
+                                            }
+                                            if response.dragged() {
+                                                let base = ctx
+                                                    .data(|data| {
+                                                        data.get_temp::<Pos2>(drag_base_id)
+                                                    })
+                                                    .unwrap_or(drag_base_pos);
+                                                drag_target = Some(
+                                                    base + response
+                                                        .total_drag_delta()
+                                                        .unwrap_or_default(),
+                                                );
+                                                keep_focus = true;
+                                            }
+                                            if response.drag_stopped() {
+                                                ctx.data_mut(|data| {
+                                                    data.remove::<Pos2>(drag_base_id);
+                                                });
+                                            }
                                             row_clicked = response.clicked();
                                             ui.add_space(4.0);
                                             let job = completion_job(
@@ -845,8 +967,88 @@ pub(crate) fn surfaces(
                         if let Some((index, start)) = clicked {
                             accept = Some((items[index].clone(), start));
                         }
+                        let (bottom_rect, bottom_response) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), COMPLETION_POPUP_HANDLE_HEIGHT),
+                            egui::Sense::drag(),
+                        );
+                        bottom_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::Role::Button,
+                                true,
+                                "调整补全列表高度",
+                            )
+                        });
+                        let bottom_dragged = bottom_response.dragged();
+                        if bottom_response.drag_started() {
+                            ctx.data_mut(|data| {
+                                data.insert_temp(resize_start_id, visible_rows);
+                                // Keep the popup's top edge fixed while resizing,
+                                // even when it was auto-placed above the cursor.
+                                if manual_pos.is_none() {
+                                    data.insert_temp(position_id, drag_base_pos);
+                                }
+                            });
+                        }
+                        if bottom_dragged {
+                            let start_rows = ctx
+                                .data(|data| data.get_temp::<usize>(resize_start_id))
+                                .unwrap_or(visible_rows);
+                            let delta_rows =
+                                (bottom_response.total_drag_delta().unwrap_or_default().y
+                                    / row_height)
+                                    .round() as isize;
+                            new_rows = Some(
+                                (start_rows as isize + delta_rows)
+                                    .clamp(
+                                        COMPLETION_POPUP_MIN_ROWS as isize,
+                                        max_rows as isize,
+                                    ) as usize,
+                            );
+                            keep_focus = true;
+                        }
+                        if bottom_response.drag_stopped() {
+                            ctx.data_mut(|data| data.remove::<usize>(resize_start_id));
+                        }
+                        if bottom_response.clicked() {
+                            keep_focus = true;
+                        }
+                        let bottom_active = bottom_response.hovered() || bottom_dragged;
+                        if bottom_active {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeVertical);
+                        }
+                        paint_completion_grip(
+                            ui,
+                            bottom_rect,
+                            if bottom_active {
+                                t.accent.default
+                            } else {
+                                t.border.default
+                            },
+                        );
+                        let _ = bottom_response.on_hover_text(format!(
+                            "上下拖动调整显示的补全条数（当前 {visible_rows} 条）"
+                        ));
                     });
                 });
+            let area_rect = area_response.response.rect;
+            if reset_position {
+                ctx.data_mut(|data| data.remove::<Pos2>(position_id));
+            } else if let Some(target) = drag_target {
+                let next = clamp_completion_pos(target, area_rect.size(), screen);
+                ctx.data_mut(|data| data.insert_temp(position_id, next));
+            } else if manual_pos.is_some() {
+                let next = clamp_completion_pos(area_rect.min, area_rect.size(), screen);
+                ctx.data_mut(|data| data.insert_temp(position_id, next));
+            }
+            if let Some(rows) = new_rows
+                && rows != visible_rows
+            {
+                ctx.data_mut(|data| data.insert_temp(rows_state_id, rows));
+                ctx.request_repaint();
+            }
+            if keep_focus {
+                state.request_focus();
+            }
         } else if let Some(a) = &m.assist.actions {
             let titles: Vec<String> = a.items.iter().map(|i| i.title.clone()).collect();
             let selected = a.selected;

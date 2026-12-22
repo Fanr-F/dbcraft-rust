@@ -33299,4 +33299,150 @@ mod app_tests {
         drop(ctx);
         let _ = std::fs::remove_dir_all(data_dir);
     }
+
+    #[test]
+    fn completion_popup_is_draggable_and_rows_can_be_resized() {
+        let (mut app, ctx, data_dir) = test_app();
+        let connection_id = app.connections.list().first().unwrap().id;
+        let index = app.create_tab(connection_id).unwrap();
+        app.tabs[index].editor.load("S");
+        app.tabs[index]
+            .editor
+            .set_selection(Selection::caret(Pos::new(0, 1)));
+        app.tabs[index].editor.request_focus();
+        let mut time = 0.0;
+        let _ = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        app.tabs[index].editor.request_completion();
+        for _ in 0..3 {
+            let _ = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        }
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        let editor_id = egui::Id::unique(("egui_pop_editors", app.tabs[index].editor.id()));
+        let popup_id = editor_id.with("completion");
+        let popup_before = ctx
+            .memory(|memory| memory.area_rect(popup_id))
+            .expect("completion popup must render");
+        let move_handle = accesskit_rect(&output, "移动补全弹窗").expect("move handle");
+        let _ = accesskit_rect(&output, "调整补全列表高度").expect("resize handle");
+
+        let drag = |ctx: &egui::Context,
+                    app: &mut DbCraftApp,
+                    time: &mut f64,
+                    start: egui::Pos2,
+                    end: egui::Pos2| {
+            let _ = full_app_frame(
+                ctx,
+                app,
+                vec![egui::Event::PointerMoved(start)],
+                time,
+            );
+            let _ = full_app_frame(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                time,
+            );
+            for step in 1..=6 {
+                let t = step as f32 / 6.0;
+                let pos = start + (end - start) * t;
+                let _ = full_app_frame(
+                    ctx,
+                    app,
+                    vec![egui::Event::PointerMoved(pos)],
+                    time,
+                );
+            }
+            let _ = full_app_frame(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                time,
+            );
+            for _ in 0..2 {
+                let _ = full_app_frame(ctx, app, vec![], time);
+            }
+        };
+
+        let move_delta = egui::vec2(70.0, 45.0);
+        drag(
+            &ctx,
+            &mut app,
+            &mut time,
+            move_handle.center(),
+            move_handle.center() + move_delta,
+        );
+        let popup_moved = ctx
+            .memory(|memory| memory.area_rect(popup_id))
+            .expect("completion popup must stay visible");
+        assert!(
+            (popup_moved.min - popup_before.min - move_delta).length() < 3.0,
+            "dragging the popup handle must move the popup: before={:?}, after={:?}",
+            popup_before.min,
+            popup_moved.min
+        );
+        assert!(
+            app.tabs[index].editor.completion_open(),
+            "dragging the popup must keep completion open"
+        );
+
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        let resize_handle =
+            accesskit_rect(&output, "调整补全列表高度").expect("resize handle after move");
+        let before_resize_height = ctx
+            .memory(|memory| memory.area_rect(popup_id))
+            .expect("completion popup")
+            .height();
+        drag(
+            &ctx,
+            &mut app,
+            &mut time,
+            resize_handle.center(),
+            resize_handle.center() + egui::vec2(0.0, 78.0),
+        );
+        let grown_height = ctx
+            .memory(|memory| memory.area_rect(popup_id))
+            .expect("completion popup")
+            .height();
+        assert!(
+            grown_height > before_resize_height + 50.0,
+            "dragging the resize handle down must show more rows: before={before_resize_height}, after={grown_height}"
+        );
+        assert!(
+            app.tabs[index].editor.completion_open(),
+            "resizing the popup must keep completion open"
+        );
+
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        let resize_handle =
+            accesskit_rect(&output, "调整补全列表高度").expect("resize handle after grow");
+        drag(
+            &ctx,
+            &mut app,
+            &mut time,
+            resize_handle.center(),
+            resize_handle.center() - egui::vec2(0.0, 52.0),
+        );
+        let shrunk_height = ctx
+            .memory(|memory| memory.area_rect(popup_id))
+            .expect("completion popup")
+            .height();
+        assert!(
+            shrunk_height < grown_height - 25.0,
+            "dragging the resize handle up must show fewer rows: before={grown_height}, after={shrunk_height}"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
 }
