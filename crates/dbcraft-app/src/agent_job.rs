@@ -1324,6 +1324,9 @@ impl AgentJobDialogState {
 }
 
 pub(crate) const AGENT_LOG_LIMIT: usize = 200;
+pub(crate) const AGENT_LOG_JOB_LIST_MIN_HEIGHT: f32 = 60.0;
+pub(crate) const AGENT_LOG_JOB_LIST_MAX_HEIGHT: f32 = 520.0;
+pub(crate) const AGENT_LOG_JOB_LIST_DEFAULT_HEIGHT: f32 = 240.0;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct AgentJobLogEntry {
@@ -1400,23 +1403,93 @@ fn format_run_duration(value: i64) -> String {
 #[derive(Clone, Debug)]
 pub(crate) struct AgentLogDialogState {
     pub connection_id: u64,
+    /// 当前选中的作业筛选；`None` 表示查看全部作业日志。
     pub job: Option<String>,
+    /// 筛选输入框里的文字，用于实时筛选可选作业。
+    pub job_query: String,
+    /// 供筛选输入框选择的作业名称列表。
+    pub jobs: Vec<String>,
+    /// 作业筛选下拉列表的高度（可通过拖动调整显示的作业数量）。
+    pub job_list_height: f32,
+    /// 是否正在拖动下拉列表高度。
+    pub job_list_resizing: bool,
     pub entries: Vec<AgentJobLogEntry>,
     pub error: Option<String>,
 }
 
 impl AgentLogDialogState {
     pub(crate) fn new(connection_id: u64, job: Option<String>) -> Self {
-        let job = job
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty());
+        let job = normalize_job_filter(job);
         Self {
             connection_id,
+            job_query: job.clone().unwrap_or_default(),
             job,
+            jobs: Vec::new(),
+            job_list_height: AGENT_LOG_JOB_LIST_DEFAULT_HEIGHT,
+            job_list_resizing: false,
             entries: Vec::new(),
             error: None,
         }
     }
+
+    pub(crate) fn set_job_filter(&mut self, job: Option<String>) {
+        self.job = normalize_job_filter(job);
+        self.job_query = self.job.clone().unwrap_or_default();
+        self.ensure_selected_job_option();
+    }
+
+    /// 保证当前选中的作业始终出现在下拉选项里（例如作业列表读取失败时）。
+    pub(crate) fn ensure_selected_job_option(&mut self) {
+        let Some(job) = self.job.as_deref() else {
+            return;
+        };
+        if !self.jobs.iter().any(|name| name == job) {
+            self.jobs.push(job.to_string());
+            self.jobs.sort_by_key(|name| name.to_lowercase());
+        }
+    }
+}
+
+fn normalize_job_filter(job: Option<String>) -> Option<String> {
+    job.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// 按输入内容（不区分大小写）筛选作业名称。
+pub(crate) fn filter_job_names<'a>(jobs: &'a [String], query: &str) -> Vec<&'a str> {
+    let query = query.trim().to_lowercase();
+    jobs.iter()
+        .filter(|job| query.is_empty() || job.to_lowercase().contains(&query))
+        .map(String::as_str)
+        .collect()
+}
+
+/// 回车时从作业列表里解析要应用的作业：优先精确匹配，其次包含匹配。
+pub(crate) fn resolve_job_query(jobs: &[String], query: &str) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let lower = query.to_lowercase();
+    jobs.iter()
+        .find(|job| job.to_lowercase() == lower)
+        .or_else(|| jobs.iter().find(|job| job.to_lowercase().contains(&lower)))
+        .cloned()
+}
+
+pub(crate) fn mssql_agent_job_names_sql() -> &'static str {
+    "SELECT j.name FROM msdb.dbo.sysjobs j ORDER BY j.name"
+}
+
+pub(crate) fn parse_agent_job_names(result: &QueryResult) -> Vec<String> {
+    result
+        .rows
+        .iter()
+        .filter_map(|row| {
+            let name = cell_text(row, 0).trim().to_string();
+            (!name.is_empty()).then_some(name)
+        })
+        .collect()
 }
 
 pub(crate) fn mssql_agent_job_logs_sql(job: Option<&str>) -> String {
@@ -2594,5 +2667,55 @@ mod tests {
         assert_eq!(format_run_duration(-5), "00:00:00");
         assert_eq!(format_run_duration(230001), "23:00:01");
         assert_eq!(format_run_duration(10_000_000), "1000:00:00");
+    }
+
+    #[test]
+    fn agent_job_filter_options_query_parse_and_resolve() {
+        let sql = mssql_agent_job_names_sql();
+        assert!(sql.contains("msdb.dbo.sysjobs"));
+        assert!(sql.contains("ORDER BY j.name"));
+
+        let result = QueryResult {
+            columns: Vec::new(),
+            rows: vec![
+                vec![DbValue::Text("backup".into())],
+                vec![DbValue::Text("  ".into())],
+                vec![DbValue::Text("DB nightly".into())],
+            ],
+            affected_rows: None,
+            elapsed: Duration::ZERO,
+            truncated: false,
+        };
+        let jobs = parse_agent_job_names(&result);
+        assert_eq!(jobs, vec!["backup", "DB nightly"]);
+
+        assert_eq!(filter_job_names(&jobs, ""), vec!["backup", "DB nightly"]);
+        assert_eq!(filter_job_names(&jobs, "  NIGHT "), vec!["DB nightly"]);
+        assert_eq!(filter_job_names(&jobs, "cleanup"), Vec::<&str>::new());
+        assert_eq!(
+            resolve_job_query(&jobs, "db nightly").as_deref(),
+            Some("DB nightly")
+        );
+        assert_eq!(
+            resolve_job_query(&jobs, "night").as_deref(),
+            Some("DB nightly")
+        );
+        assert_eq!(resolve_job_query(&jobs, "nope"), None);
+        assert_eq!(resolve_job_query(&jobs, "  "), None);
+
+        let mut state = AgentLogDialogState::new(1, Some("  DB nightly  ".into()));
+        assert_eq!(state.job.as_deref(), Some("DB nightly"));
+        assert_eq!(state.job_query, "DB nightly");
+        state.jobs = jobs.clone();
+        state.set_job_filter(Some("backup".into()));
+        assert_eq!(state.job.as_deref(), Some("backup"));
+        assert_eq!(state.job_query, "backup");
+        state.set_job_filter(None);
+        assert_eq!(state.job, None);
+        assert_eq!(state.job_query, "");
+        state.set_job_filter(Some("new job".into()));
+        assert_eq!(state.job.as_deref(), Some("new job"));
+        assert_eq!(state.job_query, "new job");
+        assert!(state.jobs.iter().any(|job| job == "new job"));
     }
 }

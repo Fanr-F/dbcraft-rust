@@ -27166,6 +27166,71 @@ mod app_tests {
         })
     }
 
+    fn accesskit_role_rect(
+        output: &egui::FullOutput,
+        role: egui::accesskit::Role,
+    ) -> Option<egui::Rect> {
+        let update = output.platform_output.accesskit_update.as_ref()?;
+        update.nodes.iter().find_map(|(_, node)| {
+            if node.role() != role {
+                return None;
+            }
+            let bounds = node.bounds()?;
+            Some(egui::Rect::from_min_max(
+                egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
+                egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
+            ))
+        })
+    }
+
+    fn click_agent_log_point(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        time: &mut f64,
+        pos: egui::Pos2,
+    ) {
+        click_agent_log_point_with_focus(ctx, app, time, pos, true);
+    }
+
+    fn click_agent_log_point_with_focus(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        time: &mut f64,
+        pos: egui::Pos2,
+        focused: bool,
+    ) {
+        let frame = |ctx: &egui::Context,
+                     app: &mut DbCraftApp,
+                     events: Vec<egui::Event>,
+                     time: &mut f64| {
+            agent_log_dialog_frame_with_focus(ctx, app, events, time, focused)
+        };
+        let _ = frame(ctx, app, vec![egui::Event::PointerMoved(pos)], time);
+        let _ = frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+        let _ = frame(
+            ctx,
+            app,
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            time,
+        );
+        let _ = frame(ctx, app, vec![], time);
+    }
+
     fn click_export_modal_button(
         ctx: &egui::Context,
         app: &mut DbCraftApp,
@@ -32669,6 +32734,38 @@ mod app_tests {
         events: Vec<egui::Event>,
         time: &mut f64,
     ) -> egui::FullOutput {
+        agent_log_dialog_frame_with_focus(ctx, app, events, time, true)
+    }
+
+    fn agent_log_dialog_frame_with_focus(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+        focused: bool,
+    ) -> egui::FullOutput {
+        *time += 1.0 / 60.0;
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            time: Some(*time),
+            focused,
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| app.show_agent_log_dialog(ui.ctx()));
+        output.textures_delta.clear();
+        output
+    }
+
+    fn full_app_frame(
+        ctx: &egui::Context,
+        app: &mut DbCraftApp,
+        events: Vec<egui::Event>,
+        time: &mut f64,
+    ) -> egui::FullOutput {
         *time += 1.0 / 60.0;
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -32679,7 +32776,10 @@ mod app_tests {
             events,
             ..Default::default()
         };
-        let mut output = ctx.run_ui(raw, |ui| app.show_agent_log_dialog(ui.ctx()));
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut output = ctx.run_ui(raw, |ui| {
+            <DbCraftApp as eframe::App>::ui(app, ui, &mut frame);
+        });
         output.textures_delta.clear();
         output
     }
@@ -32712,6 +32812,8 @@ mod app_tests {
         for expected in [
             "作业日志",
             "mssql-logs · 作业「DB nightly」 · 最近 200 条",
+            "作业筛选",
+            "DB nightly",
             "共 0 条记录",
             "刷新",
             "关闭",
@@ -32794,6 +32896,403 @@ mod app_tests {
                 .iter()
                 .any(|text| text == "mssql-logs · SQL Server Agent · 最近 200 条"),
             "agent-level log dialog subtitle must be visible: {texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "全部作业（输入以筛选）"),
+            "empty job filter hint must be visible: {texts:?}"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_log_dialog_filters_jobs_by_typed_query() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-log-filter");
+        app.handle_tree_action(&ctx, TreeAction::ViewAgentLogs(id, None));
+        {
+            let state = app.agent_log_dialog.as_mut().unwrap();
+            state.error = None;
+            state.jobs = vec!["backup".into(), "DB nightly".into(), "cleanup".into()];
+        }
+        let input_id = egui::Id::unique(("agent-log-job-filter", id));
+        let mut time = 0.0;
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        ctx.memory_mut(|memory| memory.request_focus(input_id));
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        for expected in ["作业筛选", "全部作业", "backup", "DB nightly", "cleanup"] {
+            assert!(
+                texts.iter().any(|text| text == expected),
+                "job filter popup must show {expected}: {texts:?}"
+            );
+        }
+
+        let _ = agent_log_dialog_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text("night".into())],
+            &mut time,
+        );
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "DB nightly"),
+            "typed query must keep matching job: {texts:?}"
+        );
+        for hidden in ["backup", "cleanup", "全部作业"] {
+            assert!(
+                !texts.iter().any(|text| text == hidden),
+                "typed query must hide {hidden}: {texts:?}"
+            );
+        }
+
+        let _ = agent_log_dialog_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut time,
+        );
+        let state = app.agent_log_dialog.as_ref().expect("log dialog");
+        assert_eq!(state.job.as_deref(), Some("DB nightly"));
+        assert_eq!(state.job_query, "DB nightly");
+        assert_eq!(app.status, "已筛选作业日志 · DB nightly");
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_log_dialog_job_popup_reopens_after_selection_and_click() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-log-reopen");
+        app.handle_tree_action(&ctx, TreeAction::ViewAgentLogs(id, None));
+        {
+            let state = app.agent_log_dialog.as_mut().unwrap();
+            state.error = None;
+            state.jobs = vec!["backup".into(), "DB nightly".into(), "cleanup".into()];
+        }
+        let mut time = 0.0;
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click_agent_log_point(&ctx, &mut app, &mut time, input.center());
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "全部作业"),
+            "first click on input must open job popup: {texts:?}"
+        );
+
+        let backup = accesskit_rect(&output, "backup").expect("backup option");
+        click_agent_log_point(&ctx, &mut app, &mut time, backup.center());
+        assert_eq!(
+            app.agent_log_dialog.as_ref().unwrap().job.as_deref(),
+            Some("backup")
+        );
+
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click_agent_log_point(&ctx, &mut app, &mut time, input.center());
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&output, "调整作业列表高度").is_some(),
+            "clicking input after selection must reopen popup"
+        );
+
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        let outside_popup = input.center() + egui::vec2(400.0, 0.0);
+        click_agent_log_point(&ctx, &mut app, &mut time, outside_popup);
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&output, "调整作业列表高度").is_none(),
+            "clicking outside the popup must close it"
+        );
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click_agent_log_point(&ctx, &mut app, &mut time, input.center());
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&output, "调整作业列表高度").is_some(),
+            "clicking input after closing popup must reopen it"
+        );
+
+        app.agent_log_dialog = None;
+        app.handle_tree_action(&ctx, TreeAction::ViewAgentLogs(id, None));
+        {
+            let state = app.agent_log_dialog.as_mut().unwrap();
+            state.error = None;
+            state.jobs = vec!["backup".into(), "DB nightly".into()];
+        }
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click_agent_log_point(&ctx, &mut app, &mut time, input.center());
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "全部作业"),
+            "reopened dialog must show job popup on click: {texts:?}"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_log_dialog_job_popup_opens_when_window_focus_flag_is_false() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-log-unfocused");
+        app.handle_tree_action(&ctx, TreeAction::ViewAgentLogs(id, None));
+        {
+            let state = app.agent_log_dialog.as_mut().unwrap();
+            state.error = None;
+            state.jobs = vec!["backup".into(), "DB nightly".into()];
+        }
+        let mut time = 0.0;
+        let _ = agent_log_dialog_frame_with_focus(&ctx, &mut app, vec![], &mut time, false);
+        let output =
+            agent_log_dialog_frame_with_focus(&ctx, &mut app, vec![], &mut time, false);
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click_agent_log_point_with_focus(&ctx, &mut app, &mut time, input.center(), false);
+        let _ = agent_log_dialog_frame_with_focus(&ctx, &mut app, vec![], &mut time, false);
+        let output =
+            agent_log_dialog_frame_with_focus(&ctx, &mut app, vec![], &mut time, false);
+        let texts = output_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "全部作业"),
+            "job popup must open even when egui window focus flag is false: {texts:?}"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_log_dialog_job_popup_opens_in_full_app_after_losing_focus() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-log-full-app");
+        app.handle_tree_action(&ctx, TreeAction::ViewAgentLogs(id, None));
+        {
+            let state = app.agent_log_dialog.as_mut().unwrap();
+            state.error = None;
+            state.jobs = vec!["backup".into(), "DB nightly".into(), "cleanup".into()];
+        }
+        let mut time = 0.0;
+        let click = |ctx: &egui::Context,
+                     app: &mut DbCraftApp,
+                     time: &mut f64,
+                     pos: egui::Pos2| {
+            let _ = full_app_frame(ctx, app, vec![egui::Event::PointerMoved(pos)], time);
+            let _ = full_app_frame(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                time,
+            );
+            let _ = full_app_frame(
+                ctx,
+                app,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+                time,
+            );
+            let _ = full_app_frame(ctx, app, vec![], time);
+        };
+        for _ in 0..3 {
+            let _ = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        }
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click(&ctx, &mut app, &mut time, input.center());
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "全部作业"),
+            "first click on input must open job popup: {texts:?}"
+        );
+
+        let outside_popup = input.center() + egui::vec2(300.0, 90.0);
+        click(&ctx, &mut app, &mut time, outside_popup);
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&output, "调整作业列表高度").is_none(),
+            "clicking outside popup must close it"
+        );
+
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click(&ctx, &mut app, &mut time, input.center());
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "全部作业"),
+            "second click on input must reopen job popup: {texts:?}"
+        );
+
+        let backup = accesskit_rect(&output, "backup").expect("backup option");
+        click(&ctx, &mut app, &mut time, backup.center());
+        assert_eq!(
+            app.agent_log_dialog.as_ref().unwrap().job.as_deref(),
+            Some("backup")
+        );
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click(&ctx, &mut app, &mut time, input.center());
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&output, "调整作业列表高度").is_some(),
+            "clicking input after selecting a job must reopen popup"
+        );
+
+        let handle = accesskit_rect(&output, "调整作业列表高度").expect("resize handle");
+        click(&ctx, &mut app, &mut time, handle.center());
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&output, "调整作业列表高度").is_none(),
+            "clicking resize handle without dragging must let popup close"
+        );
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click(&ctx, &mut app, &mut time, input.center());
+        let output = full_app_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&output, "调整作业列表高度").is_some(),
+            "clicking input after handle click must reopen popup"
+        );
+
+        drop(app);
+        drop(ctx);
+        let _ = std::fs::remove_dir_all(data_dir);
+    }
+
+    #[test]
+    fn mssql_job_log_dialog_job_list_height_can_be_dragged() {
+        let (mut app, ctx, data_dir) = test_app();
+        let id = add_mssql_connection(&mut app, "mssql-log-resize");
+        app.handle_tree_action(&ctx, TreeAction::ViewAgentLogs(id, None));
+        {
+            let state = app.agent_log_dialog.as_mut().unwrap();
+            state.error = None;
+            state.jobs = (1..=30).map(|index| format!("job {index:02}")).collect();
+        }
+        let input_id = egui::Id::unique(("agent-log-job-filter", id));
+        let mut time = 0.0;
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        ctx.memory_mut(|memory| memory.request_focus(input_id));
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let handle = accesskit_rect(&output, "调整作业列表高度").expect("job list resize handle");
+        let start = handle.center();
+        let _ = agent_log_dialog_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(start)],
+            &mut time,
+        );
+        let _ = agent_log_dialog_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut time,
+        );
+        let _ = agent_log_dialog_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(start + egui::vec2(0.0, 40.0))],
+            &mut time,
+        );
+        let _ = agent_log_dialog_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerMoved(start + egui::vec2(0.0, 80.0))],
+            &mut time,
+        );
+        let _ = agent_log_dialog_frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: start + egui::vec2(0.0, 80.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            &mut time,
+        );
+        let state = app.agent_log_dialog.as_ref().expect("log dialog");
+        assert!(
+            state.job_list_height > AGENT_LOG_JOB_LIST_DEFAULT_HEIGHT,
+            "dragging the handle down must grow the list: {}",
+            state.job_list_height
+        );
+        assert!(!state.job_list_resizing);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let texts = output_texts(&output);
+        assert!(
+            texts.iter().any(|text| text == "job 01"),
+            "job popup must remain open after resizing: {texts:?}"
+        );
+
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        let outside_popup = input.center() + egui::vec2(400.0, 0.0);
+        click_agent_log_point(&ctx, &mut app, &mut time, outside_popup);
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&output, "调整作业列表高度").is_none(),
+            "popup must close after clicking outside"
+        );
+        let input = accesskit_role_rect(&output, egui::accesskit::Role::TextInput)
+            .expect("job filter text input");
+        click_agent_log_point(&ctx, &mut app, &mut time, input.center());
+        let _ = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        let output = agent_log_dialog_frame(&ctx, &mut app, vec![], &mut time);
+        assert!(
+            accesskit_rect(&output, "调整作业列表高度").is_some(),
+            "popup must reopen after resizing and clicking outside"
         );
 
         drop(app);

@@ -31,27 +31,39 @@ impl DbCraftApp {
     }
 
     fn reload_agent_log_dialog(&self, state: &mut AgentLogDialogState) {
-        match self.load_agent_job_logs(state.connection_id, state.job.as_deref()) {
-            Ok(entries) => {
-                state.entries = entries;
+        let session = match self.connect_mssql_admin(state.connection_id) {
+            Ok(session) => session,
+            Err(error) => {
+                state.error = Some(format!("读取作业日志失败：{error}"));
+                state.ensure_selected_job_option();
+                return;
+            }
+        };
+        match session.execute(
+            &mssql_agent_job_logs_sql(state.job.as_deref()),
+            AGENT_LOG_LIMIT,
+        ) {
+            Ok(result) => {
+                state.entries = parse_agent_job_logs(&result);
                 state.error = None;
             }
             Err(error) => {
                 state.error = Some(format!("读取作业日志失败：{error}"));
             }
         }
-    }
-
-    fn load_agent_job_logs(
-        &self,
-        connection_id: u64,
-        job: Option<&str>,
-    ) -> Result<Vec<AgentJobLogEntry>, String> {
-        let session = self.connect_mssql_admin(connection_id)?;
-        let result = session
-            .execute(&mssql_agent_job_logs_sql(job), AGENT_LOG_LIMIT)
-            .map_err(|error| error.to_string())?;
-        Ok(parse_agent_job_logs(&result))
+        match session.execute(mssql_agent_job_names_sql(), 10_000) {
+            Ok(result) => {
+                let mut jobs = parse_agent_job_names(&result);
+                if let Some(selected) = state.job.as_deref()
+                    && !jobs.iter().any(|name| name == selected)
+                {
+                    jobs.push(selected.to_string());
+                    jobs.sort_by_key(|name| name.to_lowercase());
+                }
+                state.jobs = jobs;
+            }
+            Err(_) => state.ensure_selected_job_option(),
+        }
     }
 
     pub(super) fn show_agent_log_dialog(&mut self, ctx: &egui::Context) {
@@ -71,7 +83,9 @@ impl DbCraftApp {
 
         let mut close = false;
         let mut refresh = false;
-        let response = egui::Modal::new(egui::Id::unique("agent-log-dialog"))
+        let mut job_choice: Option<Option<String>> = None;
+        let modal_id = egui::Id::unique("agent-log-dialog");
+        let response = egui::Modal::new(modal_id)
             .frame(modal_frame(&tokens))
             .show(ctx, |ui| {
                 ui.set_width(LOG_DIALOG_WIDTH);
@@ -90,6 +104,189 @@ impl DbCraftApp {
                             ui.add_space(8.0);
                         }
                         ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("作业筛选")
+                                    .size(11.0)
+                                    .color(tokens.text.muted),
+                            );
+                            let input_id =
+                                egui::Id::unique(("agent-log-job-filter", state.connection_id));
+                            let input_focused = ui.memory(|memory| memory.has_focus(input_id));
+                            let response = ui.add(
+                                egui::TextEdit::singleline(&mut state.job_query)
+                                    .id(input_id)
+                                    .hint_text("全部作业（输入以筛选）")
+                                    .desired_width(220.0),
+                            );
+                            let input_has_focus =
+                                ui.memory(|memory| memory.has_focus(input_id));
+                            let popup_id = response.id.with("popup");
+                            let pointer_on_popup = ui
+                                .ctx()
+                                .memory(|memory| memory.area_rect(popup_id))
+                                .is_some_and(|rect| {
+                                    ui.ctx()
+                                        .pointer_interact_pos()
+                                        .is_some_and(|pos| rect.contains(pos))
+                                        && ui.ctx().input(|input| {
+                                            input.pointer.any_down() || input.pointer.any_released()
+                                        })
+                                });
+                            if input_has_focus
+                                || response.clicked()
+                                || response.gained_focus()
+                                || pointer_on_popup
+                                || state.job_list_resizing
+                            {
+                                let query = state.job_query.trim().to_string();
+                                let matches: Vec<String> = filter_job_names(&state.jobs, &query)
+                                    .into_iter()
+                                    .map(str::to_string)
+                                    .collect();
+                                let selected_job = state.job.clone();
+                                let connection_id = state.connection_id;
+                                let mut list_height = state.job_list_height.clamp(
+                                    AGENT_LOG_JOB_LIST_MIN_HEIGHT,
+                                    AGENT_LOG_JOB_LIST_MAX_HEIGHT,
+                                );
+                                let mut resizing = false;
+                                let mut keep_focus = false;
+                                // The modal and popup both use `Order::Foreground`. If the
+                                // modal was moved to top after the popup closed, a reopened
+                                // popup would render behind the modal and be unusable. Keep
+                                // the popup as a sublayer so it is always placed directly
+                                // above the modal.
+                                ui.ctx().memory_mut(|memory| {
+                                    memory.areas_mut().set_sublayer(
+                                        egui::LayerId::new(
+                                            egui::Order::Foreground,
+                                            modal_id,
+                                        ),
+                                        egui::LayerId::new(
+                                            egui::Order::Foreground,
+                                            popup_id,
+                                        ),
+                                    );
+                                });
+                                egui::Popup::from_response(&response)
+                                    .open(true)
+                                    .gap(2.0)
+                                    .width(240.0)
+                                    .layout(egui::Layout::top_down_justified(egui::Align::Min))
+                                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                    .show(|ui| {
+                                        egui::ScrollArea::vertical()
+                                            .id_salt(("agent-log-job-options", connection_id))
+                                            .max_height(list_height)
+                                            .show(ui, |ui| {
+                                                if query.is_empty() {
+                                                    if ui
+                                                        .selectable_label(
+                                                            selected_job.is_none(),
+                                                            "全部作业",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        job_choice = Some(None);
+                                                        ui.close();
+                                                    }
+                                                    if !matches.is_empty() {
+                                                        ui.separator();
+                                                    }
+                                                }
+                                                for job in &matches {
+                                                    let selected = selected_job.as_deref()
+                                                        == Some(job.as_str());
+                                                    if ui.selectable_label(selected, job).clicked()
+                                                    {
+                                                        job_choice = Some(Some(job.clone()));
+                                                        ui.close();
+                                                    }
+                                                }
+                                                if !query.is_empty() && matches.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new("无匹配作业")
+                                                            .size(11.0)
+                                                            .color(tokens.text.muted),
+                                                    );
+                                                }
+                                            });
+                                        let (handle_rect, handle_response) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 10.0),
+                                            egui::Sense::drag(),
+                                        );
+                                        let dragging = handle_response.dragged();
+                                        let hovered = handle_response.hovered();
+                                        let delta = handle_response.drag_delta();
+                                        handle_response.widget_info(|| {
+                                            egui::WidgetInfo::labeled(
+                                                egui::Role::Button,
+                                                true,
+                                                "调整作业列表高度",
+                                            )
+                                        });
+                                        let _ = handle_response
+                                            .on_hover_text("上下拖动调整显示的作业数量");
+                                        if dragging {
+                                            list_height = (list_height + delta.y).clamp(
+                                                AGENT_LOG_JOB_LIST_MIN_HEIGHT,
+                                                AGENT_LOG_JOB_LIST_MAX_HEIGHT,
+                                            );
+                                            keep_focus = true;
+                                        }
+                                        resizing = dragging;
+                                        let active = hovered || dragging;
+                                        if active {
+                                            ui.ctx().set_cursor_icon(
+                                                egui::CursorIcon::ResizeVertical,
+                                            );
+                                        }
+                                        let color = if active {
+                                            tokens.accent.default
+                                        } else {
+                                            tokens.border.default
+                                        };
+                                        let center = handle_rect.center();
+                                        for offset in [-4.0f32, 0.0, 4.0] {
+                                            ui.painter().circle_filled(
+                                                egui::pos2(center.x + offset, center.y),
+                                                1.2,
+                                                color,
+                                            );
+                                        }
+                                    });
+                                state.job_list_height = list_height;
+                                state.job_list_resizing = resizing;
+                                if keep_focus {
+                                    response.request_focus();
+                                }
+                            }
+                            let enter = input_focused
+                                && ui.input_mut(|input| {
+                                    input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                });
+                            if enter {
+                                let query = state.job_query.trim().to_string();
+                                if query.is_empty() {
+                                    job_choice = Some(None);
+                                    response.surrender_focus();
+                                } else if let Some(job) = resolve_job_query(&state.jobs, &query) {
+                                    job_choice = Some(Some(job));
+                                    response.surrender_focus();
+                                }
+                            } else if response.lost_focus() && job_choice.is_none() {
+                                state.job_query = state.job.clone().unwrap_or_default();
+                            }
+                            if job_choice.is_some() {
+                                response.surrender_focus();
+                            }
+                            if ui
+                                .small_button("全部")
+                                .on_hover_text("显示全部作业日志")
+                                .clicked()
+                            {
+                                job_choice = Some(None);
+                            }
                             ui.label(
                                 egui::RichText::new(format!("共 {} 条记录", state.entries.len()))
                                     .size(11.0)
@@ -301,8 +498,24 @@ impl DbCraftApp {
         if response.should_close() {
             close = true;
         }
+        let mut filter_changed = false;
+        if let Some(job) = job_choice {
+            let previous = state.job.clone();
+            state.set_job_filter(job);
+            if state.job != previous {
+                refresh = true;
+                filter_changed = true;
+            }
+        }
         if refresh && !close {
             self.reload_agent_log_dialog(&mut state);
+            if filter_changed {
+                if let Some(job) = &state.job {
+                    self.status = format!("已筛选作业日志 · {job}");
+                } else {
+                    self.status = "已显示全部作业日志".into();
+                }
+            }
         }
         if !close {
             self.agent_log_dialog = Some(state);
