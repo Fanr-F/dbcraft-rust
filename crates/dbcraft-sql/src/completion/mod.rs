@@ -28,6 +28,8 @@ pub use symbols::{
     clear_script_symbols_cache, extract_script_symbols, ScriptSymbols, SymbolScope, VariableInfo,
 };
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -364,8 +366,8 @@ pub struct GroupObject {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompletionGroups {
-    pub keywords: Vec<String>,
-    pub functions: Vec<String>,
+    pub keywords: Arc<[String]>,
+    pub functions: Arc<[String]>,
     pub objects: Vec<GroupObject>,
     pub databases: Vec<String>,
     pub schemas: Vec<String>,

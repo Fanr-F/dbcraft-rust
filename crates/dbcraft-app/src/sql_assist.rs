@@ -268,9 +268,10 @@ impl AssistProvider for SqlAssist {
         let database_override = script_database_at(&text, offset, dialect);
         let items: Vec<CompletionItem> = self
             .engine
-            .complete_with_config(
+            .complete_with_context(
                 &text,
                 offset,
+                &context,
                 CompletionConfig {
                     table_alias: self.runtime.table_alias(),
                     database_override,

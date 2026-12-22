@@ -1,5 +1,5 @@
-use std::collections::HashSet;
-use std::sync::LazyLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use regex::Regex;
 
@@ -920,7 +920,7 @@ pub fn completion_candidates_for_context_with_dialect(
             context.clause.as_str(),
             "where" | "having" | "group by" | "order by" | "on" | "set"
         );
-    for label in &groups.keywords {
+    for label in groups.keywords.iter() {
         if modifier_filtered
             && matches!(
                 label.to_ascii_uppercase().as_str(),
@@ -983,7 +983,7 @@ pub fn completion_candidates_for_context_with_dialect(
         item.boost = keyword_clause_boost(&context.clause, label);
         items.push(item);
     }
-    for label in &groups.functions {
+    for label in groups.functions.iter() {
         let mut item = CompletionCandidate::new(label.clone(), CompletionKind::Function);
         item.priority = Some(completion_kind_priority(CompletionKind::Function));
         items.push(item);
@@ -1429,8 +1429,13 @@ pub fn supports_sql_feature(
     }
 }
 
-/// Keywords: shared list + dialect list, filtered by server version.
-pub fn keyword_completions(dialect: Option<Dialect>, version: Option<&str>) -> Vec<String> {
+static KEYWORD_COMPLETIONS_CACHE: LazyLock<
+    Mutex<HashMap<(Option<Dialect>, Option<(u32, u32)>), Arc<[String]>>>,
+> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static FUNCTION_COMPLETIONS_CACHE: LazyLock<Mutex<HashMap<Dialect, Arc<[String]>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn build_keyword_completions(dialect: Option<Dialect>, version: Option<&str>) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut candidates = Vec::new();
     for keyword in SQL_KEYWORD_LIST {
@@ -1462,6 +1467,44 @@ pub fn keyword_completions(dialect: Option<Dialect>, version: Option<&str>) -> V
         }
     });
     candidates
+}
+
+/// Cached keyword candidates shared across completion requests.
+pub(crate) fn keyword_completions_arc(
+    dialect: Option<Dialect>,
+    version: Option<&str>,
+) -> Arc<[String]> {
+    let key = (dialect, parse_server_version(version));
+    if let Ok(cache) = KEYWORD_COMPLETIONS_CACHE.lock()
+        && let Some(cached) = cache.get(&key)
+    {
+        return cached.clone();
+    }
+    let built: Arc<[String]> = Arc::from(build_keyword_completions(dialect, version));
+    if let Ok(mut cache) = KEYWORD_COMPLETIONS_CACHE.lock() {
+        return cache.entry(key).or_insert(built).clone();
+    }
+    built
+}
+
+/// Cached function candidates shared across completion requests.
+pub(crate) fn function_completions_arc(dialect: Dialect) -> Arc<[String]> {
+    if let Ok(cache) = FUNCTION_COMPLETIONS_CACHE.lock()
+        && let Some(cached) = cache.get(&dialect)
+    {
+        return cached.clone();
+    }
+    let built: Arc<[String]> =
+        Arc::from(function_completions(dialect).iter().map(|name| (*name).to_string()).collect::<Vec<_>>());
+    if let Ok(mut cache) = FUNCTION_COMPLETIONS_CACHE.lock() {
+        return cache.entry(dialect).or_insert(built).clone();
+    }
+    built
+}
+
+/// Keywords: shared list + dialect list, filtered by server version.
+pub fn keyword_completions(dialect: Option<Dialect>, version: Option<&str>) -> Vec<String> {
+    keyword_completions_arc(dialect, version).to_vec()
 }
 
 fn keyword_exists_in_dialect(dialect: Dialect, upper: &str) -> bool {
@@ -3734,10 +3777,23 @@ pub fn extract_completion_context(
         .filter(|analysis| !analysis.tables.is_empty())
         .map(|analysis| analysis.tables)
         .unwrap_or_else(|| parse_tables(&masked_statement));
-    let dbcc_context = DBCC_COMMAND_CONTEXT_RE.is_match(&masked_before)
-        || DBCC_PARTIAL_CONTEXT_RE.is_match(&masked_before);
-    let dbcc_with_context = DBCC_WITH_CONTEXT_RE.is_match(&masked_before)
-        || DBCC_WITH_PARTIAL_RE.is_match(&masked_before);
+    // Exclude the identifier fragment currently being typed from all clause
+    // detection. The fragment is only used to match candidates and compute the
+    // replacement range, so a completed keyword keeps its own suggestion until
+    // a delimiter (space, comma, paren, etc.) is typed.
+    let fragment_end = start
+        .saturating_sub(scan.statement_start)
+        .min(masked_before.len());
+    let clause_source = masked_before
+        .get(..fragment_end)
+        .unwrap_or(masked_before.as_str());
+    let raw_clause_source = raw_before
+        .get(..fragment_end.min(raw_before.len()))
+        .unwrap_or(raw_before);
+    let dbcc_context = DBCC_COMMAND_CONTEXT_RE.is_match(clause_source)
+        || DBCC_PARTIAL_CONTEXT_RE.is_match(clause_source);
+    let dbcc_with_context = DBCC_WITH_CONTEXT_RE.is_match(clause_source)
+        || DBCC_WITH_PARTIAL_RE.is_match(clause_source);
     let clause = if mysql_show_like.is_some() {
         super::mysql::SHOW_VARIABLES_LIKE_CLAUSE.to_string()
     } else if mysql_system_variable.is_some() {
@@ -3790,14 +3846,7 @@ pub fn extract_completion_context(
         // Do not let the identifier currently being typed look like a clause
         // keyword: in `SELECT * FROM ex|` the fragment `ex` is the needle, and
         // even a complete word like `exec` after FROM is an object prefix.
-        let fragment_end = start
-            .saturating_sub(scan.statement_start)
-            .min(masked_before.len());
-        let clause_source = masked_before
-            .get(..fragment_end)
-            .unwrap_or(masked_before.as_str());
         if is_mysql_family {
-            let raw_clause_source = raw_before.get(..fragment_end).unwrap_or(raw_before);
             let trimmed_source = raw_clause_source.trim_start();
             let first_word: String = trimmed_source
                 .chars()
@@ -3818,11 +3867,11 @@ pub fn extract_completion_context(
                 clause_at(clause_source)
             }
         } else if dialect == Some(Dialect::MsSql)
-            && super::mssql::mssql_system_time_complete(raw_before)
+            && super::mssql::mssql_system_time_complete(raw_clause_source)
         {
             "mssql-from-after-source".to_string()
         } else if dialect == Some(Dialect::MsSql)
-            && super::mssql::mssql_merge_update_complete(raw_before)
+            && super::mssql::mssql_merge_update_complete(raw_clause_source)
         {
             "mssql-merge-after-action".to_string()
         } else if dialect == Some(Dialect::MsSql)

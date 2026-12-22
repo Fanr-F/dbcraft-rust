@@ -175,8 +175,8 @@ fn attached_databases_case_and_triggers() {
 #[test]
 fn context_candidates_filter_by_clause() {
     let groups = CompletionGroups {
-        keywords: vec!["SELECT".into(), "FROM".into()],
-        functions: vec!["COUNT".into()],
+        keywords: std::sync::Arc::from([String::from("SELECT"), String::from("FROM")]),
+        functions: std::sync::Arc::from([String::from("COUNT")]),
         objects: vec![
             dbcraft_sql::GroupObject {
                 name: "users".into(),
@@ -321,14 +321,14 @@ fn dbcc_and_use_context() {
     let ranked = rank_completions(candidates.clone(), "CHECKDB", Some(&partial), 50);
     assert_eq!(ranked[0].label, "CHECKDB");
     assert!(should_open_completion_on_input("DBCC ", 5, true, None, None));
-    let with_context = extract_completion_context("DBCC CHECKDB WITH ", 17, None);
+    let with_context = extract_completion_context("DBCC CHECKDB WITH ", 18, None);
     assert_eq!(with_context.clause, "dbcc-with");
     let options = completion_candidates_for_context(&with_context, &groups_empty());
     assert!(options.iter().any(|item| item.label == "NO_INFOMSGS"));
     assert!(!options.iter().any(|item| item.label == "REPAIR_ALLOW_DATA_LOSS"));
     assert!(should_open_completion_on_input(
         "DBCC CHECKDB WITH ",
-        17,
+        18,
         true,
         None,
         None

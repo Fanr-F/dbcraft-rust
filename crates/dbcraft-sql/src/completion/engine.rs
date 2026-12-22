@@ -2825,14 +2825,11 @@ impl CompletionEngine {
                 }
             }
         }
-        let keywords = keyword_completions(
+        let keywords = keyword_completions_arc(
             Some(self.dialect),
             self.catalog.server_version.as_deref(),
         );
-        let functions: Vec<String> = function_completions(self.dialect)
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
+        let functions = function_completions_arc(self.dialect);
         let objects = user_schema
             .iter()
             .map(|object| {
@@ -2886,6 +2883,21 @@ impl CompletionEngine {
     ) -> Vec<Completion> {
         let cursor = floor_char_boundary(sql, cursor_byte.min(sql.len()));
         let context = extract_completion_context(sql, cursor, Some(self.dialect));
+        self.complete_with_context(sql, cursor, &context, config)
+    }
+
+    /// Completions using an already extracted [`CompletionContext`].
+    ///
+    /// Callers such as the editor provider can extract the context once for
+    /// trigger checks and reuse it here instead of parsing the SQL twice.
+    pub fn complete_with_context(
+        &self,
+        sql: &str,
+        cursor_byte: usize,
+        context: &CompletionContext,
+        config: CompletionConfig,
+    ) -> Vec<Completion> {
+        let cursor = floor_char_boundary(sql, cursor_byte.min(sql.len()));
         if context.in_literal && !context.allows_literal_completion() {
             return Vec::new();
         }
