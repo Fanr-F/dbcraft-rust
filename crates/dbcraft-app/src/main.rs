@@ -3,16 +3,12 @@
 mod app;
 mod agent_job;
 mod db_export;
-mod fonts;
-mod paths;
 mod plan_view;
+mod platform;
 mod query;
 mod result_grid;
-mod screenshot;
-mod secrets;
 mod sql_assist;
 mod sql_highlight;
-mod update;
 
 use eframe::egui;
 

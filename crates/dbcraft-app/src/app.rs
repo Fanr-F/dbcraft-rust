@@ -29,12 +29,13 @@ use egui_pop_editors::{CodeEditor, EditorState};
 
 use crate::agent_job::*;
 use crate::db_export::ExportMode;
-use crate::fonts;
+use crate::platform::fonts;
 use dbcraft_schema::{
     ColumnMeta, Metadata, RoutineKind, RoutineMeta, TableMeta, mssql_create_table_ddl,
     quote_identifier,
 };
-use crate::paths;
+use crate::platform::paths;
+use crate::platform::update;
 use crate::plan_view::{
     MissingIndex, PlanMode, PlanNodeDetail, PlanSnapshot, PlanView, format_row_count,
 };
@@ -44,7 +45,6 @@ use crate::sql_assist::{CompletionRuntime, SharedCatalog, SqlAssist};
 use crate::sql_highlight::{
     SqlHighlighter, dialect_for_connection_kind, dialect_for_history_label, egui_kind,
 };
-use crate::update;
 
 mod agent_job_ui;
 mod agent_log_ui;
@@ -2112,7 +2112,7 @@ impl DbCraftApp {
             let Some(token) = profile.encrypted_password.as_deref() else {
                 continue;
             };
-            let Ok(password) = crate::secrets::unprotect(token) else {
+            let Ok(password) = crate::platform::secrets::unprotect(token) else {
                 continue;
             };
             let Some(config) = server_config_from_profile(&profile, password) else {
@@ -2249,7 +2249,7 @@ impl DbCraftApp {
                     id
                 };
                 let encrypted_password = if draft.save_password {
-                    crate::secrets::protect(&draft.password).ok()
+                    crate::platform::secrets::protect(&draft.password).ok()
                 } else {
                     None
                 };
@@ -19494,7 +19494,7 @@ impl eframe::App for DbCraftApp {
         {
             self.screenshot_requested = true;
             ui.ctx().request_screenshot(move |image| {
-                if let Err(error) = crate::screenshot::save_png(&path, &image) {
+                if let Err(error) = crate::platform::screenshot::save_png(&path, &image) {
                     eprintln!("screenshot failed: {error}");
                 }
             });

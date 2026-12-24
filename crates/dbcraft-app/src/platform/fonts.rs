@@ -6,7 +6,7 @@ use serde_json::json;
 /// Embedded Noto Sans SC subset (ASCII, punctuation, GB2312 and every
 /// non-ASCII character used by the UI). Keeps the interface readable on
 /// systems without Chinese fonts installed.
-const EMBEDDED_CJK: &[u8] = include_bytes!("../assets/NotoSansSC-subset.ttf");
+const EMBEDDED_CJK: &[u8] = include_bytes!("../../assets/NotoSansSC-subset.ttf");
 
 /// Reference project's UI stack is `Inter, "Segoe UI", "Microsoft YaHei"`:
 /// Inter draws the Latin text (bundled by egui-pop), Windows' Microsoft
