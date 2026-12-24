@@ -16,6 +16,7 @@ arboard.workspace = true
 dbcraft-core.workspace = true
 dbcraft-export.workspace = true
 dbcraft-import.workspace = true
+dbcraft-plan.workspace = true
 dbcraft-schema.workspace = true
 dbcraft-sql.workspace = true
 dbcraft-storage.workspace = true

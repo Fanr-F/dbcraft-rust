@@ -1,4 +1,5 @@
 use super::*;
+use dbcraft_plan::{parse_cost, parse_missing_indexes};
 
 #[test]
 fn parses_missing_index_suggestions() {

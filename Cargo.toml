@@ -5,6 +5,7 @@ members = [
     "crates/dbcraft-core",
     "crates/dbcraft-export",
     "crates/dbcraft-import",
+    "crates/dbcraft-plan",
     "crates/dbcraft-schema",
     "crates/dbcraft-spike",
     "crates/dbcraft-sql",
@@ -44,6 +45,7 @@ windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Netwo
 dbcraft-core = { path = "crates/dbcraft-core" }
 dbcraft-export = { path = "crates/dbcraft-export" }
 dbcraft-import = { path = "crates/dbcraft-import" }
+dbcraft-plan = { path = "crates/dbcraft-plan" }
 dbcraft-schema = { path = "crates/dbcraft-schema" }
 dbcraft-sql = { path = "crates/dbcraft-sql" }
 dbcraft-storage = { path = "crates/dbcraft-storage" }
