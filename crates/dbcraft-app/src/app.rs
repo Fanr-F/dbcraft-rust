@@ -27,8 +27,8 @@ use egui_pop_editors::selection::Selection;
 use egui_pop_editors::tokens::EditorTokens;
 use egui_pop_editors::{CodeEditor, EditorState};
 
-use crate::agent_job::*;
-use crate::db_export::ExportMode;
+use crate::features::agent_job::*;
+use crate::features::db_export::ExportMode;
 use crate::platform::fonts;
 use dbcraft_schema::{
     ColumnMeta, Metadata, RoutineKind, RoutineMeta, TableMeta, mssql_create_table_ddl,
@@ -36,13 +36,13 @@ use dbcraft_schema::{
 };
 use crate::platform::paths;
 use crate::platform::update;
-use crate::plan_view::{
+use crate::features::plan_view::{
     MissingIndex, PlanMode, PlanNodeDetail, PlanSnapshot, PlanView, format_row_count,
 };
-use crate::query::{QueryEvent, QueryJob};
-use crate::result_grid::{ResultGrid, SortSpec};
-use crate::sql_assist::{CompletionRuntime, SharedCatalog, SqlAssist};
-use crate::sql_highlight::{
+use crate::features::query::{QueryEvent, QueryJob};
+use crate::features::result_grid::{ResultGrid, SortSpec};
+use crate::features::sql_assist::{CompletionRuntime, SharedCatalog, SqlAssist};
+use crate::features::sql_highlight::{
     SqlHighlighter, dialect_for_connection_kind, dialect_for_history_label, egui_kind,
 };
 
@@ -1106,13 +1106,13 @@ struct ExportDraft {
     views: Vec<String>,
     routines: Vec<String>,
     triggers: Vec<String>,
-    selection: crate::db_export::ExportSelection,
+    selection: crate::features::db_export::ExportSelection,
     filterable: bool,
 }
 
 struct ExportJob {
     receiver: std::sync::mpsc::Receiver<Result<(), String>>,
-    reporter: std::sync::Arc<crate::db_export::ExportReporter>,
+    reporter: std::sync::Arc<crate::features::db_export::ExportReporter>,
     path: PathBuf,
 }
 
@@ -5869,7 +5869,7 @@ impl DbCraftApp {
             views,
             routines,
             triggers,
-            selection: crate::db_export::ExportSelection::default(),
+            selection: crate::features::db_export::ExportSelection::default(),
             filterable,
         });
     }
@@ -5879,7 +5879,7 @@ impl DbCraftApp {
         connection_id: u64,
         database: Option<String>,
         mode: ExportMode,
-        selection: crate::db_export::ExportSelection,
+        selection: crate::features::db_export::ExportSelection,
     ) {
         if self.export_job.is_some() {
             self.status = "已有导出任务在进行".into();
@@ -5923,7 +5923,7 @@ impl DbCraftApp {
                 })
                 .unwrap_or_else(|| profile.name.clone()),
         };
-        let stem = crate::db_export::safe_file_stem(&stem);
+        let stem = crate::features::db_export::safe_file_stem(&stem);
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(format!("{stem}.sql"))
             .add_filter("SQL 文件", &["sql"])
@@ -5940,7 +5940,7 @@ impl DbCraftApp {
         connection_id: u64,
         database: Option<&str>,
         names: &[(bool, String)],
-    ) -> Vec<crate::db_export::DataExportTable> {
+    ) -> Vec<crate::features::db_export::DataExportTable> {
         let metadata = self.metadata.get(&connection_id);
         names
             .iter()
@@ -5963,12 +5963,12 @@ impl DbCraftApp {
                     })
                 });
                 match resolved {
-                    Some(table) => crate::db_export::DataExportTable {
+                    Some(table) => crate::features::db_export::DataExportTable {
                         database: table.database.clone(),
                         schema: table.schema.clone(),
                         name: table.name.clone(),
                     },
-                    None => crate::db_export::DataExportTable {
+                    None => crate::features::db_export::DataExportTable {
                         database: database.map(str::to_string),
                         schema: None,
                         name: name.clone(),
@@ -5982,8 +5982,8 @@ impl DbCraftApp {
         &mut self,
         connection_id: u64,
         database: Option<String>,
-        format: crate::db_export::DataExportFormat,
-        tables: Vec<crate::db_export::DataExportTable>,
+        format: crate::features::db_export::DataExportFormat,
+        tables: Vec<crate::features::db_export::DataExportTable>,
     ) {
         let _ = database;
         if self.export_job.is_some() {
@@ -6017,7 +6017,7 @@ impl DbCraftApp {
         }
         let extension = format.extension();
         let destination = if tables.len() == 1 {
-            let stem = crate::db_export::safe_file_stem(&tables[0].name);
+            let stem = crate::features::db_export::safe_file_stem(&tables[0].name);
             let Some(path) = rfd::FileDialog::new()
                 .set_file_name(format!("{stem}.{extension}"))
                 .add_filter(format.label(), &[extension])
@@ -6042,7 +6042,7 @@ impl DbCraftApp {
         let thread_destination = destination.clone();
         let table_list = tables;
         let (sender, receiver) = std::sync::mpsc::channel();
-        let reporter = std::sync::Arc::new(crate::db_export::ExportReporter::new());
+        let reporter = std::sync::Arc::new(crate::features::db_export::ExportReporter::new());
         let thread_reporter = reporter.clone();
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
@@ -6050,7 +6050,7 @@ impl DbCraftApp {
                     ConnectionKind::Sqlite => {
                         let session =
                             SqliteSession::open(&target).map_err(|error| error.to_string())?;
-                        crate::db_export::write_table_data_files(
+                        crate::features::db_export::write_table_data_files(
                             &session,
                             kind,
                             &table_list,
@@ -6065,7 +6065,7 @@ impl DbCraftApp {
                         };
                         let session =
                             MysqlSession::connect(config).map_err(|error| error.to_string())?;
-                        crate::db_export::write_table_data_files(
+                        crate::features::db_export::write_table_data_files(
                             &session,
                             kind,
                             &table_list,
@@ -6080,7 +6080,7 @@ impl DbCraftApp {
                         };
                         let session =
                             MssqlSession::connect(config).map_err(|error| error.to_string())?;
-                        crate::db_export::write_table_data_files(
+                        crate::features::db_export::write_table_data_files(
                             &session,
                             kind,
                             &table_list,
@@ -6108,7 +6108,7 @@ impl DbCraftApp {
         database: Option<String>,
         path: PathBuf,
         mode: ExportMode,
-        selection: crate::db_export::ExportSelection,
+        selection: crate::features::db_export::ExportSelection,
     ) {
         if self.export_job.is_some() {
             self.status = "已有导出任务在进行".into();
@@ -6148,7 +6148,7 @@ impl DbCraftApp {
         let kind = profile.kind;
         let thread_path = path.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
-        let reporter = std::sync::Arc::new(crate::db_export::ExportReporter::new());
+        let reporter = std::sync::Arc::new(crate::features::db_export::ExportReporter::new());
         let thread_reporter = reporter.clone();
         let ctx = self.ctx.clone();
         std::thread::spawn(move || {
@@ -6159,7 +6159,7 @@ impl DbCraftApp {
                     ConnectionKind::Sqlite => {
                         let session =
                             SqliteSession::open(&target).map_err(|error| error.to_string())?;
-                        crate::db_export::write_sqlite_database(
+                        crate::features::db_export::write_sqlite_database(
                             &session,
                             &mut writer,
                             mode,
@@ -6173,7 +6173,7 @@ impl DbCraftApp {
                         };
                         let session =
                             MysqlSession::connect(config).map_err(|error| error.to_string())?;
-                        crate::db_export::write_mysql_database(
+                        crate::features::db_export::write_mysql_database(
                             &session,
                             database.as_deref(),
                             &mut writer,
@@ -6191,7 +6191,7 @@ impl DbCraftApp {
                         // Reload instead of using the tree cache so the dump
                         // reflects the database as it is now.
                         let metadata = Metadata::load_mssql(&session, false);
-                        crate::db_export::write_mssql_database(
+                        crate::features::db_export::write_mssql_database(
                             &session,
                             &metadata,
                             database.as_deref(),
@@ -15585,14 +15585,14 @@ impl DbCraftApp {
                                         show_export_selection(
                                             ui,
                                             "表",
-                                            crate::db_export::ExportSection::Table,
+                                            crate::features::db_export::ExportSection::Table,
                                             &draft.tables,
                                             &mut draft.selection,
                                         );
                                         show_export_selection(
                                             ui,
                                             "视图",
-                                            crate::db_export::ExportSection::View,
+                                            crate::features::db_export::ExportSection::View,
                                             &draft.views,
                                             &mut draft.selection,
                                         );
@@ -15600,14 +15600,14 @@ impl DbCraftApp {
                                             show_export_selection(
                                                 ui,
                                                 "例程",
-                                                crate::db_export::ExportSection::Routine,
+                                                crate::features::db_export::ExportSection::Routine,
                                                 &draft.routines,
                                                 &mut draft.selection,
                                             );
                                             show_export_selection(
                                                 ui,
                                                 "触发器",
-                                                crate::db_export::ExportSection::Trigger,
+                                                crate::features::db_export::ExportSection::Trigger,
                                                 &draft.triggers,
                                                 &mut draft.selection,
                                             );
@@ -15647,7 +15647,7 @@ impl DbCraftApp {
                 for name in &draft.tables {
                     if draft
                         .selection
-                        .includes(crate::db_export::ExportSection::Table, name)
+                        .includes(crate::features::db_export::ExportSection::Table, name)
                     {
                         names.push((false, name.clone()));
                     }
@@ -15655,7 +15655,7 @@ impl DbCraftApp {
                 for name in &draft.views {
                     if draft
                         .selection
-                        .includes(crate::db_export::ExportSection::View, name)
+                        .includes(crate::features::db_export::ExportSection::View, name)
                     {
                         names.push((true, name.clone()));
                     }
@@ -15671,9 +15671,9 @@ impl DbCraftApp {
                     &names,
                 );
                 let format = match draft.format {
-                    ExportFormat::Csv => crate::db_export::DataExportFormat::Csv,
-                    ExportFormat::Json => crate::db_export::DataExportFormat::Json,
-                    _ => crate::db_export::DataExportFormat::Xlsx,
+                    ExportFormat::Csv => crate::features::db_export::DataExportFormat::Csv,
+                    ExportFormat::Json => crate::features::db_export::DataExportFormat::Json,
+                    _ => crate::features::db_export::DataExportFormat::Xlsx,
                 };
                 self.export_database_data(draft.connection_id, draft.database, format, tables);
             }
@@ -19483,7 +19483,7 @@ impl eframe::App for DbCraftApp {
                     None,
                     path,
                     mode,
-                    crate::db_export::ExportSelection::default(),
+                    crate::features::db_export::ExportSelection::default(),
                 );
             }
         }
@@ -22714,9 +22714,9 @@ fn push_object_match_with(
 fn show_export_selection(
     ui: &mut egui::Ui,
     label: &str,
-    section: crate::db_export::ExportSection,
+    section: crate::features::db_export::ExportSection,
     universe: &[String],
-    selection: &mut crate::db_export::ExportSelection,
+    selection: &mut crate::features::db_export::ExportSelection,
 ) {
     if universe.is_empty() {
         return;
@@ -25008,11 +25008,11 @@ fn mssql_table_view_ddl(table: &TableMeta, trigger_ddls: &[String]) -> String {
     let mut sql = mssql_create_table_ddl(table);
     for index in table.indexes.iter().filter(|index| !index.primary) {
         sql.push_str("\n\n");
-        sql.push_str(&crate::db_export::mssql_index_ddl(table, index));
+        sql.push_str(&crate::features::db_export::mssql_index_ddl(table, index));
     }
     for foreign_key in &table.foreign_keys {
         sql.push_str("\n\n");
-        sql.push_str(&crate::db_export::mssql_foreign_key_ddl(table, foreign_key));
+        sql.push_str(&crate::features::db_export::mssql_foreign_key_ddl(table, foreign_key));
     }
     for statement in dbcraft_schema::mssql_extended_property_ddl(table) {
         sql.push_str("\n\n");

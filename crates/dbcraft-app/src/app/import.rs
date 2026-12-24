@@ -155,7 +155,7 @@ fn default_file_table_name(path: &Path) -> String {
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("");
-    crate::db_export::safe_file_stem(stem)
+    crate::features::db_export::safe_file_stem(stem)
 }
 
 fn open_import_session(

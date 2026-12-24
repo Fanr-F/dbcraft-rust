@@ -4648,7 +4648,7 @@ fn live_mysql_routine_rename_and_user_export() {
         .unwrap();
 
     let mut export = Vec::new();
-    crate::db_export::write_mysql_users(&session, &mut export)
+    crate::features::db_export::write_mysql_users(&session, &mut export)
         .expect("export MySQL users and privileges");
     let text = String::from_utf8(export).unwrap();
     assert!(text.contains("CREATE USER"));
