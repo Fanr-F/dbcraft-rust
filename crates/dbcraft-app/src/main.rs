@@ -4,7 +4,6 @@ mod app;
 mod agent_job;
 mod db_export;
 mod fonts;
-mod metadata;
 mod paths;
 mod plan_view;
 mod query;

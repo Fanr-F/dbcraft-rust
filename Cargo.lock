@@ -558,6 +558,7 @@ dependencies = [
  "dbcraft-core",
  "dbcraft-export",
  "dbcraft-import",
+ "dbcraft-schema",
  "dbcraft-sql",
  "dbcraft-storage",
  "eframe",
@@ -610,6 +611,14 @@ dependencies = [
  "rust_xlsxwriter",
  "serde_json",
  "zip",
+]
+
+[[package]]
+name = "dbcraft-schema"
+version = "0.1.0"
+dependencies = [
+ "dbcraft-core",
+ "dbcraft-sql",
 ]
 
 [[package]]

@@ -1,0 +1,12 @@
+[package]
+name = "dbcraft-schema"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Database metadata models, catalog loading and dialect DDL generation for DBCraft"
+
+[dependencies]
+dbcraft-core.workspace = true
+dbcraft-sql.workspace = true

@@ -16,6 +16,7 @@ arboard.workspace = true
 dbcraft-core.workspace = true
 dbcraft-export.workspace = true
 dbcraft-import.workspace = true
+dbcraft-schema.workspace = true
 dbcraft-sql.workspace = true
 dbcraft-storage.workspace = true
 eframe = { workspace = true, default-features = false, features = ["default_fonts", "glow", "clipboard", "links"] }
