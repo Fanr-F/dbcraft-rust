@@ -33,6 +33,7 @@ serde.workspace = true
 serde_json.workspace = true
 sqlformat.workspace = true
 windows-sys.workspace = true
+winit = { version = "0.30.13", default-features = false }
 
 [build-dependencies]
 winres = "0.1"

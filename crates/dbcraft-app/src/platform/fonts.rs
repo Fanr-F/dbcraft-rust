@@ -249,6 +249,16 @@ fn register_editor_fonts(ctx: &egui::Context) {
     );
 }
 
+/// Sets the native window theme before the window is first shown, matching
+/// the egui theme preference (`None` follows the system theme).
+pub fn apply_window_theme(window: &winit::window::Window, preference: ThemePreference) {
+    window.set_theme(match preference {
+        ThemePreference::Light => Some(winit::window::Theme::Light),
+        ThemePreference::Dark => Some(winit::window::Theme::Dark),
+        ThemePreference::System => None,
+    });
+}
+
 /// Installs the paired dark / light themes (egui visuals, widgets, fonts and
 /// the `egui-pop-editors` SQL editor tokens) using the reference project's
 /// palette, then selects the requested theme preference.

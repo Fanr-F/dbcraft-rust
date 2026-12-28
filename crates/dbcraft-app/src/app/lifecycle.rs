@@ -189,6 +189,14 @@ impl DbCraftApp {
         };
 
         app.apply_theme();
+        if let Some(window) = cc.winit_window() {
+            let preference = match app.settings.theme {
+                ThemeMode::Light => egui::ThemePreference::Light,
+                ThemeMode::Dark => egui::ThemePreference::Dark,
+                ThemeMode::System => egui::ThemePreference::System,
+            };
+            fonts::apply_window_theme(window, preference);
+        }
         app.ensure_demo_connection();
         app.load_saved_passwords();
         app.load_all_metadata();
