@@ -7,7 +7,7 @@ pub use connections::{
     ConnectionExport, ConnectionKind, ConnectionProfile, ConnectionStore, ImportSummary,
 };
 pub use drafts::{DraftStore, QueryDraft};
-pub use history::{HistoryEntry, HistoryMeta, HistoryStore};
+pub use history::{HistoryEntry, HistoryFilter, HistoryMeta, HistorySort, HistoryStore};
 pub use settings::{
     AppSettings, CustomSnippet, GridLayoutSettings, ParsedSnippetFile, ShortcutSettings,
     SnippetDialect, SqlKeywordCase, ThemeMode, default_snippets, iso8601_now, merge_snippets,

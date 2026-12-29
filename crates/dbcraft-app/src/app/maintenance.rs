@@ -433,6 +433,7 @@ impl DbCraftApp {
         self.settings = AppSettings::default();
         self.connections = ConnectionStore::default();
         self.history = HistoryStore::default();
+        self.history_query_cache = None;
         self.server_configs.clear();
         self.metadata.clear();
         self.draft_signature.clear();
@@ -460,6 +461,7 @@ impl DbCraftApp {
         self.connections =
             ConnectionStore::load_or_default(paths::connections_path(&self.data_dir));
         self.history = HistoryStore::load_or_default(paths::history_path(&self.data_dir));
+        self.history_query_cache = None;
         self.server_configs.clear();
         self.metadata.clear();
         self.load_saved_passwords();

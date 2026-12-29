@@ -2,29 +2,34 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HistorySort {
-    TimeDesc,
-    TimeAsc,
-    DurationDesc,
-    DurationAsc,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct HistoryQueryCacheKey {
+    pub(super) revision: u64,
+    pub(super) search: String,
+    pub(super) success: Option<bool>,
+    pub(super) dialect: Option<String>,
+    pub(super) source: Option<String>,
+    pub(super) connection_id: Option<u64>,
+    pub(super) database: String,
+    pub(super) sort: HistorySort,
+    pub(super) time_range: HistoryTimeRange,
 }
 
-impl HistorySort {
-    const ALL: [Self; 4] = [
-        Self::TimeDesc,
-        Self::TimeAsc,
-        Self::DurationDesc,
-        Self::DurationAsc,
-    ];
+const HISTORY_SORTS: [HistorySort; 5] = [
+    HistorySort::TimeDesc,
+    HistorySort::Relevance,
+    HistorySort::TimeAsc,
+    HistorySort::DurationDesc,
+    HistorySort::DurationAsc,
+];
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::TimeDesc => "时间 · 最新",
-            Self::TimeAsc => "时间 · 最早",
-            Self::DurationDesc => "耗时 · 最长",
-            Self::DurationAsc => "耗时 · 最短",
-        }
+pub(super) fn history_sort_label(sort: HistorySort) -> &'static str {
+    match sort {
+        HistorySort::TimeDesc => "时间 · 最新",
+        HistorySort::Relevance => "相关度",
+        HistorySort::TimeAsc => "时间 · 最早",
+        HistorySort::DurationDesc => "耗时 · 最长",
+        HistorySort::DurationAsc => "耗时 · 最短",
     }
 }
 
@@ -100,19 +105,41 @@ impl DbCraftApp {
         let dialect_options = ["SQLite", "MySQL", "MSSQL"];
         let source_options = ["编辑器", "表数据"];
 
-        let all_entries = history_entries_filtered(
-            &self.history,
-            &search,
-            status_filter,
-            dialect_filter.as_deref(),
-            source_filter.as_deref(),
-            connection_filter,
-            &database_filter,
+        let cache_key = HistoryQueryCacheKey {
+            revision: self.history.revision(),
+            search: search.trim().to_string(),
+            success: status_filter,
+            dialect: dialect_filter.clone(),
+            source: source_filter.clone(),
+            connection_id: connection_filter,
+            database: database_filter.trim().to_string(),
             sort,
             time_range,
-        );
+        };
+        let cached = match &self.history_query_cache {
+            Some((key, entries)) if *key == cache_key => Some(entries.clone()),
+            _ => None,
+        };
+        let all_entries: Arc<Vec<HistoryEntry>> = match cached {
+            Some(entries) => entries,
+            None => {
+                let entries = Arc::new(history_entries_filtered(
+                    &self.history,
+                    &search,
+                    status_filter,
+                    dialect_filter.as_deref(),
+                    source_filter.as_deref(),
+                    connection_filter,
+                    &database_filter,
+                    sort,
+                    time_range,
+                ));
+                self.history_query_cache = Some((cache_key, entries.clone()));
+                entries
+            }
+        };
         let filtered_total = all_entries.len();
-        let entries: Vec<HistoryEntry> = all_entries.into_iter().take(limit).collect();
+        let entries: Vec<HistoryEntry> = all_entries.iter().take(limit).cloned().collect();
         let has_filters = !search.trim().is_empty()
             || status_filter.is_some()
             || dialect_filter.is_some()
@@ -431,15 +458,15 @@ impl DbCraftApp {
                             let mut sort_choice = sort;
                             egui::ComboBox::from_id_salt("history-sort")
                                 .selected_text(
-                                    egui::RichText::new(sort_choice.label()).size(11.0),
+                                    egui::RichText::new(history_sort_label(sort_choice)).size(11.0),
                                 )
                                 .width(102.0)
                                 .show_ui(ui, |ui| {
-                                    for option in HistorySort::ALL {
+                                    for option in HISTORY_SORTS {
                                         if ui
                                             .selectable_label(
                                                 sort_choice == option,
-                                                option.label(),
+                                                history_sort_label(option),
                                             )
                                             .clicked()
                                         {
@@ -1237,84 +1264,21 @@ pub(super) fn history_entries_filtered(
     sort: HistorySort,
     time_range: HistoryTimeRange,
 ) -> Vec<HistoryEntry> {
-    let needle = search.trim().to_lowercase();
-    let database_needle = database.trim().to_lowercase();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
         .unwrap_or(0);
-    let cutoff = time_range.cutoff_ms(now_ms);
-    let mut results: Vec<HistoryEntry> = store
-        .entries()
-        .iter()
-        .filter(|entry| {
-            if !needle.is_empty() && !entry.sql.to_lowercase().contains(&needle) {
-                return false;
-            }
-            if let Some(status) = status
-                && entry.success != status
-            {
-                return false;
-            }
-            if let Some(dialect) = dialect
-                && !entry.dialect.eq_ignore_ascii_case(dialect)
-            {
-                return false;
-            }
-            if let Some(source) = source
-                && !entry.source.eq_ignore_ascii_case(source)
-            {
-                return false;
-            }
-            if let Some(connection_id) = connection_id
-                && entry.connection_id != Some(connection_id)
-            {
-                return false;
-            }
-            if !database_needle.is_empty()
-                && !entry
-                    .database_name
-                    .as_deref()
-                    .unwrap_or("")
-                    .to_lowercase()
-                    .contains(&database_needle)
-            {
-                return false;
-            }
-            if let Some(cutoff) = cutoff
-                && entry.executed_at_ms < cutoff
-            {
-                return false;
-            }
-            true
-        })
-        .cloned()
-        .collect();
-    match sort {
-        HistorySort::TimeDesc => results.sort_by(|left, right| {
-            right
-                .executed_at_ms
-                .cmp(&left.executed_at_ms)
-                .then_with(|| right.id.cmp(&left.id))
-        }),
-        HistorySort::TimeAsc => results.sort_by(|left, right| {
-            left.executed_at_ms
-                .cmp(&right.executed_at_ms)
-                .then_with(|| left.id.cmp(&right.id))
-        }),
-        HistorySort::DurationDesc => results.sort_by(|left, right| {
-            right
-                .duration_ms
-                .cmp(&left.duration_ms)
-                .then_with(|| right.executed_at_ms.cmp(&left.executed_at_ms))
-        }),
-        HistorySort::DurationAsc => results.sort_by(|left, right| {
-            left.duration_ms
-                .cmp(&right.duration_ms)
-                .then_with(|| right.executed_at_ms.cmp(&left.executed_at_ms))
-        }),
-    }
-    results
+    let filter = HistoryFilter {
+        search: search.trim().to_string(),
+        success: status,
+        dialect: dialect.map(str::to_string),
+        source: source.map(str::to_string),
+        connection_id,
+        database: database.trim().to_string(),
+        min_executed_at_ms: time_range.cutoff_ms(now_ms),
+        sort,
+    };
+    store.query(&filter)
 }
 
 pub(super) fn format_history_time(ms: u64) -> String {

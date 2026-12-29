@@ -13,10 +13,10 @@ use dbcraft_sql::highlight::HighlightKind;
 use dbcraft_sql::{Catalog, Dialect, check_statement, split_statements};
 use dbcraft_storage::{
     AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, CustomSnippet, DraftStore,
-    GridLayoutSettings, HistoryEntry, HistoryMeta, HistoryStore, ParsedSnippetFile, QueryDraft,
-    SnippetDialect, SqlKeywordCase, ThemeMode, default_snippets, merge_snippets, normalize_shortcut,
-    normalize_snippets, overwrite_with_imported, parse_snippet_file, serialize_snippets,
-    snippet_scopes_conflict,
+    GridLayoutSettings, HistoryEntry, HistoryFilter, HistoryMeta, HistorySort, HistoryStore,
+    ParsedSnippetFile, QueryDraft, SnippetDialect, SqlKeywordCase, ThemeMode, default_snippets,
+    merge_snippets, normalize_shortcut, normalize_snippets, overwrite_with_imported,
+    parse_snippet_file, serialize_snippets, snippet_scopes_conflict,
 };
 use eframe::egui;
 use egui_pop_core::icon::Icon;
@@ -175,6 +175,7 @@ pub struct DbCraftApp {
     history_masked: bool,
     history_selected_id: Option<u64>,
     history_limit: usize,
+    history_query_cache: Option<(HistoryQueryCacheKey, Arc<Vec<HistoryEntry>>)>,
     pending_run: Option<PendingRun>,
     pending_commit: Option<PendingCommit>,
     auto_commit_blocked: Option<(u64, usize)>,

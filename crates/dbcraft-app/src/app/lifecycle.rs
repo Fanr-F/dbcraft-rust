@@ -107,6 +107,7 @@ impl DbCraftApp {
             history_masked,
             history_selected_id: None,
             history_limit: 200,
+            history_query_cache: None,
             pending_run: None,
             pending_commit: None,
             auto_commit_blocked: None,
@@ -615,7 +616,7 @@ impl DbCraftApp {
         let _ = self.settings.save(paths::settings_path(&self.data_dir));
     }
 
-    pub(super) fn save_history(&self) {
+    pub(super) fn save_history(&mut self) {
         let _ = self.history.save(paths::history_path(&self.data_dir));
     }
 
