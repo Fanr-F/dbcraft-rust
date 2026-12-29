@@ -2,6 +2,14 @@
 
 use super::*;
 
+const DATA_FILES: [&str; 4] = [
+    "settings.json",
+    "history.db",
+    "connections.json",
+    "drafts.json",
+];
+const LEGACY_HISTORY_FILE: &str = "history.json";
+
 impl DbCraftApp {
     pub(super) fn poll_update(&mut self) {
         let Some(job) = self.update_job.take() else {
@@ -306,12 +314,6 @@ impl DbCraftApp {
     }
 
     pub(super) fn backup_data_files(&mut self) -> String {
-        const FILES: [&str; 4] = [
-            "settings.json",
-            "history.json",
-            "connections.json",
-            "drafts.json",
-        ];
         let Some(root) = rfd::FileDialog::new()
             .set_title("选择备份目录")
             .pick_folder()
@@ -323,7 +325,7 @@ impl DbCraftApp {
             return format!("创建备份目录失败：{error}");
         }
         let mut copied = 0usize;
-        for name in FILES {
+        for name in DATA_FILES {
             let source = self.data_dir.join(name);
             if !source.is_file() {
                 continue;
@@ -337,21 +339,16 @@ impl DbCraftApp {
     }
 
     pub(super) fn restore_data_files(&mut self) -> String {
-        const FILES: [&str; 4] = [
-            "settings.json",
-            "history.json",
-            "connections.json",
-            "drafts.json",
-        ];
         let Some(source_dir) = rfd::FileDialog::new()
             .set_title("选择备份目录")
             .pick_folder()
         else {
             return "已取消恢复。".into();
         };
-        let has_any = FILES
+        let has_any = DATA_FILES
             .iter()
-            .any(|name| source_dir.join(name).is_file());
+            .any(|name| source_dir.join(name).is_file())
+            || source_dir.join(LEGACY_HISTORY_FILE).is_file();
         if !has_any {
             return "所选目录没有可恢复的数据文件。".into();
         }
@@ -369,20 +366,43 @@ impl DbCraftApp {
             .join("backups")
             .join(format!("pre-restore-{}", now_millis()));
         let _ = std::fs::create_dir_all(&pre_restore);
-        for name in FILES {
+        for name in DATA_FILES.into_iter().chain([LEGACY_HISTORY_FILE]) {
             let current = self.data_dir.join(name);
             if current.is_file() {
                 let _ = std::fs::copy(&current, pre_restore.join(name));
             }
         }
         let mut restored = 0usize;
-        for name in FILES {
+        for name in DATA_FILES {
             let source = source_dir.join(name);
+            if name == "history.db" && !source.is_file() {
+                // Backups created before history moved to SQLite only contain
+                // `history.json`; restore it so startup migrates it in place.
+                let legacy_source = source_dir.join(LEGACY_HISTORY_FILE);
+                if legacy_source.is_file() {
+                    if let Err(error) =
+                        std::fs::copy(&legacy_source, self.data_dir.join(LEGACY_HISTORY_FILE))
+                    {
+                        return format!("恢复 {LEGACY_HISTORY_FILE} 失败：{error}");
+                    }
+                    let db = self.data_dir.join("history.db");
+                    if db.is_file()
+                        && let Err(error) = std::fs::remove_file(&db)
+                    {
+                        return format!("恢复 history.db 失败：{error}");
+                    }
+                    restored += 1;
+                }
+                continue;
+            }
             if !source.is_file() {
                 continue;
             }
             if let Err(error) = std::fs::copy(&source, self.data_dir.join(name)) {
                 return format!("恢复 {name} 失败：{error}");
+            }
+            if name == "history.db" {
+                let _ = std::fs::remove_file(self.data_dir.join(LEGACY_HISTORY_FILE));
             }
             restored += 1;
         }
@@ -394,12 +414,6 @@ impl DbCraftApp {
     }
 
     pub(super) fn reset_all_data(&mut self) -> String {
-        const FILES: [&str; 4] = [
-            "settings.json",
-            "history.json",
-            "connections.json",
-            "drafts.json",
-        ];
         let confirmed = rfd::MessageDialog::new()
             .set_title("重置应用数据")
             .set_description("将删除所有已保存连接、清空查询历史并恢复默认设置。此操作不可撤销。继续吗？")
@@ -409,7 +423,7 @@ impl DbCraftApp {
         if !confirmed {
             return "已取消重置。".into();
         }
-        for name in FILES {
+        for name in DATA_FILES.into_iter().chain([LEGACY_HISTORY_FILE]) {
             let path = self.data_dir.join(name);
             if path.is_file() {
                 let _ = std::fs::remove_file(path);

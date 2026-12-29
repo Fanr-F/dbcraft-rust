@@ -1,9 +1,33 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS query_history (
+    id INTEGER PRIMARY KEY,
+    position INTEGER NOT NULL,
+    sql TEXT NOT NULL,
+    executed_at_ms INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL,
+    success INTEGER NOT NULL,
+    connection_id INTEGER,
+    connection_name TEXT NOT NULL DEFAULT '',
+    dialect TEXT NOT NULL DEFAULT '',
+    database_name TEXT,
+    source TEXT NOT NULL DEFAULT '',
+    executions INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_query_history_position ON query_history(position);
+CREATE TABLE IF NOT EXISTS meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+PRAGMA user_version = 1;
+";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -168,24 +192,140 @@ impl HistoryStore {
         }
     }
 
+    /// Loads the history from a SQLite database file.
     pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
-        let bytes = fs::read(path)?;
-        serde_json::from_slice(&bytes)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
-    }
-
-    pub fn load_or_default(path: impl AsRef<Path>) -> Self {
-        Self::load(path).unwrap_or_default()
-    }
-
-    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
-        if let Some(parent) = path.as_ref().parent() {
-            fs::create_dir_all(parent)?;
+        let path = path.as_ref();
+        if !path.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "history database does not exist",
+            ));
         }
-        let bytes = serde_json::to_vec_pretty(self)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        fs::write(path, bytes)
+        let connection = open_connection(path, false)?;
+        let mut statement = connection
+            .prepare(
+                "SELECT id, sql, executed_at_ms, duration_ms, success, connection_id,
+                        connection_name, dialect, database_name, source, executions
+                 FROM query_history
+                 ORDER BY position ASC, id ASC",
+            )
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok(HistoryEntry {
+                    id: row.get::<_, i64>(0)? as u64,
+                    sql: row.get(1)?,
+                    executed_at_ms: row.get::<_, i64>(2)? as u64,
+                    duration_ms: row.get::<_, i64>(3)? as u64,
+                    success: row.get::<_, i64>(4)? != 0,
+                    connection_id: row.get::<_, Option<i64>>(5)?.map(|id| id as u64),
+                    connection_name: row.get(6)?,
+                    dialect: row.get(7)?,
+                    database_name: row.get(8)?,
+                    source: row.get(9)?,
+                    executions: row.get::<_, i64>(10)?.max(1) as u64,
+                })
+            })
+            .map_err(db_error)?;
+        let entries = rows.collect::<Result<Vec<_>, _>>().map_err(db_error)?;
+        let max_id = entries.iter().map(|entry| entry.id).max().unwrap_or(0);
+        let next_id = connection
+            .query_row("SELECT value FROM meta WHERE key = 'next_id'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .map_err(db_error)?
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(max_id)
+            .max(max_id);
+        Ok(Self { entries, next_id })
     }
+
+    /// Loads the SQLite history database, importing a legacy `history.json`
+    /// next to it on first run.
+    pub fn load_or_default(path: impl AsRef<Path>) -> Self {
+        let path = path.as_ref();
+        match Self::load(path) {
+            Ok(store) => store,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let legacy_path = path.with_extension("json");
+                let Some(store) = Self::load_legacy_json(&legacy_path) else {
+                    return Self::default();
+                };
+                if store.save(path).is_ok() {
+                    let _ = fs::remove_file(&legacy_path);
+                }
+                store
+            }
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn load_legacy_json(path: &Path) -> Option<Self> {
+        let bytes = fs::read(path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    /// Writes the whole history snapshot to a SQLite database file.
+    pub fn save(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        let mut connection = open_connection(path.as_ref(), true)?;
+        let transaction = connection.transaction().map_err(db_error)?;
+        transaction
+            .execute("DELETE FROM query_history", [])
+            .map_err(db_error)?;
+        {
+            let mut insert = transaction
+                .prepare(
+                    "INSERT INTO query_history (
+                         id, position, sql, executed_at_ms, duration_ms, success,
+                         connection_id, connection_name, dialect, database_name, source, executions
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                )
+                .map_err(db_error)?;
+            for (position, entry) in self.entries.iter().enumerate() {
+                insert
+                    .execute(params![
+                        entry.id as i64,
+                        position as i64,
+                        &entry.sql,
+                        entry.executed_at_ms as i64,
+                        entry.duration_ms as i64,
+                        i64::from(entry.success),
+                        entry.connection_id.map(|id| id as i64),
+                        &entry.connection_name,
+                        &entry.dialect,
+                        &entry.database_name,
+                        &entry.source,
+                        entry.executions as i64,
+                    ])
+                    .map_err(db_error)?;
+            }
+        }
+        transaction
+            .execute(
+                "INSERT INTO meta (key, value) VALUES ('next_id', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![self.next_id.to_string()],
+            )
+            .map_err(db_error)?;
+        transaction.commit().map_err(db_error)
+    }
+}
+
+fn open_connection(path: &Path, create_parent: bool) -> io::Result<Connection> {
+    if create_parent && let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let connection = Connection::open(path).map_err(db_error)?;
+    connection
+        .busy_timeout(Duration::from_secs(5))
+        .map_err(db_error)?;
+    connection.execute_batch(SCHEMA).map_err(db_error)?;
+    Ok(connection)
+}
+
+fn db_error(error: rusqlite::Error) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
 fn now_ms() -> u64 {
@@ -236,5 +376,112 @@ mod tests {
         assert_eq!(store.entries()[0].duration_ms, 2);
         store.add_record_with_dedupe("SELECT 1", 3, true, meta, false);
         assert_eq!(store.len(), 2);
+    }
+
+    fn temp_history_path(name: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir()
+            .join(format!(
+                "dbcraft-history-test-{name}-{}-{nanos}",
+                std::process::id()
+            ))
+            .join("history.db")
+    }
+
+    #[test]
+    fn saves_and_loads_sqlite_history_database() {
+        let path = temp_history_path("roundtrip");
+        let mut store = HistoryStore::default();
+        let meta = HistoryMeta {
+            connection_id: Some(7),
+            connection_name: "本地".into(),
+            dialect: "SQLite".into(),
+            database_name: Some("demo.db".into()),
+            source: "编辑器".into(),
+        };
+        store.add_record("SELECT 1", 12, true, meta.clone());
+        store.add_record_with_dedupe("SELECT 2", 0, false, HistoryMeta::default(), false);
+        store.add_record_with_dedupe("SELECT 1", 8, true, meta, true);
+        store.save(&path).unwrap();
+
+        let bytes = fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"SQLite format 3\0"));
+
+        let mut loaded = HistoryStore::load(&path).unwrap();
+        assert_eq!(loaded.entries(), store.entries());
+        assert_eq!(loaded.next_id, 2);
+        assert_eq!(loaded.add("SELECT 3", 1, true), 3);
+
+        let dir = path.parent().unwrap().to_path_buf();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_replaces_removed_entries() {
+        let path = temp_history_path("replace");
+        let mut store = HistoryStore::default();
+        store.add("SELECT 1", 1, true);
+        let second = store.add("SELECT 2", 1, true);
+        store.save(&path).unwrap();
+        assert!(store.remove(second));
+        store.save(&path).unwrap();
+        let loaded = HistoryStore::load(&path).unwrap();
+        assert_eq!(loaded.entries(), store.entries());
+        let dir = path.parent().unwrap().to_path_buf();
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn migrates_legacy_history_json_to_sqlite() {
+        let path = temp_history_path("migrate");
+        let dir = path.parent().unwrap();
+        fs::create_dir_all(dir).unwrap();
+        let legacy = dir.join("history.json");
+        fs::write(
+            &legacy,
+            r#"{
+  "entries": [
+    {
+      "id": 3,
+      "sql": "SELECT 1",
+      "executed_at_ms": 1700000000000,
+      "duration_ms": 5,
+      "success": true,
+      "connection_id": 7,
+      "connection_name": "本地",
+      "dialect": "SQLite",
+      "database_name": "demo.db",
+      "source": "编辑器",
+      "executions": 2
+    },
+    {
+      "id": 4,
+      "sql": "SELECT 2",
+      "executed_at_ms": 1700000001000,
+      "duration_ms": 0,
+      "success": false
+    }
+  ],
+  "next_id": 9
+}"#,
+        )
+        .unwrap();
+
+        let store = HistoryStore::load_or_default(&path);
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.entries()[0].executions, 2);
+        assert_eq!(store.entries()[1].connection_name, "");
+        assert_eq!(store.entries()[1].executions, 1);
+        assert_eq!(store.next_id, 9);
+        assert!(path.is_file());
+        assert!(!legacy.exists());
+
+        let reloaded = HistoryStore::load(&path).unwrap();
+        assert_eq!(reloaded.entries(), store.entries());
+        assert_eq!(reloaded.next_id, 9);
+        let _ = fs::remove_dir_all(dir);
     }
 }

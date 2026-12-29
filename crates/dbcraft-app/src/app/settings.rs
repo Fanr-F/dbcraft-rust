@@ -947,11 +947,17 @@ impl DbCraftApp {
 }
 
 pub(super) fn settings_data_bytes(data_dir: &Path) -> u64 {
-    ["settings.json", "history.json", "connections.json", "drafts.json"]
-        .iter()
-        .filter_map(|name| std::fs::metadata(data_dir.join(name)).ok())
-        .map(|metadata| metadata.len())
-        .sum()
+    [
+        "settings.json",
+        "history.db",
+        "history.json",
+        "connections.json",
+        "drafts.json",
+    ]
+    .iter()
+    .filter_map(|name| std::fs::metadata(data_dir.join(name)).ok())
+    .map(|metadata| metadata.len())
+    .sum()
 }
 
 pub(super) fn settings_select<T: Copy + PartialEq>(

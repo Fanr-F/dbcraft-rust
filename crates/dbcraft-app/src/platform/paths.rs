@@ -30,7 +30,7 @@ pub fn settings_path(dir: &std::path::Path) -> PathBuf {
 }
 
 pub fn history_path(dir: &std::path::Path) -> PathBuf {
-    dir.join("history.json")
+    dir.join("history.db")
 }
 
 pub fn connections_path(dir: &std::path::Path) -> PathBuf {
