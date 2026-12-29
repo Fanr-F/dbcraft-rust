@@ -236,6 +236,7 @@ impl eframe::App for DbCraftApp {
                 if area.height() <= 0.0 {
                     return;
                 }
+                boost_query_area_wheel(ui, area);
                 if self.tabs.is_empty() {
                     ui.allocate_ui_with_layout(
                         egui::vec2(area.width(), area.height()),
@@ -558,6 +559,90 @@ impl eframe::App for DbCraftApp {
         if self.screenshot_path.is_none() {
             self.autosave_drafts(ui.ctx());
         }
+    }
+}
+
+/// Mouse-wheel multiplier for the central query workspace (SQL editor and
+/// query results). egui advances 40 pt per wheel notch, which is under two
+/// lines of the editor and under two rows of the 24 pt result grid; scaling
+/// that to ~70 pt makes one notch scroll about three lines / rows, matching
+/// native editors.
+const QUERY_AREA_WHEEL_MULTIPLIER: f32 = 1.75;
+
+fn boost_query_area_wheel(ui: &egui::Ui, area: egui::Rect) {
+    if !ui.rect_contains_pointer(area) {
+        return;
+    }
+    ui.ctx().input_mut(|input| {
+        input.smooth_scroll_delta *= QUERY_AREA_WHEEL_MULTIPLIER;
+    });
+}
+
+#[cfg(test)]
+mod wheel_tests {
+    use super::*;
+
+    fn wheel_scale_at(pointer: egui::Pos2) -> (f32, f32) {
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_max(
+            egui::pos2(100.0, 100.0),
+            egui::pos2(500.0, 400.0),
+        );
+        let mut time = 0.0;
+        let run = |events: Vec<egui::Event>, observe: bool, time: &mut f64| {
+            *time += 1.0 / 60.0;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                time: Some(*time),
+                events,
+                ..Default::default()
+            };
+            let mut observed = (0.0, 0.0);
+            let mut output = ctx.run_ui(raw, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if observe {
+                        let before = ui.ctx().input(|input| input.smooth_scroll_delta.y);
+                        boost_query_area_wheel(ui, area);
+                        let after = ui.ctx().input(|input| input.smooth_scroll_delta.y);
+                        observed = (before, after);
+                    }
+                });
+            });
+            output.textures_delta.clear();
+            observed
+        };
+        let _ = run(vec![egui::Event::PointerMoved(pointer)], false, &mut time);
+        run(
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Wheel,
+            }],
+            true,
+            &mut time,
+        )
+    }
+
+    #[test]
+    fn query_area_wheel_boost_applies_only_inside_the_query_area() {
+        let (inside_before, inside_after) = wheel_scale_at(egui::pos2(200.0, 200.0));
+        assert!(inside_before < 0.0, "wheel event should produce delta");
+        assert!(
+            (inside_after / inside_before - QUERY_AREA_WHEEL_MULTIPLIER).abs() < 1e-4,
+            "inside query area: before={inside_before} after={inside_after}"
+        );
+
+        let (outside_before, outside_after) = wheel_scale_at(egui::pos2(20.0, 20.0));
+        assert!(outside_before < 0.0, "wheel event should produce delta");
+        assert!(
+            (outside_after - outside_before).abs() < 1e-4,
+            "outside query area must keep speed: before={outside_before} after={outside_after}"
+        );
     }
 }
 
