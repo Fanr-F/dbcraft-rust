@@ -1450,11 +1450,60 @@ pub(super) fn sql_preview(sql: &str, max_chars: usize) -> String {
         &sql[start..]
     };
     let collapsed = sql.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut preview = collapsed.chars().take(max_chars).collect::<String>();
-    if collapsed.chars().count() > max_chars {
+    truncate_sql_preview(&collapsed, max_chars)
+}
+
+fn truncate_sql_preview(text: &str, max_chars: usize) -> String {
+    let mut preview = text.chars().take(max_chars).collect::<String>();
+    if text.chars().count() > max_chars {
         preview.push('…');
     }
     preview
+}
+
+/// Short preview for result/response card headers. A multi-statement batch
+/// (e.g. an MSSQL temp-table script) is summarized as `N 条语句 · …` with
+/// only statements that can return rows, so setup SQL does not crowd the
+/// header; the full SQL stays in the hover tooltip.
+pub(super) fn sql_header_preview(sql: &str, dialect: Dialect) -> String {
+    const MAX_CHARS: usize = 64;
+    let statements = split_statements(sql, dialect);
+    if statements.len() <= 1 {
+        return sql_preview(sql, MAX_CHARS);
+    }
+    let previews: Vec<String> = statements
+        .iter()
+        .map(|statement| sql_preview(statement, MAX_CHARS))
+        .filter(|preview| sql_preview_returns_rows(preview))
+        .collect();
+    let count = statements.len();
+    if previews.is_empty() {
+        return format!("{count} 条语句");
+    }
+    let prefix = format!("{count} 条语句 · ");
+    let detail_budget = MAX_CHARS.saturating_sub(prefix.chars().count()).max(24);
+    let detail = truncate_sql_preview(&previews.join("; "), detail_budget);
+    format!("{prefix}{detail}")
+}
+
+fn sql_preview_returns_rows(preview: &str) -> bool {
+    let upper = preview.to_ascii_uppercase();
+    let first = upper.split_whitespace().next().unwrap_or("");
+    matches!(
+        first,
+        "SELECT"
+            | "WITH"
+            | "EXEC"
+            | "EXECUTE"
+            | "SHOW"
+            | "CALL"
+            | "PRAGMA"
+            | "EXPLAIN"
+            | "VALUES"
+            | "TABLE"
+            | "DESCRIBE"
+            | "DESC"
+    ) || (matches!(first, "INSERT" | "UPDATE" | "DELETE") && upper.contains(" OUTPUT "))
 }
 
 /// Groups connections by their optional group name. Named groups sort

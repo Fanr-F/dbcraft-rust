@@ -874,6 +874,32 @@ fn separates_statement_responses_from_result_sets() {
 }
 
 #[test]
+fn condenses_batch_preview_for_card_headers() {
+    let batch = "CREATE TABLE #day (id int, c int);\n\
+                 IF DATEPART(dd, GETDATE()) NOT IN (1, 2, 3)\n\
+                     INSERT INTO #day (id, c) VALUES (1, 2);\n\
+                 ELSE\n\
+                     INSERT INTO #day (id, c) SELECT 1, 2;\n\
+                 SELECT * FROM #day;";
+    assert_eq!(
+        sql_header_preview(batch, Dialect::MsSql),
+        "4 条语句 · SELECT * FROM #day"
+    );
+    assert_eq!(
+        sql_header_preview("SELECT * FROM users", Dialect::Sqlite),
+        "SELECT * FROM users"
+    );
+    assert_eq!(
+        sql_header_preview("SET @a = 1;\nSET @b = 2;", Dialect::MySql),
+        "2 条语句"
+    );
+    assert_eq!(
+        sql_header_preview("SELECT 1;\nSELECT 2;", Dialect::MySql),
+        "2 条语句 · SELECT 1; SELECT 2"
+    );
+}
+
+#[test]
 fn snippet_search_matches_prefix_name_group_sql_and_dialect() {
     let mut snippet = CustomSnippet::new("j", "JOIN ");
     snippet.name = "JOIN fragment".into();

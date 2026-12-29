@@ -319,6 +319,7 @@ pub(super) fn render_result_body(
                                         tokens.status.success,
                                         &meta,
                                         &statement,
+                                        tab.dialect,
                                         tokens,
                                         |_| {},
                                     );
@@ -372,6 +373,7 @@ pub(super) fn render_result_body(
                                 ui,
                                 &format!("结果 {}", result_count + 1),
                                 &failure,
+                                tab.dialect,
                                 tokens,
                             );
                         });
@@ -449,6 +451,7 @@ pub(super) fn render_generic_results(
                                 tokens.status.success,
                                 &meta,
                                 &statement,
+                                tab.dialect,
                                 tokens,
                                 |_| {},
                             );
@@ -550,6 +553,7 @@ pub(super) fn render_script_card_header(
     status_color: egui::Color32,
     meta: &str,
     statement: &str,
+    dialect: Dialect,
     tokens: &Tokens,
     right_extra: impl FnOnce(&mut egui::Ui),
 ) {
@@ -572,7 +576,7 @@ pub(super) fn render_script_card_header(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             right_extra(ui);
             if !statement.is_empty() {
-                let preview = sql_preview(statement, 180);
+                let preview = sql_header_preview(statement, dialect);
                 let response = ui.add(
                     egui::Label::new(
                         egui::RichText::new(preview)
@@ -740,6 +744,7 @@ pub(super) fn render_failed_script_card(
     ui: &mut egui::Ui,
     title: &str,
     failure: &QueryFailure,
+    dialect: Dialect,
     tokens: &Tokens,
 ) {
     let (status, color) = if failure.timed_out {
@@ -758,6 +763,7 @@ pub(super) fn render_failed_script_card(
                 color,
                 "",
                 &failure.sql,
+                dialect,
                 tokens,
                 |_| {},
             );
@@ -830,6 +836,7 @@ pub(super) fn render_response_body(ui: &mut egui::Ui, tab: &mut QueryTab, tokens
                                         tokens.status.success,
                                         &meta,
                                         &statement,
+                                        tab.dialect,
                                         tokens,
                                         |_| {},
                                     );
@@ -848,6 +855,7 @@ pub(super) fn render_response_body(ui: &mut egui::Ui, tab: &mut QueryTab, tokens
                                 ui,
                                 &format!("响应 {}", shown + 1),
                                 &failure,
+                                tab.dialect,
                                 tokens,
                             );
                         });
