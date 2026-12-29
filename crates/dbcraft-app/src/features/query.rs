@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use dbcraft_core::{DbError, DbValue, QueryResult, Session};
-use dbcraft_sql::{Dialect, split_statements};
+use dbcraft_sql::{Dialect, split_batches};
 
 pub enum QueryEvent {
     Statement {
@@ -101,7 +101,7 @@ impl QueryJob {
         thread::spawn(move || {
             let _finished = FinishedGuard(worker_finished);
             let started = Instant::now();
-            let statements = split_statements(&sql, dialect);
+            let statements = split_batches(&sql, dialect);
             if statements.is_empty() {
                 let _ = sender.send(QueryEvent::Error {
                     index: 0,
@@ -309,6 +309,74 @@ mod tests {
         }
 
         fn interrupt(&self) {}
+    }
+
+    struct RecordingBatchSession;
+
+    impl Session for RecordingBatchSession {
+        fn execute(&self, _sql: &str, _max_rows: usize) -> Result<QueryResult, DbError> {
+            panic!("query jobs should use execute_result_sets")
+        }
+
+        fn execute_result_sets(
+            &self,
+            sql: &str,
+            _max_rows: usize,
+        ) -> Result<Vec<QueryResult>, DbError> {
+            if sql.contains("#day") {
+                assert!(
+                    sql.contains("CREATE TABLE #day")
+                        && sql.contains("IF DATEPART")
+                        && sql.contains("SELECT * FROM #day"),
+                    "the whole MSSQL batch must stay together: {sql}"
+                );
+                assert!(!sql.contains("GO"), "GO should separate batches: {sql}");
+            } else {
+                assert_eq!(sql, "SELECT 1;");
+            }
+            Ok(vec![QueryResult::empty()])
+        }
+
+        fn interrupt(&self) {}
+    }
+
+    #[test]
+    fn sends_one_mssql_batch_with_temp_table_as_one_call() {
+        let sql = "CREATE TABLE #day (id int, c int);\n\
+                   IF DATEPART(dd, GETDATE()) NOT IN (1, 2, 3)\n\
+                       INSERT INTO #day (id, c) VALUES (1, 2);\n\
+                   ELSE\n\
+                       INSERT INTO #day (id, c) SELECT 1, 2;\n\
+                   SELECT * FROM #day;\n\
+                   GO\n\
+                   SELECT 1;";
+        let job = QueryJob::start(
+            Arc::new(RecordingBatchSession),
+            sql.into(),
+            100,
+            Dialect::MsSql,
+            egui::Context::default(),
+            None,
+        );
+        let mut statements = Vec::new();
+        let mut finished = false;
+        while let Ok(event) = job.receiver.recv_timeout(Duration::from_secs(2)) {
+            match event {
+                QueryEvent::Statement { sql, .. } => statements.push(sql),
+                QueryEvent::Finished { cancelled, .. } => {
+                    assert!(!cancelled);
+                    finished = true;
+                    break;
+                }
+                QueryEvent::Error { message, .. } => panic!("unexpected error: {message}"),
+                QueryEvent::Result { .. } => {}
+            }
+        }
+        assert!(finished);
+        assert_eq!(statements.len(), 2, "{statements:?}");
+        assert!(statements[0].contains("CREATE TABLE #day"));
+        assert!(statements[0].contains("SELECT * FROM #day;"));
+        assert_eq!(statements[1], "SELECT 1;");
     }
 
     #[test]

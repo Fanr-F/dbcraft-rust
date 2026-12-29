@@ -139,17 +139,6 @@ pub(super) fn parse_line_col(value: &str) -> Option<(usize, usize)> {
     Some((line.trim().parse().ok()?, col.trim().parse().ok()?))
 }
 
-pub(super) fn cursor_char_offset(text: &str, line: usize, col: usize) -> usize {
-    let mut offset = 0;
-    for (index, content) in text.split('\n').enumerate() {
-        if index == line {
-            return offset + col.min(content.chars().count());
-        }
-        offset += content.chars().count() + 1;
-    }
-    text.chars().count()
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SearchButtonStyle {
     Primary,

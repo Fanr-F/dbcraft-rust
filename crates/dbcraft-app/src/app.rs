@@ -10,7 +10,7 @@ use dbcraft_core::{
 };
 use dbcraft_export::{InsertDialect, to_insert_sql_dialect, to_json, to_xlsx};
 use dbcraft_sql::highlight::HighlightKind;
-use dbcraft_sql::{Catalog, Dialect, check_statement, split_statements, statement_at};
+use dbcraft_sql::{Catalog, Dialect, check_statement, split_statements};
 use dbcraft_storage::{
     AppSettings, ConnectionKind, ConnectionProfile, ConnectionStore, CustomSnippet, DraftStore,
     GridLayoutSettings, HistoryEntry, HistoryMeta, HistoryStore, ParsedSnippetFile, QueryDraft,

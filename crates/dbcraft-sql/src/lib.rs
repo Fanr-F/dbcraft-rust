@@ -17,7 +17,9 @@ pub use mask::mask_sql;
 pub use placeholders::{mssql_placeholders, rewrite_placeholders};
 pub use snippet_template::{SnippetTemplate, expand_snippet_template};
 pub use safety::{SafetyIssue, SafetyKind, check_statement};
-pub use split::{split_statement_spans, split_statements, statement_at};
+pub use split::{
+    split_batches, split_statement_spans, split_statements, statement_at,
+};
 pub use tsql::{
     TsqlAnalysis, TsqlCte, TsqlDerivedTable, TsqlStatementKind, TsqlTable, TsqlTableRole,
     Token as TsqlToken, TokenKind as TsqlTokenKind, analyze_statement as analyze_tsql_statement,

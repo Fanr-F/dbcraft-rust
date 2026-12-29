@@ -4095,14 +4095,6 @@ fn rejects_duplicate_column_names() {
 }
 
 #[test]
-fn maps_editor_positions_to_character_offsets() {
-    let text = "SELECT 1;\nSELECT '汉字';\n";
-    assert_eq!(cursor_char_offset(text, 0, 7), 7);
-    assert_eq!(cursor_char_offset(text, 1, 8), 18);
-    assert_eq!(cursor_char_offset(text, 99, 0), text.chars().count());
-}
-
-#[test]
 fn parses_insert_values_by_declared_type() {
     assert_eq!(insert_value("42", "INTEGER", true), DbValue::Integer(42));
     assert_eq!(insert_value("1.5", "REAL", true), DbValue::Real(1.5));

@@ -503,21 +503,28 @@ impl DbCraftApp {
             self.run_table_query(index);
             return;
         }
-        // F5 / 工具栏执行与参考应用一致：有选区只执行选区，无选区执行整段 SQL。
-        let selected = {
+        self.run_selection_or_all(index);
+    }
+
+    /// Runs the selected SQL as one batch, or the whole editor text as one
+    /// batch when there is no selection. Shared by F5, the toolbar button and
+    /// the run shortcut.
+    pub(super) fn run_selection_or_all(&mut self, index: usize) {
+        let sql = {
             let tab = &self.tabs[index];
             let selection = tab.editor.selection();
-            if selection.is_empty() {
+            let selected = if selection.is_empty() {
                 String::new()
             } else {
                 tab.editor.selected_text().trim().to_string()
+            };
+            if selected.is_empty() {
+                tab.editor.text()
+            } else {
+                selected
             }
         };
-        if selected.is_empty() {
-            self.start_run(index);
-        } else {
-            self.start_run_sql(index, selected);
-        }
+        self.start_run_sql(index, sql);
     }
 
     pub(super) fn start_run(&mut self, index: usize) {
@@ -575,23 +582,9 @@ impl DbCraftApp {
             self.run_table_query(index);
             return;
         }
-        let sql = {
-            let tab = &self.tabs[index];
-            let selection = tab.editor.selection();
-            let selected = if selection.is_empty() {
-                String::new()
-            } else {
-                tab.editor.selected_text().trim().to_string()
-            };
-            if !selected.is_empty() {
-                selected
-            } else {
-                let text = tab.editor.text();
-                let cursor = cursor_char_offset(&text, selection.head.line, selection.head.col);
-                statement_at(&text, tab.dialect, cursor).unwrap_or(text)
-            }
-        };
-        self.start_run_sql(index, sql);
+        // Ctrl+Enter follows the same rule as F5: execute the selection if
+        // there is one, otherwise execute the whole editor text as one batch.
+        self.run_selection_or_all(index);
     }
 
     pub(super) fn start_run_sql(&mut self, index: usize, sql: String) {

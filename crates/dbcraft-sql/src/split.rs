@@ -10,7 +10,21 @@ use crate::mask::mask_chars;
 /// * MySQL/MariaDB `DELIMITER` lines change the separator and are dropped.
 pub fn split_statements(sql: &str, dialect: Dialect) -> Vec<String> {
     let chars: Vec<char> = sql.chars().collect();
-    split_chars(&chars, dialect)
+    split_chars(&chars, dialect, true)
+        .into_iter()
+        .map(|(start, end)| chars[start..end].iter().collect())
+        .collect()
+}
+
+/// Splits a script into units that must be sent to the server as one batch.
+///
+/// SQLite and MySQL/MariaDB use the same `;` statement splitting as
+/// [`split_statements`]. SQL Server only splits at `GO` batch separators:
+/// semicolons stay inside the batch so batch-scoped state (local temp tables,
+/// variables, `IF ... ELSE` blocks and `SET` options) is preserved.
+pub fn split_batches(sql: &str, dialect: Dialect) -> Vec<String> {
+    let chars: Vec<char> = sql.chars().collect();
+    split_chars(&chars, dialect, !dialect.is_mssql())
         .into_iter()
         .map(|(start, end)| chars[start..end].iter().collect())
         .collect()
@@ -20,7 +34,7 @@ pub fn split_statements(sql: &str, dialect: Dialect) -> Vec<String> {
 /// text. The ranges are trimmed and exclude separators.
 pub fn split_statement_spans(sql: &str, dialect: Dialect) -> Vec<(usize, usize)> {
     let chars: Vec<char> = sql.chars().collect();
-    split_chars(&chars, dialect)
+    split_chars(&chars, dialect, true)
 }
 
 /// Returns the statement containing `cursor` (a character offset).
@@ -30,13 +44,13 @@ pub fn split_statement_spans(sql: &str, dialect: Dialect) -> Vec<(usize, usize)>
 pub fn statement_at(sql: &str, dialect: Dialect, cursor: usize) -> Option<String> {
     let chars: Vec<char> = sql.chars().collect();
     let cursor = cursor.min(chars.len());
-    split_chars(&chars, dialect)
+    split_chars(&chars, dialect, true)
         .into_iter()
         .find(|(start, end)| *start <= cursor && cursor <= *end)
         .map(|(start, end)| chars[start..end].iter().collect())
 }
 
-fn split_chars(chars: &[char], dialect: Dialect) -> Vec<(usize, usize)> {
+fn split_chars(chars: &[char], dialect: Dialect, split_semicolons: bool) -> Vec<(usize, usize)> {
     let masked = mask_chars(chars, dialect);
     let mut statements = Vec::new();
     let mut delimiter: Vec<char> = vec![';'];
@@ -54,7 +68,8 @@ fn split_chars(chars: &[char], dialect: Dialect) -> Vec<(usize, usize)> {
             let line: String = masked[i..line_end].iter().collect();
             let trimmed = line.trim();
 
-            if dialect.supports_delimiter_command()
+            if split_semicolons
+                && dialect.supports_delimiter_command()
                 && let Some(value) = delimiter_command(trimmed)
             {
                 push_segment(chars, start, i, &mut statements);
@@ -78,7 +93,7 @@ fn split_chars(chars: &[char], dialect: Dialect) -> Vec<(usize, usize)> {
             }
         }
 
-        if matches_at(&masked, i, &delimiter) {
+        if split_semicolons && matches_at(&masked, i, &delimiter) {
             // T-SQL routine and trigger bodies contain semicolons. Keep a
             // definition in one piece until its GO batch ends.
             if dialect.is_mssql() && is_mssql_definition(&masked, start, i) {
@@ -356,6 +371,50 @@ mod tests {
         let parts = split_statements(";; ;\n\t;", Dialect::Sqlite);
         assert!(parts.is_empty());
     }
+
+    #[test]
+    fn mssql_batches_keep_semicolon_statements_and_temp_tables_together() {
+        let sql = "CREATE TABLE #day (\n    id INT,\n    c INT\n);\n\
+                   -- fill the temp table\n\
+                   IF DATEPART(dd, GETDATE()) NOT IN (1, 2, 3)\n\
+                       INSERT INTO #day (id, c) VALUES (1, 2);\n\
+                   ELSE\n\
+                       INSERT INTO #day (id, c) VALUES (3, 4);\n\
+                   SELECT * FROM #day;\n\
+                   GO\n\
+                   SELECT 2;";
+        let parts = split_batches(sql, Dialect::MsSql);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].starts_with("CREATE TABLE #day"));
+        assert!(parts[0].contains("IF DATEPART(dd, GETDATE()) NOT IN (1, 2, 3)"));
+        assert!(parts[0].contains("ELSE"));
+        assert!(parts[0].ends_with("SELECT * FROM #day;"));
+        assert_eq!(parts[1], "SELECT 2;");
+        // GO repetition still works for batches.
+        assert_eq!(
+            split_batches("SELECT 1;\nGO 2\nSELECT 2;", Dialect::MsSql),
+            vec!["SELECT 1;", "SELECT 1;", "SELECT 2;"]
+        );
+        // Other dialects keep semicolon statement splitting.
+        let sql = "SELECT 1; SELECT 2;";
+        assert_eq!(
+            split_batches(sql, Dialect::Sqlite),
+            split_statements(sql, Dialect::Sqlite)
+        );
+        assert_eq!(
+            split_batches(sql, Dialect::MySql),
+            split_statements(sql, Dialect::MySql)
+        );
+        // Strings and comments containing GO or semicolons are not separators.
+        let sql = "SELECT 'GO';\n-- GO\n/* GO */ SELECT 2;\nGO\nSELECT 3;";
+        let parts = split_batches(sql, Dialect::MsSql);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts[0].contains("'GO'"));
+        assert!(parts[0].contains("SELECT 2;"));
+        assert_eq!(parts[1], "SELECT 3;");
+    }
+
+
 
     #[test]
     fn locates_the_statement_under_the_cursor() {

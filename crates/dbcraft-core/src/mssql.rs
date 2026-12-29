@@ -1,7 +1,9 @@
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use dbcraft_sql::{Dialect, mask_sql, mssql_placeholders};
+use dbcraft_sql::{
+    Dialect, TsqlTokenKind, lex_tsql, mssql_placeholders, split_statements,
+};
 use futures_util::StreamExt;
 use tiberius::{
     AuthMethod, Client, ColumnData, ColumnType, Config, EncryptionLevel, QueryItem, QueryStream,
@@ -206,10 +208,7 @@ impl MssqlSession {
 
 impl Session for MssqlSession {
     fn execute(&self, sql: &str, max_rows: usize) -> Result<QueryResult, DbError> {
-        // SHOWPLAN and IDENTITY_INSERT are session-scoped. `client.execute`
-        // wraps the statement in sp_executesql, which would turn the setting
-        // off when that batch ends.
-        if needs_simple_batch(sql) || returns_rows(sql) {
+        if needs_simple_query(sql) {
             self.run_query(sql, &[], max_rows)
         } else {
             self.run_execute(sql, &[])
@@ -221,7 +220,7 @@ impl Session for MssqlSession {
         sql: &str,
         max_rows: usize,
     ) -> Result<Vec<QueryResult>, DbError> {
-        if needs_simple_batch(sql) || returns_rows(sql) {
+        if needs_simple_query(sql) {
             self.run_query_sets(sql, &[], max_rows)
         } else {
             self.run_execute(sql, &[]).map(|result| vec![result])
@@ -442,6 +441,10 @@ impl ToSql for SqlParam {
     }
 }
 
+fn needs_simple_query(sql: &str) -> bool {
+    needs_simple_batch(sql) || returns_rows(sql) || uses_temp_table(sql)
+}
+
 /// Statements that must reach SQL Server as a plain batch. `sp_executesql`
 /// would either scope their SET options to the call or reject DDL that must be
 /// the first statement of a batch, such as `CREATE VIEW`.
@@ -464,18 +467,54 @@ fn needs_simple_batch(sql: &str) -> bool {
         || upper.starts_with("USE ")
 }
 
+/// Local temp tables (`#t`) are scoped to the plain SQL batch. Running the
+/// batch through `sp_executesql` drops them when that call returns, so a later
+/// `GO` batch or statement could no longer see the table.
+fn uses_temp_table(sql: &str) -> bool {
+    lex_tsql(sql).iter().any(|token| {
+        token.kind == TsqlTokenKind::TempTable
+            || (token.kind == TsqlTokenKind::QuotedIdentifier
+                && token.text.starts_with('#'))
+    })
+}
+
 fn returns_rows(sql: &str) -> bool {
-    let masked = mask_sql(sql, Dialect::MsSql);
-    let first = masked
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
+    split_statements(sql, Dialect::MsSql)
+        .iter()
+        .any(|statement| statement_returns_rows(statement))
+}
+
+fn statement_returns_rows(sql: &str) -> bool {
+    let tokens = lex_tsql(sql);
+    let Some(first_index) = tokens
+        .iter()
+        .position(|token| token.kind != TsqlTokenKind::Semicolon)
+    else {
+        return false;
+    };
+    let first = tokens[first_index].keyword_upper().unwrap_or_default();
     match first.as_str() {
         "SELECT" | "WITH" | "EXEC" | "EXECUTE" | "DECLARE" | "SHOW" | "DBCC" => true,
-        "INSERT" | "UPDATE" | "DELETE" => masked.to_ascii_uppercase().contains(" OUTPUT "),
-        _ => false,
+        "INSERT" | "UPDATE" | "DELETE" => {
+            has_top_level_keyword(&tokens[first_index + 1..], "OUTPUT")
+        }
+        // A batch can start with SET / DDL / IF and still end in SELECT, e.g.
+        // `SET NOCOUNT ON\nSELECT * FROM #tmp`.
+        _ => has_top_level_keyword(&tokens[first_index..], "SELECT"),
     }
+}
+
+fn has_top_level_keyword(tokens: &[dbcraft_sql::TsqlToken], keyword: &str) -> bool {
+    let mut depth = 0i32;
+    for token in tokens {
+        match token.kind {
+            TsqlTokenKind::OpenParen => depth += 1,
+            TsqlTokenKind::CloseParen => depth = (depth - 1).max(0),
+            _ if depth == 0 && token.is_keyword(keyword) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn column_data_to_value(data: ColumnData<'static>) -> DbValue {
@@ -689,5 +728,25 @@ mod tests {
         assert!(!returns_rows("UPDATE t SET a = 1"));
         assert!(returns_rows("UPDATE t SET a = 1 OUTPUT inserted.a"));
         assert!(returns_rows("EXEC sp_who"));
+        assert!(returns_rows("SET NOCOUNT ON;\nSELECT 1"));
+        assert!(returns_rows("SET NOCOUNT ON\nSELECT 1"));
+        assert!(!returns_rows(
+            "CREATE TABLE #day (id int);\nIF 1 = 1 INSERT INTO #day VALUES (1);"
+        ));
+    }
+
+    #[test]
+    fn detects_temp_table_batches_and_routes_them_through_simple_query() {
+        assert!(uses_temp_table("CREATE TABLE #day (id int, c int);"));
+        assert!(uses_temp_table("INSERT INTO ##global_tmp VALUES (1)"));
+        assert!(uses_temp_table("SELECT * FROM [#day]"));
+        assert!(!uses_temp_table("SELECT '#not_a_table', 1 -- #comment\n"));
+        assert!(needs_simple_query(
+            "CREATE TABLE #day (id int);\nINSERT INTO #day VALUES (1);"
+        ));
+        assert!(needs_simple_query(
+            "CREATE TABLE #day (id int, c int);\nIF DATEPART(dd, GETDATE()) NOT IN (1, 2, 3)\n    INSERT INTO #day (id, c) VALUES (1, 2);\nELSE\n    INSERT INTO #day SELECT 1, 2;"
+        ));
+        assert!(!needs_simple_query("UPDATE t SET a = 1 WHERE id = 2"));
     }
 }
